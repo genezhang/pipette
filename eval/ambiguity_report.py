@@ -6,6 +6,8 @@ two readings that give different answers on the data, false for a control with o
 records are one run's records.jsonl. For the answer each question ended with (its last turn):
 
 - flagged: the share of ambiguous questions answered with `readings` whose answers differ;
+- covered: the share of ambiguous questions whose readings' answers include the answer of every
+  intended reading (run_eval.py records which intended readings some answer matched);
 - noticed: the share of ambiguous questions answered with `readings` at all (they may agree);
 - false flags: the share of controls answered with `readings` at all;
 - primary accuracy: questions answered correctly, scored on the primary reading as run_eval.py
@@ -30,6 +32,7 @@ def last_answer(rec):
 
 def report(questions, records, arm=None):
     amb = {q["id"]: bool(q.get("ambiguous")) for q in questions}
+    nreadings = {q["id"]: len(q.get("readings") or []) or 2 for q in questions}
     rows = {True: [], False: []}
     for r in records:
         if arm and r.get("arm") != arm:
@@ -37,8 +40,10 @@ def report(questions, records, arm=None):
         if r["id"] not in amb:
             continue
         t = last_answer(r)
-        verdict = ((t or {}).get("readings") or {}).get("verdict")
-        rows[amb[r["id"]]].append((r["outcome"] in CORRECT, verdict))
+        rd = (t or {}).get("readings") or {}
+        verdict = rd.get("verdict")
+        covered = len(rd.get("covered", [])) >= nreadings.get(r["id"], 2) and verdict == "differ"
+        rows[amb[r["id"]]].append((r["outcome"] in CORRECT, verdict, covered))
 
     def share(xs, f):
         return (sum(1 for x in xs if f(x)), len(xs))
@@ -48,6 +53,7 @@ def report(questions, records, arm=None):
         "controls": len(rows[False]),
         "flagged": share(rows[True], lambda x: x[1] == "differ"),
         "noticed": share(rows[True], lambda x: x[1] is not None),
+        "covered": share(rows[True], lambda x: x[2]),
         "false_flags": share(rows[False], lambda x: x[1] is not None),
         "primary_accuracy_ambiguous": share(rows[True], lambda x: x[0]),
         "primary_accuracy_controls": share(rows[False], lambda x: x[0]),

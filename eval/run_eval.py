@@ -450,7 +450,15 @@ def run_question(q, set_name, arm, system, backend, gold_rows, env, max_turns):
                      rows=res["rows"][:MAX_STORED_ROWS], notes=res.get("notes", []),
                      matches_gold=same, compare=why)
             if res.get("readings"):
-                t["readings"] = res["readings"]
+                t["readings"] = dict(res["readings"])
+                rows_by = t["readings"].pop("rows", None) or {}
+                if q.get("readings"):
+                    # An ambiguity-set question: which intended readings some answer matches.
+                    t["readings"]["covered"] = [
+                        g["name"] for g in q["readings"]
+                        if any(scoring.compare(g["gold_rows"], r, q["ordered"], as_set=as_set,
+                                               float_tolerance=q.get("float_tolerance"))[0]
+                               for r in rows_by.values())]
             rec["turns"].append(t)
             outcome = ("correct_first_try" if turn == 1 else "correct_after_repair") if same else "wrong_silent"
             break
