@@ -11,6 +11,12 @@ Binary: $PIPETTE_BIN, else `pipette` on PATH. $PIPETTE_RUN_FLAGS: extra flags fo
 `pipette run` (an arm sets `--observe-nulls` there). Catalog: converted from the schema file
 $PIPETTE_EVAL_SCHEMA, else fixture/schema.json. Connection: PGHOST, PGPORT,
 PGDATABASE, PGUSER. Timeout: PIPETTE_EVAL_STATEMENT_TIMEOUT_MS (default 15000).
+
+A program ending in `readings` is scored on its primary (first) reading, whether the readings
+agree or differ; the verdict and the difference are returned as `readings` for the flag metrics
+(ambiguity_report.py). A program ending in `fork` has one answer per branch: it is scored on the
+branch named by $PIPETTE_EVAL_BRANCH (a question's `branch`) and is otherwise refused, since the
+question asks for one answer.
 """
 import getpass
 import json
@@ -82,14 +88,49 @@ def main():
     except ValueError:
         print(json.dumps({"status": "error", "diagnostic": "pipette: " + (p.stderr or p.stdout).strip()[:2000]}))
         return
-    if out.get("status") != "ok":
-        print(json.dumps({"status": "error", "diagnostic": diagnostic(src, out)}))
-        return
-    notes = [o["message"] for o in out.get("observations", [])]
-    if out.get("truncated"):
-        notes.append("truncated at %d of %d rows" % (MAX_ROWS, out.get("row_count", 0)))
-    print(json.dumps({"status": "ok", "columns": [c["name"] for c in out.get("columns", [])],
-                      "rows": out.get("rows", []), "notes": notes, "sql": out.get("sql")}))
+    branches = out.get("branches") or []
+    readings = out.get("readings")
+    extra = {}
+    if branches:
+        if readings and readings.get("verdict") in ("agree", "differ"):
+            chosen = branches[0]
+            extra["readings"] = {k: readings[k] for k in ("verdict", "primary", "counts", "differences")
+                                 if k in readings}
+        elif readings:
+            # A reading did not run: the model sees each failed reading's reason.
+            parts = ["reading '%s': %s" % (b["name"], diagnostic(src, b)) for b in branches
+                     if b.get("status") != "ok"]
+            print(json.dumps({"status": "error", "diagnostic": "\n".join(parts)}))
+            return
+        else:
+            want = os.environ.get("PIPETTE_EVAL_BRANCH")
+            chosen = next((b for b in branches if b["name"] == want), None) if want else None
+            if chosen is None:
+                print(json.dumps({"status": "error", "diagnostic":
+                                  "the question asks for one answer, and a fork returns one per branch: return one "
+                                  "result (or `readings`, when the question has more than one meaning)"}))
+                return
+            if chosen.get("status") != "ok":
+                print(json.dumps({"status": "error", "diagnostic": diagnostic(src, chosen)}))
+                return
+        answer = chosen
+    else:
+        if out.get("status") != "ok":
+            print(json.dumps({"status": "error", "diagnostic": diagnostic(src, out)}))
+            return
+        answer = out
+    notes = [o["message"] for o in answer.get("observations", [])]
+    notes += [o["message"] for o in out.get("observations", []) if o.get("kind") == "readings_agree"
+              and answer is not out]
+    if readings and readings.get("verdict") == "differ":
+        notes.append("the readings differ on this data (%s); scored on the primary reading '%s'" % (
+            ", ".join("%s: %d rows" % (c["name"], c["rows"]) for c in readings["counts"]),
+            readings["primary"]))
+    if answer.get("truncated"):
+        notes.append("truncated at %d of %d rows" % (MAX_ROWS, answer.get("row_count", 0)))
+    print(json.dumps(dict({"status": "ok", "columns": [c["name"] for c in answer.get("columns", [])],
+                           "rows": answer.get("rows", []), "notes": notes,
+                           "sql": answer.get("sql")}, **extra)))
 
 
 if __name__ == "__main__":
