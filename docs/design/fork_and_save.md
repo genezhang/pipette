@@ -134,36 +134,51 @@ repeat the shared part.
 Fusion is chosen by the compiler and changes no answer: the fused statement's rows, split by
 reading, are the rows each reading returns when run alone (a test runs both and compares).
 
-### 4.2 Estimate, against a budget
+### 4.2 A budget in seconds, enforced by the engine
 
-Before anything runs, the runner asks the engine for an estimate of each statement it is about to
-run, probes included: PostgreSQL's `EXPLAIN (FORMAT JSON)` (planner cost and estimated rows),
-BigQuery's dry run (bytes to scan), the estimates other warehouses give. The `Database` trait gets
-an `estimate(sql)` that returns what the engine knows, or nothing.
+A planner's cost units or a scan's bytes do not convert to time by any fixed rate: the rate
+depends on the engine, the hardware, the cache and the load, and the estimate itself can be wrong
+by orders of magnitude when the planner misjudges a join. So the budget is in the unit the caller
+cares about, and the engine enforces it.
 
-The caller sets a budget in the engine's own unit (`pipette run --budget <n>`; the library's
-`RunOptions::budget`). There is no default budget: without one, everything runs, as today. With
-one:
+- **The unit.** `pipette run --budget 30s` (the library's `RunOptions::budget`) bounds the
+  wall time the program may spend, probes included. Where a warehouse bills by bytes scanned
+  (BigQuery), `--budget-bytes` bounds the bytes instead: there the dry run's byte count is exact
+  and is what costs money. There is no default budget: without one, everything runs, as today.
+- **Enforcement.** Each statement runs under a statement timeout equal to the budget that
+  remains. A statement that would overrun is stopped at the budget, never predicted to overrun:
+  the waste is bounded by the budget, and the reading falls to the next layer (§4.3, §4.4).
+- **Prediction, learned from measured runs.** To choose up front (run a reading in full, sample
+  it, or report it not run), the runner predicts each statement's time from the engine's estimate
+  (`Database::estimate`: `EXPLAIN` cost and rows, a dry run's bytes). The conversion is learned,
+  not set: every statement the runner executes records (estimate, actual time), and a fit per
+  database, with the engine's as a fallback, predicts a high percentile of the time (the 90th),
+  not the mean, so that a reading likely to hit the timeout is sampled before it is started.
+  Until a database has enough measured statements, there is no prediction and the timeout alone
+  governs. The measurements are kept by the session (§5) or the MCP tool's store, per database.
 
-1. The primary reading and the shared part, with their data checks, must fit. If they do not,
-   nothing runs and the status is `over_budget`, with each statement's estimate: the caller can
-   raise the budget, or the agent can ask the user before spending.
-2. The other readings follow in order. Each runs in full while the running total fits the budget;
-   otherwise the next layer applies.
+With a budget:
+
+1. The primary reading and the shared part, with their data checks, run first. If the budget runs
+   out before they finish, the status is `over_budget`, with what ran and each statement's
+   estimate: the caller can raise the budget, or the agent can ask the user before spending.
+2. The other readings follow in order, each under the budget that remains: in full when the
+   prediction fits (or there is no prediction), otherwise as the next layer says.
 3. A data check that does not fit is never skipped silently. A check that only reports (an
    observation) is skipped with a `probe_skipped` note, as a check that errs is today. A check
    that can withhold the answer makes the whole run `over_budget`, unless the caller passed
    `--allow-unchecked`, in which case the answer is returned marked `unchecked` with the check
    named.
 
-An estimate is a planner's guess and can be wrong by orders of magnitude; the engine's own
-statement timeout remains the hard stop, and the run output records each statement's estimate
-and its actual time, so the gap can be measured.
+The run output records each statement's estimate, its predicted time and its actual time
+(`cost`), with or without a budget, which is also what the fit learns from.
 
 ### 4.3 Find out cheaply whether the readings differ
 
 To decide whether the user must choose, the runner needs to know whether the readings differ, not
-their exact answers. A reading that does not fit the budget in full can run on a sample:
+their exact answers. A reading whose answer is an aggregate (it ends in a `group`, or in a
+`derive` of aggregates over the whole input) and that does not fit the budget in full can run on
+a sample:
 `TABLESAMPLE SYSTEM (p) REPEATABLE (seed)` on the largest table the readings scan, with the same
 sample for the primary reading, so that the two are compared on the same rows. `p` is chosen so
 the sampled estimate fits the remaining budget.
@@ -175,7 +190,10 @@ the sampled estimate fits the remaining budget.
 - If they agree on the sample, the verdict is `agree_sampled`: the primary reading's exact answer,
   with a note that the other reading agreed on a sample. A difference confined to rows the sample
   missed is possible, and the note says so.
-- Sampling applies to readings only. A fork's branches are answers, which a sample would change.
+- Sampling applies to aggregate readings only. A reading that lists rows (a `take ... by`, a
+  filter and `keep`) would return different rows on a sample for reasons unrelated to the
+  ambiguity, so it runs in full or is reported not run. A fork's branches are answers, which a
+  sample would change, so they are never sampled.
 
 ### 4.4 Report what did not run
 
@@ -186,13 +204,14 @@ A reading that fits neither in full nor on a sample is reported as not run, with
   "verdict": "incomplete",
   "primary": "per_customer",
   "counts": [{"name": "per_customer", "rows": 1}, {"name": "per_order", "rows": null}],
-  "not_run": [{"name": "per_order", "estimate": {"unit": "bytes", "value": 2.1e12},
-               "why": "over the budget of 5e11 remaining after the primary reading"}]
+  "not_run": [{"name": "per_order",
+               "estimate": {"cost": 4.1e7, "rows": 3.2e8, "predicted_seconds_p90": 240},
+               "why": "predicted 240 s at the 90th percentile; 22 s of the 30 s budget remained"}]
 }
 ```
 
-The agent can then ask before spending: "This could also mean orders, which would scan about
-2 TB. Run it?" Each statement's estimate and actual time are in the output (`cost` per branch
+The agent can then ask before spending: "This could also mean orders, which would take about
+four minutes. Run it?" Each statement's estimate and actual time are in the output (`cost` per branch
 and per probe) whether or not a budget was set.
 
 ### 4.5 Remember the choice
@@ -296,8 +315,8 @@ and is planned with the next teacher run.
 | F1 | `fork` and `readings` in the parser, checker and runner; JSON output with `results`, `agree`/`differ` and the difference |
 | F2 | The ambiguity set and harness support (score by branch, flag metrics) |
 | C1 | Shared work for readings (§4.1): fused aggregates and the one-statement form, each tested against the readings run alone |
-| C2 | Estimates and the budget (§4.2, §4.4): `Database::estimate`, `--budget`, `over_budget`, `not_run`, `cost` in the output |
-| C3 | Sampled verdicts (§4.3) |
+| C2 | The budget (§4.2, §4.4): `--budget` in seconds enforced by timeouts, `--budget-bytes`, `over_budget`, `not_run`, `cost` (estimate, prediction, actual) in the output; the learned prediction |
+| C3 | Sampled verdicts for aggregate readings (§4.3) |
 | C4 | Remembered definitions (§4.5), with S2 |
 | C5 | The large fixture and the cost measurements (§4.6) |
 | S1 | Sessions in the library and a `pipette session` command; `save`, `refresh`, `drop`; the session catalog |
@@ -319,9 +338,8 @@ use of readings on a warehouse; C1 changes no answer and C2 makes skipping expli
    that, but nested forks are excluded from the first version.
 4. **Materializing a fork's prefix.** In a session the shared prefix could be a temporary table
    for the duration of the program. Worth it only when the prefix is expensive; measure first.
-5. **Budget units.** A budget in the engine's own unit (PostgreSQL planner cost, BigQuery bytes)
-   is exact about what it bounds but not portable. A budget in seconds would be portable but rests
-   on estimates no engine gives reliably. Start with the engine's unit; revisit with C5's data.
-6. **Sampling and ties.** A sampled `take ... by` reading can return different rows than the full
-   one for reasons that have nothing to do with the ambiguity. Sampled verdicts may need to be
-   limited to aggregate answers; C3 decides.
+5. **The fit.** How many measured statements a database needs before its prediction is used, and
+   which features beyond the planner's cost and rows are worth having (the tables' sizes, the
+   number of joins), is for C5's data to settle. (Settled 2026-12-17: the budget is in seconds,
+   enforced by the statement timeout, with bytes for byte-billed warehouses; sampled verdicts
+   are for aggregate readings only.)
