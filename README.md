@@ -250,6 +250,18 @@ column names. Whether one is to-one is derived from the keys.
 - Ordering by a text column (`sort`, `take ... by`) asks the data whether the column holds numbers or
   times of different lengths, whose text order is not their order (`'10:00'` before `'9:59'`). If
   so the answer is withheld (`text_order`) with the fix: cast it, or use the numeric column.
+  `min` and `max` over such a column are checked the same way, on the rows they aggregate (a
+  group's rows after its filters, or the related rows of a per-row aggregate), not the whole column.
+- **A parent's value aggregated over its children's rows.** Among a group's aggregates,
+  `sum` or `avg` of a column reached through a to-one relationship (`account | group : a =
+  avg(district.a15)`) reads the district's value once per account. A probe
+  (`parent_over_children`, fail) asks whether, in some group, one parent is reached from more than
+  one aggregated row; if so a parent with more children weighs more, and the fixes are to
+  aggregate over the parent (`district | filter has(account | filter ...) | group : avg(a15)`) or,
+  when each child row is meant to count, to name the value per row first (`derive v =
+  district.a15 | group : avg(v)`). A per-row aggregate that goes up to the parent and down to its
+  rows (`bond | derive n = count(molecule.atom)`) summed or averaged in a later group
+  (`parent_aggregate_summed`) is refused: each molecule's atoms are counted once per bond.
 - SQL's `interval '24 hours'` is accepted and means the duration `24h` (one number, one unit).
 - A decimal literal compared with a column declared `real` is read at that precision:
   `price = 548.4` is true of a stored 548.4, which in SQL it is not.

@@ -576,3 +576,150 @@ fn parenthesized_or_unmixed_conditions_pass() {
         "and_or"
     );
 }
+
+// ---- 6. min / max over numbers or times stored as text -------------------------
+
+#[test]
+fn min_or_max_of_a_text_column_asks_the_rows_it_aggregates() {
+    let out = no_error("sale | filter amount > 5 | group store_id : best = min(lap)");
+    let p = probe(&out, "text_order").expect("text_order");
+    assert_eq!(p.on_hit, "fail");
+    assert!(p.optional);
+    // The rows aggregated: the filter's, not the whole column.
+    assert!(
+        p.sql
+            .contains("SELECT CAST(sale.lap AS text) AS p FROM sale WHERE sale.amount > 5"),
+        "{}",
+        p.sql
+    );
+    // Over a relationship, per row.
+    let out = no_error("store | derive best = max(sale.lap) | keep city, best");
+    assert!(probe(&out, "text_order").is_some(), "{:#?}", out.probes);
+}
+
+#[test]
+fn min_or_max_of_numbers_or_of_an_identifier_is_not_asked() {
+    let out = no_error("sale | group store_id : best = min(amount), last = max(sold_on)");
+    assert!(probe(&out, "text_order").is_none());
+    let cat = Catalog::from_json(
+        r#"{"tables": [{"name": "item", "primary_key": ["code"], "columns": [
+            {"name": "code", "type": "text"}, {"name": "kind", "type": "text", "nullable": false}]}]}"#,
+    )
+    .unwrap();
+    let out = compile(
+        "item | group kind : first = min(code)",
+        &cat,
+        &Options::default(),
+    );
+    assert!(out.errors().is_empty());
+    assert!(!out.probes.iter().any(|p| p.kind == "text_order"));
+}
+
+#[test]
+fn text_that_orders_wrongly_under_min_withholds_the_answer() {
+    const TEXT_NUMBERS: &str = "CAST(sale.lap AS text) AS p";
+    let src = "sale | group store_id : best = min(lap)";
+    let (out, _) = go(
+        src,
+        vec![
+            (TEXT_NUMBERS, Ok(vec![vec![Some("40"), Some("40")]])),
+            (
+                "SELECT sale.store_id",
+                Ok(vec![vec![Some("1"), Some("13:29.130")]]),
+            ),
+        ],
+    );
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert!(
+        out.failures[0].message.starts_with("40 of 40 values"),
+        "{}",
+        out.failures[0].message
+    );
+    let (out, _) = go(
+        src,
+        vec![
+            (TEXT_NUMBERS, Ok(vec![vec![Some("0"), Some("40")]])),
+            (
+                "SELECT sale.store_id",
+                Ok(vec![vec![Some("1"), Some("1:20.411")]]),
+            ),
+        ],
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+// ---- 4. a parent's value aggregated over its children's rows --------------------
+
+#[test]
+fn a_parents_column_averaged_over_child_rows_asks_whether_parents_repeat() {
+    let out = no_error("sale | filter amount > 5 | group : a = avg(store.size)");
+    let p = probe(&out, "parent_over_children").expect("probe");
+    assert_eq!(p.on_hit, "fail");
+    assert!(p.sql.contains("sale.store_id AS f"), "{}", p.sql);
+    assert!(p.sql.contains("WHERE sale.amount > 5"), "{}", p.sql);
+    assert!(
+        p.sql.contains("HAVING COUNT(f) > COUNT(DISTINCT f)"),
+        "{}",
+        p.sql
+    );
+    assert!(
+        p.fixes[0].contains("store | filter has(sale | filter ...)"),
+        "{:?}",
+        p.fixes
+    );
+    assert!(
+        p.fixes[1].contains("`| derive v = store.size | group ... : avg(v)`"),
+        "{:?}",
+        p.fixes
+    );
+    // Per group: the keys are the probe's groups.
+    let out = no_error("sale | group store.region_id : a = sum(store.size)");
+    let p = probe(&out, "parent_over_children").expect("probe");
+    assert!(p.sql.contains("GROUP BY g0"), "{}", p.sql);
+}
+
+#[test]
+fn a_parents_column_read_by_a_join_distinct_or_min_is_not_asked() {
+    for src in [
+        "sale | derive s = store.size | group : a = avg(s)",
+        "sale | group : a = avg(distinct store.size)",
+        "sale | group : a = max(store.size), n = count()",
+        "sale | group : a = avg(amount)",
+    ] {
+        let out = no_error(src);
+        assert!(probe(&out, "parent_over_children").is_none(), "{src}");
+    }
+}
+
+#[test]
+fn repeated_parents_withhold_the_average() {
+    const REPEATS: &str = "HAVING COUNT(f) > COUNT(DISTINCT f)";
+    let (out, _) = go(
+        "sale | group : a = avg(store.size)",
+        vec![
+            (REPEATS, Ok(vec![vec![Some("1")]])),
+            ("AS a", Ok(vec![vec![Some("12.5")]])),
+        ],
+    );
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "parent_over_children");
+    let (out, _) = go(
+        "sale | group : a = avg(store.size)",
+        vec![
+            (REPEATS, Ok(vec![vec![Some("0")]])),
+            ("AS a", Ok(vec![vec![Some("12.5")]])),
+        ],
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+#[test]
+fn a_per_row_count_of_the_parents_children_summed_is_refused() {
+    let d = error("sale | derive n = count(store.sale) | group : s = sum(n)");
+    assert_eq!(d.kind, "parent_aggregate_summed");
+    assert!(d.message.contains("`store.sale`"), "{}", d.message);
+    // A row's own children, summed: each counted once.
+    no_error("store | derive n = count(sale) | group region_id : s = sum(n)");
+    // Kept per row, not summed.
+    no_error("sale | derive n = count(store.sale) | keep id, n");
+}

@@ -280,6 +280,8 @@ fn compile_program(
         int_div_cols: HashMap::new(),
         agg_aliases: Vec::new(),
         break_takes: Vec::new(),
+        parent_aggs: Vec::new(),
+        parent_agg_cols: HashMap::new(),
     };
     for l in &program.lets {
         let name = &l.name.name;
@@ -711,6 +713,11 @@ struct Cx<'a> {
     /// can tie: the program is run again with `ties: keep` there, to see
     /// whether the tie-break decided the answer (`tie_changes_answer`).
     break_takes: Vec<Span>,
+    /// Per-row aggregates over a to-one parent's to-many rows (`count(molecule.atom)`
+    /// on a bond): span, and what it is.
+    parent_aggs: Vec<(Span, String)>,
+    /// Columns a `derive` made of one of those.
+    parent_agg_cols: HashMap<u32, String>,
 }
 
 #[derive(Default, Clone)]
@@ -1323,6 +1330,20 @@ fn has_division(e: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// Of the values `value` takes on the rows of `rows`, the count `k` that look
+/// like numbers or times (an optional sign, digits, groups after ':', '.' or
+/// ',') when they differ in the length of their leading digits and make at
+/// least half of the values, else 0; and `n`, the values.
+fn text_numbers_sql(rows: &Block, value: &str) -> String {
+    const NUMERIC: &str = "'^-?[0-9]+([:.,][0-9]+)*$'";
+    format!(
+        "SELECT CASE WHEN COUNT(DISTINCT length(substring(p from '^-?[0-9]+'))) \
+         FILTER (WHERE p ~ {NUMERIC}) > 1 AND COUNT(*) FILTER (WHERE p ~ {NUMERIC}) * 2 >= COUNT(p) \
+         THEN COUNT(*) FILTER (WHERE p ~ {NUMERIC}) ELSE 0 END AS k, COUNT(p) AS n FROM ({}) q",
+        rows.render(&format!("CAST({value} AS text) AS p"), " ")
+    )
 }
 
 /// A column name that says it holds a percentage.
@@ -3560,6 +3581,13 @@ impl<'a> Cx<'a> {
                     if let Some(ops) = self.int_divs.get(&e.span).cloned() {
                         self.int_div_cols.insert(id, ops);
                     }
+                    if let Some((_, what)) = self
+                        .parent_aggs
+                        .iter()
+                        .find(|(s, _)| s.0 >= e.span.0 && s.1 <= e.span.1)
+                    {
+                        self.parent_agg_cols.insert(id, what.clone());
+                    }
                     rel.cols.push(Col {
                         id,
                         qual: None,
@@ -3929,17 +3957,9 @@ impl<'a> Cx<'a> {
                     .as_ref()
                     .and_then(|(e, name)| rel.ents.get(*e).map(|e| (e.table.clone(), name.clone())))
             });
-            let quantity = column.as_ref().is_some_and(|(table, col)| {
-                let in_key = self
-                    .cat
-                    .table(table)
-                    .is_some_and(|t| t.keys.iter().chain(&t.uniques).any(|k| k.contains(col)));
-                let in_link = self
-                    .cat
-                    .relationships_from(table)
-                    .any(|r| r.pairs.iter().any(|(from, _)| from == col));
-                !in_key && !in_link
-            });
+            let quantity = column
+                .as_ref()
+                .is_some_and(|(table, col)| self.quantity(table, col));
             if c.ty == Type::Text
                 && quantity
                 && c.values.is_none()
@@ -3947,14 +3967,7 @@ impl<'a> Cx<'a> {
                 && !checked.contains(&c.sql)
             {
                 checked.push(c.sql.clone());
-                // An optional sign, digits, then groups after ':', '.' or ','.
-                const NUMERIC: &str = "'^-?[0-9]+([:.,][0-9]+)*$'";
-                let sql = format!(
-                    "SELECT CASE WHEN COUNT(DISTINCT length(substring(p from '^-?[0-9]+'))) \
-                     FILTER (WHERE p ~ {NUMERIC}) > 1 AND COUNT(*) FILTER (WHERE p ~ {NUMERIC}) * 2 >= COUNT(p) \
-                     THEN COUNT(*) FILTER (WHERE p ~ {NUMERIC}) ELSE 0 END AS k, COUNT(p) AS n FROM ({}) q",
-                    before.render(&format!("CAST({} AS text) AS p", c.sql), " ")
-                );
+                let sql = text_numbers_sql(&before, &c.sql);
                 self.probe(
                     "text_order",
                     "fail",
@@ -4397,6 +4410,143 @@ impl<'a> Cx<'a> {
         rel.had_to_many = false;
         rel.sort = None;
         rel
+    }
+
+    /// A column that holds a quantity, not an identifier: no part of a key or
+    /// unique set of its table, nor of a relationship (a code has no numeric
+    /// order to get wrong).
+    fn quantity(&self, table: &str, col: &str) -> bool {
+        let col = col.to_string();
+        let in_key = self
+            .cat
+            .table(table)
+            .is_some_and(|t| t.keys.iter().chain(&t.uniques).any(|k| k.contains(&col)));
+        let in_link = self
+            .cat
+            .relationships_from(table)
+            .any(|r| r.pairs.iter().any(|(from, _)| *from == col));
+        !in_key && !in_link
+    }
+
+    /// `account | group : a = avg(district.a15)`: a column of a to-one parent
+    /// summed or averaged over the rows that point at it counts each parent
+    /// once per such row, so a district with more accounts weighs more. A fail
+    /// probe asks whether, in some group, one parent is reached by more than one
+    /// aggregated row (by the first hop's link, which repeats whenever a farther
+    /// parent does through it).
+    fn parent_over_children(
+        &mut self,
+        rel: &Rel,
+        e: &Expr,
+        f: &str,
+        ent: usize,
+        hops: &[Relationship],
+        rows: &Block,
+    ) {
+        if self.depth > 0 {
+            return;
+        }
+        let first = &hops[0];
+        let [(fc, _)] = first.pairs.as_slice() else {
+            return;
+        };
+        let Some(link) = ent_col(rel, ent, fc) else {
+            return;
+        };
+        let child = rel.ents[ent].table.clone();
+        let parent = hops[hops.len() - 1].to.clone();
+        let mut items: Vec<String> = self
+            .group
+            .keys_sql
+            .iter()
+            .enumerate()
+            .map(|(i, k)| format!("{k} AS g{i}"))
+            .collect();
+        items.push(format!("{} AS f", link.sql));
+        let group_by = if self.group.keys_sql.is_empty() {
+            String::new()
+        } else {
+            let g: Vec<String> = (0..self.group.keys_sql.len())
+                .map(|i| format!("g{i}"))
+                .collect();
+            format!(" GROUP BY {}", g.join(", "))
+        };
+        let sql = format!(
+            "SELECT COUNT(*) AS k FROM (SELECT 1 FROM ({}) q{group_by} HAVING COUNT(f) > COUNT(DISTINCT f)) x",
+            rows.render(&items.join(", "), " ")
+        );
+        let text = self.src.get(e.span.0..e.span.1).unwrap_or(f).to_string();
+        let path: Vec<&str> = hops.iter().map(|h| h.name.as_str()).collect();
+        let back = self
+            .cat
+            .relationships_from(&first.to)
+            .find(|r| {
+                r.to == child
+                    && r.pairs
+                        .iter()
+                        .map(|(a, b)| (b, a))
+                        .eq(first.pairs.iter().map(|(a, b)| (a, b)))
+            })
+            .map(|r| r.name.clone());
+        let at_parent = match (&back, hops.len()) {
+            (Some(b), 1) => format!(
+                "to count each {parent} once, aggregate over {parent}: `{parent} | filter has({b} | filter ...) | group ... : {f}(<column>)`"
+            ),
+            _ => format!("to count each {parent} once, aggregate over {parent}, testing its {child} rows with `has(...)`"),
+        };
+        self.probe(
+            "parent_over_children",
+            "fail",
+            e.span,
+            format!(
+                "k group(s) read the same {} row more than once: `{text}` takes the value of the {child} row's {} once for every {child} row, so a {parent} with more {child} rows counts more",
+                first.to,
+                path.join(".")
+            ),
+            vec![
+                at_parent,
+                format!(
+                    "or, if each {child} row is meant to count, give the value a name per row first: `| derive v = {} | group ... : {f}(v)`",
+                    text.trim_start_matches(f).trim_start_matches('(').trim_end_matches(')')
+                ),
+            ],
+            sql,
+        );
+        if let Some(p) = self.probes.last_mut() {
+            if p.kind == "parent_over_children" {
+                p.optional = true;
+            }
+        }
+    }
+
+    /// `min(time)` / `max(time)` over a text column: like `text_order`, the
+    /// rows aggregated (`rows`) are asked whether they hold numbers or times of
+    /// different lengths, whose text order is not their order. Only at the top
+    /// level, as `text_order`.
+    fn text_extreme(&mut self, f: &str, e: &Expr, rows: &Block, value: &str) {
+        if self.depth > 0 {
+            return;
+        }
+        let sql = text_numbers_sql(rows, value);
+        let text = self.src.get(e.span.0..e.span.1).unwrap_or(f).to_string();
+        self.probe(
+            "text_order",
+            "fail",
+            e.span,
+            format!(
+                "k of n values that `{text}` compares are text that looks like numbers or times of different lengths, so {f} compares them as text: the text minimum of '13:29.130' and '1:20.411' is '13:29.130'"
+            ),
+            vec![
+                "aggregate a numeric column that holds the same quantity, if the table has one".to_string(),
+                format!("or convert the text: `{f}(cast(<column> as num))` for plain numbers; for times like 1:20.411, seconds are `cast(split_part(<column>, ':', 1) as num) * 60 + cast(split_part(<column>, ':', 2) as num)`"),
+            ],
+            sql,
+        );
+        if let Some(p) = self.probes.last_mut() {
+            if p.kind == "text_order" && p.span == [e.span.0, e.span.1] {
+                p.optional = true;
+            }
+        }
     }
 
     // ---- expressions -------------------------------------------------------
@@ -6801,6 +6951,9 @@ impl<'a> Cx<'a> {
 
         // What does the argument name?
         let mut rel_path: Option<(usize, Vec<Relationship>, Option<String>)> = None;
+        // `avg(district.a15)` among a group's aggregates: a column of a to-one
+        // parent, read once per row of this relation.
+        let mut parent: Option<(usize, Vec<Relationship>)> = None;
         let mut entity: Option<usize> = None;
         let mut pipe: Option<&Pipeline> = None;
         let mut plain: Option<&Expr> = None;
@@ -6823,10 +6976,13 @@ impl<'a> Cx<'a> {
                             match self.resolve_rel_path(rel, path) {
                                 // Among a group's aggregates, `avg(customer.credit)`
                                 // reads one value per row: a plain aggregate.
-                                RelPath::Found { hops, column, .. }
+                                RelPath::Found { ent, hops, column }
                                     if in_group
                                         && column.is_some()
-                                        && hops.iter().all(|h| h.to_one) => {}
+                                        && hops.iter().all(|h| h.to_one) =>
+                                {
+                                    parent = Some((ent, hops));
+                                }
                                 RelPath::Found { ent, hops, column } => {
                                     rel_path = Some((ent, hops, column));
                                     plain = None;
@@ -7028,6 +7184,25 @@ impl<'a> Cx<'a> {
                 self.no_sub_in_group(ctx, e.span);
                 return CExpr::unknown();
             }
+            // `count(molecule.atom)` on a bond: the atoms of the bond's
+            // molecule, the same for every bond of that molecule.
+            if let Some((_, hops, _)) = &rel_path {
+                if hops.len() >= 2 && hops[0].to_one && hops.iter().any(|h| !h.to_one) {
+                    let down = hops
+                        .iter()
+                        .find(|h| !h.to_one)
+                        .map_or("rows", |h| h.to.as_str());
+                    let path: Vec<&str> = hops.iter().map(|h| h.name.as_str()).collect();
+                    let up = &hops[0].to;
+                    self.parent_aggs.push((
+                        e.span,
+                        format!(
+                            "a per-row aggregate over `{}` (the {down} rows of each row's {up}), which is the same on every row of one {up}, so each {up}'s {down} rows are counted once for every such row",
+                            path.join(".")
+                        ),
+                    ));
+                }
+            }
             // Hosted here: this aggregate may become a join of the block (below).
             let saved_host = self.agg_host.take();
             let host = saved_host
@@ -7116,6 +7291,16 @@ impl<'a> Cx<'a> {
                     let base = c.origin.as_ref().and_then(|(ent, name)| {
                         Some((sub.ents.get(*ent)?.table.clone(), name.clone()))
                     });
+                    if matches!(f, "min" | "max")
+                        && c.ty == Type::Text
+                        && c.values.is_none()
+                        && base.as_ref().is_some_and(|(t, col)| self.quantity(t, col))
+                    {
+                        // The related rows of the rows here, when they can be named.
+                        let mut rows = sub.block.clone();
+                        rows.wheres.extend(self.key_restriction(&rel.block, &ties));
+                        self.text_extreme(f, e, &rows, &c.sql);
+                    }
                     self.aggregate_of_id(f, e, base);
                 }
             }
@@ -7306,7 +7491,38 @@ impl<'a> Cx<'a> {
                 let (ent, name) = a.origin.as_ref()?;
                 Some((rel.ents.get(*ent)?.table.clone(), name.clone()))
             });
+            if matches!(f, "min" | "max")
+                && a.ty == Type::Text
+                && a.values.is_none()
+                && base.as_ref().is_some_and(|(t, c)| self.quantity(t, c))
+            {
+                let mut rows = rel.block.clone();
+                rows.wheres.extend(cond.as_ref().map(|c| paren(c, 1)));
+                self.text_extreme(f, e, &rows, &a.sql);
+            }
             self.aggregate_of_id(f, e, base);
+            if let (Some((ent, hops)), "sum" | "avg", false) = (&parent, f, distinct) {
+                let mut rows = rel.block.clone();
+                rows.wheres.extend(cond.as_ref().map(|c| paren(c, 1)));
+                self.parent_over_children(rel, e, f, *ent, hops, &rows);
+            }
+            // `derive n = count(molecule.atom) | group : s = sum(n)`.
+            if let (Some(id), "sum" | "avg") = (a.col, f) {
+                if let Some(what) = self.parent_agg_cols.get(&id).cloned() {
+                    let text = self.src.get(e.span.0..e.span.1).unwrap_or(f).to_string();
+                    self.err(
+                        Diagnostic::error(
+                            "parent_aggregate_summed",
+                            e.span,
+                            format!("`{text}` adds up {what}"),
+                        )
+                        .fix_strings(vec![
+                            "aggregate over the parent rows themselves, each once: start from the parent table and test these rows with `has(...)`".to_string(),
+                            "or count the child rows directly: `count(distinct <child key>)`".to_string(),
+                        ]),
+                    );
+                }
+            }
             if matches!(
                 f,
                 "sum"
