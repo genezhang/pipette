@@ -1,0 +1,29 @@
+{
+ "rule": "sort databases by sha256(\"pipette-livesql-split-v1:\"+name); first 11 = dev",
+ "dev": [
+  "cold_chain_pharma_compliance",
+  "cybermarket_pattern",
+  "disaster_relief",
+  "exchange_traded_funds",
+  "households",
+  "labor_certification_applications",
+  "museum_artifact",
+  "planets_data",
+  "polar_equipment",
+  "solar_panel",
+  "sports_events"
+ ],
+ "test": [
+  "archeology_scan",
+  "cross_border",
+  "crypto_exchange",
+  "fake_account",
+  "hulushows",
+  "insider_trading",
+  "mental_health",
+  "organ_transplant",
+  "reverse_logistics",
+  "robot_fault_prediction",
+  "virtual_idol"
+ ]
+}

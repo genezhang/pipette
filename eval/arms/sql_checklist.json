@@ -1,0 +1,10 @@
+{
+  "name": "sql_checklist",
+  "description": "Plain SQL plus a system-prompt checklist of common SQL pitfalls.",
+  "system_prompt": "prompts/sql_checklist.md",
+  "schema_render": "sql_ddl",
+  "executor": [
+    "python3",
+    "executors/sql_psql.py"
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "name": "trained_pipette",
+  "description": "For a model trained on Pipette (P1): schema and question only, no language reference.",
+  "system_prompt": "prompts/trained_pipette.md",
+  "schema_render_command": [
+    "python3",
+    "executors/pipette_catalog.py",
+    "--describe"
+  ],
+  "executor": [
+    "python3",
+    "executors/pipette_run.py"
+  ],
+  "env": {
+    "PIPETTE_RUN_FLAGS": "--observe-nulls"
+  },
+  "empty_feedback": true
+}

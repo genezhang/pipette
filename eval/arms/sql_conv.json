@@ -1,0 +1,11 @@
+{
+  "name": "sql_conv",
+  "description": "Plain SQL: schema and question; database errors are returned verbatim. Plus three lines stating the benchmark's answer conventions.",
+  "system_prompt": "prompts/sql_conv.md",
+  "schema_render": "sql_ddl",
+  "executor": [
+    "python3",
+    "executors/sql_psql.py"
+  ],
+  "empty_feedback": true
+}

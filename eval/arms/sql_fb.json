@@ -1,0 +1,11 @@
+{
+  "name": "sql_fb",
+  "description": "Plain SQL: schema and question; database errors are returned verbatim.",
+  "system_prompt": "prompts/sql_raw.md",
+  "schema_render": "sql_ddl",
+  "executor": [
+    "python3",
+    "executors/sql_psql.py"
+  ],
+  "empty_feedback": true
+}

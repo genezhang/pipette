@@ -1,0 +1,11 @@
+{
+  "name": "trained_sql",
+  "description": "For a model trained on SQL (S1): schema and question only; database errors returned verbatim.",
+  "system_prompt": "prompts/trained_sql.md",
+  "schema_render": "sql_ddl",
+  "executor": [
+    "python3",
+    "executors/sql_psql.py"
+  ],
+  "empty_feedback": true
+}

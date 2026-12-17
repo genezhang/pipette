@@ -1,0 +1,7 @@
+{
+  "name": "pipette",
+  "description": "Pipette v0: the language reference in the prompt; the checker's diagnostics and failed data checks are returned on a repair turn.",
+  "system_prompt": "prompts/pipette.md",
+  "schema_render_command": ["python3", "executors/pipette_catalog.py", "--describe"],
+  "executor": ["python3", "executors/pipette_run.py"]
+}

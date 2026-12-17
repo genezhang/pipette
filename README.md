@@ -1,0 +1,486 @@
+# Pipette
+
+Pipette is a pipeline query language for AI agents to write instead of SQL. It compiles
+to PostgreSQL SQL, and it checks a program against the catalog and, when run, against
+the data: a join that multiplies rows, a tie that decides which rows a `take` keeps, a
+null that changes an answer, a text literal in the wrong letter case. Those are the
+errors that make an agent's SQL return a plausible wrong answer without any error.
+
+- `docs/design/pipette.md`: the design. `docs/design/pipette_survey.md`: the survey of
+  query languages behind it. `docs/design/pipette_small_model.md`: training small models.
+- `eval/`: the evaluation harness (frontier models, BIRD, LiveSQLBench, small-model
+  training). Benchmark data is not included; see `eval/README.md`.
+- `paper/`: the technical report (draft).
+
+Licensed under either of MIT or Apache-2.0, at your option.
+
+This crate (`pipette-ql`, library `pipette`, command `pipette`) is the implementation: a
+parser, a checker, a translator to PostgreSQL SQL, and a runner.
+
+```
+orders
+| filter placed_at in last(90d) and status = 'shipped'
+| join customer
+| group customer.region : revenue = sum(total), n = count()
+| take 5 by revenue desc ties: keep
+```
+
+```
+pipette --catalog examples/shop.json program.pipette        # JSON: sql, columns, probes, diagnostics
+pipette --catalog examples/shop.json --sql < program.pipette
+```
+
+Library: `pipette::compile(text, &catalog, &Options::default())`.
+
+### Running a program
+
+```
+pipette run --conn "host=127.0.0.1 port=5432 user=postgres dbname=shop" program.pipette
+pipette catalog --conn "..." > catalog.json      # the server's schema as a catalog file
+```
+
+`run` translates the program, then, inside one read-only snapshot, runs its probes and
+its SQL on a PostgreSQL-compatible server. It prints JSON with a `status`:
+
+| Status | Meaning |
+|---|---|
+| `ok` | `rows` (the first `--max-rows`, default 200; `row_count` is the total) and `observations`: each stated policy that changed something on this data, with its row count |
+| `failed` | a check failed on the data, for example nulls reached an operand with no policy. `failures` gives the count and the fixes; no rows are returned and the program's SQL is not run |
+| `rejected` | the program has an error; nothing was executed |
+| `error` | the server refused a statement |
+
+A probe that only reports (`observe`) and that the server refuses or cancels (a
+`statement_timeout`) is skipped inside a savepoint: the answer is returned with a
+`probe_skipped` observation saying which count is missing. A probe that can fail the
+answer still stops the run with `error`.
+
+Without `--catalog`, `run` reads the tables, keys and foreign keys of one schema
+(`--schema`, default `public`) from the server, and selects that schema for the
+snapshot, so the tables queried are the ones the catalog describes. What it reads:
+
+- Keys and foreign keys come from `pg_constraint` (a role that can only `SELECT` sees
+  them there), or from `information_schema` on a server without it.
+  There a foreign-key name used on two tables cannot be attributed and is left out.
+- A foreign key to another schema is left out, and so are the keys of an inheritance
+  parent, which its children's rows do not obey.
+- A text column with few distinct values over many rows gets its values listed
+  (`--values N`, default 12), so a mistyped literal is caught. `char(n)`, `uuid` and
+  `citext` columns get none. In a saved catalog file the list is a snapshot: a value
+  inserted later is rejected as unknown until the file is refreshed.
+
+Limits: the catalog is read just before the snapshot opens, not inside it; `--max-rows`
+limits what is printed, not what the server sends. Library:
+`pipette::run(&mut db, text, &catalog, &RunOptions::default())`, where `db`
+implements `Database` (`pg::PgDatabase` for a server). The `runner` feature (on by
+default) holds the server client; without it the crate depends only on serde.
+
+## The language in this version
+
+A program is optional `let name = pipeline` bindings, then a pipeline. A pipeline is a
+source (a table, a binding, or a parenthesized pipeline; `as alias` names it) followed
+by stages after `|`. `--` starts a comment.
+
+| Stage | Form |
+|---|---|
+| `filter` | `filter <condition>`. After a `group` it filters groups (SQL's `HAVING`). |
+| `derive` | `derive name = <expr>, ...` adds columns. |
+| `keep` | `keep a, b as c` projects; `keep except a, b` drops. |
+| `group` | `group <keys> : name = <aggregate>, ...`. Keys may be `name = <expr>`. No keys: one row. |
+| `join` | `join [pair\|keep_left\|keep_right\|keep_both] <relationship>`, or `join ... (<pipeline>) via <relationship>`, or `join ... <source> on <condition> [expect <cardinality>]`. |
+| `sort` | `sort a desc, b nulls: last`. Must be directly before `take`, or last (only `keep` may follow it, so a sort key need not be returned). Before a `take ... by ...`, which states its own order, a sort is redundant and ignored. Directly after a `keep`, a sort (or `take ... by`) may name a column the keep dropped, as SQL's `ORDER BY` can (`keep text \| sort date desc`); it is not returned. |
+| `take` | `take n by <keys> ties: keep \| break(<cols>) \| error`, `sort ... \| take n ...`, or `take any n`. A tie-break column may say `desc` (`break(order_id desc)`). |
+| `expect` | `expect unique(<cols>)`, `expect not_empty`. |
+| `distinct` | One row per distinct combination of the current columns (`keep a, b \| distinct`). A null counts as one value. |
+
+Expressions: `and or not`, `= != < <= > >=`, `same` (null-safe equality), `is [not] null`,
+`[not] in (...)`, `[not] like` / `ilike`, `in last(90d)`, `cast(x as int|num|text|date|timestamp|time|bool)`, `+ - * / %`, `x ?? default`, `case when .. then .. else ..`,
+`div(a, b)`,
+functions (`lower upper length char_length trim ltrim rtrim btrim lpad rpad initcap replace
+translate regexp_replace substr substring split_part left right strpos concat concat_ws abs round
+trunc floor ceil sign mod power sqrt ln exp log log10 date_trunc date_part to_char to_date
+to_number make_date date age now coalesce nullif greatest least`), PostgreSQL's meaning in each.
+`round(x, n)` and `trunc(x, n)` compute in `numeric`, since PostgreSQL has no
+`round(double precision, int)`. `/` keeps the fraction: `7 / 2` is 3.5 even for two
+integers, where PostgreSQL's integer division gives 3 (the integers are cast to
+`numeric`). `div(a, b)` is the integer quotient, truncated toward zero.
+`scalar(<pipeline>)`, `has(<pipeline>)` / `lacks(<pipeline>)`.
+A `json` or `jsonb` column is read with PostgreSQL's operators: `specs -> 'panel'` is json,
+`specs -> 'panel' ->> 'watts'` is text (cast it for arithmetic: `cast(x ->> 'watts' as num)`),
+and `->> 0` takes an array element. A dotted path past a json column reads the same field:
+`specs.panel.watts` is `specs -> 'panel' ->> 'watts'` (keys are case-sensitive). `jsonb_extract_path_text(specs, 'panel', 'watts')`,
+`jsonb_extract_path`, `jsonb_array_length` and `jsonb_typeof` (and their `json_` forms) are
+there too. A field is nullable even in a `not null` column, since a missing key reads as null.
+Strings are single-quoted; a double-quoted word is always an identifier. Dates are
+`date '2026-01-31'` and `timestamp '2026-01-31 10:00:00'` (no time zone offset; a
+quoted string compared with a date column is also read as a date). A time of day is
+`time '19:16:14'` (a `time` column holds one); as in SQL, a date plus a time is a
+timestamp (`date '2010-07-19' + time '19:16:14'`), and so is a date minus a time; a
+time minus a time is a duration, and a time plus a duration is a time. A literal out of
+range (`time '25:00'`, `date '2026-02-30'`) is an error. Durations are
+`90d`, `12h`, `3mo`, `2y` (`s min h d w mo y`). Numbers may use an exponent (`6.957e8`); an integer past 64 bits is `numeric`.
+
+A to-one relationship is followed by name inside an expression: on `orders`,
+`customer.region` is the region of the order's customer, and `customer.referrer.name`
+follows two. The value is null when a link is missing, so it takes a null policy like
+any nullable column. As a `group` key it is read as SQL writers read it, through a join:
+`product | group category.name : ...` leaves out the products with no category (as
+an inner join does) and reports how many; `nulls: group` keeps them as a group of
+their own, and `nulls: drop` also drops a category whose name is null. A nullable
+column of the row itself as a key keeps SQL's null group (a `null_effect` check, as
+before). A to-many path is not a value (`to_many_path`): aggregate it or
+test it with `has(...)`. Among a `group`'s aggregates, `join` the relationship first.
+
+Aggregates are `count sum avg min max bool_and bool_or stddev stddev_pop stddev_samp variance
+var_pop var_samp`, with `distinct`, a condition
+(`sum(total) where status = 'shipped'`) and `nulls: skip`. In `name = <expression>`
+(a `derive`, a group's aggregates) the condition runs to the end of its `and`/`or`
+chain, so combine two aggregates as `(count() where a and b) / count()`. In a `filter`
+it is a single condition; parenthesize a compound (`where (a and b)`), since a bare
+`and` after it belongs to the filter.
+
+- Inside `group ... :` they range over the group's rows. `count(orders)` counts the rows
+  of the joined relation `orders`.
+- Anywhere else they range over a **relationship path, per row**: on `customer`,
+  `count(orders)` is this customer's orders (0 if none) and `sum(orders.items.qty)`
+  follows two relationships. The argument may be an expression over one path:
+  `sum(items.qty * items.price)`.
+  As in any dotted path, the path may start with a table's name when exactly one
+  relationship of the row leads to that table (`max(player.height)` for the
+  relationship `player_api`); with two, name the relationship. A bare name
+  (`count(player)`) must be the relationship's own.
+- In a `filter`, `derive`, sort key or group key of the program's own pipeline, such an
+  aggregate is one grouped pass over the path joined to the row (`LEFT JOIN (SELECT
+  customer_id, COUNT(*) ... GROUP BY customer_id)`), not a subquery run once per row,
+  which took 98 s on a table whose foreign key had no index. The values are the same
+  (a count is 0 and the other aggregates null when there are no related rows). It stays
+  a subquery when its condition or argument reads the enclosing row
+  (`count(orders where placed_at > customer.created_at)`), when the value or the
+  condition could raise an error on some row (a cast, a division, most function
+  calls: the grouped pass reads related rows of rows filtered out too), for an
+  aggregate over a pipeline, and inside a sub-pipeline or a window. What counts as
+  safe: columns, literals, comparisons, `and`/`or`/`not`, `+ - *`, `??`, `is null`,
+  lists, `case`, `lower`, `upper`, `trim`, `length`, `char_length`, `date_part` with a
+  named unit, and `like`/`ilike` against a literal pattern. One risk is accepted:
+  `+ - *` can overflow on a related row the subquery would not have read.
+- When the rows were narrowed before the stage (a `filter`, a `join`, a `take`), the
+  grouped pass reads only the related rows of the keys they can have
+  (`WHERE customer_id IN (SELECT customer.id FROM customer WHERE ...)`), so a few rows
+  do not aggregate the whole related table. A condition that reads another such
+  aggregate is left out of that restriction (a wider set of keys gives the same
+  values).
+- Among a group's aggregates a per-row aggregate is refused (`per_row_in_group`: a
+  group holds many rows), unless the keys include a key of the rows, so each group is
+  one row: `employees | group employee_id : n = count(reports)`.
+
+Inside a sub-pipeline (`has(...)`, `scalar(...)`, an aggregate's condition), a column
+of the enclosing row is written qualified (`customer.created_at`). A bare name refers
+to the inner relation, or to a column the program itself named with `derive` or
+`group`; it never silently falls back to a table column of the outer row. When the
+sub-pipeline reads the same table as the enclosing row, a qualified name fits both and
+is refused (`same_name_rows`): rename the inner source (`orders as o`), after which
+`orders.` is the enclosing row.
+
+The source of `has(...)`, `lacks(...)` and an aggregate's sub-pipeline is a relationship
+of the enclosing row when one has that name (`has(orders)`: this customer's orders).
+A table that is not one is read whole, so such a sub-pipeline must refer to the enclosing
+row (`has(orders as o | filter o.customer_id = customer.id)`); one that never does gives
+every row the same answer (SQL's uncorrelated `EXISTS`) and is refused
+(`unrelated_source`), with the relationship paths that do lead to the table: on `event`,
+`has(expense | ...)` is refused and `has(budget.expense | ...)` or
+`has(budget | filter has(expense | ...))` suggested.
+The source of `scalar(...)` and of `x in (<pipeline>)` is the table of that name, as a
+sub-query in SQL would read it: `scalar(orders | group : m = max(total))` is the largest
+total of all orders. `x not in (<pipeline>)` ignores nulls among the pipeline's values,
+where SQL's `NOT IN` would then match nothing.
+
+More SQL spellings are accepted with SQL's meaning: `<>`, `||`, `current_date`,
+`count(orders where status = 'open')` (the condition inside the parentheses), a computed
+column in `keep` (`keep first || ' ' || last as name`), a relation's table name as its
+qualifier after a join by a differently named relationship, and `group name = <expr>`
+reusing an existing column's name. `ties: break(<cols>)` with columns that are not known
+to identify a row is accepted and checked on the data: the answer is withheld only when
+rows really tie at the cut on the sort keys and those columns together.
+
+Two checks exist because of answers that were silently wrong in evaluation runs:
+
+- **Spelling of a text literal** (`value_spelling`, fails). `race = 'human'` when the
+  column holds `'Human'` matches nothing and returns an empty answer. For `=` and `in`
+  against a text column with no listed values (directly or through to-one
+  relationships), a probe asks the data: it fails only when no row has the literal and
+  some row has it in another letter case or with spaces around it, and names what is
+  stored. A value that is simply absent is not reported.
+- **Nulls in a descending sort go last** unless `nulls: first` is written. SQL's default
+  puts them first, so `take 1 by total desc` would return a row with no total.
+
+Relationships come from the catalog's foreign keys: `orders.customer_id → customer` gives
+`orders.customer` (to-one) and `customer.orders` (to-many). They are never guessed from
+column names. Whether one is to-one is derived from the keys.
+
+### Names the catalog derives
+
+- A foreign key read forwards is named after its column without `_id` (`orders.customer`); read
+  backwards it is named after the table that points (`customer.orders`).
+- A table that points at itself is the exception: the rows that point back are named
+  `<table>_by_<forward name>` (`employees_by_manager`, a manager's reports), because the table's
+  own name there would read as the row itself. `employees | filter lacks(employees)` is refused
+  as ambiguous; write `lacks(employees_by_manager)`, or `employees as x` for the whole table.
+- In a `join`, and as the first name of a dotted path, a table's name is accepted when exactly one
+  relationship of the relations in scope leads to that table: `player_attributes | join player`
+  or `filter player.height > 170` when the relationship is `player_api`. With two
+  (`orders.billing_address`, `orders.shipping_address`) the relationship must be named, and the
+  error lists them. Elsewhere (`has(...)`, an aggregate) a relationship goes by its own name.
+- An aggregate's condition may test related rows: `count() where has(orders | filter total > 5)`.
+- Ordering by a text column (`sort`, `take ... by`) asks the data whether the column holds numbers or
+  times of different lengths, whose text order is not their order (`'10:00'` before `'9:59'`). If
+  so the answer is withheld (`text_order`) with the fix: cast it, or use the numeric column.
+- SQL's `interval '24 hours'` is accepted and means the duration `24h` (one number, one unit).
+- A decimal literal compared with a column declared `real` is read at that precision:
+  `price = 548.4` is true of a stored 548.4, which in SQL it is not.
+
+### Rows written in the program: `values` and `series`
+
+A pipeline may start from rows that no table holds:
+
+```
+values status = 'pending', 'paid', 'lost'
+values (code, label) = (1, 'one'), (2, 'two') as m
+series n = 1 to 12
+series m = date '2024-01-01' to date '2024-12-01' step 1mo
+```
+
+- Both ends of a `series` are included. Whole numbers step by 1 unless `step` says otherwise; dates
+  and timestamps need a `step` that is a duration.
+- The values are literals, or calculations on literals and `current_date`; a column is refused.
+- A date series stepping by days, weeks, months or years holds dates; a finer step holds
+  timestamps. Months and years are counted from the start (`31 Jan, 29 Feb, 31 Mar`), where adding
+  a month at a time would stay on the 29th. A step of nothing, or one that leads away from the end,
+  is an error; `series n = 10 to 1 step -1` counts down.
+- Not yet: `values` or `series` as an aggregate's argument, and `count(values)` after an outer join.
+- The rows are qualified `values.` / `series.` unless `as` names them. A forward `series` is a
+  key, and so is a `values` list of plain numbers, strings or booleans that all differ.
+- Their use is the answer a `group` cannot give, a row for every value even where nothing matches:
+
+```
+series m = date '2024-01-01' to date '2024-12-01' step 1mo
+| derive n = scalar(orders | filter cast(date_trunc('month', orders.placed_at) as date) = series.m
+                           | group : n = count())
+```
+
+### Window functions
+
+A window function is written in a `derive` (or `window`, the same stage under another name), and
+later stages read the new column:
+
+```
+orders | window rk = rank() over (partition customer_id order total desc) | filter rk <= 3
+orders | derive running = sum(total) over (partition customer_id order placed_at, id)
+orders | group customer_id : n = count() | derive share = n * 1.0 / sum(n) over ()
+```
+
+- `over (partition a, b order k desc, id <frame>)`; every part is optional, `by` may follow
+  `partition` and `order`, and the frame is SQL's (`rows between 2 preceding and current row`).
+- Functions: `row_number rank dense_rank ntile percent_rank cume_dist lag lead first_value
+  last_value nth_value`, and `sum avg min max count` (with an optional `where`).
+- **Where the meaning differs from SQL's defaults.** An aggregate with an order and no frame is a
+  running one over rows; SQL's default frame also takes in the rows tied with the current one, so
+  two orders on the same date would both show the sum of both. `first_value`, `last_value` and
+  `nth_value` with no frame see the whole partition; in SQL `last_value` returns the current row.
+- **Ties.** When the result depends on which of two tied rows comes first (`row_number`, `lag`,
+  a running aggregate) and the partition and order columns are not known to identify a row, a
+  `window_ties` check asks the data and fails if any rows tie. `rank` and `dense_rank` give tied
+  rows the same value and need no check.
+- **Nulls** follow the rule of `group` and `sort`: a nullable aggregate operand or order key
+  states its policy (`avg(x) nulls: skip over (...)`, `order k nulls: last`), and rows with no
+  partition key share a partition, which is reported when it happens.
+- **Frames** are checked: start before end, an `order` present, and `range` only without an
+  offset. A value the order already fixes (`first_value(d) over (... order d)`) needs no tie check.
+- A window function is refused in `filter`, `sort`, `group` and inside another window, and the
+  fan-out rule covers `sum`, `avg` and `count` over a window as it does in a `group`.
+
+## What the checker enforces
+
+| Rule | Example that is rejected | Why |
+|---|---|---|
+| Fan-out | `customer \| join orders \| join items \| group customer.id : n = count()` | a to-many join came first; say `count(distinct orders)` or `count(items)` |
+| Fan-out | `... \| group customer.id : s = sum(orders.total)` | the join to `items` repeated each order. `min`, `max` and `distinct` aggregates pass |
+| Take | `orders \| take 3`, `orders \| take 3 by total desc` | no order, or ties not decided |
+| Order | `orders \| sort total \| filter ...` | nothing keeps the order |
+| Join | `a \| join b on a.x = b.y` when no key proves the cardinality | add `expect many_to_one` (checked) |
+| Values | `filter status = 'Shipped'` when the catalog lists the column's values | candidates are returned |
+| Names | unknown table, column, relationship, function | nearest names are returned |
+
+Every diagnostic is JSON with a kind, a source span, a message, candidates and fixes.
+
+**Probes.** Some rules depend on the data. For those the output carries `probes`: SQL
+the host runs beside the program. Each returns one row with a count `k` (null probes
+also return the row count `n`). If `k > 0` and `on_hit` is `fail`, the answer must not
+be used; if `on_hit` is `observe`, a stated policy changed the answer and the host
+reports it.
+
+| Probe | When |
+|---|---|
+| `null_effect` (fail) | a nullable operand in a comparison, aggregate, group key or sort key states no policy. Policies: `x ?? d`, `is [not] null` in the same condition, `same`, `nulls: skip`, `nulls: group \| drop`, `nulls: first \| last` |
+| `null_policy` (observe) | how many rows a `??` or `nulls:` policy applied to, an inner `join` left out because their link was null (`join keep_left` keeps them), or a group key through a relationship left out because the related row was missing (`nulls: group` keeps them) |
+| `tie_at_cut` | rows tie at a `take` cut: observe for `keep` and `break`, fail for `error` |
+| `expect_unique`, `expect_not_empty`, `join_cardinality` (fail) | an expectation the keys do not prove |
+
+`Options::static_nulls` rejects an unacknowledged nullable operand before running,
+with no probe.
+
+## SQL checks
+
+`pipette compile --lang sql` and `pipette run --lang sql` read one PostgreSQL query
+instead of a program and apply the same checks to it (`pipette::check_sql`,
+`pipette::run_sql`), for comparing a model that writes SQL with one that writes
+Pipette. The output has the same shape; `sql` is the query unchanged unless an error
+refuses it. `run --lang sql` runs the probes and then the query in the same read-only
+snapshot; a probe the server refuses, or one that runs longer than
+`--probe-timeout-ms` (default 10000; `0`: no limit), is skipped (`probe_skipped`
+warning) so that an error in the query is reported by the query; the result's column
+types are `unknown`.
+
+Only a query runs: SELECT, WITH, VALUES or TABLE. Any other statement is refused
+(`not_a_query`: `COPY`, `SET`, `EXPLAIN`, `CALL`, ...), and so is a query that writes
+(`SELECT ... INTO`, a data-modifying `WITH`). Text the parser cannot read runs only if,
+after comments and opening parentheses, its first word is one of those four, and the
+server, preparing it, describes a statement that returns rows.
+
+Only one statement runs, by three guards: the checker's scan of the text and the
+parser's statement count must both be 1 (`multiple_statements`), the server must
+prepare the text as one statement before anything runs (the extended protocol refuses
+several), and the runner's session is read-only (`SET SESSION CHARACTERISTICS AS
+TRANSACTION READ ONLY`, for `run` in both languages), so a `COMMIT` that got past the
+others still cannot write. A server that refuses that setting keeps the read-only
+snapshot as the last guard.
+
+None of this makes the text safe to run as a privileged role. A read-only transaction
+still runs a query's functions: `pg_terminate_backend`, `dblink_exec`, advisory locks,
+`lo_export`, and `COPY ... TO PROGRAM` if a guard were ever bypassed. Connect as a
+least-privilege role: not a superuser, `SELECT` on the tables it should read and nothing
+else, no membership in `pg_signal_backend`, `pg_execute_server_program`,
+`pg_write_server_files` or `pg_read_server_files`, and no `dblink`. The probe limit
+only tightens a `statement_timeout` already in force, never loosens it.
+
+Precision comes first. What the checker cannot place passes unchecked: a table the
+catalog does not know or a schema-qualified one (`archive.customer` may not be the
+catalog's `customer`), and every name that could come from it; `LATERAL`; a recursive
+CTE; a query the parser does not read (`unchecked` warning). A set operation's branches
+are checked, and its own `LIMIT` without `ORDER BY` gets `take_unordered`; ties under
+its `ORDER BY` are not checked. A UNION's columns carry no listed values (the right
+branch may hold others); EXCEPT and INTERSECT keep the left branch's. A probe inside a correlated subquery is
+dropped (it cannot run alone), and a null site inside any expression subquery is a
+`null_site` warning, as a sub-pipeline's is.
+
+| Check | Rule |
+|---|---|
+| `fanout` (error) | `SUM`, `AVG`, `COUNT(col)` over the columns of a table whose rows a join repeats: a join to a table whose foreign key references it, by the catalog's relationships. `COUNT(*)`, `COUNT` of a never-null value and an aggregate of a constant (`SUM(CASE WHEN c THEN 1 ELSE 0 END)`) count the joined rows and are refused only when every table's rows repeat. `MIN`, `MAX` and `DISTINCT` pass, and so does a table aggregated in a subquery before the join. A repeating table is pinned to one row per aggregated row, and passes, when a key or unique set of it is held column by column by a constant (`WHERE` or `ON`), the `GROUP BY`, or a join equality with a table already pinned (starting from the aggregated one): `JOIN items i ON i.order_id = o.id WHERE i.sku = 'A'` with key `(order_id, sku)`. An outer join's `ON` pins only the side it fills with nulls (the right of `LEFT`, the left of `RIGHT`, neither of `FULL`), and its equality pins only that side, from the other: it removes no row of the side it keeps. A `GROUP BY` column pins only if it holds no null (a group holds every row where it is null). `DISTINCT ON (k)` gives one row per `k`, and so does `ROW_NUMBER() OVER (PARTITION BY k ...)` pinned to 1 (`rn = 1`, `rn <= 1`). A select list with a function that may return several rows (`generate_series`, `unnest`, any function the checker does not know as scalar) repeats rows after the window: it drops the keys, unique sets and row numbers of its select |
+| `unknown_value` (error) | `col = 'lit'`, `<>`, `IN`, `NOT IN`, `CASE col WHEN` with a literal the catalog's listed values do not contain |
+| `null_comparison` (error) | `= NULL`, `<> NULL`, `IN (..., NULL)` |
+| `multiple_statements` (error) | more than one statement |
+| `not_a_query` (error) | a statement that is not a query, or a query that writes |
+| `value_spelling` (fail) | `col = 'lit'`, `<>`, `IN`, `NOT IN` on a text column, in a condition that must hold for a row to stay (not under `OR`, `NOT`, `CASE`): no row has the literal but a case- or space-variant exists. The probe is the compiler's |
+| `null_effect` (fail) / `null_policy` (observe) | a nullable column reaches a comparison, `LIKE`, `IN`, `BETWEEN` (in `WHERE`, `ON`, `HAVING`, a select item, a `CASE` condition, or an aggregate's argument, as in a Pipette `derive` or aggregate: "make the comparison unknown"), a `GROUP BY` key, the operand of `SUM`/`AVG`/`COUNT`/`MIN`/`MAX`, or a window's `PARTITION BY` (observe) and `ORDER BY` keys. Fails when rows that the rest of the clause keeps are null there. `COUNT(o.col)` of a column that is null only because `LEFT JOIN o` found no match is not a site: it counts the matched rows, as Pipette's `count(o)` over a kept join does; other aggregates of such columns are, as in Pipette |
+| `null_policy` (observe) | `COALESCE(x, d)` (how many rows it filled); an inner join over a nullable link (rows left out) |
+| `nulls_first` (fail) | `ORDER BY x DESC` on a nullable `x` with `LIMIT`/`FETCH`, or in a window, with no `NULLS FIRST`/`LAST`: PostgreSQL puts the nulls first. Fails when `x` has nulls |
+| `not_in_null` (fail) | `x NOT IN (SELECT y ...)` with a nullable `y` and an uncorrelated subquery: one null makes it select nothing |
+| `tie_at_cut` (fail; observe with `WITH TIES`) | `ORDER BY ... LIMIT k` / `FETCH FIRST k` whose keys contain no key of the rows (a table key, the `GROUP BY` keys, `DISTINCT` items): a group of rows tied on them crosses the cut (or the start of the page with `OFFSET`) and the tied rows differ in the select list. Tied rows with the same output do not change the answer, so they pass; Pipette, which decides ties statically, has no such case |
+| `take_unordered` (fail) | `LIMIT k` (k > 0) with no `ORDER BY` when more than `k` different rows qualify |
+| `window_ties` (fail) | `ROW_NUMBER`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, and aggregates with a `ROWS` frame, over an `ORDER BY` that ties within a partition, when the tied rows differ in what the answer shows: for a value function, its argument; otherwise its arguments, the select's other items (other window items included) and, when a `LIMIT` or `DISTINCT ON` picks rows, the `ORDER BY` and `DISTINCT ON` keys that pick them. `RANK`-like functions and the default `RANGE` frame (which takes in tied rows) pass |
+| `text_order` (fail) | the answer is ordered (top level, or under `LIMIT`) by a text column whose values are numbers |
+| `real_literal` (fail) | `real_col = 1.1` where no row equals it but rows equal it as `numeric` |
+| `integer_division` (warning) | `int / int` |
+
+**Acknowledging nulls.** As in Pipette, a policy is stated where the value is used:
+`x IS [NOT] NULL` or `IS [NOT] DISTINCT FROM` in the same `WHERE`/`ON`/`HAVING`
+condition, select item, or aggregate (its argument or its `FILTER`) acknowledges `x`
+there, and in `GROUP BY` a test in `WHERE` or `HAVING` counts. `COALESCE` is a stated
+default (`null_policy`, observed). `NULLS FIRST`/`LAST` states the order. A top-level
+`WHERE x IS NOT NULL`, a top-level comparison on `x`, or an inner-join equality on `x`
+makes `x` not null for the rest of the query, since those rows are gone. Nulls the
+query makes itself (`CASE` with no `ELSE`, `NULLIF`, an aggregate, a scalar subquery,
+`LAG`) are its own policy, and an expression holding them is not a null site, since a
+probe could not tell them from the data's. A derived table's or CTE's null group key
+is probed only if its null group can reach the answer: an inner join, the equality of an outer join
+that fills that table with nulls, or a `WHERE` comparison on that column outside removes it (through `AS t(a, b)` renames too). `observe_nulls` and `static_nulls` apply as for Pipette.
+
+Differences from Pipette, where SQL differs: ties at a cut are a probe (SQL has no
+`ties:` to require); `nulls_first`, `not_in_null` and `take_unordered` are probes for
+behaviours Pipette's syntax does not have; an ascending sort is not a null site
+(PostgreSQL puts nulls last, as Pipette does); a tie probe looks at the rows around the
+cut with a top-N sort rather than numbering every row. Not mirrored: `expect_unique`,
+`expect_not_empty` and `join_cardinality` (SQL has no way to state an expectation, and
+refusing joins the keys do not prove would refuse most correct SQL), and the name
+checks (the server reports an unknown name itself).
+
+**Checked on BIRD Mini-Dev (2026-12-12).** `run --lang sql` over the 495 PostgreSQL gold
+queries, with no probe the server refused: the static errors were 9 `fanout` (7 a real
+double count, 2 correct only because the data holds one row where the schema allows
+many) and 1 `unknown_value` (a literal the column never holds). With `--observe-nulls`,
+22 failed: 17 `tie_at_cut`, 3 `take_unordered`, 2 `text_order`, 1 `nulls_first` (one query
+failed two), all real on that data. Without it, 117 queries also failed `null_effect`, as Pipette fails
+an unstated policy, mostly comparisons in `WHERE` whose dropped nulls the query meant
+to drop. Four false-positive classes found there are fixed and tested: an aggregate of
+a constant `CASE` counted as the condition's table, nulls from `NULLIF`/no-`ELSE`
+counted as the data's, a derived table's null group a join removes, and tied rows with
+the same output.
+
+## Not in this version
+
+- Core forms `apply`, `distinct on`, `combine`, `fixpoint`; parameters;
+  writes and effect plans; the operator catalog (`latest_per`, `has_all`, ...).
+- The MCP tool. Skins, the canonical printer, and the natural-language and
+  relational-algebra backends.
+- On one PostgreSQL-compatible engine under development (a build of 2026-10-25), `ties: keep` over a sort key that contains a
+  sub-pipeline is refused by the server (`FETCH FIRST ... WITH TIES requires the
+  iterator executor`). Other `ties: keep` programs ran.
+- An aggregate over a parenthesized pipeline with a column.
+
+Differences from design draft 0.4, to settle there:
+
+- Arithmetic on a nullable operand is not itself a null site. The result is nullable,
+  and the site is reported where it is compared, aggregated, grouped or sorted.
+- `ties:` may be omitted when the sort keys contain a key of the relation, since no tie
+  is possible.
+- A null site inside a sub-pipeline (`has(...)`, an aggregate's `where`, an aggregate
+  over a relationship) is a warning, not a probe. A check that must fail on the data
+  (`ties: error`, `expect ...`, an unproven `on ... expect`) is refused there with
+  `unsupported_check`, because no probe can run it yet.
+- A program may nest or chain at most 64 levels in one expression (`too_deep`).
+- Without the optional `end`, a `case`'s `else` branch extends as far as it can
+  (`case when a then 1 else 2 + x` adds `x` to the else branch).
+- A null link in an inner `join` is an observation, not a failed check: the join already
+  says unmatched rows go. In the first evaluation run the failing form cost a repair
+  turn on most joins over a nullable link and never caught a wrong answer.
+- `/` of two integers keeps the fraction, unlike SQL's; `div(a, b)` truncates (not in the
+  design). An evaluation run lost answers to `count_a / count_b` read as SQL reads it.
+- `??` binds tighter than arithmetic: `a + b ?? 0` is `a + (b ?? 0)`.
+
+## How it was checked
+
+`cargo test` pins the generated SQL and the diagnostics. Separately
+(2026-12-11), 29 programs on a small fixture were compiled and run on PostgreSQL 17
+beside hand-written SQL, and every result matched. An earlier build ran the same 29 on
+that engine's 2026-10-25 build: 28 matched, and the other differed only in the order of
+two tied rows under `ties: keep`. That comparison is not part of the test suite.
+
+An independent review then found 22 defects, among them silent wrong answers (a bare
+name captured from the outer row, an aggregate condition swallowing the rest of a
+filter, a constant sort key read as a column position). Each fix has a test under
+"found by review" in `tests/compile.rs`. The review's random programs were checked
+for SQL errors only, not for wrong answers.
+
+A second review, of the runner, found that the catalog read from a server could be
+wrong (same-named foreign keys on two tables, foreign keys across schemas, keys of an
+inheritance parent, a `search_path` that pointed at other tables) and that a
+timestamp literal's offset was dropped. Those are fixed and were re-run on
+PostgreSQL 17; catalog reading, schema selection and the two forms above were also
+run on that engine's build. The catalog reader has one unit test and no
+test against a live server.
+
+To-one navigation and expressions in per-row aggregates were added because a model
+given only the language reference wrote them unprompted in the first evaluation run.
+That run (122 questions, a model writing Pipette from the reference alone) also found
+three defects that returned wrong rows with no diagnostic: the same table inside and
+outside a sub-pipeline compared a row with itself, a relationship path took the wrong
+start after a join, and a kept side's null join key failed a check it should not have.
+Each has a test under "silent wrong answers found by the evaluation run".

@@ -1,0 +1,59 @@
+{
+  "tables": [
+    {
+      "name": "customer",
+      "primary_key": ["id"],
+      "columns": [
+        {"name": "id", "type": "int"},
+        {"name": "name", "type": "text", "nullable": false},
+        {"name": "region", "type": "text", "nullable": false},
+        {"name": "created_at", "type": "timestamp", "nullable": false},
+        {"name": "referrer_id", "type": "int"}
+      ],
+      "foreign_keys": [
+        {"columns": ["referrer_id"], "references": "customer", "ref_columns": ["id"],
+         "name": "referrer", "inverse": "referrals"}
+      ]
+    },
+    {
+      "name": "orders",
+      "primary_key": ["id"],
+      "columns": [
+        {"name": "id", "type": "int"},
+        {"name": "customer_id", "type": "int", "nullable": false},
+        {"name": "placed_at", "type": "timestamp", "nullable": false},
+        {"name": "status", "type": "text", "nullable": false,
+         "values": ["pending", "shipped", "shipped_partial", "cancelled"]},
+        {"name": "total", "type": "numeric", "nullable": false},
+        {"name": "discount", "type": "numeric"},
+        {"name": "shipped_at", "type": "timestamp"}
+      ],
+      "foreign_keys": [
+        {"columns": ["customer_id"], "references": "customer", "ref_columns": ["id"]}
+      ]
+    },
+    {
+      "name": "items",
+      "primary_key": ["order_id", "sku"],
+      "columns": [
+        {"name": "order_id", "type": "int"},
+        {"name": "sku", "type": "text"},
+        {"name": "qty", "type": "int", "nullable": false},
+        {"name": "price", "type": "numeric", "nullable": false}
+      ],
+      "foreign_keys": [
+        {"columns": ["order_id"], "references": "orders", "ref_columns": ["id"]},
+        {"columns": ["sku"], "references": "product", "ref_columns": ["sku"]}
+      ]
+    },
+    {
+      "name": "product",
+      "primary_key": ["sku"],
+      "columns": [
+        {"name": "sku", "type": "text"},
+        {"name": "name", "type": "text", "nullable": false},
+        {"name": "category", "type": "text", "nullable": false}
+      ]
+    }
+  ]
+}

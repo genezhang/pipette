@@ -1,0 +1,673 @@
+\documentclass[11pt]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{url}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+
+\lstdefinelanguage{pipette}{
+  morekeywords={let,filter,derive,window,keep,group,join,sort,take,by,ties,expect,distinct,
+    values,series,via,on,as,has,lacks,scalar,case,when,then,else,end,and,or,not,in,is,null,
+    keep_left,keep_right,keep_both,pair,desc,asc,nulls,where,over,partition,order,count,sum,
+    avg,min,max,last,break},
+  sensitive=true,
+  morecomment=[l]{--},
+  morestring=[b]',
+}
+\lstset{
+  basicstyle=\ttfamily\small,
+  keywordstyle=\bfseries,
+  commentstyle=\itshape\color{gray},
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  framerule=0.3pt,
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  aboveskip=6pt,
+  belowskip=6pt,
+}
+
+\newcommand{\pip}{\textsc{Pipette}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+% TODO(author): replace before submission.
+\newcommand{\authorname}{AUTHOR NAME}
+\newcommand{\authoraffil}{AFFILIATION}
+\newcommand{\authoremail}{EMAIL}
+\newcommand{\repourl}{\url{https://github.com/genezhang/pipette}}
+
+\title{\pip: A Query Language for LLM Agents, and Why It Did Not Beat SQL}
+\author{\authorname\\\authoraffil\\\texttt{\authoremail}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+SQL was designed for people. Today much of it is written by language models, whose failures are
+different: they rarely make syntax errors, but they write queries that run and return plausible
+wrong answers. We ask whether a query language designed for model authors can be more accurate than
+SQL. \pip{} is a pipeline language compiled to PostgreSQL SQL. Its relationships come from declared
+foreign keys, its silent SQL defaults (ties at a limit, nulls in comparisons and sorts, window
+frames) become explicit policies, and the checks that depend on data run against the data, in the same
+snapshot as the query, before an answer is returned. We built it
+and evaluated it against plain SQL with three Claude models (Fable~5.2, Sonnet~5.5 and Haiku~5.5),
+each given only a 750-word reference, on a 122-question suite of our own and on 495 of the 500
+questions of BIRD Mini-Dev.
+
+The language was easy to learn in context: every model wrote it about as accurately as SQL. It was
+not more accurate. Against BIRD answers corrected by a blind audit, \pip{} and SQL score 97.3\% and
+96.9\% with Fable, 92.2\% and 92.0\% with Sonnet, and 83.1\% and 84.0\% with Haiku, and no paired
+difference is significant. \pip{} costs about 1.5 times the prompt tokens. The structural errors its
+rules target are now rare in these models' SQL: plain SQL answered 95--100\% of our trap questions.
+As a by-product, two blind readers agree that 63 of the 495 gold answers we kept are wrong, which
+caps a fully correct system at about 87\% against the benchmark's own gold. We report the design,
+the iterations that brought \pip{} to parity, and the negative result. We did not run SQL with
+\pip{}'s data checks, so whether those checks are worth more than the syntax, as we suspect, remains
+to be tested.
+\end{abstract}
+
+\section{Introduction}
+
+Text-to-SQL has become the common way for language-model agents to read databases. SQL itself was
+designed in the 1970s for people at terminals, then became the language of application developers.
+Its surface (clause order, keywords, implicit defaults) is tuned for human writers and readers.
+A model is a different author: it does not need to type, it has read a great deal of SQL, and it
+fails in different ways.
+
+Studies of model-written SQL find that many wrong queries do not fail: they run and return a
+plausible answer. In one study, 56.3\% of the detected errors had no easily observable symptom such
+as an execution failure \citep{errorstudy}. The pitfalls behind these silent errors are well known to
+database practitioners: a sum after a join that repeats rows (fan-out), \code{COUNT(*)} after a
+\code{LEFT JOIN} counting the missing match as one, \code{NOT IN} over a null, comparisons with null,
+a \code{LIMIT} that cuts through tied rows, and a descending sort that puts nulls first in
+PostgreSQL. Each is a default that SQL applies silently.
+
+This suggests a language designed for model authors, in which those defaults are not silent: either
+the program states a policy, or the system checks the data and refuses to return an answer that the
+default would have changed. Humans need not write or even read it, since it can be translated to SQL
+or to prose. We built such a language, \pip{}, and tested whether it is more accurate than SQL.
+
+The contributions of this report are:
+\begin{itemize}
+  \item A design for a model-facing query language organized around silent failure, with
+        relationships derived from keys, required policies for silent defaults, and data checks
+        (\emph{probes}) run in the same snapshot as the query (\S\ref{sec:design}, \S\ref{sec:lang}).
+  \item An implementation that compiles to PostgreSQL SQL, and an evaluation harness that compares a
+        new language with SQL arm by arm on the same questions (\S\ref{sec:impl}, \S\ref{sec:setup}).
+  \item A same-question comparison with three current models, and a negative result: parity in
+        accuracy, at higher cost (\S\ref{sec:results}).
+  \item A blind two-reader audit of the BIRD Mini-Dev gold answers, showing that the benchmark's own
+        answers cap measurable accuracy well below 100\%, and that for the strongest model prompt lines
+        tuned to its conventions raise the score while lowering correctness (\S\ref{sec:audit}).
+\end{itemize}
+
+\section{Background and related work}
+\label{sec:related}
+
+\paragraph{Benchmarks.} Spider \citep{spider} and BIRD \citep{bird} are the standard cross-domain
+text-to-SQL benchmarks; Spider~2.0 \citep{spider2} moves to enterprise workflows. We use BIRD
+Mini-Dev \citep{birdminidev}, a 500-question subset with a PostgreSQL edition. Jin et al.\
+\citep{labelaudit} report annotation errors in 52.8\% of BIRD Mini-Dev items and argue that such
+errors distort leaderboards. Our audit (\S\ref{sec:audit}) is narrower, covering only questions some
+model missed, but it reaches the same kind of conclusion independently.
+
+\paragraph{Silent errors.} Shen et al.\ \citep{errorstudy} find that 56.3\% of the errors they
+detect in in-context-learning text-to-SQL have no easily observable symptom such as an execution
+failure. Mahran \citep{fanout} isolates fan-out on BIRD and finds that grain-aware guards cut
+fan-out errors from 18.4\% to about 13\% of runs. A benchmark of text-to-ES|QL on BIRD Mini-Dev
+questions \citep{esql} finds join-key naming to be the largest failure class, about 45\% of Claude
+Opus~4.8's misses. The semantics
+of SQL with nulls is subtle enough to have needed a formal treatment \citep{nullsemantics}.
+
+\paragraph{Alternatives to SQL.} Pipe syntax for SQL \citep{pipesql} reorders clauses into a
+pipeline starting from \code{FROM}. PRQL \citep{prql} and Malloy \citep{malloy} are pipeline and
+semantic-model languages compiled to SQL; Kusto's KQL is a pipeline language whose default join
+deduplicates the left side \citep{kql}, a familiar name with unfamiliar semantics. NatSQL
+\citep{natsql} simplifies SQL as an intermediate representation for trained parsers. The only
+controlled test of pipe syntax with language models we found was negative: in a secondary experiment on
+BIRD converted to pipe syntax, open-source models lost 5--20 points against SQLite SQL
+\citep{pipeeval}. A study of semantic
+layers \citep{semlayer} found that a 4\,KB hand-written document of definitions raised accuracy by 17
+to 23 points across three frontier models, a larger effect than any syntax change we know of.
+
+We surveyed about fifty query languages, semantic layers and plan formats before designing \pip{}; the survey is in the
+repository (\code{docs/design/pipette\_survey.md}). Its most consistent finding was that silent
+defaults recur in every family, and that cardinality is declared by hand in business-intelligence
+layers, where a wrong declaration gives silent wrong answers.
+
+\section{Design}
+\label{sec:design}
+
+\subsection{Failure classes}
+We designed against six classes of model failure:
+(F1) clause order and scoping rules;
+(F2) silent wrong answers;
+(F3) grounding: invented names, mistyped literals, unknown business definitions;
+(F4) error messages written for people;
+(F5) open-ended effects of writes;
+(F6) long idioms such as latest-per-group or relational division.
+F2 is the class that matters: a hallucinated column fails loudly, a fan-out sum ships. The design
+thesis was to make F2 mistakes unrepresentable or loud, make F3 cheap to repair, and give the agent
+structured feedback (F4). We did not expect syntax (F1) to matter, and the evidence above does not
+suggest it does; we kept a pipeline because every prefix of it is a valid query whose result can be
+inspected.
+
+\subsection{Goals and principles}
+The goals were ranked: correctness on the first try, then cheap repair, then few tokens, then
+expressiveness at least equal to practical SQL. No token saving may cost accuracy. Human
+readability is an explicit non-goal. The main principles were:
+\begin{itemize}
+  \item \textbf{Wrong is unrepresentable or loud.} A known pitfall becomes a type error or a data
+        check, not a paragraph of documentation.
+  \item \textbf{A silent default that changes the answer becomes a required argument} (ties at a
+        limit, a window frame, the order of a limit).
+  \item \textbf{Loud when it happened.} A policy the program chose is reported with what it did on
+        this data (``37 of 1,204 rows had a null discount and were dropped'').
+  \item \textbf{A familiar name keeps its familiar meaning.} Where a stage shares a name with SQL
+        (\code{join}, \code{filter}, \code{group}), it means what SQL means. This was added after the
+        survey: frontier models now fail less on unfamiliar syntax than on familiar-looking
+        constructs with different semantics \citep{esql,kql}; smaller models still fail on syntax.
+\end{itemize}
+
+\subsection{What a linter on SQL cannot do}
+Most of the checks below could be run as a linter over SQL. We expected the language itself to
+add three things: a per-row aggregate over a relationship (\code{count(orders)} means this
+customer's orders, 0 if none, with no join to get wrong), one-word forms for semi- and anti-joins
+(\code{has}, \code{lacks}), and a place for definitions and effect previews. The design planned to
+separate the two with an arm that runs SQL under the same checks and diagnostics: if \pip{} did not
+beat that arm, the value would lie in the checks, not the language. That arm was not built. The
+evaluation below compares \pip{}, with its checks, against plain SQL without them.
+
+\section{The language}
+\label{sec:lang}
+
+\subsection{Overview}
+A program is an optional list of \code{let} bindings followed by a pipeline: a source and stages
+separated by \code{|}. Figure~\ref{fig:example} shows a program and the SQL the compiler emits for
+it.
+
+\begin{figure}[t]
+\begin{lstlisting}[language=pipette]
+orders
+| filter placed_at in last(90d) and status = 'shipped'
+| join customer
+| group customer.region : revenue = sum(total), n = count()
+| take 5 by revenue desc ties: keep
+\end{lstlisting}
+\begin{lstlisting}[language=SQL]
+SELECT customer.region, SUM(orders.total) AS revenue, COUNT(*) AS n
+FROM orders
+JOIN customer ON customer.id = orders.customer_id
+WHERE orders.placed_at >= now() - interval '90 days'
+  AND orders.placed_at <= now() AND orders.status = 'shipped'
+GROUP BY customer.region
+ORDER BY SUM(orders.total) DESC
+FETCH FIRST 5 ROWS WITH TIES
+\end{lstlisting}
+\caption{A \pip{} program and the SQL it compiles to. The compiler also emits a probe that counts
+rows tied at the cut, so the result can report that more than five rows were returned.}
+\label{fig:example}
+\end{figure}
+
+The stages are \code{filter} (also after a group, where SQL needs \code{HAVING}), \code{derive} and
+its alias \code{window}, \code{keep}, \code{group}, \code{join}, \code{sort}, \code{take},
+\code{distinct} and \code{expect}. Sources are tables, bindings, parenthesized pipelines, and the
+generated sources \code{values} and \code{series}, which give a row for every value even where
+nothing matches (``every status, 0 where none''). Expressions include \code{has(...)} and
+\code{lacks(...)} (semi- and anti-join), \code{scalar(...)}, \code{x in (pipeline)}, \code{case}, a
+null default \code{x ?? d}, durations (\code{90d}), date literals, and window functions with an
+\code{over (partition ... order ...)} clause. Strings are single-quoted as in SQL; structural words
+are recognized by position, and any identifier can be written double-quoted.
+
+\subsection{Relationships}
+Relationships are derived from the catalog's foreign keys and never guessed from column names:
+\code{orders.customer\_id} referencing \code{customer} gives \code{orders.customer} (to-one) and
+\code{customer.orders} (to-many). Whether a relationship is to-one is derived from keys. A to-one
+relationship is followed by name inside an expression (\code{customer.referrer.name}); a to-many path
+must be aggregated or tested. Outside a group, an aggregate ranges over a relationship per row:
+
+\begin{lstlisting}[language=pipette]
+customer | derive n_orders = count(orders) | keep id, name, n_orders
+\end{lstlisting}
+compiles to a correlated \code{SELECT COUNT(*)}, so a customer with no orders gets 0, not 1.
+A join by any other condition must say its cardinality (\code{expect many\_to\_one}); if no key proves
+it, the cardinality is checked on the data.
+
+\subsection{Rules checked before running}
+Table~\ref{tab:rules} lists the rules the compiler enforces statically. Every diagnostic is JSON with
+a kind, a source span and a message, plus candidates and suggested fixes where they apply, so an
+agent can repair without parsing prose.
+
+\begin{table}[t]
+\small
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Rule & Rejected example and the fix offered \\
+\midrule
+Fan-out & \code{customer | join orders | join items | group customer.id : s = sum(orders.total)}:
+``a join repeated the rows of `orders' that this aggregates''; aggregate before the join, or per row
+of \code{orders}. \code{min}, \code{max} and \code{distinct} aggregates pass. \\
+Ties & \code{orders | take 3 by total desc}: rows can tie on the sort keys; choose \code{ties: keep},
+\code{ties: break(<columns>)} or \code{ties: error}. Not required when the keys identify a row. \\
+Order & a \code{sort} that nothing later preserves. \\
+Values & \code{filter status = 'Shipped'} when the catalog lists the column's values; the candidates
+\code{shipped}, \code{shipped\_partial} are returned. \\
+Names & unknown table, column, relationship or function; the nearest names are returned. \\
+Scope & inside a sub-pipeline, a bare column is the inner row; the outer row must be qualified, and
+comparing a column with itself is an error. \\
+\bottomrule
+\end{tabularx}
+\caption{Static rules.}
+\label{tab:rules}
+\end{table}
+
+\subsection{Data checks (probes)}
+Some rules depend on the data. For those the compiler emits \emph{probes}: small SQL queries that
+return a count of affected rows. The runner executes the probes and the program's SQL in one
+read-only, repeatable-read transaction, so they see the same snapshot. A probe either \emph{fails}
+(the answer is withheld and the agent gets the count and fixes) or is \emph{observed} (the answer is
+returned with a note saying what a stated policy did). For example,
+\code{orders | filter discount < 15} compiles to the obvious SQL plus
+
+\begin{lstlisting}[language=SQL]
+SELECT COUNT(*) - COUNT(p) AS k, COUNT(*) AS n
+FROM (SELECT orders.discount AS p FROM orders) q
+\end{lstlisting}
+and fails with ``$k$ of $n$ rows are null here and no policy is stated'', offering
+\code{discount ?? 0}, \code{discount is not null and ...} or \code{discount is null or ...}.
+The probe kinds are: null reaching an operand with no policy; rows a stated null policy or an inner
+join affected (observed); rows tied at a \code{take} cut; uniqueness and non-emptiness expectations;
+join cardinality; ties in a window's order when the result depends on it; a text literal that
+matches nothing but matches a stored value in another letter case or with surrounding spaces; and a
+sort on a text column that holds numbers or times of different lengths. The last two were added
+after the evaluation found silent wrong answers of exactly those kinds.
+
+\subsection{Defaults that differ from SQL}
+Where SQL's default is itself the trap, \pip{} changes it and says so: nulls sort last in both
+directions unless \code{nulls: first} is written; an ordered window aggregate with no frame is a
+running total over rows rather than over peer groups; \code{first\_value} and \code{last\_value}
+see the whole partition; \code{x not in (pipeline)} ignores nulls among the pipeline's values, where
+SQL's \code{NOT IN} would then match nothing; and a decimal literal compared with a \code{real}
+column is read at that column's precision.
+
+\subsection{Decisions changed by evidence}
+Several decisions in the design draft were changed by what the evaluation showed
+(Table~\ref{tab:decisions}). Most of them relax a rule that cost a repair turn without catching
+an error.
+
+\begin{table}[t]
+\small
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+Topic & Draft & As built, and why \\
+\midrule
+Nulls & An unacknowledged nullable operand is an error. & Checked on the data; an inner join over a
+nullable link reports the rows it drops instead of failing. The failing form cost a repair turn on
+most such joins and caught nothing. \\
+Ties & \code{ties:} always required. & Optional when the keys identify a row; an unproven tie-break
+is checked on the data. Removed the most common rejection. \\
+Names & Relationship names only. & A table name is accepted in a \code{join} when one relationship
+leads to it. Accepting it everywhere produced silent wrong answers. \\
+Sub-queries & Unspecified. & \code{scalar(T)} and \code{x in (T)} read the whole table, as SQL does;
+a silently correlated form returned one row's answer for all rows. \\
+Literals & Value grounding from statistics. & A case-variant check, and a cast of decimal literals
+compared with \code{real} columns; both
+were silent empty answers on BIRD. \\
+\bottomrule
+\end{tabularx}
+\caption{Design decisions revised during evaluation.}
+\label{tab:decisions}
+\end{table}
+
+\section{Implementation}
+\label{sec:impl}
+
+\pip{} is an open-source Rust crate (\code{pipette-ql}, about 8,600
+lines): a lexer, a recursive-descent parser, a checker and SQL emitter, a runner, and catalog
+introspection that reads tables, keys and foreign keys from a live PostgreSQL-compatible server. It
+emits PostgreSQL-dialect SQL and does not depend on any one engine; all results below were measured
+on PostgreSQL~17. A command-line tool compiles, runs, and renders a schema description for a
+prompt. There are 117 compiler tests and 9 runner tests; each defect found by review or evaluation
+has a regression test. The design document, survey and language reference are in the repository.
+Not built: correlated \code{apply}, set operations, recursion, parameters, writes with effect
+previews, and the catalog of named operators the design describes.
+
+\section{Evaluation setup}
+\label{sec:setup}
+
+\paragraph{Models and protocol.} We evaluated Claude Fable~5.2, Claude Sonnet~5.5 and Claude
+Haiku~5.5 through the Claude Code command-line interface, one fresh context per question. Sonnet
+and Haiku answered every question; Fable answered the trap questions and BIRD. Each question got at
+most three turns: if a query failed (a database error, a compiler rejection, or a failed data
+check), the model saw the error and could reply with a fix. One sample per question; no model was
+trained or fine-tuned on \pip{}.
+
+\paragraph{Arms.} An arm is a prompt plus an executor. The SQL arms received the schema, the
+question, and five lines of instructions (\code{sql\_raw}); a variant added an 18-item checklist of
+SQL pitfalls (\code{sql\_checklist}). The \pip{} arms received the schema rendered by
+\code{pipette describe} and a language reference: about 1,450 tokens at first (estimated from its
+length), later a compact
+version of 755 words built around worked examples. Later runs gave both languages a turn when the
+result was empty or all-null (\code{\_fb}), and two prompt variants added to both languages three lines stating BIRD's answer conventions
+(\code{\_conv}; the \pip{} version adds a fourth showing how to write the tie convention in \pip{})
+or one line on counting entities once (\code{\_ent}). The \pip{} reference contains worked
+examples; the SQL prompts contain none.
+
+\paragraph{Question sets.} (1) A suite written for this evaluation by an agent that had not read the
+\pip{} design: a generated B2B sales database (11 tables, 17,945 rows) planted with nulls, ties,
+entities with no rows, duplicate names, soft-deleted rows and month-boundary timestamps; 63 trap
+questions in 29 categories and 59 ordinary questions, each with a hand-written gold query verified against the data (traps
+also have a second formulation and a plausible wrong query). Each question names the columns to
+return and states any policy for ties or missing values. (2) BIRD Mini-Dev \citep{birdminidev} in its PostgreSQL edition:
+500 questions over 11 databases, each with BIRD's hint. Five were left out because their gold query
+returned no rows, more than 20,000 rows, or different rows on re-execution, leaving 495 entries, of
+which two are exact repeats (493 distinct questions). Where a figure is a percentage ``of 495'' it
+counts entries, as the harness does.
+
+\paragraph{Scoring.} Results are compared as multisets of rows on our suite (as lists when the
+question asks for an order) and as sets on BIRD, with column order free and numbers canonicalized;
+BIRD uses a relative float tolerance of $10^{-5}$ because its port stores decimals as
+single-precision floats. This is more lenient than BIRD's own execution accuracy, so our BIRD
+numbers are not comparable with its leaderboard. ``Correct'' counts a question
+answered correctly on any of the three turns unless stated as first-try.
+
+\paragraph{Client.} The command-line client was run without its \code{--bare} option, so each
+request also carried about 1,200 tokens the client adds on its own, the same for every arm; it
+may also have added user-level instructions and memory.
+
+\paragraph{Iteration.} The compiler and the \pip{} prompt were revised about twenty times over two
+days, each time from reading the misses of the previous run, much of it on BIRD itself. The SQL
+prompts were not tuned. This favors \pip{}, which makes its failure to pull ahead more telling.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{The language is learnable in context}
+Table~\ref{tab:clean} shows the suite written for this evaluation. On the first run, \pip{} needed a
+repair turn on one question in five (Sonnet) to one in three (Fable), and Haiku's \pip{} answers were
+silently wrong on 12.7\% of the trap questions. Reading those answers, at least three were defects in
+our compiler, not errors by the model. \pip{}'s checks changed the outcome on one question, where the
+null check fired on Haiku's program and Haiku's plain SQL was silently wrong (its SQL with the
+checklist was right). After revision, both models
+answered all 122 questions correctly in \pip{}, as they do in SQL. Learning the language from a page
+of reference was not the obstacle the design had feared.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+& & \multicolumn{2}{c}{Traps (63)} & \multicolumn{2}{c}{Ordinary (59)} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}
+Model & Arm & 1st try & total & 1st try & total \\
+\midrule
+Fable 5.2  & SQL                      & 100.0 & 100.0 & -- & -- \\
+           & \pip{}, first build      & 63.5 & 95.2 & -- & -- \\
+           & \pip{}, second build     & 90.5 & 100.0 & -- & -- \\
+\midrule
+Sonnet 5.5 & SQL                      & 100.0 & 100.0 & 100.0 & 100.0 \\
+           & SQL + checklist          & 100.0 & 100.0 & 100.0 & 100.0 \\
+           & \pip{}, first build      & 77.8 & 98.4 & 79.7 & 100.0 \\
+           & \pip{}, final build      & 98.4 & 100.0 & 94.9 & 100.0 \\
+\midrule
+Haiku 5.5  & SQL                      & 95.2 & 95.2 & 98.3 & 98.3 \\
+           & SQL + checklist          & 96.8 & 96.8 & 100.0 & 100.0 \\
+           & \pip{}, first build      & 68.3 & 84.1 & 74.6 & 96.6 \\
+           & \pip{}, final build      & 90.5 & 100.0 & 100.0 & 100.0 \\
+\bottomrule
+\end{tabular}
+\caption{Suite written for this evaluation: percent correct on the first try and in total (at most
+three turns). The final build is the last one run on this suite (build r); the BIRD runs in
+Table~\ref{tab:paired} used builds p, s and t, so the two are close but not identical. A later SQL run of
+Haiku scored 100\% on both sets, a measure of run-to-run variation.}
+\label{tab:clean}
+\end{table}
+
+\subsection{The traps barely trap}
+Plain SQL answered 95--100\% of the trap questions, and adding a checklist of pitfalls changed one
+or two answers. The structural errors \pip{} was designed to prevent (fan-out, ties, nulls,
+outer-join counts) are rare in these models' SQL when the question is clear. Either current models
+have learned these pitfalls, or the questions give them away: every question in this suite states
+its policy for ties and missing values, which removes much of what a trap could test. Either way, a
+language that prevents these errors has little to prevent on such a suite.
+
+\subsection{BIRD against its own gold}
+Table~\ref{tab:bird} shows \pip{} on BIRD across builds. It started 0.4 points below SQL with Sonnet,
+fell further when the reference was compacted, and then rose with fixes to the compiler (accepting
+what models wrote by habit, such as a redundant sort before \code{take} or navigation inside an
+aggregate), the \code{window} stage and the literal checks. At its best build it is 2.4 points above plain SQL with Sonnet, and 1.2 points above SQL given
+the same empty-result turn; with Haiku the two stay within about a point of each other. For scale: two
+samples of the same Fable configuration scored 86.1\% and 86.9\%, and the questions they disagreed
+on amount to 2.4 points.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Arm and build & Sonnet 5.5 & Haiku 5.5 \\
+\midrule
+SQL & 75.6 & 66.3 \\
+\pip{}, long reference & 75.2 & -- \\
+\pip{}, compact reference & 74.7 & 65.1 \\
+\pip{}, fixes from reading misses & 76.8 & 67.3 \\
+\pip{}, with \code{window} & 78.0 & 67.5 \\
+\pip{}, with \code{values} and literal checks & 76.4 & 66.1 \\
+\midrule
+SQL, empty-result turn & 76.8 & 67.7 \\
+\pip{}, empty-result turn & 78.0 & 66.9 \\
+\bottomrule
+\end{tabular}
+\caption{BIRD Mini-Dev, percent of 495 entries correct against the benchmark's gold, at most three
+turns. Each row is one run with one sample per question.}
+\label{tab:bird}
+\end{table}
+
+\subsection{Auditing the gold answers}
+\label{sec:audit}
+Reading misses showed that many were not the models' errors. We therefore audited the gold answers
+blind. Agents judged 161 questions (every question Fable or Sonnet missed in any arm) from the
+question, the gold query and the database only, without seeing any model's answer, and checked each
+verdict with queries: 68 gold answers were judged wrong, 65 underdetermined (defensible, but the
+question does not fix the answer), and 28 correct. For the 133 flagged questions, an agent that saw
+no model output wrote accepted answers: the corrected answer for a wrong gold, and every defensible
+reading for an underdetermined one (298 queries). Seven entries with no stable answer (date-dependent, or unanswerable from the data) were left out,
+leaving 488 entries, which are 486 distinct questions.
+
+A second reader, blind to the first verdicts and to the mix, read 116 shuffled questions (the 68
+judged wrong and 48 controls) under a stricter rule: gold that follows an explicit hint is not
+wrong, and ``wrong'' requires a correct query that returns something else. It agreed on 66 of the 68
+wrong verdicts (the other two it called underdetermined) and flagged none of the 48 controls as wrong.
+
+Sixty-three entries are wrong by both readers and have a corrected answer whose result differs from
+gold's. If both readers are right about them, a system that answers them correctly matches at most
+432 of 495 entries (87.3\%) of the benchmark's gold, or 91.3\% counting only the 43 the second
+reader rated high confidence. The defects include several that \pip{} was designed to refuse:
+counting joined rows where the question asks how many entities, a join that multiplies rows, a
+descending sort that picks a null, and sorting numbers stored as text. Others, such as
+\code{AND}/\code{OR} precedence, wrong literals and wrong columns, are outside what \pip{} checks. This is an estimate resting on two agent readers from the same model family as the
+evaluated models, not a proof, and it ignores defects among questions no arm missed.
+
+\subsection{Scored against audited answers}
+Table~\ref{tab:paired} scores each run on the audited answers and compares \pip{} with SQL question
+by question. Against audited answers the two languages are level on every model. The largest
+difference against gold, Sonnet with the convention lines (23 questions only \pip{} got right, 6
+only SQL; $p=0.002$), shrinks to 17 against 11 ($p=0.34$) against audited answers: most of what
+\pip{} gained there was matching the benchmark's conventions, not answering more questions
+correctly. No difference against audited answers is significant.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llcccccc@{}}
+\toprule
+& & \multicolumn{3}{c}{Benchmark gold} & \multicolumn{3}{c}{Audited answers} \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}
+Model & Prompt & \pip{} / SQL & only P / only S & $p$ & \pip{} / SQL & only P / only S & $p$ \\
+\midrule
+Fable 5.2  & base        & 80.7 / 78.8 & 19 / 10 & 0.14 & 97.3 / 96.9 & 10 / 8  & 0.81 \\
+           & conventions & 86.4 / 84.4 & 16 / 6  & 0.05 & 94.4 / 94.2 & 8 / 7   & 1.00 \\
+Sonnet 5.5 & base        & 78.6 / 77.4 & 15 / 9  & 0.31 & 92.2 / 92.0 & 12 / 11 & 1.00 \\
+           & conventions & 79.2 / 75.7 & 23 / 6  & 0.002 & 90.7 / 89.5 & 17 / 11 & 0.34 \\
+           & entity line & 76.5 / 75.3 & 19 / 13 & 0.38 & 92.0 / 93.4 & 12 / 19 & 0.28 \\
+Haiku 5.5  & base        & 67.3 / 68.3 & 19 / 24 & 0.54 & 83.1 / 84.0 & 24 / 28 & 0.68 \\
+           & conventions & 69.1 / 68.5 & 20 / 17 & 0.74 & 83.5 / 83.5 & 22 / 22 & 1.00 \\
+           & entity line & 65.2 / 65.6 & 23 / 25 & 0.89 & 82.7 / 82.7 & 27 / 27 & 1.00 \\
+\bottomrule
+\end{tabular}
+\caption{BIRD Mini-Dev, the 486 distinct questions of the 488 audited entries. ``Audited
+answers'' uses the accepted answers for the 133 questions the audit flagged and the benchmark's gold
+for the rest. Columns: percent correct for \pip{} and SQL, questions only one of them got right, and
+an exact two-sided sign test on those counts. ``Base'' runs include the empty-result turn. One sample
+per question. The audit covered the misses of the base and convention runs of Fable and Sonnet;
+Haiku's misses were audited only where a stronger model also missed (about 40 per arm were not), and
+the entity-line runs came later (3 and 7 of Sonnet's misses were not audited), so those audited
+scores are understated.}
+\label{tab:paired}
+\end{table}
+
+\subsection{Prompting to a benchmark's conventions}
+The convention lines told both arms to return only the columns asked for, in the order named; to
+use the hint's formula or literal exactly even where the question's wording differs; and to return
+exactly one row for ``the highest'' even when several tie. With Fable they raised the score against
+gold by about six points and lowered it against audited answers by about three
+(Table~\ref{tab:paired}). With Sonnet and Haiku they changed little either way. The third line asks the model to break ties arbitrarily, which is the
+behavior \pip{}'s tie rule exists to prevent. For the strongest model, then, a benchmark whose gold
+encodes such conventions rewards answers that are less correct.
+
+\subsection{Cost}
+\pip{} programs are shorter than the equivalent SQL, but every \pip{} prompt carries the reference.
+On BIRD's final runs, mean prompt tokens per question were 6,092 against 4,174 for Fable, 6,182
+against 4,211 for Sonnet, and 6,537 against 4,294 for Haiku, about 1.5 times as many; most of the
+difference is fixed text that prompt caching would discount. These counts include the client's
+roughly 1,200 tokens (\S\ref{sec:setup}); without them the ratio for Fable is about 1.6. Mean completion tokens were also higher
+(200 against 153, 482 against 403, 701 against 445), which we attribute to the models reasoning about
+an unfamiliar language. On the first build, the gap was larger: Sonnet used 7,736 prompt and 875
+completion tokens per trap question in \pip{}, against about 3,900 and 238 in SQL. Repair turns add
+to both: on the final BIRD runs \pip{} averaged 1.02--1.08 turns per question against 1.01--1.03 for
+SQL.
+
+\subsection{What the checks did}
+In the final BIRD runs, a compiler rejection or a failed data check occurred on 7 of 495 questions
+for Fable, 11 for Sonnet and 26 for Haiku, counted from the per-turn diagnostics in the run records.
+When one fired, the next turn usually fixed it: the case-variant literal check fired on 1, 1 and 5
+questions, and each of those ended correct; the fan-out rule fired on 1, 3 and 3, and the Fable and
+Sonnet cases ended correct while Haiku's three did not. Checks that fire on 1--5\% of questions can
+move the headline only by that much.
+
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{Why no gain.} We see three reasons. First, the errors \pip{} prevents are now uncommon in
+these models' SQL. Second, what decides a BIRD question is mostly the question's meaning and the
+gold's correctness: in one earlier analysis of the 111 questions a \pip{} run of Sonnet missed, by one reader, 38 were wrong gold, 33 ambiguous
+questions and 25 differences of answer shape (extra or missing columns), against 11 model errors and
+4 caused by \pip{} itself. A language cannot resolve an ambiguous question. Third, \pip{} is
+deliberately SQL-shaped in its vocabulary. We suspect that models largely transfer their SQL knowledge
+to it, which would explain both why it was easy to learn and why it did not change their answers.
+
+\paragraph{What the checks show.} The clearest evidence is the case-variant literal check: it fired
+on 7 BIRD questions across the three models, each a comparison that would have matched nothing,
+and every one ended correct after a single repair. The fan-out rule was repaired by Fable and Sonnet
+but not by Haiku. The \code{text\_order} check never fired on BIRD, and the strict null check on inner joins
+cost repair turns without catching an error, which is why it was narrowed (it caught one silent error
+elsewhere, on our suite). Several
+defects the audit found in BIRD's gold are of the kinds these checks target, but we did not run the
+checks on the gold queries. None of these checks needs a new language: each is a property of a
+query and a snapshot, and could be computed for SQL. Our results are therefore consistent with the
+fallback the design named in advance (ship the catalog, the data checks and the diagnostics for SQL,
+and keep the language only where it adds something SQL cannot express, such as effect previews for
+writes), but they do not test it, because no SQL arm ran with the checks.
+
+\paragraph{Benchmarks.} Measured accuracy on BIRD Mini-Dev is bounded well below 100\% by its gold
+answers, and for the strongest model, prompts that align with its conventions raised the score
+while lowering correctness. We
+think comparisons between languages, prompts or systems on such a benchmark should report both
+scores, or at least a paired comparison, since a shared ceiling compresses real differences.
+
+\section{Limitations}
+\label{sec:limits}
+\begin{itemize}
+  \item \textbf{One model family.} All evaluated models are Claude models, and the audit readers and
+        the author of our suite were Claude agents too. Shared blind spots between author, reader and
+        model would bias the audit toward the models' own readings.
+  \item \textbf{One sample per question.} Differences of one to two points are within run-to-run
+        variation; we report paired tests but did not run repeated samples except for one Fable
+        configuration.
+  \item \textbf{Tuning on the test set.} The \pip{} compiler and prompt were revised by reading BIRD
+        misses. This favors \pip{}; it cannot explain a null result, but it means the numbers are not
+        held-out estimates.
+  \item \textbf{Partial audit.} Only questions some model missed were audited, and Haiku's misses
+        only where a stronger model also missed. One reader wrote each accepted answer, and exact
+        value comparison rejects some correct ratio answers.
+  \item \textbf{Our suite.} The trap and ordinary questions were written for this evaluation from
+        known pitfalls, not from observed failures; they state their tie and null policies, and the
+        strongest models saturate them.
+  \item \textbf{No SQL arm with the checks.} The design's control arm, SQL run under \pip{}'s data
+        checks and structured diagnostics, was not built, so we cannot say how much of \pip{}'s
+        behavior comes from the checks and how much from the language. Other planned controls were
+        also not run: a pre-registered margin with a power calculation, grading on several data
+        instances, and SQL worked examples matching \pip{}'s.
+  \item \textbf{Harness details.} The client added about 1,200 tokens and possibly user-level
+        context to every request (\S\ref{sec:setup}). Scoring is more lenient than BIRD's
+        own. The empty-result turn also fires on a single all-null row, which is the correct answer on
+        two BIRD entries. For ties, only gold's row or the full tie set is accepted. Above 20,000 rows
+        the \pip{} executor truncates where the SQL executor fails (one BIRD question).
+  \item \textbf{Scope.} No writes, no schemas without declared keys, no domain definitions, no
+        weaker or locally hosted models, and no constrained decoding. These are where the design
+        expected the largest gains, and they remain untested.
+\end{itemize}
+
+\section{Future work}
+\label{sec:future}
+The next step is to train a small, locally hosted model on \pip{}. Two observations motivate it.
+The survey found that constrained decoding helps small models far more than large ones, and our
+smallest model, Haiku, gained least from \pip{}: its \pip{} scores were at or slightly below its SQL
+scores against audited answers in every configuration of Table~\ref{tab:paired}, and it used the most completion tokens on
+the unfamiliar language. A small model trained on programs generated and
+verified by the compiler and the data checks could test whether the language helps where SQL
+knowledge is thin, and whether the reference's token cost disappears once the language is learned.
+Beyond that: writes with effect previews on a branch, which SQL cannot express; schemas with no
+declared foreign keys, where relationships must be proposed and confirmed; and a catalog of named
+operators and domain definitions retrieved per question, which the semantic-layer evidence
+\citep{semlayer} suggests is worth more than syntax.
+
+\section{Conclusion}
+We designed a query language for model authors around the failure that matters most in model-written
+SQL, the silent wrong answer, built it, and compared it with SQL on the same questions with three
+current models. It was learnable from a page of reference, reaching SQL's accuracy without training.
+It was not more accurate, and it cost more tokens. Where its checks fired they mostly led to a
+correct answer, but they fired rarely, and they belong to the system rather than to the syntax;
+testing them on SQL is the obvious next comparison. Along the
+way we found that roughly one in eight of the BIRD Mini-Dev gold answers we used is wrong by two
+blind readers' judgment, which limits what that benchmark can show.
+
+\section*{Use of AI assistance}
+The language design, the survey, the implementation, the evaluation harness, the question suite, the
+gold audits and drafts of this report were produced with Claude agents (Anthropic) working under
+the author's direction; the author made the design decisions and reviewed the results. Independent
+review agents checked the code and the reported figures. The evaluated models belong to the same
+family, which is a threat to validity discussed in \S\ref{sec:limits}.
+
+\section*{Availability}
+The compiler, the language reference, the design document, the survey, the evaluation harness, the
+question suite with its fixture, and the per-run summaries are at \repourl{}
+(MIT or Apache-2.0): \code{src/}, \code{docs/design/pipette.md},
+\code{docs/design/pipette\_survey.md} and \code{eval/}. BIRD Mini-Dev is licensed
+CC~BY-SA~4.0 and is not redistributed; the harness builds it from the public download, and the audit
+verdicts are published by question identifier only.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

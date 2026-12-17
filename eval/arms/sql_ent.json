@@ -1,0 +1,11 @@
+{
+  "name": "sql_ent",
+  "description": "Plain SQL: schema and question; database errors are returned verbatim. Plus one line: count each entity once.",
+  "system_prompt": "prompts/sql_ent.md",
+  "schema_render": "sql_ddl",
+  "executor": [
+    "python3",
+    "executors/sql_psql.py"
+  ],
+  "empty_feedback": true
+}

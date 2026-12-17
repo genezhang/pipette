@@ -1,0 +1,11 @@
+__pycache__/
+# generated from the BIRD download (CC BY-SA 4.0); see README, "BIRD Mini-Dev"
+bird/schemas/
+bird/questions.jsonl
+bird/excluded.jsonl
+bird/gold_check.jsonl
+bird/report.json
+bird/train/
+bird/devx/
+bird/coverage/
+livesql/data/

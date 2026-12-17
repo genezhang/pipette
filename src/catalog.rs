@@ -1,0 +1,446 @@
+//! The schema a program is checked against: tables, keys, and named
+//! relationships. Relationships are derived from foreign keys or declared;
+//! their cardinality always comes from the keys, never from a declaration.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Type {
+    Int,
+    Num,
+    Text,
+    Bool,
+    Timestamp,
+    Date,
+    /// A time of day (`time`, without a time zone).
+    Time,
+    Interval,
+    /// `json` / `jsonb`: read with `->` (json) and `->>` (text).
+    Json,
+    Unknown,
+}
+
+impl Type {
+    pub fn parse(s: &str) -> Type {
+        let l = s.to_lowercase();
+        let base = l.split('(').next().unwrap_or("").trim();
+        match base {
+            "int" | "integer" | "bigint" | "smallint" | "int2" | "int4" | "int8" | "serial"
+            | "bigserial" => Type::Int,
+            "numeric" | "decimal" | "float" | "double" | "double precision" | "real" | "float4"
+            | "float8" | "money" => Type::Num,
+            "text" | "varchar" | "char" | "character varying" | "character" | "string" | "uuid" => {
+                Type::Text
+            }
+            "bool" | "boolean" => Type::Bool,
+            "timestamp"
+            | "timestamptz"
+            | "timestamp with time zone"
+            | "timestamp without time zone"
+            | "datetime" => Type::Timestamp,
+            "date" => Type::Date,
+            "time" | "time without time zone" => Type::Time,
+            "interval" => Type::Interval,
+            "json" | "jsonb" => Type::Json,
+            _ => Type::Unknown,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Type::Int => "int",
+            Type::Num => "numeric",
+            Type::Text => "text",
+            Type::Bool => "bool",
+            Type::Timestamp => "timestamp",
+            Type::Date => "date",
+            Type::Time => "time",
+            Type::Interval => "interval",
+            Type::Json => "json",
+            Type::Unknown => "unknown",
+        }
+    }
+
+    pub fn is_numeric(self) -> bool {
+        matches!(self, Type::Int | Type::Num)
+    }
+
+    pub fn is_temporal(self) -> bool {
+        matches!(self, Type::Timestamp | Type::Date)
+    }
+
+    /// Whether two values of these types can be compared.
+    pub fn comparable(self, other: Type) -> bool {
+        // PostgreSQL has no `json = json`, and a json value compared with text keeps its
+        // quotes: a field is compared after reading it with `->>`.
+        if (self == Type::Json) != (other == Type::Json)
+            || (self == Type::Json && other == Type::Json)
+        {
+            return self == Type::Unknown || other == Type::Unknown;
+        }
+        self == Type::Unknown
+            || other == Type::Unknown
+            || self == other
+            || (self.is_numeric() && other.is_numeric())
+            || (self.is_temporal() && other.is_temporal())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ColumnDef {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// As in SQL, a column is nullable unless declared otherwise.
+    #[serde(default = "yes")]
+    pub nullable: bool,
+    /// The column's known values (low-cardinality columns), for literal grounding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<String>>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ForeignKeyDef {
+    pub columns: Vec<String>,
+    pub references: String,
+    pub ref_columns: Vec<String>,
+    /// Name of the to-one relationship; default: the column without `_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Name of the inverse relationship; default: this table's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inverse: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TableDef {
+    pub name: String,
+    pub columns: Vec<ColumnDef>,
+    #[serde(default)]
+    pub primary_key: Vec<String>,
+    #[serde(default)]
+    pub unique: Vec<Vec<String>>,
+    #[serde(default)]
+    pub foreign_keys: Vec<ForeignKeyDef>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RelationshipDef {
+    pub from: String,
+    pub name: String,
+    pub to: String,
+    /// Pairs of `[from_column, to_column]`.
+    pub on: Vec<[String; 2]>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CatalogDef {
+    pub tables: Vec<TableDef>,
+    #[serde(default)]
+    pub relationships: Vec<RelationshipDef>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Column {
+    pub name: String,
+    pub ty: Type,
+    pub nullable: bool,
+    pub values: Option<Vec<String>>,
+    /// Declared `real`: a single-precision value, which a decimal literal
+    /// equals only when the literal is read at the same precision.
+    pub single: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Table {
+    pub name: String,
+    pub columns: Vec<Column>,
+    pub primary_key: Vec<String>,
+    /// Sets of non-null columns that identify a row (the primary key first).
+    pub keys: Vec<Vec<String>>,
+    /// Every unique column set, nullable ones included. A value matches at
+    /// most one row through such a set (a null matches none), which is what a
+    /// join needs; it does not identify every row, which a key must.
+    pub uniques: Vec<Vec<String>>,
+}
+
+impl Table {
+    pub fn column(&self, name: &str) -> Option<&Column> {
+        self.columns.iter().find(|c| c.name == name)
+    }
+
+    /// Do equal values in `cols` pick at most one row?
+    fn at_most_one(&self, cols: &[String]) -> bool {
+        self.keys
+            .iter()
+            .chain(&self.uniques)
+            .any(|k| !k.is_empty() && k.iter().all(|c| cols.contains(c)))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Relationship {
+    pub from: String,
+    pub name: String,
+    pub to: String,
+    /// `(from_column, to_column)` pairs.
+    pub pairs: Vec<(String, String)>,
+    /// Each `from` row matches at most one `to` row (the `to` columns hold a key).
+    pub to_one: bool,
+    /// Each `to` row matches at most one `from` row.
+    pub from_unique: bool,
+    /// A foreign key read forwards: a `from` row whose link columns are not
+    /// null always has its `to` row. Any other relationship may find none.
+    pub total: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Catalog {
+    pub tables: Vec<Table>,
+    pub relationships: Vec<Relationship>,
+}
+
+impl Catalog {
+    pub fn from_json(text: &str) -> Result<Catalog, String> {
+        let def: CatalogDef = serde_json::from_str(text).map_err(|e| format!("catalog: {e}"))?;
+        Catalog::from_def(def)
+    }
+
+    pub fn from_def(def: CatalogDef) -> Result<Catalog, String> {
+        let mut tables = Vec::new();
+        for t in &def.tables {
+            if tables.iter().any(|x: &Table| x.name == t.name) {
+                return Err(format!("catalog: table '{}' is defined twice", t.name));
+            }
+            let mut columns: Vec<Column> = t
+                .columns
+                .iter()
+                .map(|c| Column {
+                    name: c.name.clone(),
+                    ty: Type::parse(&c.ty),
+                    nullable: c.nullable,
+                    values: c.values.clone(),
+                    single: matches!(
+                        c.ty.to_lowercase().split('(').next().unwrap_or("").trim(),
+                        "real" | "float4"
+                    ),
+                })
+                .collect();
+            let all = t.primary_key.iter().chain(t.unique.iter().flatten());
+            for name in all.chain(t.foreign_keys.iter().flat_map(|f| f.columns.iter())) {
+                if !columns.iter().any(|c| &c.name == name) {
+                    return Err(format!(
+                        "catalog: table '{}' has no column '{name}'",
+                        t.name
+                    ));
+                }
+            }
+            for c in &mut columns {
+                if t.primary_key.contains(&c.name) {
+                    c.nullable = false;
+                }
+            }
+            let mut keys = Vec::new();
+            if !t.primary_key.is_empty() {
+                keys.push(t.primary_key.clone());
+            }
+            for u in &t.unique {
+                // A unique constraint over a nullable column does not identify a row.
+                let not_null = u
+                    .iter()
+                    .all(|n| columns.iter().any(|c| &c.name == n && !c.nullable));
+                if not_null && !u.is_empty() {
+                    keys.push(u.clone());
+                }
+            }
+            tables.push(Table {
+                name: t.name.clone(),
+                columns,
+                primary_key: t.primary_key.clone(),
+                keys,
+                uniques: t.unique.clone(),
+            });
+        }
+        let mut cat = Catalog {
+            tables,
+            relationships: Vec::new(),
+        };
+
+        // Foreign keys give a to-one relationship and its inverse.
+        // (relationship, name of the forward relationship when the inverse name was defaulted)
+        let mut pending: Vec<(Relationship, Option<String>)> = Vec::new();
+        for t in &def.tables {
+            // Names given in the catalog are kept; a derived name gives way.
+            let mut used: std::collections::HashSet<String> = t
+                .foreign_keys
+                .iter()
+                .filter_map(|f| f.name.clone())
+                .collect();
+            for fk in &t.foreign_keys {
+                let parent = cat.table(&fk.references).ok_or_else(|| {
+                    format!(
+                        "catalog: '{}' references unknown table '{}'",
+                        t.name, fk.references
+                    )
+                })?;
+                if fk.columns.len() != fk.ref_columns.len() || fk.columns.is_empty() {
+                    return Err(format!(
+                        "catalog: a foreign key of '{}' has mismatched columns",
+                        t.name
+                    ));
+                }
+                for rc in &fk.ref_columns {
+                    if parent.column(rc).is_none() {
+                        return Err(format!(
+                            "catalog: table '{}' has no column '{rc}'",
+                            parent.name
+                        ));
+                    }
+                }
+                let default = |fk: &ForeignKeyDef| match fk.columns.as_slice() {
+                    [c] if c.len() > 3 && c.ends_with("_id") => c[..c.len() - 3].to_string(),
+                    _ => fk.references.clone(),
+                };
+                // Two unnamed foreign keys that would get one name (`owneruserid`
+                // and `lasteditoruserid`, both to `users`) are named by their columns.
+                let clash = fk.name.is_none()
+                    && t.foreign_keys
+                        .iter()
+                        .filter(|o| o.name.is_none() && default(o) == default(fk))
+                        .count()
+                        > 1;
+                let forward = match (&fk.name, clash) {
+                    (Some(n), _) => n.clone(),
+                    (None, false) => default(fk),
+                    (None, true) => {
+                        let joined = fk.columns.join("_");
+                        let short = joined
+                            .strip_suffix("_id")
+                            .or_else(|| joined.strip_suffix("id"))
+                            .filter(|s| s.len() > 2 && t.columns.iter().all(|c| c.name != *s))
+                            .map(str::to_string);
+                        short.unwrap_or_else(|| format!("{joined}_ref"))
+                    }
+                };
+                let mut forward = forward;
+                if fk.name.is_none() {
+                    while !used.insert(forward.clone()) {
+                        forward.push_str("_ref");
+                    }
+                }
+                let pairs: Vec<(String, String)> = fk
+                    .columns
+                    .iter()
+                    .cloned()
+                    .zip(fk.ref_columns.iter().cloned())
+                    .collect();
+                let mut fwd = cat.make(&t.name, &forward, &fk.references, pairs.clone())?;
+                fwd.total = true;
+                pending.push((fwd, None));
+                let back: Vec<(String, String)> = pairs.into_iter().map(|(a, b)| (b, a)).collect();
+                let inverse = fk.inverse.clone().unwrap_or_else(|| t.name.clone());
+                let r = cat.make(&fk.references, &inverse, &t.name, back)?;
+                pending.push((
+                    r,
+                    if fk.inverse.is_none() {
+                        Some(forward)
+                    } else {
+                        None
+                    },
+                ));
+            }
+        }
+        for (mut r, forward) in pending.clone() {
+            if let Some(forward) = forward {
+                // Two foreign keys from one table to another: tell their inverses apart.
+                let clash = pending
+                    .iter()
+                    .filter(|(o, f)| f.is_some() && o.from == r.from && o.name == r.name)
+                    .count()
+                    > 1;
+                // Or the same table has a foreign key of its own by that name
+                // (`usr.acct_id -> acct` and `acct.usr_id -> usr`).
+                let taken = pending
+                    .iter()
+                    .any(|(o, f)| f.is_none() && o.from == r.from && o.name == r.name);
+                // A table's own name for the rows that point back at it
+                // (`categories` for a category's children) would read as the
+                // row itself: `categories.products`.
+                if clash || taken || r.from == r.to {
+                    r.name = format!("{}_by_{forward}", r.name);
+                }
+            }
+            cat.add(r)?;
+        }
+        for d in &def.relationships {
+            let pairs = d.on.iter().map(|p| (p[0].clone(), p[1].clone())).collect();
+            let r = cat.make(&d.from, &d.name, &d.to, pairs)?;
+            cat.add(r)?;
+        }
+        Ok(cat)
+    }
+
+    fn make(
+        &self,
+        from: &str,
+        name: &str,
+        to: &str,
+        pairs: Vec<(String, String)>,
+    ) -> Result<Relationship, String> {
+        let ft = self
+            .table(from)
+            .ok_or_else(|| format!("catalog: unknown table '{from}'"))?;
+        let tt = self
+            .table(to)
+            .ok_or_else(|| format!("catalog: unknown table '{to}'"))?;
+        for (fc, tc) in &pairs {
+            if ft.column(fc).is_none() {
+                return Err(format!("catalog: table '{from}' has no column '{fc}'"));
+            }
+            if tt.column(tc).is_none() {
+                return Err(format!("catalog: table '{to}' has no column '{tc}'"));
+            }
+        }
+        let from_cols: Vec<String> = pairs.iter().map(|p| p.0.clone()).collect();
+        let to_cols: Vec<String> = pairs.iter().map(|p| p.1.clone()).collect();
+        Ok(Relationship {
+            from: from.to_string(),
+            name: name.to_string(),
+            to: to.to_string(),
+            pairs,
+            to_one: tt.at_most_one(&to_cols),
+            from_unique: ft.at_most_one(&from_cols),
+            total: false,
+        })
+    }
+
+    fn add(&mut self, r: Relationship) -> Result<(), String> {
+        if self.relationship(&r.from, &r.name).is_some() {
+            return Err(format!(
+                "catalog: table '{}' has two relationships named '{}'; name them in the foreign keys",
+                r.from, r.name
+            ));
+        }
+        self.relationships.push(r);
+        Ok(())
+    }
+
+    pub fn table(&self, name: &str) -> Option<&Table> {
+        self.tables.iter().find(|t| t.name == name)
+    }
+
+    pub fn relationship(&self, from: &str, name: &str) -> Option<&Relationship> {
+        self.relationships
+            .iter()
+            .find(|r| r.from == from && r.name == name)
+    }
+
+    pub fn relationships_from(&self, from: &str) -> impl Iterator<Item = &Relationship> {
+        let from = from.to_string();
+        self.relationships.iter().filter(move |r| r.from == from)
+    }
+}

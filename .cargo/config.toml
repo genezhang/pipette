@@ -1,0 +1,4 @@
+[env]
+# The depth-64 nesting tests need more than the default 2 MiB test-thread stack in a debug build
+# (the compiler recurses per nesting level). Tracked as an issue: compile on a bounded stack.
+RUST_MIN_STACK = "8388608"

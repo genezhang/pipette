@@ -1,0 +1,6829 @@
+//! Checker and SQL backend (lowering phase L0: Pipette text to PG-dialect SQL).
+//!
+//! A pipeline is folded into SQL "blocks" (one `SELECT`): a stage is merged
+//! into the current block when SQL's clause order allows it and the block is
+//! wrapped as a derived table otherwise. Alongside the SQL the checker tracks,
+//! per stage, the columns in scope, the entities they came from, the keys
+//! (grain) and whether a to-many join multiplied an entity's rows.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use serde::Serialize;
+
+use crate::ast::*;
+use crate::catalog::{Catalog, Relationship, Type};
+use crate::diag::{near, nearest, Diagnostic, Severity, Span};
+use crate::parser::{parse, AGGS};
+
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Reject a nullable operand that states no policy before running,
+    /// instead of emitting a probe that counts the affected rows.
+    pub static_nulls: bool,
+    /// Report a nullable operand that states no policy as an observation
+    /// (how many rows were null) instead of withholding the answer.
+    pub observe_nulls: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OutColumn {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub nullable: bool,
+}
+
+/// A query the host runs beside the program. It returns one row with a count
+/// `k` (and, for null probes, the row count `n`). When `k > 0`: `on_hit:
+/// "fail"` means the program's answer must not be used; `"observe"` means the
+/// stated policy changed the answer on this data and is reported.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Probe {
+    pub kind: String,
+    pub on_hit: String,
+    pub span: [usize; 2],
+    pub message: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fixes: Vec<String>,
+    pub sql: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Output {
+    /// The translated program; absent when a diagnostic is an error.
+    pub sql: Option<String>,
+    pub columns: Vec<OutColumn>,
+    pub probes: Vec<Probe>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl Output {
+    pub fn errors(&self) -> Vec<&Diagnostic> {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect()
+    }
+}
+
+pub fn compile(src: &str, cat: &Catalog, opts: &Options) -> Output {
+    let program = match parse(src) {
+        Ok(p) => p,
+        Err(d) => {
+            return Output {
+                sql: None,
+                columns: Vec::new(),
+                probes: Vec::new(),
+                diagnostics: vec![d],
+            }
+        }
+    };
+    let mut cx = Cx {
+        cat,
+        src,
+        opts: opts.clone(),
+        diags: Vec::new(),
+        probes: Vec::new(),
+        next_col: 0,
+        aliases: HashSet::new(),
+        lets: HashMap::new(),
+        ctes: Vec::new(),
+        outer: Vec::new(),
+        depth: 0,
+        table_first: false,
+        derive_in_place: false,
+        outer_tables: Vec::new(),
+        positive: false,
+        window_ok: false,
+        saw_window: false,
+        outer_hits: Vec::new(),
+        agg_host: None,
+        pending_joins: Vec::new(),
+        keeping: false,
+        group: GroupScope::default(),
+        int_divs: HashMap::new(),
+        int_div_cols: HashMap::new(),
+        agg_aliases: Vec::new(),
+    };
+    for l in &program.lets {
+        let name = &l.name.name;
+        if cat.table(name).is_some() || cx.lets.contains_key(name) {
+            cx.diags.push(Diagnostic::error(
+                "duplicate_name",
+                l.name.span,
+                format!("'{name}' is already a table or a binding"),
+            ));
+            continue;
+        }
+        let rel = cx.pipeline(&l.pipeline, None);
+        let names = out_names(&rel.cols);
+        cx.ctes.push((
+            name.clone(),
+            rel.block.render(&proj(&rel.cols, &names), " "),
+        ));
+        let mut tpl = rel;
+        for (c, n) in tpl.cols.iter_mut().zip(names) {
+            c.name = n.clone();
+            c.sql = n;
+        }
+        tpl.sort = None;
+        cx.lets.insert(name.clone(), tpl);
+    }
+    let rel = cx.pipeline_at(&program.body, None, true);
+    let names = out_names(&rel.cols);
+    let with = if cx.ctes.is_empty() {
+        String::new()
+    } else {
+        let parts: Vec<String> = cx
+            .ctes
+            .iter()
+            .map(|(n, s)| format!("{} AS ({s})", qi(n)))
+            .collect();
+        format!("WITH {}\n", parts.join(",\n     "))
+    };
+    let body = rel.block.render(&proj(&rel.cols, &names), "\n");
+    let failed = cx.diags.iter().any(|d| d.severity == Severity::Error);
+    let columns = rel
+        .cols
+        .iter()
+        .zip(&names)
+        .map(|(c, n)| OutColumn {
+            name: n.clone(),
+            ty: c.ty.name().to_string(),
+            nullable: c.nullable,
+        })
+        .collect();
+    let mut probes = cx.probes;
+    for p in &mut probes {
+        p.sql = format!("{with}{}", p.sql);
+    }
+    Output {
+        sql: if failed {
+            None
+        } else {
+            Some(format!("{with}{body}"))
+        },
+        columns: if failed { Vec::new() } else { columns },
+        probes: if failed { Vec::new() } else { probes },
+        diagnostics: cx.diags,
+    }
+}
+
+// ---- relations ------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    Rows,
+    Grouped,
+    Sorted,
+    Limited,
+}
+
+#[derive(Debug, Clone)]
+struct Block {
+    from: String,
+    joins: Vec<String>,
+    wheres: Vec<String>,
+    group_by: Option<Vec<String>>,
+    havings: Vec<String>,
+    order_by: Vec<String>,
+    limit: Option<String>,
+    phase: Phase,
+    /// To-one relationship paths already joined in: `(entity, "a.b", alias)`.
+    navs: Vec<(usize, String, String)>,
+}
+
+impl Block {
+    fn new(from: String) -> Block {
+        Block {
+            from,
+            joins: Vec::new(),
+            wheres: Vec::new(),
+            group_by: None,
+            havings: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            phase: Phase::Rows,
+            navs: Vec::new(),
+        }
+    }
+
+    fn is_bare(&self) -> bool {
+        self.joins.is_empty() && self.wheres.is_empty() && self.phase == Phase::Rows
+    }
+
+    fn render(&self, proj: &str, sep: &str) -> String {
+        let mut s = format!("SELECT {proj}{sep}FROM {}", self.from);
+        for j in &self.joins {
+            s.push_str(sep);
+            s.push_str(j);
+        }
+        if !self.wheres.is_empty() {
+            s.push_str(&format!("{sep}WHERE {}", self.wheres.join(" AND ")));
+        }
+        if let Some(g) = &self.group_by {
+            if !g.is_empty() {
+                s.push_str(&format!("{sep}GROUP BY {}", g.join(", ")));
+            }
+        }
+        if !self.havings.is_empty() {
+            s.push_str(&format!("{sep}HAVING {}", self.havings.join(" AND ")));
+        }
+        if !self.order_by.is_empty() {
+            s.push_str(&format!("{sep}ORDER BY {}", self.order_by.join(", ")));
+        }
+        if let Some(l) = &self.limit {
+            s.push_str(sep);
+            s.push_str(l);
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Col {
+    id: u32,
+    qual: Option<String>,
+    name: String,
+    /// SQL valid inside the current block, already an atom.
+    sql: String,
+    ty: Type,
+    nullable: bool,
+    /// `(entity index, column)` when this is a table column carried unchanged.
+    origin: Option<(usize, String)>,
+    /// Entities whose rows this value ranges over.
+    ranges: BTreeSet<usize>,
+    values: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+struct Ent {
+    qual: String,
+    table: String,
+    /// A join repeated this entity's rows.
+    multiplied: bool,
+    /// On the null-extended side of an outer join.
+    null_ext: bool,
+    /// A `group` folded this entity's rows: a row no longer stands for one of them.
+    grouped: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SortC {
+    sql: String,
+    col: Option<u32>,
+    /// Direction and null placement, as SQL (` DESC NULLS LAST`).
+    suffix: String,
+}
+
+#[derive(Debug, Clone)]
+struct Rel {
+    block: Block,
+    cols: Vec<Col>,
+    ents: Vec<Ent>,
+    keys: Vec<BTreeSet<u32>>,
+    had_to_many: bool,
+    sort: Option<Vec<SortC>>,
+    /// Columns the `keep` just before dropped, still valid in this block, and the
+    /// keys from before it: a `sort` or `take ... by` directly after the keep may
+    /// order by them, as SQL's ORDER BY can, without returning them.
+    hidden: Vec<Col>,
+    hidden_keys: Vec<BTreeSet<u32>>,
+}
+
+#[derive(Debug, Clone)]
+struct CExpr {
+    sql: String,
+    /// 0 or, 1 and, 2 not, 3 comparison, 4 additive, 5 multiplicative, 6 unary, 7 atom.
+    prec: u8,
+    ty: Type,
+    nullable: bool,
+    /// Columns whose nulls make this null; `None` when the source is not a column set.
+    ncols: Option<BTreeSet<u32>>,
+    ranges: BTreeSet<usize>,
+    col: Option<u32>,
+    origin: Option<(usize, String)>,
+    /// `(table, column)` when this is the value of one table column, reached
+    /// directly or through to-one relationships.
+    base: Option<(String, String)>,
+    values: Option<Vec<String>>,
+    has_agg: bool,
+    is_str_lit: Option<String>,
+    is_null_lit: bool,
+}
+
+impl CExpr {
+    fn new(sql: impl Into<String>, prec: u8, ty: Type) -> CExpr {
+        CExpr {
+            sql: sql.into(),
+            prec,
+            ty,
+            nullable: false,
+            ncols: Some(BTreeSet::new()),
+            ranges: BTreeSet::new(),
+            col: None,
+            origin: None,
+            base: None,
+            values: None,
+            has_agg: false,
+            is_str_lit: None,
+            is_null_lit: false,
+        }
+    }
+
+    fn unknown() -> CExpr {
+        CExpr::new("NULL", 7, Type::Unknown)
+    }
+
+    /// Carry nullability, ranges and aggregate-ness from operands.
+    fn with_parts(mut self, parts: &[&CExpr]) -> CExpr {
+        for p in parts {
+            self.ranges.extend(p.ranges.iter().copied());
+            self.has_agg |= p.has_agg;
+            if p.nullable {
+                self.nullable = true;
+                self.ncols = match (self.ncols.take(), &p.ncols) {
+                    (Some(mut a), Some(b)) => {
+                        a.extend(b.iter().copied());
+                        Some(a)
+                    }
+                    _ => None,
+                };
+            }
+        }
+        self
+    }
+}
+
+fn paren(e: &CExpr, min: u8) -> String {
+    if e.prec < min {
+        format!("({})", e.sql)
+    } else {
+        e.sql.clone()
+    }
+}
+
+struct Site {
+    span: Span,
+    sql: String,
+    col: Option<u32>,
+    effect: String,
+    fixes: Vec<String>,
+    /// `Some(policy)`: the program stated a policy; report how often it applied.
+    observe: Option<String>,
+}
+
+struct Ctx {
+    /// `Some`: inside a `group` aggregate list; the ids are the group-key columns.
+    group_cols: Option<HashSet<u32>>,
+    no_keys: bool,
+    in_agg: bool,
+    /// Columns the predicate tests with `is [not] null`.
+    ack: BTreeSet<u32>,
+    sites: Vec<Site>,
+    effect: &'static str,
+}
+
+impl Ctx {
+    fn row(effect: &'static str) -> Ctx {
+        Ctx {
+            group_cols: None,
+            no_keys: false,
+            in_agg: false,
+            ack: BTreeSet::new(),
+            sites: Vec::new(),
+            effect,
+        }
+    }
+}
+
+enum Found {
+    /// A qualified name that fits both this relation and an enclosing row.
+    Shadowed(String),
+    Col(Col, bool),
+    Ambiguous(Vec<String>),
+    None,
+}
+
+struct LinkPresence {
+    present: String,
+    rels: String,
+    col_nullable: bool,
+}
+
+enum RelPath {
+    NotRel,
+    Found {
+        ent: usize,
+        hops: Vec<Relationship>,
+        column: Option<String>,
+    },
+    Bad(Diagnostic),
+}
+
+struct Cx<'a> {
+    cat: &'a Catalog,
+    /// The program's text, for a fix that repeats part of it.
+    src: &'a str,
+    opts: Options,
+    diags: Vec<Diagnostic>,
+    probes: Vec<Probe>,
+    next_col: u32,
+    aliases: HashSet<String>,
+    lets: HashMap<String, Rel>,
+    ctes: Vec<(String, String)>,
+    /// Columns of the enclosing relations, innermost last (for correlated sub-pipelines).
+    outer: Vec<Vec<Col>>,
+    depth: usize,
+    /// Set for the source of the next sub-pipeline only (see `sub_query`).
+    table_first: bool,
+    /// Set by `keep` for the `derive` it lowers computed columns to.
+    derive_in_place: bool,
+    /// A window function may appear here: in a `derive`, on the rows of its own pipeline.
+    window_ok: bool,
+    /// A window function was compiled for the current `derive`.
+    saw_window: bool,
+    /// Inside a `filter`'s top-level `and` chain: a comparison that matches
+    /// nothing there empties the answer. Not under `not`, `or`, `case` or a function.
+    positive: bool,
+    /// Tables the enclosing rows read, alongside `outer`.
+    outer_tables: Vec<Vec<String>>,
+    /// Ids of enclosing-row columns an expression has read, in order: a
+    /// sub-pipeline that adds none never refers to its enclosing row.
+    outer_hits: Vec<u32>,
+    /// The FROM item of the block whose stage is compiling expressions and will
+    /// take the joins a per-row aggregate leaves in `pending_joins` (see `agg`).
+    agg_host: Option<String>,
+    /// `(FROM item of the block, LEFT JOIN ...)` for per-row aggregates.
+    pending_joins: Vec<(String, String)>,
+    /// Compiling the columns a `keep` names.
+    keeping: bool,
+    /// The `group` whose aggregates are being compiled.
+    group: GroupScope,
+    /// Spans of `a / b` over two ints, and the columns a `derive` made of one:
+    /// as a group key, such a value was probably meant as a bucket.
+    int_divs: HashMap<Span, (String, String)>,
+    int_div_cols: HashMap<u32, (String, String)>,
+    /// Aliases of the grouped passes joined for per-row aggregates.
+    agg_aliases: Vec<String>,
+}
+
+#[derive(Default, Clone)]
+struct GroupScope {
+    /// The keys as written.
+    keys_text: Vec<String>,
+    /// The keys' SQL.
+    keys_sql: Vec<String>,
+    /// The keys include a key of the rows: each group is one row.
+    one_row: bool,
+}
+
+const RESERVED: [&str; 102] = [
+    "all",
+    "analyse",
+    "analyze",
+    "and",
+    "any",
+    "array",
+    "as",
+    "asc",
+    "asymmetric",
+    "authorization",
+    "between",
+    "binary",
+    "both",
+    "case",
+    "cast",
+    "check",
+    "collate",
+    "collation",
+    "column",
+    "concurrently",
+    "constraint",
+    "create",
+    "cross",
+    "current_catalog",
+    "current_date",
+    "current_role",
+    "current_schema",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "default",
+    "deferrable",
+    "desc",
+    "distinct",
+    "do",
+    "else",
+    "end",
+    "except",
+    "false",
+    "fetch",
+    "for",
+    "foreign",
+    "freeze",
+    "from",
+    "full",
+    "grant",
+    "group",
+    "having",
+    "ilike",
+    "in",
+    "initially",
+    "inner",
+    "intersect",
+    "into",
+    "is",
+    "isnull",
+    "join",
+    "lateral",
+    "leading",
+    "left",
+    "like",
+    "limit",
+    "localtime",
+    "localtimestamp",
+    "natural",
+    "not",
+    "notnull",
+    "null",
+    "offset",
+    "on",
+    "only",
+    "or",
+    "order",
+    "outer",
+    "overlaps",
+    "placing",
+    "primary",
+    "references",
+    "returning",
+    "right",
+    "select",
+    "session_user",
+    "similar",
+    "some",
+    "symmetric",
+    "system_user",
+    "table",
+    "tablesample",
+    "then",
+    "to",
+    "trailing",
+    "true",
+    "union",
+    "unique",
+    "user",
+    "using",
+    "variadic",
+    "verbose",
+    "when",
+    "where",
+    "window",
+    "with",
+];
+
+/// A window frame as the parser collected it (upper-case words and numbers).
+fn check_frame(f: &str) -> Result<(), String> {
+    let w: Vec<&str> = f.split(' ').collect();
+    // Position of a bound on the row axis, and how many words it took.
+    fn bound(w: &[&str]) -> Option<(u8, usize)> {
+        match w {
+            ["UNBOUNDED", "PRECEDING", ..] => Some((0, 2)),
+            ["UNBOUNDED", "FOLLOWING", ..] => Some((4, 2)),
+            ["CURRENT", "ROW", ..] => Some((2, 2)),
+            [n, d @ ("PRECEDING" | "FOLLOWING"), ..] => {
+                let n: u64 = n.parse().ok()?;
+                (n <= 1_000_000_000).then_some((if *d == "PRECEDING" { 1 } else { 3 }, 2))
+            }
+            _ => None,
+        }
+    }
+    let bad = || format!("`{}` is not a frame", f.to_lowercase());
+    let (mode, rest) = w.split_first().ok_or_else(bad)?;
+    let (start, end) = match rest {
+        ["BETWEEN", more @ ..] => {
+            let (a, n) = bound(more).ok_or_else(bad)?;
+            match &more[n..] {
+                ["AND", last @ ..] => {
+                    let (b, m) = bound(last).ok_or_else(bad)?;
+                    if m != last.len() {
+                        return Err(bad());
+                    }
+                    (a, b)
+                }
+                _ => return Err(bad()),
+            }
+        }
+        _ => {
+            let (a, n) = bound(rest).ok_or_else(bad)?;
+            if n != rest.len() {
+                return Err(bad());
+            }
+            (a, 2)
+        }
+    };
+    if start == 4 || end == 0 || start > end {
+        return Err("the frame's start comes after its end".into());
+    }
+    if *mode == "RANGE" && (start == 1 || start == 3 || end == 1 || end == 3) {
+        return Err(
+            "a `range` frame with an offset is not supported; count rows with `rows`".into(),
+        );
+    }
+    Ok(())
+}
+
+/// A decimal literal (signed or not) that a `real` can hold.
+fn real_lit(e: &Expr) -> bool {
+    let text = match &e.kind {
+        ExprKind::Num(t) => t,
+        ExprKind::Neg(x) => match &x.kind {
+            ExprKind::Num(t) => t,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    text.parse::<f64>()
+        .is_ok_and(|v| v == 0.0 || (1.2e-38..=3.4e38).contains(&v.abs()))
+}
+
+/// A sort key's text with source positions removed, to compare two of them.
+fn spanless(k: &SortKey) -> String {
+    let mut s = format!("{k:?}");
+    while let Some(i) = s.find("span: (") {
+        let end = s[i..].find(')').map_or(s.len(), |j| i + j + 1);
+        s.replace_range(i..end, "");
+    }
+    s
+}
+
+/// Quote an identifier for SQL only when it needs it.
+pub(crate) fn qi(s: &str) -> String {
+    let mut chars = s.chars();
+    let plain = match chars.next() {
+        Some(c) if c.is_ascii_lowercase() || c == '_' => {
+            chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        }
+        _ => false,
+    };
+    if plain && !RESERVED.contains(&s) {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+}
+
+pub(crate) fn str_lit(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn out_names(cols: &[Col]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in cols {
+        let dup = cols.iter().filter(|o| o.name == c.name).count() > 1;
+        let base = match (&c.qual, dup) {
+            (Some(q), true) => format!("{q}_{}", c.name),
+            _ => c.name.clone(),
+        };
+        let mut n = base.clone();
+        let mut i = 2;
+        while out.contains(&n) {
+            n = format!("{base}_{i}");
+            i += 1;
+        }
+        out.push(n);
+    }
+    out
+}
+
+fn proj(cols: &[Col], names: &[String]) -> String {
+    if cols.is_empty() {
+        return "1".to_string();
+    }
+    let items: Vec<String> = cols
+        .iter()
+        .zip(names)
+        .map(|(c, n)| {
+            let q = qi(n);
+            if c.sql == q || c.sql.ends_with(&format!(".{q}")) && !c.sql.contains(['(', ' ']) {
+                c.sql.clone()
+            } else {
+                format!("{} AS {q}", c.sql)
+            }
+        })
+        .collect();
+    items.join(", ")
+}
+
+fn display_names(cols: &[Col]) -> Vec<String> {
+    cols.iter()
+        .map(|c| {
+            let dup = cols.iter().filter(|o| o.name == c.name).count() > 1;
+            match (&c.qual, dup) {
+                (Some(q), true) => format!("{q}.{}", c.name),
+                _ => c.name.clone(),
+            }
+        })
+        .collect()
+}
+
+fn path_text(p: &[Ident]) -> String {
+    p.iter()
+        .map(|i| i.name.as_str())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// The identity a navigated path (`region.name`) has in null bookkeeping: the
+/// same spelling in one stage is the same value. Kept clear of column ids.
+fn nav_id(p: &[Ident]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    // Each segment with its length: the key "a.b" is not the path a.b.
+    let text: String = p
+        .iter()
+        .map(|i| format!("{}:{}.", i.name.len(), i.name))
+        .collect();
+    for b in text.bytes() {
+        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+    h | 0x8000_0000
+}
+
+/// The column a null test names: one of the relation's, or a navigated path.
+/// `path[..k]` is a json column and the rest of `path` are keys into it.
+fn json_chain(path: &[Ident], k: usize) -> Expr {
+    let mut cur = Expr {
+        kind: ExprKind::Path(path[..k].to_vec()),
+        span: (path[0].span.0, path[k - 1].span.1),
+    };
+    for (i, key) in path[k..].iter().enumerate() {
+        let op = if k + i + 1 == path.len() { "->>" } else { "->" };
+        let span = (path[0].span.0, key.span.1);
+        cur = Expr {
+            kind: ExprKind::Call {
+                name: Ident {
+                    name: op.to_string(),
+                    span: key.span,
+                },
+                args: vec![
+                    cur,
+                    Expr {
+                        kind: ExprKind::Str(key.name.clone()),
+                        span: key.span,
+                    },
+                ],
+            },
+            span,
+        };
+    }
+    cur
+}
+
+/// A dotted path into a json column found by `find`, as the `->` chain it means.
+fn json_path_of(rel: &Rel, p: &[Ident]) -> Option<Expr> {
+    (1..p.len())
+        .rev()
+        .find(|&k| matches!(find(&rel.cols, &p[..k]).as_slice(), [c] if c.ty == Type::Json))
+        .map(|k| json_chain(p, k))
+}
+
+fn tested_col(rel: &Rel, p: &[Ident]) -> Option<u32> {
+    if find(&rel.cols, p).is_empty() {
+        if let Some(x) = json_path_of(rel, p) {
+            return json_field_id(rel, &x);
+        }
+    }
+    match find(&rel.cols, p).as_slice() {
+        [c] => Some(c.id),
+        [] if p.len() >= 2 => Some(nav_id(p)),
+        _ => None,
+    }
+}
+
+/// Every column path in an expression, outside sub-pipelines and nested aggregates.
+fn paths_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Vec<Ident>)) {
+    match &mut e.kind {
+        ExprKind::Path(p) => f(p),
+        ExprKind::Not(x) | ExprKind::Neg(x) => paths_mut(x, f),
+        ExprKind::Binary(_, a, b) => {
+            paths_mut(a, f);
+            paths_mut(b, f);
+        }
+        ExprKind::IsNull { expr, .. } => paths_mut(expr, f),
+        ExprKind::InList { expr, list, .. } => {
+            paths_mut(expr, f);
+            list.iter_mut().for_each(|x| paths_mut(x, f));
+        }
+        ExprKind::InLast { expr, duration } => {
+            paths_mut(expr, f);
+            paths_mut(duration, f);
+        }
+        ExprKind::Call { args, .. } => args.iter_mut().for_each(|x| paths_mut(x, f)),
+        ExprKind::Case { arms, otherwise } => {
+            for (c, v) in arms {
+                paths_mut(c, f);
+                paths_mut(v, f);
+            }
+            if let Some(o) = otherwise {
+                paths_mut(o, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The dotted paths an expression reads on its own row (not inside a
+/// sub-pipeline, an aggregate or a window, which have rows of their own).
+fn nav_paths<'e>(e: &'e Expr, out: &mut Vec<&'e [Ident]>) {
+    match &e.kind {
+        ExprKind::Path(p) if p.len() >= 2 => out.push(p),
+        ExprKind::Not(x) | ExprKind::Neg(x) => nav_paths(x, out),
+        ExprKind::Binary(_, a, b) => {
+            nav_paths(a, out);
+            nav_paths(b, out);
+        }
+        ExprKind::IsNull { expr, .. } => nav_paths(expr, out),
+        ExprKind::InList { expr, list, .. } => {
+            nav_paths(expr, out);
+            list.iter().for_each(|x| nav_paths(x, out));
+        }
+        ExprKind::InLast { expr, duration } => {
+            nav_paths(expr, out);
+            nav_paths(duration, out);
+        }
+        ExprKind::Call { args, .. } => args.iter().for_each(|x| nav_paths(x, out)),
+        ExprKind::Case { arms, otherwise } => {
+            for (c, v) in arms {
+                nav_paths(c, out);
+                nav_paths(v, out);
+            }
+            if let Some(o) = otherwise {
+                nav_paths(o, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn path_span(p: &[Ident]) -> Span {
+    (p[0].span.0, p[p.len() - 1].span.1)
+}
+
+/// `HH:MM[:SS[.frac]]` within a day, as PostgreSQL reads it (24:00:00 and
+/// a leap second 60 are accepted there too).
+fn clock_in_range(t: &str) -> bool {
+    let parts: Vec<&str> = t.split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return false;
+    }
+    let num = |s: &str| -> Option<f64> {
+        let int = s.split('.').next()?;
+        if int.is_empty() || int.len() > 2 || s.matches('.').count() > 1 {
+            return None;
+        }
+        s.parse().ok()
+    };
+    let (Some(h), Some(m)) = (num(parts[0]), num(parts[1])) else {
+        return false;
+    };
+    let sec = match parts.get(2) {
+        Some(x) => match num(x) {
+            Some(v) => v,
+            None => return false,
+        },
+        None => 0.0,
+    };
+    // Only the seconds may have a fraction.
+    if parts[0].contains('.') || parts[1].contains('.') {
+        return false;
+    }
+    if h == 24.0 {
+        return m == 0.0 && sec == 0.0;
+    }
+    h < 24.0 && m < 60.0 && sec <= 60.0
+}
+
+/// `YYYY-MM-DD` (or PostgreSQL's compact `YYYYMMDD`), a day of that month.
+fn day_in_range(d: &str) -> bool {
+    let compact;
+    let parts: Vec<&str> = if d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()) {
+        compact = [&d[..4], &d[4..6], &d[6..]];
+        compact.to_vec()
+    } else {
+        d.split('-').collect()
+    };
+    let [y, m, day] = parts.as_slice() else {
+        return false;
+    };
+    let (Ok(y), Ok(m), Ok(day)) = (y.parse::<u32>(), m.parse::<u32>(), day.parse::<u32>()) else {
+        return false;
+    };
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    y >= 1 && (1..=days).contains(&day)
+}
+
+/// Can evaluating `e` on a row raise an error? Conservative: only columns,
+/// literals, comparisons, `and`/`or`/`not`, `+ - *`, `??`, `is null`, a list
+/// of values, `case`, and lower/upper/trim/length/char_length/date_part and a
+/// pattern match against a plain literal over those count as safe. (Integer
+/// overflow in `+ - *` is accepted as a risk.)
+fn cannot_raise(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Num(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Null
+        | ExprKind::Duration(..)
+        | ExprKind::Typed(..)
+        | ExprKind::Path(_) => true,
+        ExprKind::Not(x) | ExprKind::Neg(x) => cannot_raise(x),
+        ExprKind::IsNull { expr, .. } => cannot_raise(expr),
+        ExprKind::InList { expr, list, .. } => cannot_raise(expr) && list.iter().all(cannot_raise),
+        ExprKind::Binary(op, a, b) => {
+            !matches!(op, BinOp::Div | BinOp::Mod) && cannot_raise(a) && cannot_raise(b)
+        }
+        ExprKind::Case { arms, otherwise } => {
+            arms.iter().all(|(c, v)| cannot_raise(c) && cannot_raise(v))
+                && otherwise.as_deref().is_none_or(cannot_raise)
+        }
+        ExprKind::Call { name, args } => match name.name.as_str() {
+            "coalesce" | "between" | "not between" | "lower" | "upper" | "trim" | "length"
+            | "char_length" => args.iter().all(cannot_raise),
+            // A pattern ending in an escape raises: only a literal without one.
+            "like" | "not_like" | "ilike" | "not_ilike" => match args.as_slice() {
+                [x, p] => {
+                    cannot_raise(x) && matches!(&p.kind, ExprKind::Str(t) if !t.contains('\\'))
+                }
+                _ => false,
+            },
+            // An unknown unit raises: only one of these, written out.
+            "date_part" => match args.as_slice() {
+                [u, x] => {
+                    cannot_raise(x)
+                        && matches!(&u.kind, ExprKind::Str(t) if matches!(
+                            t.to_lowercase().as_str(),
+                            "year" | "month" | "day" | "hour" | "minute" | "second" | "dow"
+                                | "isodow" | "doy" | "week" | "quarter" | "epoch" | "isoyear"
+                        ))
+                }
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The `join` stages that follow a relationship path one hop at a time:
+/// `patient.exam` is `join patient | join patient.exam`. `qualified`: the
+/// path starts with the qualifier of a relation in scope.
+fn join_chain(path: &str, qualified: bool) -> String {
+    let segs: Vec<&str> = path.split('.').collect();
+    let (first, rels) = if qualified && segs.len() > 1 {
+        (format!("{}.{}", segs[0], segs[1]), &segs[1..])
+    } else {
+        (segs[0].to_string(), &segs[..])
+    };
+    let mut out = vec![format!("join {first}")];
+    for w in rels.windows(2) {
+        out.push(format!("join {}.{}", w[0], w[1]));
+    }
+    out.join(" | ")
+}
+
+fn find<'c>(cols: &'c [Col], path: &[Ident]) -> Vec<&'c Col> {
+    match path {
+        [n] => cols.iter().filter(|c| c.name == n.name).collect(),
+        [q, n] => cols
+            .iter()
+            .filter(|c| c.name == n.name && c.qual.as_deref() == Some(q.name.as_str()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn ent_col<'c>(rel: &'c Rel, ent: usize, name: &str) -> Option<&'c Col> {
+    rel.cols.iter().find(|c| {
+        c.origin
+            .as_ref()
+            .is_some_and(|(e, n)| *e == ent && n == name)
+    })
+}
+
+/// Does the expression contain a sub-pipeline (which cannot go in `HAVING` safely)?
+fn has_sub(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Exists { .. } | ExprKind::Scalar(_) | ExprKind::Agg { .. } => true,
+        ExprKind::Not(x) | ExprKind::Neg(x) => has_sub(x),
+        ExprKind::Binary(_, a, b) => has_sub(a) || has_sub(b),
+        ExprKind::IsNull { expr, .. } => has_sub(expr),
+        ExprKind::InList { expr, list, .. } => has_sub(expr) || list.iter().any(has_sub),
+        ExprKind::InLast { expr, duration } => has_sub(expr) || has_sub(duration),
+        ExprKind::Call { args, .. } => args.iter().any(has_sub),
+        ExprKind::Case { arms, otherwise } => {
+            arms.iter().any(|(c, v)| has_sub(c) || has_sub(v))
+                || otherwise.as_ref().is_some_and(|o| has_sub(o))
+        }
+        _ => false,
+    }
+}
+
+impl<'a> Cx<'a> {
+    fn err(&mut self, d: Diagnostic) {
+        if !self.diags.contains(&d) {
+            self.diags.push(d);
+        }
+    }
+
+    fn col_id(&mut self) -> u32 {
+        self.next_col += 1;
+        self.next_col
+    }
+
+    fn alias(&mut self, hint: &str) -> String {
+        let mut base: String = hint
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if base.is_empty()
+            || base.starts_with(|c: char| c.is_ascii_digit())
+            || RESERVED.contains(&base.as_str())
+        {
+            base = "t".to_string();
+        }
+        let mut n = base.clone();
+        let mut i = 2;
+        while self.aliases.contains(&n) {
+            n = format!("{base}_{i}");
+            i += 1;
+        }
+        self.aliases.insert(n.clone());
+        n
+    }
+
+    /// `doc.panel.watts` past a json column `doc` reads the field, as
+    /// `doc -> 'panel' ->> 'watts'`: the longest prefix that names a json column is the
+    /// column, and the rest are keys, the last read as text.
+    /// `Some(Err(()))`: the path is ambiguous, and that has been reported.
+    fn json_path(&mut self, rel: &Rel, path: &[Ident]) -> Option<Result<Expr, ()>> {
+        let k = (1..path.len())
+            .rev()
+            .find(|&k| match self.lookup(rel, &path[..k]) {
+                // Only a column of this row: a derived json column of an enclosing row
+                // must not capture a path that means the inner row's relationship.
+                Found::Col(c, outer) => c.ty == Type::Json && !outer,
+                // Through to-one relationships: `shipment.monitoring.metrics.temp`.
+                Found::None => self.navigates_to_json(rel, &path[..k]),
+                _ => false,
+            })?;
+        // A json column named like a relation in scope or a relationship: `customer.region`
+        // could read the json or the related row. Say so rather than pick one.
+        let as_col = matches!(self.lookup(rel, &path[..k]), Found::Col(..));
+        let rel_too = (k == 1 && rel.ents.iter().any(|e| e.qual == path[0].name))
+            || matches!(
+                self.resolve_rel_path(rel, &path[..=k]),
+                RelPath::Found { .. }
+            );
+        if as_col && rel_too {
+            self.err(
+                Diagnostic::error(
+                    "ambiguous_column",
+                    path_span(path),
+                    format!(
+                        "'{}' is a json column and also names a relation or relationship",
+                        path[k - 1].name
+                    ),
+                )
+                .fixes(&[
+                    "for the json field, write it with `->>`: `<column> ->> 'key'`",
+                    "for the related row, join it under another name",
+                ]),
+            );
+            return Some(Err(()));
+        }
+        Some(Ok(json_chain(path, k)))
+    }
+
+    /// The path follows relationships to a json column (navigation then reports a
+    /// to-many hop or a use inside a `group` as it does for any column).
+    fn navigates_to_json(&self, rel: &Rel, path: &[Ident]) -> bool {
+        let RelPath::Found {
+            ent,
+            hops,
+            column: Some(column),
+        } = self.resolve_rel_path(rel, path)
+        else {
+            return false;
+        };
+        let table = hops
+            .last()
+            .map_or_else(|| rel.ents[ent].table.clone(), |h| h.to.clone());
+        self.cat
+            .table(&table)
+            .and_then(|t| t.column(&column))
+            .is_some_and(|c| c.ty == Type::Json)
+    }
+
+    fn lookup(&self, rel: &Rel, path: &[Ident]) -> Found {
+        let m = find(&rel.cols, path);
+        if m.len() == 1 {
+            // `orders | filter has(orders | filter customer_id = orders.customer_id)`:
+            // SQL would read both sides as the inner row and compare it with itself.
+            if let [q, _] = path {
+                let outer_too = self.outer.iter().any(|cols| {
+                    cols.iter()
+                        .any(|c| c.qual.as_deref() == Some(q.name.as_str()))
+                });
+                if outer_too {
+                    return Found::Shadowed(q.name.clone());
+                }
+            }
+            return Found::Col(m[0].clone(), false);
+        }
+        if m.len() > 1 {
+            return Found::Ambiguous(
+                m.iter()
+                    .filter_map(|c| c.qual.as_ref().map(|q| format!("{q}.{}", c.name)))
+                    .collect(),
+            );
+        }
+        // `join player_api | filter player.height > 170`: the relation is named
+        // after the relationship, but its table's name is accepted when one
+        // relation in scope reads that table.
+        if let [q, n] = path {
+            let mut ents = rel
+                .ents
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.table == q.name);
+            // (An enclosing row that reads the same table makes the name ambiguous.)
+            if let [q, _] = path {
+                if find(&rel.cols, path).is_empty()
+                    && rel.ents.iter().any(|e| e.table == q.name)
+                    && self.outer_tables.iter().flatten().any(|t| *t == q.name)
+                    && !self
+                        .outer
+                        .iter()
+                        .flatten()
+                        .any(|c| c.qual.as_deref() == Some(q.name.as_str()))
+                {
+                    return Found::Shadowed(q.name.clone());
+                }
+            }
+            // Never when an enclosing row goes by that name: `orders as o | filter
+            // o.customer_id = orders.customer_id` means the outer row.
+            let outer_too = self.outer.iter().any(|cols| {
+                cols.iter()
+                    .any(|c| c.qual.as_deref() == Some(q.name.as_str()))
+            });
+            if let (Some((i, _)), None, false) = (ents.next(), ents.next(), outer_too) {
+                if let Some(c) = ent_col(rel, i, &n.name) {
+                    return Found::Col(c.clone(), false);
+                }
+            }
+        }
+        for cols in self.outer.iter().rev() {
+            // A bare name reaches the enclosing row only for a column the
+            // program itself named (a derived or aggregate column). A table
+            // column must be qualified: SQL would capture it silently when the
+            // inner relation has no such column.
+            let m: Vec<&Col> = find(cols, path)
+                .into_iter()
+                .filter(|c| path.len() > 1 || c.qual.is_none())
+                .collect();
+            if m.len() == 1 {
+                return Found::Col(m[0].clone(), true);
+            }
+            if m.len() > 1 {
+                return Found::Ambiguous(
+                    m.iter()
+                        .filter_map(|c| c.qual.as_ref().map(|q| format!("{q}.{}", c.name)))
+                        .collect(),
+                );
+            }
+        }
+        Found::None
+    }
+
+    fn unknown_column(&mut self, rel: &Rel, path: &[Ident]) {
+        // The path names relationships, and what is wrong with it is known.
+        if let RelPath::Bad(d) = self.resolve_rel_path(rel, path) {
+            self.err(d);
+            return;
+        }
+        let text = path_text(path);
+        let last = &path[path.len() - 1].name;
+        // Relationships of the row are names it can use too, not only columns.
+        let rels: Vec<String> = rel
+            .ents
+            .iter()
+            .flat_map(|e| self.cat.relationships_from(&e.table))
+            .map(|r| r.name.clone())
+            .collect();
+        let mut pool = display_names(&rel.cols);
+        pool.extend(rels.iter().cloned());
+        let mut candidates = Vec::new();
+        let mut fixes = Vec::new();
+        if path.len() >= 2 {
+            // `event.name` on an expense: `event` is two relationships away.
+            let first = path[0].name.clone();
+            let rest = path_text(&path[1..]);
+            for via in self.paths_to(rel, &|r| r.name == first || r.to == first) {
+                let full = format!("{via}.{rest}");
+                let idents: Vec<Ident> = full
+                    .split('.')
+                    .map(|n| Ident {
+                        name: n.to_string(),
+                        span: path[0].span,
+                    })
+                    .collect();
+                let to_many = match self.resolve_rel_path(rel, &idents) {
+                    RelPath::Found { hops, .. } => hops.iter().any(|h| !h.to_one),
+                    _ => false,
+                };
+                fixes.push(if to_many {
+                    format!(
+                        "'{first}' is reached through `{via}`, which leads to many rows: test them with `has({via} | filter {rest} ...)`, aggregate them (`max({full})`), or `join` them first"
+                    )
+                } else {
+                    format!("'{first}' is reached through `{via}`: write `{full}`")
+                });
+                candidates.push(full);
+            }
+            let mut quals: Vec<String> = rel.ents.iter().map(|e| e.qual.clone()).collect();
+            quals.extend(rels.iter().cloned());
+            candidates.extend(near(&first, &quals));
+        }
+        for c in nearest(last, &pool) {
+            if !candidates.contains(&c) {
+                candidates.push(c);
+            }
+        }
+        let mut d = Diagnostic::error(
+            "unknown_column",
+            path_span(path),
+            format!("no column '{text}' at this stage"),
+        )
+        .candidates(candidates);
+        if matches!(
+            self.resolve_rel_path(rel, path),
+            RelPath::Found { column: None, .. }
+        ) {
+            fixes.push(
+                "this names a relationship, which is a set of rows: use count(...), has(...), lacks(...) or join it".to_string(),
+            );
+        }
+        d = d.fix_strings(fixes);
+        if path.len() == 1 {
+            let outer: Vec<String> = self
+                .outer
+                .iter()
+                .rev()
+                .flat_map(|cols| find(cols, path))
+                .filter_map(|c| c.qual.as_ref().map(|q| format!("{q}.{}", c.name)))
+                .collect();
+            if let Some(q) = outer.first() {
+                d = d.fix_strings(vec![format!(
+                    "a column of the enclosing row must be qualified: `{q}`"
+                )]);
+            }
+        }
+        self.err(d);
+    }
+
+    /// The single column a path names in the current relation (not an outer one).
+    fn local_col(&mut self, rel: &Rel, path: &[Ident]) -> Option<Col> {
+        let m = find(&rel.cols, path);
+        match m.len() {
+            1 => Some(m[0].clone()),
+            0 => {
+                self.unknown_column(rel, path);
+                None
+            }
+            _ => {
+                let c = m
+                    .iter()
+                    .filter_map(|c| c.qual.as_ref().map(|q| format!("{q}.{}", c.name)))
+                    .collect();
+                self.err(
+                    Diagnostic::error(
+                        "ambiguous_column",
+                        path_span(path),
+                        format!("'{}' names more than one column", path_text(path)),
+                    )
+                    .candidates(c),
+                );
+                None
+            }
+        }
+    }
+
+    // ---- sources ---------------------------------------------------------
+
+    fn table_rel(&mut self, table: &str, qual: &str) -> Rel {
+        let Some(t) = self.cat.table(table) else {
+            return Rel {
+                block: Block::new("unknown".into()),
+                cols: vec![],
+                ents: vec![],
+                keys: vec![],
+                had_to_many: false,
+                sort: None,
+                hidden: vec![],
+                hidden_keys: vec![],
+            };
+        };
+        let t = t.clone();
+        let alias = self.alias(qual);
+        let from = if alias == t.name {
+            qi(&t.name)
+        } else {
+            format!("{} AS {}", qi(&t.name), qi(&alias))
+        };
+        let mut cols = Vec::new();
+        for c in &t.columns {
+            let id = self.col_id();
+            cols.push(Col {
+                id,
+                qual: Some(qual.to_string()),
+                name: c.name.clone(),
+                sql: format!("{}.{}", qi(&alias), qi(&c.name)),
+                ty: c.ty,
+                nullable: c.nullable,
+                origin: Some((0, c.name.clone())),
+                ranges: BTreeSet::from([0]),
+                values: c.values.clone(),
+            });
+        }
+        let keys = t
+            .keys
+            .iter()
+            .map(|k| {
+                k.iter()
+                    .filter_map(|n| cols.iter().find(|c| &c.name == n).map(|c| c.id))
+                    .collect()
+            })
+            .collect();
+        Rel {
+            block: Block::new(from),
+            cols,
+            ents: vec![Ent {
+                qual: qual.to_string(),
+                table: t.name.clone(),
+                multiplied: false,
+                null_ext: false,
+                grouped: false,
+            }],
+            keys,
+            had_to_many: false,
+            sort: None,
+            hidden: vec![],
+            hidden_keys: vec![],
+        }
+    }
+
+    fn instantiate(&mut self, name: &str, qual: &str) -> Rel {
+        let mut r = self.lets[name].clone();
+        // What a binding's last `keep` dropped lived in its own block, not here.
+        r.hidden.clear();
+        r.hidden_keys.clear();
+        let alias = self.alias(qual);
+        r.block = Block::new(if alias == name {
+            qi(name)
+        } else {
+            format!("{} AS {}", qi(name), qi(&alias))
+        });
+        let mut map = HashMap::new();
+        for c in &mut r.cols {
+            let id = self.col_id();
+            map.insert(c.id, id);
+            c.id = id;
+            c.sql = format!("{}.{}", qi(&alias), qi(&c.sql));
+            c.qual = Some(qual.to_string());
+        }
+        for k in &mut r.keys {
+            *k = k.iter().filter_map(|i| map.get(i).copied()).collect();
+        }
+        if r.ents.len() == 1 {
+            r.ents[0].qual = qual.to_string();
+        }
+        r
+    }
+
+    fn empty_rel(&self) -> Rel {
+        Rel {
+            block: Block::new("unknown".into()),
+            cols: vec![],
+            ents: vec![],
+            keys: vec![],
+            had_to_many: false,
+            sort: None,
+            hidden: vec![],
+            hidden_keys: vec![],
+        }
+    }
+
+    /// A value written in the program: no column of any row.
+    fn constant(&mut self, e: &Expr) -> CExpr {
+        fn is_const(e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::Int(_)
+                | ExprKind::Num(_)
+                | ExprKind::Str(_)
+                | ExprKind::Bool(_)
+                | ExprKind::Typed(..)
+                | ExprKind::Duration(..) => true,
+                ExprKind::Neg(x) | ExprKind::Not(x) => is_const(x),
+                ExprKind::IsNull { expr, .. } => is_const(expr),
+                ExprKind::InList { expr, list, .. } => is_const(expr) && list.iter().all(is_const),
+                ExprKind::Case { arms, otherwise } => {
+                    arms.iter().all(|(c, v)| is_const(c) && is_const(v))
+                        && otherwise.as_ref().is_none_or(|o| is_const(o))
+                }
+                ExprKind::Binary(_, a, b) => is_const(a) && is_const(b),
+                ExprKind::Call { args, .. } => args.iter().all(is_const),
+                _ => false,
+            }
+        }
+        if !is_const(e) {
+            self.err(
+                Diagnostic::error(
+                    "not_constant",
+                    e.span,
+                    "a value here is written out: a literal, or a calculation on literals and `current_date`",
+                )
+                .fixes(&["for the values a column holds: `orders | keep status | distinct`"]),
+            );
+            return CExpr::unknown();
+        }
+        let empty = self.empty_rel();
+        let mut ctx = Ctx::row("");
+        self.expr(&empty, e, &mut ctx)
+    }
+
+    /// A relation that reads no table: `from` is its FROM item, aliased `alias`.
+    fn made_rel(
+        &mut self,
+        from: String,
+        alias: &str,
+        qual: &str,
+        cols: &[(String, Type, bool)],
+        key: bool,
+    ) -> Rel {
+        let mut out = Vec::new();
+        for (name, ty, nullable) in cols {
+            let id = self.col_id();
+            out.push(Col {
+                id,
+                qual: Some(qual.to_string()),
+                name: name.clone(),
+                sql: format!("{}.{}", qi(alias), qi(name)),
+                ty: *ty,
+                nullable: *nullable,
+                origin: None,
+                ranges: BTreeSet::from([0]),
+                values: None,
+            });
+        }
+        let keys = if key {
+            vec![out.iter().map(|c| c.id).collect()]
+        } else {
+            vec![]
+        };
+        Rel {
+            block: Block::new(from),
+            cols: out,
+            ents: vec![Ent {
+                qual: qual.to_string(),
+                table: String::new(),
+                multiplied: false,
+                null_ext: false,
+                grouped: false,
+            }],
+            keys,
+            had_to_many: false,
+            sort: None,
+            hidden: vec![],
+            hidden_keys: vec![],
+        }
+    }
+
+    fn source(&mut self, s: &Source, encl: Option<&Rel>) -> Rel {
+        match &s.kind {
+            SourceKind::Values { cols, rows } => {
+                let qual = s
+                    .alias
+                    .as_ref()
+                    .map_or("values", |a| a.name.as_str())
+                    .to_string();
+                let mut tys: Vec<Type> = vec![Type::Unknown; cols.len()];
+                let mut nulls = vec![false; cols.len()];
+                let mut tuples: Vec<String> = Vec::new();
+                // Only values whose text is their identity can be told apart
+                // by reading them: `1` and `1.0`, `1d` and `24h` are equal.
+                let mut plain = true;
+                for row in rows {
+                    if row.len() != cols.len() {
+                        self.err(Diagnostic::error(
+                            "wrong_arguments",
+                            s.span,
+                            format!(
+                                "a row has {} value(s) for {} column(s)",
+                                row.len(),
+                                cols.len()
+                            ),
+                        ));
+                        return self.empty_rel();
+                    }
+                    let mut vals = Vec::new();
+                    for (i, e) in row.iter().enumerate() {
+                        plain &= matches!(
+                            e.kind,
+                            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Bool(_)
+                        );
+                        let c = self.constant(e);
+                        nulls[i] |= c.nullable;
+                        tys[i] = match (tys[i], c.ty) {
+                            (Type::Unknown, t) => t,
+                            (t, u) if t == u || u == Type::Unknown => t,
+                            (t, u) if t.is_numeric() && u.is_numeric() => Type::Num,
+                            (t, u) if t.is_temporal() && u.is_temporal() => Type::Timestamp,
+                            (t, u) => {
+                                self.err(Diagnostic::error(
+                                    "type_mismatch",
+                                    e.span,
+                                    format!(
+                                        "column '{}' holds {} above and {} here",
+                                        cols[i].name,
+                                        t.name(),
+                                        u.name()
+                                    ),
+                                ));
+                                t
+                            }
+                        };
+                        vals.push(c.sql);
+                    }
+                    tuples.push(format!("({})", vals.join(", ")));
+                }
+                let mut names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+                names.sort_unstable();
+                names.dedup();
+                if names.len() != cols.len() {
+                    self.err(Diagnostic::error(
+                        "duplicate_column",
+                        s.span,
+                        "two columns share a name",
+                    ));
+                    return self.empty_rel();
+                }
+                let distinct =
+                    plain && tuples.iter().collect::<BTreeSet<_>>().len() == tuples.len();
+                let alias = self.alias(if qual == "values" { "v" } else { &qual });
+                let from = format!(
+                    "(VALUES {}) AS {}({})",
+                    tuples.join(", "),
+                    qi(&alias),
+                    cols.iter()
+                        .map(|c| qi(&c.name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                let cols: Vec<(String, Type, bool)> = cols
+                    .iter()
+                    .zip(tys)
+                    .zip(nulls)
+                    .map(|((c, t), n)| (c.name.clone(), t, n))
+                    .collect();
+                self.made_rel(from, &alias, &qual, &cols, distinct)
+            }
+            SourceKind::Series {
+                col,
+                from,
+                to,
+                step,
+            } => {
+                let qual = s
+                    .alias
+                    .as_ref()
+                    .map_or("series", |a| a.name.as_str())
+                    .to_string();
+                let (a, b) = (self.constant(from), self.constant(to));
+                let st = step.as_ref().map(|e| self.constant(e));
+                let temporal = |t: Type| matches!(t, Type::Date | Type::Timestamp);
+                // What can be read off the program: a step of nothing, and ends
+                // the wrong way round, give no rows or an error at run time.
+                let step_lit = match step.as_ref().map(|e| &e.kind) {
+                    Some(ExprKind::Int(n)) => Some(*n),
+                    Some(ExprKind::Duration(n, _)) => Some(*n as i64),
+                    Some(ExprKind::Neg(x)) => match &x.kind {
+                        ExprKind::Int(n) => Some(-*n),
+                        ExprKind::Duration(n, _) => Some(-(*n as i64)),
+                        _ => None,
+                    },
+                    None => Some(1),
+                    _ => None,
+                };
+                let backwards = match (&from.kind, &to.kind) {
+                    (ExprKind::Int(x), ExprKind::Int(y)) => Some(x > y),
+                    (ExprKind::Typed(t, x), ExprKind::Typed(u, y))
+                        if t == u && x.len() == y.len() =>
+                    {
+                        Some(x > y)
+                    }
+                    _ => None,
+                };
+                let empty = match (step_lit, backwards) {
+                    (Some(0), _) => Some("a step of nothing never reaches the end"),
+                    (Some(n), Some(back)) if (n > 0) == back && from.kind != to.kind => {
+                        Some("the step leads away from the end, so the series has no rows")
+                    }
+                    _ => None,
+                };
+                if let Some(msg) = empty {
+                    self.err(Diagnostic::error("series_empty", s.span, msg).fixes(&[
+                        "`series n = 10 to 1 step -1` counts down; `series n = 1 to 10` counts up",
+                    ]));
+                    return self.empty_rel();
+                }
+                // A literal step that is positive, so the series never repeats a value.
+                let forward = step_lit.is_some_and(|n| n > 0);
+                let (ty, call, key) = if a.ty == Type::Int && b.ty == Type::Int {
+                    if st
+                        .as_ref()
+                        .is_some_and(|s| s.ty != Type::Int && s.ty != Type::Unknown)
+                    {
+                        self.err(Diagnostic::error(
+                            "type_mismatch",
+                            s.span,
+                            "a series of whole numbers steps by a whole number",
+                        ));
+                    }
+                    let step = st.map_or("1".to_string(), |s| paren(&s, 7));
+                    (
+                        Type::Int,
+                        format!("generate_series({}, {}, {step}) AS g", a.sql, b.sql),
+                        true,
+                    )
+                } else if temporal(a.ty) && temporal(b.ty) {
+                    let Some(st) = st.filter(|s| s.ty == Type::Interval) else {
+                        self.err(
+                            Diagnostic::error(
+                                "wrong_arguments",
+                                s.span,
+                                "a series of dates needs a step that is a duration",
+                            )
+                            .fixes(&["`series d = date '2024-01-01' to date '2024-12-01' step 1mo` (units s min h d w mo y)"]),
+                        );
+                        return self.empty_rel();
+                    };
+                    let unit = match step.as_ref().map(|e| &e.kind) {
+                        Some(ExprKind::Duration(_, u)) => u.as_str(),
+                        _ => "",
+                    };
+                    // Whole days keep a date a date; anything finer is a time.
+                    let whole_days = matches!(unit, "d" | "w" | "mo" | "y");
+                    let ty = if a.ty == Type::Date && b.ty == Type::Date && whole_days {
+                        Type::Date
+                    } else {
+                        Type::Timestamp
+                    };
+                    let (lo, hi) = (
+                        format!("CAST({} AS timestamp)", a.sql),
+                        format!("CAST({} AS timestamp)", b.sql),
+                    );
+                    let call = if matches!(unit, "mo" | "y") {
+                        // Each value is counted from the start: adding a month
+                        // at a time from the 31st would stay on the 29th after February.
+                        format!(
+                            "(SELECT {lo} + i * {step} AS g FROM generate_series(0, GREATEST(CAST({hi} AS date) - CAST({lo} AS date), 0) / 28 + 1) AS i) AS g0 WHERE g <= {hi}",
+                            step = st.sql
+                        )
+                    } else {
+                        format!("generate_series({lo}, {hi}, {}) AS g", paren(&st, 7))
+                    };
+                    (ty, call, forward)
+                } else {
+                    if a.ty != Type::Unknown && b.ty != Type::Unknown {
+                        self.err(
+                            Diagnostic::error(
+                                "type_mismatch",
+                                s.span,
+                                format!("a series runs between two whole numbers or two dates, not {} and {}", a.ty.name(), b.ty.name()),
+                            )
+                            .fixes(&["a date is written `date '2024-01-01'`"]),
+                        );
+                    }
+                    return self.empty_rel();
+                };
+                let alias = self.alias(if qual == "series" { "s" } else { &qual });
+                let value = if ty == Type::Date {
+                    "CAST(g AS date)"
+                } else {
+                    "g"
+                };
+                let from = format!(
+                    "(SELECT {value} AS {} FROM {call}) AS {}",
+                    qi(&col.name),
+                    qi(&alias)
+                );
+                self.made_rel(from, &alias, &qual, &[(col.name.clone(), ty, false)], key)
+            }
+            SourceKind::Sub(p) => {
+                let r = self.pipeline(p, encl);
+                match &s.alias {
+                    Some(a) => {
+                        let names = out_names(&r.cols);
+                        let mut w = self.wrap(r, Some(&a.name));
+                        for (c, n) in w.cols.iter_mut().zip(names) {
+                            c.name = n;
+                            c.qual = Some(a.name.clone());
+                        }
+                        if w.ents.len() == 1 {
+                            w.ents[0].qual = a.name.clone();
+                        }
+                        w
+                    }
+                    None => r,
+                }
+            }
+            SourceKind::Path(path) => {
+                // `scalar(orders | ...)` and `x in (orders | ...)` read the table, as
+                // a sub-query in SQL would; `has`, `lacks` and the aggregates read
+                // the related rows.
+                let table_first = std::mem::take(&mut self.table_first)
+                    && path.len() == 1
+                    && self.cat.table(&path[0].name).is_some();
+                if let Some(encl) = encl.filter(|_| !table_first) {
+                    match self.resolve_rel_path(encl, path) {
+                        RelPath::Found {
+                            ent,
+                            hops,
+                            column: None,
+                        } => {
+                            return self.rel_from_hops(
+                                encl,
+                                ent,
+                                &hops,
+                                How::Pair,
+                                path_span(path),
+                            );
+                        }
+                        RelPath::Bad(d) => {
+                            self.err(d);
+                            return self.empty_rel();
+                        }
+                        _ => {}
+                    }
+                }
+                let name = &path[0].name;
+                // `employees | filter lacks(employees)`: the whole table, or the
+                // rows that point back at this one? The second has its own name.
+                if let (Some(encl), false, [_], None) =
+                    (encl, table_first, path.as_slice(), &s.alias)
+                {
+                    let back: Vec<String> = self
+                        .cat
+                        .relationships_from(name)
+                        .filter(|r| &r.to == name && !r.to_one)
+                        .map(|r| r.name.clone())
+                        .collect();
+                    if !back.is_empty() && encl.ents.iter().any(|e| &e.table == name) {
+                        self.err(
+                            Diagnostic::error(
+                                "ambiguous_source",
+                                path_span(path),
+                                format!("'{name}' here is every row of the table, not the rows related to this one"),
+                            )
+                            .fixes(&[
+                                &format!("the rows that point back at this row: `{}`", back.join("`, `")),
+                                &format!("every row of the table: `{name} as x`"),
+                            ]),
+                        );
+                        return self.empty_rel();
+                    }
+                }
+                let qual = s
+                    .alias
+                    .as_ref()
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| name.clone());
+                if path.len() == 1 && self.lets.contains_key(name) {
+                    return self.instantiate(name, &qual);
+                }
+                if path.len() == 1 && self.cat.table(name).is_some() {
+                    return self.table_rel(name, &qual);
+                }
+                let mut opts: Vec<String> =
+                    self.cat.tables.iter().map(|t| t.name.clone()).collect();
+                opts.extend(self.lets.keys().cloned());
+                opts.sort();
+                self.err(
+                    Diagnostic::error(
+                        "unknown_table",
+                        path_span(path),
+                        format!("no table or binding named '{}'", path_text(path)),
+                    )
+                    .candidates(nearest(name, &opts)),
+                );
+                self.empty_rel()
+            }
+        }
+    }
+
+    /// Wrap the relation as a derived table so later stages start a new block.
+    fn wrap(&mut self, rel: Rel, hint: Option<&str>) -> Rel {
+        let names = out_names(&rel.cols);
+        let sql = rel.block.render(&proj(&rel.cols, &names), " ");
+        let alias = self.alias(hint.unwrap_or("t"));
+        let mut out = rel;
+        out.block = Block::new(format!("({sql}) AS {}", qi(&alias)));
+        for (c, n) in out.cols.iter_mut().zip(names) {
+            c.sql = format!("{}.{}", qi(&alias), qi(&n));
+        }
+        out.sort = None;
+        out.hidden.clear();
+        out.hidden_keys.clear();
+        out
+    }
+
+    fn resolve_rel_path(&self, rel: &Rel, path: &[Ident]) -> RelPath {
+        let first = &path[0].name;
+        // `customers.orders` after `regions | join customers`: the customers
+        // already in each row, not every customer the region has. A relation
+        // in scope is tried before a relationship of the same name.
+        let mut starts: Vec<(usize, Relationship)> = Vec::new();
+        let mut rest = 1;
+        if path.len() >= 2 {
+            let hits: Vec<usize> = rel
+                .ents
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| &e.qual == first)
+                .map(|(i, _)| i)
+                .collect();
+            if let [i] = hits.as_slice() {
+                if let Some(r) = self.cat.relationship(&rel.ents[*i].table, &path[1].name) {
+                    starts.push((*i, r.clone()));
+                    rest = 2;
+                }
+            }
+        }
+        if starts.is_empty() {
+            starts = rel
+                .ents
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    self.cat
+                        .relationship(&e.table, first)
+                        .map(|r| (i, r.clone()))
+                })
+                .collect();
+        }
+        // `team.team_long_name` when the relationship to `team` is `team_api`: in
+        // a dotted path a table's name stands for the one relationship of the
+        // relations in scope that leads to it (as in `join`). With two, the
+        // relationship must be named.
+        if starts.is_empty()
+            && path.len() >= 2
+            && self.cat.table(first).is_some()
+            && !rel.ents.iter().any(|e| &e.qual == first)
+        {
+            // Inside a sub-pipeline the name may be the enclosing row's
+            // qualifier: `team.league.name` there means that row's league, and a
+            // relationship path is not followed from an enclosing row. Reading it
+            // through this row's link to a `team` would answer about another row.
+            // (By its qualifier, or by its table under another name: `team as
+            // t`, a binding `s` over `team`.)
+            if self
+                .outer
+                .iter()
+                .flatten()
+                .any(|c| c.qual.as_deref() == Some(first.as_str()))
+                || self.outer_tables.iter().flatten().any(|t| t == first)
+            {
+                return RelPath::Bad(
+                    Diagnostic::error(
+                        "outer_path",
+                        path_span(path),
+                        format!(
+                            "'{first}' is the enclosing row here, and a relationship path is not followed from an enclosing row inside a sub-pipeline"
+                        ),
+                    )
+                    .fix_strings(vec![if path.len() > 2 {
+                        format!(
+                            "follow it before the sub-pipeline (`join {}` on the enclosing rows), then compare with its column qualified (`{}.{}`)",
+                            path[1].name,
+                            path[1].name,
+                            path_text(&path[2..])
+                        )
+                    } else {
+                        format!("'{}' is no column of the enclosing row", path[1].name)
+                    }]),
+                );
+            }
+            let to: Vec<(usize, Relationship)> = rel
+                .ents
+                .iter()
+                .enumerate()
+                .flat_map(|(i, e)| {
+                    self.cat
+                        .relationships_from(&e.table)
+                        .filter(|r| &r.to == first)
+                        .map(move |r| (i, r.clone()))
+                })
+                .collect();
+            if to.len() > 1 {
+                let c = to
+                    .iter()
+                    .map(|(i, r)| {
+                        let cols: Vec<&str> = r.pairs.iter().map(|p| p.0.as_str()).collect();
+                        let name = if rel.ents.len() > 1 {
+                            format!("{}.{}", rel.ents[*i].qual, r.name)
+                        } else {
+                            r.name.clone()
+                        };
+                        format!("{name} (by {})", cols.join(", "))
+                    })
+                    .collect();
+                return RelPath::Bad(
+                    Diagnostic::error(
+                        "ambiguous_relationship",
+                        path[0].span,
+                        format!(
+                            "more than one relationship leads to '{first}': name the one meant"
+                        ),
+                    )
+                    .candidates(c),
+                );
+            }
+            starts = to;
+        }
+        if starts.is_empty() {
+            return RelPath::NotRel;
+        }
+        if starts.len() > 1 {
+            let c = starts
+                .iter()
+                .map(|(i, r)| format!("{}.{}", rel.ents[*i].qual, r.name))
+                .collect();
+            return RelPath::Bad(
+                Diagnostic::error(
+                    "ambiguous_relationship",
+                    path[0].span,
+                    format!("more than one relation in scope has a relationship '{first}'"),
+                )
+                .candidates(c),
+            );
+        }
+        let (ent, r) = starts.remove(0);
+        let mut table = r.to.clone();
+        let mut hops = vec![r];
+        let mut column = None;
+        for (i, seg) in path.iter().enumerate().skip(rest) {
+            if let Some(r) = self.cat.relationship(&table, &seg.name) {
+                table = r.to.clone();
+                hops.push(r.clone());
+            } else if i == path.len() - 1
+                && self
+                    .cat
+                    .table(&table)
+                    .is_some_and(|t| t.column(&seg.name).is_some())
+            {
+                column = Some(seg.name.clone());
+            } else {
+                let mut opts: Vec<String> = self
+                    .cat
+                    .relationships_from(&table)
+                    .map(|r| r.name.clone())
+                    .collect();
+                if let Some(t) = self.cat.table(&table) {
+                    opts.extend(t.columns.iter().map(|c| c.name.clone()));
+                }
+                return RelPath::Bad(
+                    Diagnostic::error(
+                        "unknown_column",
+                        seg.span,
+                        format!("'{table}' has no relationship or column '{}'", seg.name),
+                    )
+                    .candidates(nearest(&seg.name, &opts)),
+                );
+            }
+        }
+        RelPath::Found { ent, hops, column }
+    }
+
+    /// Compile with `rel`'s block as the host of per-row aggregates' joins (when
+    /// it can take one: a block of plain rows). The caller then calls `take_joins`
+    /// before anything renders the block.
+    fn hosting<T>(&mut self, rel: &Rel, f: impl FnOnce(&mut Self) -> T) -> T {
+        let host =
+            (rel.block.phase == Phase::Rows && rel.block.group_by.is_none() && self.depth == 0)
+                .then(|| rel.block.from.clone());
+        let saved = std::mem::replace(&mut self.agg_host, host);
+        let out = f(self);
+        self.agg_host = saved;
+        out
+    }
+
+    /// The joins per-row aggregates left for this block.
+    fn take_joins(&mut self, block: &mut Block) {
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_joins)
+            .into_iter()
+            .partition(|(from, _)| *from == block.from);
+        self.pending_joins = rest;
+        block.joins.extend(mine.into_iter().map(|(_, j)| j));
+    }
+
+    /// For a grouped pass joined to `host`: the related rows' keys restricted to
+    /// those `host`'s rows can have, `k IN (SELECT <row's column> FROM <host>)`,
+    /// so a filtered few rows do not aggregate the whole related table (1.2 s
+    /// against a timeout past 60 s). With nothing restricting the rows there is
+    /// no restriction. Any superset of the keys gives the same values, so
+    /// conditions on other grouped passes (and their joins) are left out: the
+    /// passes do not nest inside one another.
+    fn key_restriction(&self, host: &Block, ties: &[(String, String)]) -> Option<String> {
+        let reads_agg = |x: &str| {
+            self.agg_aliases
+                .iter()
+                .any(|a| x.contains(&format!("{}.", qi(a))))
+        };
+        let mut b = Block::new(host.from.clone());
+        b.joins = host
+            .joins
+            .iter()
+            .filter(|j| !reads_agg(j))
+            .cloned()
+            .collect();
+        b.wheres = host
+            .wheres
+            .iter()
+            .filter(|w| !reads_agg(w))
+            .cloned()
+            .collect();
+        let restricts = !b.wheres.is_empty()
+            || b.from.starts_with('(')
+            || b.joins.iter().any(|j| j.starts_with("JOIN "));
+        if !restricts || ties.is_empty() {
+            return None;
+        }
+        let inner: Vec<&str> = ties.iter().map(|(i, _)| i.as_str()).collect();
+        let outer: Vec<&str> = ties.iter().map(|(_, o)| o.as_str()).collect();
+        let lhs = if inner.len() == 1 {
+            inner[0].to_string()
+        } else {
+            format!("({})", inner.join(", "))
+        };
+        Some(format!("{lhs} IN ({})", b.render(&outer.join(", "), " ")))
+    }
+
+    /// Relationship paths from the entities of `rel` that end in a relationship
+    /// `hit` accepts, fewest hops first: from `event`, `budget.expense` reaches
+    /// the table `expense`. At most four hops, and four paths.
+    fn paths_to(&self, rel: &Rel, hit: &dyn Fn(&Relationship) -> bool) -> Vec<String> {
+        const MAX_HOPS: usize = 4;
+        let mut out: Vec<(usize, String)> = Vec::new();
+        for e in &rel.ents {
+            if e.table.is_empty() {
+                continue;
+            }
+            let prefix = if rel.ents.len() > 1 {
+                format!("{}.", e.qual)
+            } else {
+                String::new()
+            };
+            let mut frontier: Vec<(String, Vec<String>)> = vec![(e.table.clone(), vec![])];
+            let mut seen: HashSet<String> = HashSet::from([e.table.clone()]);
+            for _ in 0..MAX_HOPS {
+                let mut next = Vec::new();
+                let mut found = false;
+                // A table reached by two paths of the same length keeps both
+                // (`disp.account`, `district.account` from a client: different
+                // accounts); one reached earlier is not walked again.
+                let mut level: HashSet<String> = HashSet::new();
+                for (table, names) in &frontier {
+                    for r in self.cat.relationships_from(table) {
+                        let mut n = names.clone();
+                        n.push(r.name.clone());
+                        if hit(r) {
+                            out.push((n.len(), format!("{prefix}{}", n.join("."))));
+                            found = true;
+                        } else if !seen.contains(&r.to) && next.len() < 64 {
+                            level.insert(r.to.clone());
+                            next.push((r.to.clone(), n));
+                        }
+                    }
+                }
+                if found || next.is_empty() {
+                    break;
+                }
+                seen.extend(level);
+                frontier = next;
+            }
+        }
+        out.sort();
+        let mut paths: Vec<String> = Vec::new();
+        for (_, p) in out {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+        paths.truncate(4);
+        paths
+    }
+
+    /// Is the source of a sub-pipeline of `encl` (`has(...)`, an aggregate's
+    /// pipeline) a table or binding that is not a relationship of the row, so
+    /// that it reads every row of it?
+    fn reads_unrelated(&self, encl: &Rel, p: &Pipeline) -> bool {
+        let SourceKind::Path(path) = &p.source.kind else {
+            return false;
+        };
+        let name = &path[0].name;
+        path.len() == 1
+            && (self.cat.table(name).is_some() || self.lets.contains_key(name))
+            && matches!(self.resolve_rel_path(encl, path), RelPath::NotRel)
+    }
+
+    /// Compile a sub-pipeline of `rel` (with `compile`), and refuse it when its
+    /// source is a table that is not a relationship of the row and nothing in it
+    /// refers to the enclosing row: `event | filter has(expense | ...)` when
+    /// `event` has no relationship `expense` is SQL's uncorrelated EXISTS, the
+    /// same answer for every row, which is never what such a program means.
+    fn correlated_sub<T>(
+        &mut self,
+        rel: &Rel,
+        p: &Pipeline,
+        what: &str,
+        compile: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let unrelated = self.reads_unrelated(rel, p);
+        let enclosing: HashSet<u32> = rel
+            .cols
+            .iter()
+            .chain(self.outer.iter().flatten())
+            .map(|c| c.id)
+            .collect();
+        let (hits, diags) = (self.outer_hits.len(), self.diags.len());
+        let out = compile(self);
+        let refers = self.outer_hits[hits..]
+            .iter()
+            .any(|id| enclosing.contains(id));
+        // Already refused as unclear: the table's name, or a name meant for the
+        // enclosing row that fits both.
+        let ambiguous = self.diags[diags..]
+            .iter()
+            .any(|d| d.kind == "ambiguous_source" || d.kind == "same_name_rows");
+        if unrelated && !refers && !ambiguous {
+            self.unrelated_source(rel, p, what);
+        }
+        out
+    }
+
+    fn unrelated_source(&mut self, rel: &Rel, p: &Pipeline, what: &str) {
+        let SourceKind::Path(path) = &p.source.kind else {
+            return;
+        };
+        let name = path[0].name.clone();
+        let paths = self.paths_to(rel, &|r| r.to == name);
+        let row = match rel.ents.as_slice() {
+            [e] => format!("'{}'", e.qual),
+            _ => "the rows here".to_string(),
+        };
+        let mut fixes = Vec::new();
+        if !matches!(what, "has" | "lacks") {
+            // An aggregate of the whole table may be what is meant (a share of a
+            // total): `scalar` says so, and is the same on every row by design.
+            fixes.push(format!(
+                "for one value over the whole table, the same on every row, say so with scalar: `scalar({name} | ... | group : v = {what}(...))`"
+            ));
+        }
+        if let Some(first) = paths.first() {
+            fixes.push(format!(
+                "the '{name}' rows related to this row are reached through relationships: `{what}({first} | ...)`"
+            ));
+            if matches!(what, "has" | "lacks") {
+                let segs: Vec<&str> = first.split('.').collect();
+                let mut nested = String::from("...");
+                for (i, s) in segs.iter().enumerate().rev() {
+                    let word = if i == 0 { what } else { "has" };
+                    nested = if i + 1 == segs.len() {
+                        format!("{word}({s} | {nested})")
+                    } else {
+                        format!("{word}({s} | filter {nested})")
+                    };
+                }
+                fixes.push(format!("or one relationship at a time: `{nested}`"));
+            }
+        } else {
+            fixes.push(format!(
+                "no relationship leads from {row} to '{name}': `join {name} on <condition> expect <cardinality>` pairs the rows"
+            ));
+        }
+        fixes.push(format!(
+            "to read every row of '{name}' on purpose, compare it with this row inside: `{name} as x | filter x.<column> = <this row's column>`"
+        ));
+        self.err(
+            Diagnostic::error(
+                "unrelated_source",
+                path_span(path),
+                format!(
+                    "'{name}' is not a relationship of {row}, so `{what}(...)` reads every row of the table, never this row, and gives every row the same answer"
+                ),
+            )
+            .candidates(paths)
+            .fix_strings(fixes),
+        );
+    }
+
+    /// The rows related to the current row of `outer` through `hops`
+    /// (a correlated relation: its first table is tied to the outer row).
+    fn rel_from_hops(
+        &mut self,
+        outer: &Rel,
+        ent: usize,
+        hops: &[Relationship],
+        how: How,
+        span: Span,
+    ) -> Rel {
+        let (mut r, ties) = self.hops_rel(outer, ent, hops, how, span);
+        let ties: Vec<String> = ties.iter().map(|(i, o)| format!("{i} = {o}")).collect();
+        r.block.wheres.splice(0..0, ties);
+        r
+    }
+
+    /// The rows `hops` lead to, not yet tied to the row of `outer`: the pairs of
+    /// `(inner column, outer column)` SQL that tie them.
+    fn hops_rel(
+        &mut self,
+        outer: &Rel,
+        ent: usize,
+        hops: &[Relationship],
+        how: How,
+        span: Span,
+    ) -> (Rel, Vec<(String, String)>) {
+        let first = &hops[0];
+        let mut r = self.table_rel(&first.to, &first.name);
+        let mut ties = Vec::new();
+        for (fc, tc) in &first.pairs {
+            let Some(oc) = ent_col(outer, ent, fc) else {
+                self.no_entity(outer, ent, fc, span);
+                continue;
+            };
+            let Some(rc) = ent_col(&r, 0, tc) else {
+                continue;
+            };
+            ties.push((rc.sql.clone(), oc.sql.clone()));
+        }
+        for hop in &hops[1..] {
+            let from_ent = r.ents.len() - 1;
+            let right = self.table_rel(&hop.to, &hop.name);
+            r = self.join_relationship(r, from_ent, hop, how, right, span);
+        }
+        (r, ties)
+    }
+
+    fn no_entity(&mut self, rel: &Rel, ent: usize, col: &str, span: Span) {
+        let e = &rel.ents[ent];
+        self.err(
+            Diagnostic::error(
+                "no_entity",
+                span,
+                format!(
+                    "this relationship starts from '{}', but its column '{col}' is no longer in the relation",
+                    e.qual
+                ),
+            )
+            .fixes(&["use the relationship before the `group` or `keep` that dropped the column"]),
+        );
+    }
+
+    // ---- joins -------------------------------------------------------------
+
+    fn prep_left(&mut self, left: Rel, how: How) -> Rel {
+        let outer_right = matches!(how, How::KeepRight | How::KeepBoth);
+        if left.block.phase != Phase::Rows || (outer_right && !left.block.wheres.is_empty()) {
+            self.wrap(left, None)
+        } else {
+            left
+        }
+    }
+
+    fn prep_right(&mut self, right: Rel) -> Rel {
+        if right.block.is_bare() {
+            right
+        } else {
+            let hint = right.ents.first().map(|e| e.qual.clone());
+            self.wrap(right, hint.as_deref())
+        }
+    }
+
+    fn merge_join(
+        &mut self,
+        mut left: Rel,
+        right: Rel,
+        how: How,
+        cond: String,
+        right_unique: bool,
+        left_unique: bool,
+    ) -> Rel {
+        let kw = match how {
+            How::Pair => "JOIN",
+            How::KeepLeft => "LEFT JOIN",
+            How::KeepRight => "RIGHT JOIN",
+            How::KeepBoth => "FULL JOIN",
+        };
+        left.block
+            .joins
+            .push(format!("{kw} {} ON {cond}", right.block.from));
+        let left_null = matches!(how, How::KeepRight | How::KeepBoth);
+        let right_null = matches!(how, How::KeepLeft | How::KeepBoth);
+        if !right_unique {
+            for e in &mut left.ents {
+                e.multiplied = true;
+            }
+            left.had_to_many = true;
+        }
+        if left_null {
+            for e in &mut left.ents {
+                e.null_ext = true;
+            }
+            for c in &mut left.cols {
+                c.nullable = true;
+            }
+        }
+        let mut keys: Vec<BTreeSet<u32>> = Vec::new();
+        if right_unique && matches!(how, How::Pair | How::KeepLeft) {
+            keys.extend(left.keys.iter().cloned());
+        }
+        if left_unique && matches!(how, How::Pair | How::KeepRight) {
+            keys.extend(right.keys.iter().cloned());
+        }
+        for lk in &left.keys {
+            for rk in &right.keys {
+                keys.push(lk.union(rk).copied().collect());
+            }
+        }
+        keys.dedup();
+        let off = left.ents.len();
+        for mut e in right.ents {
+            e.multiplied |= !left_unique;
+            e.null_ext |= right_null;
+            left.ents.push(e);
+        }
+        for mut c in right.cols {
+            c.nullable |= right_null;
+            c.origin = c.origin.map(|(e, n)| (e + off, n));
+            c.ranges = c.ranges.iter().map(|e| e + off).collect();
+            left.cols.push(c);
+        }
+        left.keys = keys;
+        left.had_to_many |= right.had_to_many;
+        left.sort = None;
+        left
+    }
+
+    fn join_relationship(
+        &mut self,
+        left: Rel,
+        ent: usize,
+        r: &Relationship,
+        how: How,
+        right: Rel,
+        span: Span,
+    ) -> Rel {
+        let left = self.prep_left(left, how);
+        let right = self.prep_right(right);
+        let mut conds = Vec::new();
+        let mut lids = BTreeSet::new();
+        let mut rids = BTreeSet::new();
+        for (fc, tc) in &r.pairs {
+            let Some(lc) = ent_col(&left, ent, fc).cloned() else {
+                self.no_entity(&left, ent, fc, span);
+                continue;
+            };
+            let Some(rc) = ent_col(&right, 0, tc).cloned() else {
+                self.err(Diagnostic::error(
+                    "missing_join_column",
+                    span,
+                    format!(
+                        "the right side must keep column '{tc}', which relationship '{}' joins on",
+                        r.name
+                    ),
+                ));
+                continue;
+            };
+            conds.push(format!("{} = {}", rc.sql, lc.sql));
+            let fixes = vec![
+                "`join keep_left ...` keeps the rows without a match".to_string(),
+                format!(
+                    "`filter {} is not null` before the join drops them on purpose",
+                    lc.name
+                ),
+            ];
+            if lc.nullable && matches!(how, How::Pair | How::KeepRight) {
+                let site = Site {
+                    span,
+                    sql: lc.sql.clone(),
+                    col: None,
+                    effect: "have no match and are dropped by the join".into(),
+                    fixes,
+                    // An inner join says that rows without a match go; the
+                    // count is reported, and `keep_left` is how to keep them.
+                    observe: Some("join: rows with no match are left out".into()),
+                };
+                self.flush_sites(&left.block, vec![site]);
+            }
+            // A right-side row with a null key is related to nothing: leaving it
+            // out is what the relationship means, so it is not a null site.
+            lids.insert(lc.id);
+            rids.insert(rc.id);
+        }
+        if conds.is_empty() {
+            conds.push("TRUE".to_string());
+        }
+        let start_multiplied = left.ents.get(ent).is_some_and(|e| e.multiplied);
+        let right_multiplied = right.ents.first().is_some_and(|e| e.multiplied);
+        // Unique by the table's keys, or because the relation's own grain
+        // (for example after a `group`) is the joined columns.
+        let right_unique =
+            (r.to_one && !right_multiplied) || right.keys.iter().any(|k| k.is_subset(&rids));
+        let left_unique =
+            (r.from_unique && !start_multiplied) || left.keys.iter().any(|k| k.is_subset(&lids));
+        self.merge_join(
+            left,
+            right,
+            how,
+            conds.join(" AND "),
+            right_unique,
+            left_unique,
+        )
+    }
+
+    fn join_stage(&mut self, rel: Rel, j: &Join, span: Span) -> Rel {
+        if let Some(on) = &j.on {
+            return self.join_on(rel, j, on, span);
+        }
+        // By relationship: `join <name>` or `join (<pipeline>) via <name>`.
+        let rel_path: &[Ident] = match (&j.via, &j.right.kind) {
+            (Some(v), _) => v,
+            (None, SourceKind::Path(p)) => p,
+            (None, _) => {
+                self.err(
+                    Diagnostic::error(
+                        "join_condition",
+                        span,
+                        "a join to a pipeline must say how rows pair",
+                    )
+                    .fixes(&[
+                        "add `via <relationship>`",
+                        "add `on <condition> expect <cardinality>`",
+                    ]),
+                );
+                return rel;
+            }
+        };
+        // `join player` when the relationship is `player_api`: a table's name
+        // is accepted here, and only here, when exactly one relationship of the
+        // relations in scope leads to that table. Nothing is guessed: with two
+        // (`billing_address`, `shipping_address`) the relationship must be named.
+        let by_table: Option<Vec<Ident>> = match rel_path {
+            [name] if matches!(self.resolve_rel_path(&rel, rel_path), RelPath::NotRel) => {
+                let mut to: Vec<(String, String)> = Vec::new();
+                for e in &rel.ents {
+                    for r in self.cat.relationships_from(&e.table) {
+                        if r.to == name.name {
+                            to.push((e.qual.clone(), r.name.clone()));
+                        }
+                    }
+                }
+                match to.as_slice() {
+                    [(qual, r)] => {
+                        let (mut a, mut b) = (name.clone(), name.clone());
+                        a.name = qual.clone();
+                        b.name = r.clone();
+                        Some(vec![a, b])
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let rel_path: &[Ident] = by_table.as_deref().unwrap_or(rel_path);
+        let (ent, r) = match self.resolve_rel_path(&rel, rel_path) {
+            RelPath::Found {
+                ent,
+                hops,
+                column: None,
+            } if hops.len() == 1 => (ent, hops[0].clone()),
+            RelPath::Found { .. } => {
+                self.err(
+                    Diagnostic::error(
+                        "join_condition",
+                        path_span(rel_path),
+                        "a join follows one relationship at a time",
+                    )
+                    .fixes(&["write one `join` stage per relationship"]),
+                );
+                return rel;
+            }
+            RelPath::Bad(d) => {
+                self.err(d);
+                return rel;
+            }
+            RelPath::NotRel => {
+                let mut opts = Vec::new();
+                for e in &rel.ents {
+                    for r in self.cat.relationships_from(&e.table) {
+                        opts.push(r.name.clone());
+                    }
+                }
+                let name = &rel_path[0].name;
+                let mut d = Diagnostic::error(
+                    "unknown_relationship",
+                    path_span(rel_path),
+                    format!(
+                        "no relationship '{}' from the relations at this stage",
+                        path_text(rel_path)
+                    ),
+                )
+                .candidates(nearest(name, &opts));
+                if self.cat.table(name).is_some() || self.lets.contains_key(name) {
+                    d = d.fixes(&[
+                        "a relationship is never guessed from column names: join by a relationship listed in candidates, or state the condition with `on <condition> expect <cardinality>`",
+                    ]);
+                }
+                self.err(d);
+                return rel;
+            }
+        };
+        let qual = j
+            .right
+            .alias
+            .as_ref()
+            .map(|a| a.name.clone())
+            // Joined by its table's name, the rows go by that name.
+            .unwrap_or_else(|| {
+                if by_table.is_some() {
+                    r.to.clone()
+                } else {
+                    r.name.clone()
+                }
+            });
+        let right = if j.via.is_some() {
+            let mut right = self.source(&j.right, None);
+            if right.ents.first().map(|e| e.table.as_str()) != Some(r.to.as_str()) {
+                self.err(Diagnostic::error(
+                    "join_condition",
+                    j.right.span,
+                    format!("relationship '{}' leads to '{}', so the right side must start from that table", r.name, r.to),
+                ));
+                return rel;
+            }
+            for c in &mut right.cols {
+                c.qual = Some(qual.clone());
+            }
+            right.ents[0].qual = qual;
+            right
+        } else {
+            self.table_rel(&r.to, &qual)
+        };
+        self.join_relationship(rel, ent, &r, j.how, right, span)
+    }
+
+    fn join_on(&mut self, rel: Rel, j: &Join, on: &Expr, span: Span) -> Rel {
+        let left = self.prep_left(rel, j.how);
+        let right = self.source(&j.right, None);
+        let right = self.prep_right(right);
+        // Both sides in one scope, to compile the condition.
+        let off = left.ents.len();
+        let mut both = left.clone();
+        both.ents.extend(right.ents.iter().cloned());
+        for c in &right.cols {
+            let mut c = c.clone();
+            c.origin = c.origin.map(|(e, n)| (e + off, n));
+            c.ranges = c.ranges.iter().map(|e| e + off).collect();
+            both.cols.push(c);
+        }
+        let mut ctx = Ctx::row("do not match any row");
+        let c = self.expr(&both, on, &mut ctx);
+        if c.ty != Type::Bool && c.ty != Type::Unknown {
+            self.err(Diagnostic::error(
+                "type_mismatch",
+                on.span,
+                "a join condition must be true or false",
+            ));
+        }
+        let left_ids: HashSet<u32> = left.cols.iter().map(|c| c.id).collect();
+        // A row kept by the join (`keep_left`, `keep_right`, `keep_both`) stays,
+        // unmatched, when its side of the condition is null: that is the
+        // policy the join states, not a row lost without a word.
+        let keeps_left = matches!(j.how, How::KeepLeft | How::KeepBoth);
+        let keeps_right = matches!(j.how, How::KeepRight | How::KeepBoth);
+        for mut s in std::mem::take(&mut ctx.sites) {
+            if s.observe.is_none() {
+                s.observe = Some("join: rows with no match are left out".into());
+            }
+            match s.col {
+                Some(id) if left_ids.contains(&id) => {
+                    if !keeps_left {
+                        self.flush_sites(&left.block, vec![s]);
+                    }
+                }
+                Some(_) => {
+                    if !keeps_right {
+                        self.flush_sites(&right.block, vec![s]);
+                    }
+                }
+                None => self.null_site_unprobed(&s),
+            }
+        }
+        // Which side is provably unique on the equated columns?
+        let mut eq = Vec::new();
+        eq_pairs(on, &mut eq);
+        let mut lset = BTreeSet::new();
+        let mut rset = BTreeSet::new();
+        for (a, b) in eq {
+            let ca = find(&both.cols, a);
+            let cb = find(&both.cols, b);
+            if let ([x], [y]) = (ca.as_slice(), cb.as_slice()) {
+                for (p, q) in [(x, y), (y, x)] {
+                    if left_ids.contains(&p.id) && !left_ids.contains(&q.id) {
+                        lset.insert(p.id);
+                        rset.insert(q.id);
+                    }
+                }
+            }
+        }
+        let proven_r = right.keys.iter().any(|k| k.is_subset(&rset));
+        let proven_l = left.keys.iter().any(|k| k.is_subset(&lset));
+        let (want_l, want_r) = match j.expect {
+            Some((Card::OneToOne, _)) => (true, true),
+            Some((Card::ManyToOne, _)) => (false, true),
+            Some((Card::OneToMany, _)) => (true, false),
+            _ => (false, false),
+        };
+        if j.expect.is_none() && !proven_l && !proven_r {
+            self.err(
+                Diagnostic::error(
+                    "join_cardinality",
+                    span,
+                    "nothing proves how many rows each side matches, so the join may multiply rows",
+                )
+                .fixes(&[
+                    "add `expect many_to_one` (each left row matches at most one right row); it is checked",
+                    "add `expect one_to_many`, `expect one_to_one`, or `expect many_to_many` if rows should multiply",
+                ]),
+            );
+        }
+        let espan = j.expect.map(|(_, s)| s).unwrap_or(span);
+        // `other` is the side whose rows must each match at most once.
+        for (want, proven, other, word) in [
+            (want_r, proven_r, &left, "right"),
+            (want_l, proven_l, &right, "left"),
+        ] {
+            if !want || proven {
+                continue;
+            }
+            let Some(key) = other.keys.first() else {
+                let mut fixes = vec![
+                    "state its key first with `expect unique(<columns>)`".to_string(),
+                    "if rows may repeat on both sides, `expect many_to_many` (nothing to check)"
+                        .to_string(),
+                ];
+                if let Some(t) = right.ents.first().map(|e| e.table.clone()) {
+                    let chains: Vec<String> = self
+                        .paths_to(&left, &|r| r.to == t)
+                        .iter()
+                        .map(|p| format!("`{}`", join_chain(p, left.ents.len() > 1)))
+                        .collect();
+                    if !chains.is_empty() {
+                        fixes.push(format!(
+                            "or follow the relationships that lead there, whose keys are known: {}",
+                            chains.join(" or ")
+                        ));
+                    }
+                }
+                self.err(
+                    Diagnostic::error(
+                        "unverifiable_cardinality",
+                        espan,
+                        format!("the expected cardinality cannot be checked: no key is known for the {} side", if word == "right" { "left" } else { "right" }),
+                    )
+                    .fix_strings(fixes),
+                );
+                continue;
+            };
+            let kcols: Vec<&Col> = other.cols.iter().filter(|c| key.contains(&c.id)).collect();
+            let items: Vec<String> = kcols
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format!("{} AS u{i}", c.sql))
+                .collect();
+            let names: Vec<String> = (0..kcols.len()).map(|i| format!("u{i}")).collect();
+            let mut joined = left.block.clone();
+            joined
+                .joins
+                .push(format!("JOIN {} ON {}", right.block.from, paren(&c, 1)));
+            let sql = format!(
+                "SELECT COUNT(*) AS k FROM (SELECT 1 FROM ({}) q GROUP BY {} HAVING COUNT(*) > 1) x",
+                joined.render(&items.join(", "), " "),
+                names.join(", ")
+            );
+            self.probe(
+                "join_cardinality",
+                "fail",
+                espan,
+                format!("k rows match more than one row of the {word} side, so the join multiplies rows the program expects once"),
+                vec![],
+                sql,
+            );
+        }
+        self.merge_join(
+            left,
+            right,
+            j.how,
+            paren(&c, 1),
+            want_r || proven_r,
+            want_l || proven_l,
+        )
+    }
+
+    // ---- probes ------------------------------------------------------------
+
+    fn probe(
+        &mut self,
+        kind: &str,
+        on_hit: &str,
+        span: Span,
+        message: String,
+        fixes: Vec<String>,
+        sql: String,
+    ) {
+        if self.depth > 0 && kind != "value_spelling" {
+            if on_hit == "fail" {
+                self.err(
+                    Diagnostic::error(
+                        "unsupported_check",
+                        span,
+                        format!("this check ({kind}) depends on the data and cannot be run inside a sub-pipeline in this version"),
+                    )
+                    .fixes(&[
+                        "state a policy that needs no check (`ties: keep`, `ties: break(<key columns>)`, equality on a key)",
+                        "or compute it in a `let` binding or a join, where it is checked",
+                    ]),
+                );
+            }
+            return;
+        }
+        self.probes.push(Probe {
+            kind: kind.to_string(),
+            on_hit: on_hit.to_string(),
+            span: [span.0, span.1],
+            message,
+            fixes,
+            sql,
+        });
+    }
+
+    fn null_site_unprobed(&mut self, s: &Site) {
+        if s.observe.is_some() {
+            return;
+        }
+        let d = Diagnostic::warning(
+            "null_site",
+            s.span,
+            format!("this can be null and states no policy; rows where it is null {} (not counted here)", s.effect),
+        )
+        .fix_strings(s.fixes.clone());
+        self.err(d);
+    }
+
+    fn flush_sites(&mut self, block: &Block, sites: Vec<Site>) {
+        let mut seen: Vec<(String, bool)> = Vec::new();
+        for s in sites {
+            let key = (s.sql.clone(), s.observe.is_some());
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            if self.depth > 0 {
+                self.null_site_unprobed(&s);
+                continue;
+            }
+            let mut s = s;
+            if self.opts.observe_nulls && s.observe.is_none() {
+                s.observe = Some(format!("no policy stated: those rows {}", s.effect));
+            }
+            if self.opts.static_nulls && s.observe.is_none() {
+                let d = Diagnostic::error(
+                    "null_site",
+                    s.span,
+                    format!(
+                        "this can be null and states no policy; rows where it is null {}",
+                        s.effect
+                    ),
+                )
+                .fix_strings(s.fixes.clone());
+                self.err(d);
+                continue;
+            }
+            let sql = format!(
+                "SELECT COUNT(*) - COUNT(p) AS k, COUNT(*) AS n FROM ({}) q",
+                block.render(&format!("{} AS p", s.sql), " ")
+            );
+            match &s.observe {
+                Some(policy) => self.probe(
+                    "null_policy",
+                    "observe",
+                    s.span,
+                    format!("k of n rows were null here and took the stated policy `{policy}`"),
+                    vec![],
+                    sql,
+                ),
+                None => self.probe(
+                    "null_effect",
+                    "fail",
+                    s.span,
+                    format!(
+                        "k of n rows are null here and no policy is stated; those rows {}",
+                        s.effect
+                    ),
+                    s.fixes.clone(),
+                    sql,
+                ),
+            }
+        }
+    }
+
+    // ---- pipelines and stages ---------------------------------------------
+
+    fn pipeline(&mut self, p: &Pipeline, encl: Option<&Rel>) -> Rel {
+        self.pipeline_at(p, encl, false)
+    }
+
+    /// `top`: the program's own pipeline, whose final order is the result's order.
+    fn pipeline_at(&mut self, p: &Pipeline, encl: Option<&Rel>, top: bool) -> Rel {
+        let (ok, saw) = (
+            std::mem::take(&mut self.window_ok),
+            std::mem::take(&mut self.saw_window),
+        );
+        let rel = self.pipeline_stages(p, encl, top);
+        (self.window_ok, self.saw_window) = (ok, saw);
+        rel
+    }
+
+    fn pipeline_stages(&mut self, p: &Pipeline, encl: Option<&Rel>, top: bool) -> Rel {
+        let mut rel = self.source(&p.source, encl);
+        for (i, st) in p.stages.iter().enumerate() {
+            // `sort n desc | take 5 by n desc ties: ...`: the take states the order
+            // itself, so the sort before it says nothing more and is dropped.
+            if matches!(st.kind, StageKind::Sort(_))
+                && matches!(p.stages.get(i + 1).map(|s| &s.kind), Some(StageKind::Take(t)) if !t.by.is_empty())
+            {
+                // Still checked, and it must not contradict the take: its keys must
+                // be the take's first keys, in direction and null placement too.
+                let (np, nd) = (self.probes.len(), self.diags.len());
+                let _ = self.stage(rel.clone(), st);
+                self.probes.truncate(np);
+                let failed = self.diags[nd..]
+                    .iter()
+                    .any(|d| d.severity == Severity::Error);
+                if !failed {
+                    self.diags.truncate(nd);
+                    let agrees = match (&st.kind, p.stages.get(i + 1).map(|s| &s.kind)) {
+                        (StageKind::Sort(keys), Some(StageKind::Take(t))) => {
+                            keys.len() <= t.by.len()
+                                && keys
+                                    .iter()
+                                    .zip(&t.by)
+                                    .all(|(a, b)| spanless(a) == spanless(b))
+                        }
+                        _ => true,
+                    };
+                    if !agrees {
+                        self.err(
+                            Diagnostic::error(
+                                "order_discarded",
+                                st.span,
+                                "this sort disagrees with the order the `take` after it states, which is the one used",
+                            )
+                            .fixes(&["remove the `sort`, or make the `take ... by ...` keys match it"]),
+                        );
+                    }
+                }
+                continue;
+            }
+            if let StageKind::Sort(_) = st.kind {
+                // Choosing columns does not reorder rows, so a sort followed
+                // only by `keep` still orders the result. (A `derive` there would
+                // be computed over a sorted sub-query, whose order SQL does not promise.)
+                let only_columns_after = p.stages[i + 1..]
+                    .iter()
+                    .all(|s| matches!(s.kind, StageKind::Keep { .. }));
+                let kept = match p.stages.get(i + 1) {
+                    None => top,
+                    Some(next) => {
+                        matches!(&next.kind, StageKind::Take(t) if t.by.is_empty())
+                            || (top && only_columns_after)
+                    }
+                };
+                if !kept {
+                    self.err(
+                        Diagnostic::error(
+                            "order_discarded",
+                            st.span,
+                            "a later stage discards this order (only a `take` directly after a sort uses it, and only `keep` may follow the final sort)",
+                        )
+                        .fixes(&["move the `sort` to the end, or directly before a `take`"]),
+                    );
+                }
+            }
+            rel = self.stage(rel, st);
+        }
+        rel
+    }
+
+    fn stage(&mut self, mut rel: Rel, st: &Stage) -> Rel {
+        // `keep text | sort date desc`: the order may use what the keep dropped.
+        let hidden = std::mem::take(&mut rel.hidden);
+        let hidden_keys = std::mem::take(&mut rel.hidden_keys);
+        let orders = match &st.kind {
+            StageKind::Sort(_) => true,
+            StageKind::Take(t) => !t.by.is_empty(),
+            _ => false,
+        };
+        if orders && !hidden.is_empty() {
+            let kept: BTreeSet<u32> = rel.cols.iter().map(|c| c.id).collect();
+            let names: HashSet<String> = rel.cols.iter().map(|c| c.name.clone()).collect();
+            // A kept name (`keep category as spent`) means the kept column.
+            rel.cols
+                .extend(hidden.into_iter().filter(|c| !names.contains(&c.name)));
+            rel.keys = hidden_keys;
+            let mut out = self.stage_inner(rel, st);
+            out.cols.retain(|c| kept.contains(&c.id));
+            out.keys.retain(|k| k.is_subset(&kept));
+            return out;
+        }
+        // A value reached through to-one relationships is read from a join,
+        // not looked up per row: the row count is the same, and the planner
+        // can then choose how to match.
+        if rel.block.phase == Phase::Rows {
+            let mut paths = Vec::new();
+            match &st.kind {
+                StageKind::Filter(e) => nav_paths(e, &mut paths),
+                StageKind::Derive(items) => {
+                    items.iter().for_each(|(_, e)| nav_paths(e, &mut paths))
+                }
+                StageKind::Group { keys, .. } => {
+                    keys.iter().for_each(|k| nav_paths(&k.expr, &mut paths))
+                }
+                _ => {}
+            }
+            for p in paths {
+                self.prejoin(&mut rel, p);
+            }
+        }
+        self.stage_inner(rel, st)
+    }
+
+    fn prejoin(&mut self, rel: &mut Rel, path: &[Ident]) {
+        // A column of a relation already joined (`join customer | group customer.region`).
+        if !matches!(self.lookup(rel, path), Found::None) {
+            return;
+        }
+        let RelPath::Found {
+            ent,
+            hops,
+            column: Some(_),
+        } = self.resolve_rel_path(rel, path)
+        else {
+            return;
+        };
+        if hops.is_empty() || hops.iter().any(|h| !h.to_one) {
+            return;
+        }
+        let mut left: Option<String> = None;
+        let mut key = String::new();
+        for (i, hop) in hops.iter().enumerate() {
+            if i > 0 {
+                key.push('.');
+            }
+            key.push_str(&hop.name);
+            if let Some((_, _, a)) = rel
+                .block
+                .navs
+                .iter()
+                .find(|(e, k, _)| *e == ent && *k == key)
+            {
+                left = Some(a.clone());
+                continue;
+            }
+            let mut on = Vec::new();
+            for (fc, tc) in &hop.pairs {
+                let l = match &left {
+                    Some(a) => format!("{}.{}", qi(a), qi(fc)),
+                    None => match ent_col(rel, ent, fc) {
+                        Some(c) => c.sql.clone(),
+                        None => return,
+                    },
+                };
+                on.push((l, tc.clone()));
+            }
+            let alias = self.alias(&hop.to);
+            let on: Vec<String> = on
+                .into_iter()
+                .map(|(l, tc)| format!("{l} = {}.{}", qi(&alias), qi(&tc)))
+                .collect();
+            rel.block.joins.push(format!(
+                "LEFT JOIN {} AS {} ON {}",
+                qi(&hop.to),
+                qi(&alias),
+                on.join(" AND ")
+            ));
+            rel.block.navs.push((ent, key.clone(), alias.clone()));
+            left = Some(alias);
+        }
+    }
+
+    /// A group key that is a path through to-one relationships of which one may
+    /// find no row (`category.name` on a product with no category): the SQL that
+    /// is true when the related row is there, the relationship names, and
+    /// whether the column itself may be null where the row is there.
+    fn link_presence(&mut self, rel: &Rel, path: &[Ident], span: Span) -> Option<LinkPresence> {
+        if !matches!(self.lookup(rel, path), Found::None) || self.navigates_to_json(rel, path) {
+            return None;
+        }
+        let RelPath::Found {
+            ent,
+            hops,
+            column: Some(column),
+        } = self.resolve_rel_path(rel, path)
+        else {
+            return None;
+        };
+        // On the optional side of an outer join the program asked for the gap.
+        if hops.is_empty() || hops.iter().any(|h| !h.to_one) || rel.ents[ent].null_ext {
+            return None;
+        }
+        let mut table = rel.ents[ent].table.clone();
+        let mut may_miss = false;
+        for (i, hop) in hops.iter().enumerate() {
+            for (fc, _) in &hop.pairs {
+                may_miss |= if i == 0 {
+                    ent_col(rel, ent, fc).is_none_or(|c| c.nullable)
+                } else {
+                    self.cat
+                        .table(&table)
+                        .and_then(|t| t.column(fc))
+                        .is_none_or(|c| c.nullable)
+                };
+            }
+            may_miss |= !hop.total;
+            table = hop.to.clone();
+        }
+        if !may_miss {
+            return None;
+        }
+        let col_nullable = self
+            .cat
+            .table(&table)
+            .and_then(|t| t.column(&column))
+            .is_none_or(|c| c.nullable);
+        let key = hops
+            .iter()
+            .map(|h| h.name.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        let last = &hops[hops.len() - 1];
+        let joined = rel
+            .block
+            .navs
+            .iter()
+            .find(|(e, k, _)| rel.block.group_by.is_none() && *e == ent && *k == key);
+        let present = match (joined, last.pairs.first()) {
+            // A matched row's join column equals a link that is not null.
+            (Some((_, _, alias)), Some((_, tc))) => format!("{}.{} IS NOT NULL", qi(alias), qi(tc)),
+            _ => {
+                let sub = self.rel_from_hops(rel, ent, &hops, How::Pair, span);
+                format!("EXISTS ({})", sub.block.render("1", " "))
+            }
+        };
+        Some(LinkPresence {
+            present,
+            rels: key,
+            col_nullable,
+        })
+    }
+
+    fn stage_inner(&mut self, mut rel: Rel, st: &Stage) -> Rel {
+        match &st.kind {
+            StageKind::Filter(e) => {
+                let sub = has_sub(e);
+                if rel.block.phase >= Phase::Sorted || (rel.block.phase == Phase::Grouped && sub) {
+                    rel = self.wrap(rel, None);
+                }
+                let mut ctx = Ctx::row("get an unknown comparison, so the filter drops them");
+                null_tests(e, &rel, &mut ctx.ack);
+                // At the top level a conjunct that matches nothing empties the
+                // answer. In a sub-pipeline that is so only where the enclosing
+                // expression says it is (`has` in an `and` chain, not `lacks`).
+                let outer = self.positive;
+                self.positive = if self.depth > 0 {
+                    outer
+                } else {
+                    rel.block.phase == Phase::Rows || rel.block.phase == Phase::Grouped
+                };
+                let c = self.hosting(&rel, |cx| cx.expr(&rel, e, &mut ctx));
+                self.take_joins(&mut rel.block);
+                self.positive = outer;
+                if c.ty != Type::Bool && c.ty != Type::Unknown {
+                    self.err(Diagnostic::error(
+                        "type_mismatch",
+                        e.span,
+                        "a filter needs a condition that is true or false",
+                    ));
+                }
+                self.bool_site(&mut ctx, e, &c);
+                self.flush_sites(&rel.block, std::mem::take(&mut ctx.sites));
+                let piece = paren(&c, 1);
+                if rel.block.phase == Phase::Grouped {
+                    rel.block.havings.push(piece);
+                } else {
+                    rel.block.wheres.push(piece);
+                }
+                let mut proven = HashSet::new();
+                not_null_conjuncts(e, &rel, &mut proven);
+                for c in &mut rel.cols {
+                    if proven.contains(&c.id) {
+                        c.nullable = false;
+                    }
+                }
+                rel.sort = None;
+                rel
+            }
+            StageKind::Derive(items) => {
+                // A `keep` with computed columns after a sort or a take adds them to
+                // the same SELECT: wrapping would lose the order.
+                let in_place = std::mem::take(&mut self.derive_in_place)
+                    && matches!(rel.block.phase, Phase::Sorted | Phase::Limited);
+                let sort = rel.sort.clone();
+                if rel.block.phase != Phase::Rows && !in_place {
+                    rel = self.wrap(rel, None);
+                }
+                self.saw_window = false;
+                // Window columns made by this stage and not yet behind a sub-query.
+                let mut fresh: Vec<String> = Vec::new();
+                for (name, e) in items {
+                    // SQL cannot nest a window in a window, an aggregate or a
+                    // WHERE: an item that reads one of them reads it from a sub-query.
+                    let text = format!("{e:?}");
+                    if fresh.iter().any(|n| text.contains(&format!("name: {n:?}"))) {
+                        rel = self.wrap(rel, None);
+                        fresh.clear();
+                    }
+                    let mut ctx = Ctx::row("make the comparison unknown");
+                    self.window_ok = !in_place;
+                    let c = self.hosting(&rel, |cx| cx.expr(&rel, e, &mut ctx));
+                    self.take_joins(&mut rel.block);
+                    self.window_ok = false;
+                    self.flush_sites(&rel.block, std::mem::take(&mut ctx.sites));
+                    if rel.cols.iter().any(|x| x.name == name.name) {
+                        self.err(
+                            Diagnostic::error(
+                                "duplicate_column",
+                                name.span,
+                                format!("a column '{}' already exists", name.name),
+                            )
+                            .fixes(&[
+                                "choose another name, or drop the old one first with `keep except`",
+                            ]),
+                        );
+                        continue;
+                    }
+                    let cast = match &e.kind {
+                        ExprKind::Int(_) => Some("bigint"),
+                        ExprKind::Num(_) => Some("numeric"),
+                        ExprKind::Str(_) => Some("text"),
+                        ExprKind::Bool(_) => Some("boolean"),
+                        _ => None,
+                    };
+                    let col_sql = match cast {
+                        Some(t) => format!("CAST({} AS {t})", c.sql),
+                        None => paren(&c, 7),
+                    };
+                    let id = self.col_id();
+                    if let Some(ops) = self.int_divs.get(&e.span).cloned() {
+                        self.int_div_cols.insert(id, ops);
+                    }
+                    rel.cols.push(Col {
+                        id,
+                        qual: None,
+                        name: name.name.clone(),
+                        sql: col_sql,
+                        ty: c.ty,
+                        nullable: c.nullable,
+                        origin: None,
+                        ranges: c.ranges.clone(),
+                        values: None,
+                    });
+                    if std::mem::take(&mut self.saw_window) {
+                        fresh.push(name.name.clone());
+                    }
+                }
+                rel.sort = if in_place { sort } else { None };
+                // A window value cannot be used in the same SELECT's WHERE or
+                // GROUP BY, so what follows reads it from a sub-query.
+                if !fresh.is_empty() {
+                    rel = self.wrap(rel, None);
+                }
+                rel
+            }
+            StageKind::Keep { except, items }
+                if !*except
+                    && items.iter().any(|it| {
+                        it.expr.is_some()
+                            || find(&rel.cols, &it.path).is_empty()
+                                && matches!(
+                                    self.resolve_rel_path(&rel, &it.path),
+                                    RelPath::Found {
+                                        column: Some(_),
+                                        ..
+                                    }
+                                )
+                    }) =>
+            {
+                // `keep id, customer.region`: a navigated column is derived
+                // under a private name, then kept under the column's own.
+                let mut derived = Vec::new();
+                let mut kept = Vec::new();
+                for (i, it) in items.iter().enumerate() {
+                    if let Some(x) = &it.expr {
+                        // `keep first || ' ' || last as name`: a computed column.
+                        let tmp = Ident {
+                            name: format!("nav{i} expr"),
+                            span: it.span,
+                        };
+                        derived.push((tmp.clone(), x.clone()));
+                        kept.push(KeepItem {
+                            expr: None,
+                            path: vec![tmp],
+                            alias: Some(it.alias.clone().unwrap_or(Ident {
+                                name: format!("column{}", i + 1),
+                                span: it.span,
+                            })),
+                            span: it.span,
+                        });
+                        continue;
+                    }
+                    if !find(&rel.cols, &it.path).is_empty()
+                        || !matches!(
+                            self.resolve_rel_path(&rel, &it.path),
+                            RelPath::Found {
+                                column: Some(_),
+                                ..
+                            }
+                        )
+                    {
+                        kept.push(it.clone());
+                        continue;
+                    }
+                    let mut last = it.path[it.path.len() - 1].clone();
+                    // `keep atom.element, atom2.element`: two navigated columns of
+                    // one name are told apart by their paths.
+                    let twice = items
+                        .iter()
+                        .filter(|o| {
+                            o.alias.is_none() && o.path.last().is_some_and(|n| n.name == last.name)
+                        })
+                        .count()
+                        > 1;
+                    if twice && it.alias.is_none() {
+                        last.name = it
+                            .path
+                            .iter()
+                            .map(|p| p.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("_");
+                    }
+                    let tmp = Ident {
+                        name: format!("nav{i} {}", last.name),
+                        span: it.span,
+                    };
+                    derived.push((
+                        tmp.clone(),
+                        Expr {
+                            kind: ExprKind::Path(it.path.clone()),
+                            span: it.span,
+                        },
+                    ));
+                    kept.push(KeepItem {
+                        expr: None,
+                        path: vec![tmp],
+                        alias: Some(it.alias.clone().unwrap_or(last)),
+                        span: it.span,
+                    });
+                }
+                self.derive_in_place = true;
+                let keeping = std::mem::replace(&mut self.keeping, true);
+                let rel = self.stage(
+                    rel,
+                    &Stage {
+                        kind: StageKind::Derive(derived),
+                        span: st.span,
+                    },
+                );
+                self.keeping = keeping;
+                self.stage(
+                    rel,
+                    &Stage {
+                        kind: StageKind::Keep {
+                            except: false,
+                            items: kept,
+                        },
+                        span: st.span,
+                    },
+                )
+            }
+            StageKind::Keep { except, items } => {
+                let mut picked: Vec<Col> = Vec::new();
+                for it in items {
+                    if let Some(mut c) = self.local_col(&rel, &it.path) {
+                        if let Some(a) = &it.alias {
+                            c.name = a.name.clone();
+                            c.qual = None;
+                        }
+                        picked.push(c);
+                    }
+                }
+                let before = rel.cols.clone();
+                let keys_before = rel.keys.clone();
+                if *except {
+                    let drop: HashSet<u32> = picked.iter().map(|c| c.id).collect();
+                    rel.cols.retain(|c| !drop.contains(&c.id));
+                } else {
+                    for (i, c) in picked.iter().enumerate() {
+                        if picked[..i]
+                            .iter()
+                            .any(|o| o.name == c.name && o.qual == c.qual)
+                        {
+                            self.err(Diagnostic::error(
+                                "duplicate_column",
+                                st.span,
+                                format!("'{}' is kept twice", c.name),
+                            ));
+                        }
+                    }
+                    rel.cols = picked;
+                }
+                let ids: BTreeSet<u32> = rel.cols.iter().map(|c| c.id).collect();
+                rel.keys.retain(|k| k.is_subset(&ids));
+                rel.hidden = before
+                    .into_iter()
+                    .filter(|c| !ids.contains(&c.id))
+                    .collect();
+                rel.hidden_keys = keys_before;
+                rel
+            }
+            StageKind::Group { keys, aggs } => self.group(rel, keys, aggs, st.span, true),
+            StageKind::Distinct => {
+                // One row per combination of the current columns: a group on all of them.
+                let keys: Vec<GroupKey> = rel
+                    .cols
+                    .iter()
+                    .map(|c| {
+                        let mut path = Vec::new();
+                        if let Some(q) = &c.qual {
+                            path.push(Ident {
+                                name: q.clone(),
+                                span: st.span,
+                            });
+                        }
+                        path.push(Ident {
+                            name: c.name.clone(),
+                            span: st.span,
+                        });
+                        GroupKey {
+                            alias: None,
+                            expr: Expr {
+                                kind: ExprKind::Path(path),
+                                span: st.span,
+                            },
+                            nulls: Some(GroupNulls::Same),
+                        }
+                    })
+                    .collect();
+                // What identified a row before still does: every column is kept.
+                let before: Vec<Vec<(Option<String>, String)>> = rel
+                    .keys
+                    .iter()
+                    .map(|k| {
+                        rel.cols
+                            .iter()
+                            .filter(|c| k.contains(&c.id))
+                            .map(|c| (c.qual.clone(), c.name.clone()))
+                            .collect()
+                    })
+                    .collect();
+                let mut out = self.group(rel, &keys, &[], st.span, false);
+                for k in before {
+                    let ids: BTreeSet<u32> = out
+                        .cols
+                        .iter()
+                        .filter(|c| k.contains(&(c.qual.clone(), c.name.clone())))
+                        .map(|c| c.id)
+                        .collect();
+                    if ids.len() == k.len() && !k.is_empty() && !out.keys.contains(&ids) {
+                        out.keys.push(ids);
+                    }
+                }
+                out
+            }
+            StageKind::Join(j) => self.join_stage(rel, j, st.span),
+            StageKind::Sort(keys) => {
+                let sub = keys.iter().any(|k| has_sub(&k.expr));
+                if rel.block.phase >= Phase::Sorted || (rel.block.phase == Phase::Grouped && sub) {
+                    rel = self.wrap(rel, None);
+                }
+                self.order(&mut rel, keys);
+                rel
+            }
+            StageKind::Take(t) => self.take(rel, t, st.span),
+            StageKind::Expect(Expect::NotEmpty) => {
+                let sql = format!(
+                    "SELECT CASE WHEN EXISTS (SELECT 1 FROM ({}) q) THEN 0 ELSE 1 END AS k",
+                    rel.block
+                        .render(&proj(&rel.cols, &out_names(&rel.cols)), " ")
+                );
+                self.probe(
+                    "expect_not_empty",
+                    "fail",
+                    st.span,
+                    "the relation is empty at this stage".into(),
+                    vec![],
+                    sql,
+                );
+                rel
+            }
+            StageKind::Expect(Expect::Unique(paths)) => {
+                let mut cols = Vec::new();
+                for p in paths {
+                    if let Some(c) = self.local_col(&rel, p) {
+                        cols.push(c);
+                    }
+                }
+                if cols.len() != paths.len() {
+                    return rel;
+                }
+                let ids: BTreeSet<u32> = cols.iter().map(|c| c.id).collect();
+                if !rel.keys.iter().any(|k| k.is_subset(&ids)) {
+                    let items: Vec<String> = cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| format!("{} AS u{i}", c.sql))
+                        .collect();
+                    let names: Vec<String> = (0..cols.len()).map(|i| format!("u{i}")).collect();
+                    let sql = format!(
+                        "SELECT COUNT(*) AS k FROM (SELECT 1 FROM ({}) q GROUP BY {} HAVING COUNT(*) > 1) x",
+                        rel.block.render(&items.join(", "), " "),
+                        names.join(", ")
+                    );
+                    let list: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
+                    self.probe(
+                        "expect_unique",
+                        "fail",
+                        st.span,
+                        format!(
+                            "k values of ({}) appear in more than one row",
+                            list.join(", ")
+                        ),
+                        vec![],
+                        sql,
+                    );
+                    rel.keys.push(ids);
+                }
+                rel
+            }
+        }
+    }
+
+    /// Compile sort keys onto the block (which must not be ordered yet).
+    fn order(&mut self, rel: &mut Rel, keys: &[SortKey]) {
+        let mut before = rel.block.clone();
+        let mut out = Vec::new();
+        let mut checked: Vec<String> = Vec::new();
+        for k in keys {
+            let mut ctx = Ctx::row("make the comparison unknown");
+            let c = self.hosting(rel, |cx| cx.expr(rel, &k.expr, &mut ctx));
+            let had = rel.block.joins.len();
+            self.take_joins(&mut rel.block);
+            before.joins.extend(rel.block.joins[had..].iter().cloned());
+            if is_literal(&k.expr) {
+                self.err(Diagnostic::error(
+                    "constant_key",
+                    k.expr.span,
+                    "a constant does not order rows (and SQL would read a number as a column position)",
+                ));
+                continue;
+            }
+            if c.nullable && k.nulls.is_some() {
+                ctx.sites.push(Site {
+                    span: k.expr.span,
+                    sql: c.sql.clone(),
+                    col: c.col,
+                    effect: String::new(),
+                    fixes: vec![],
+                    observe: Some(
+                        if k.nulls == Some(NullsOrder::First) {
+                            "nulls: first"
+                        } else {
+                            "nulls: last"
+                        }
+                        .into(),
+                    ),
+                });
+            }
+            if c.nullable && k.nulls.is_none() {
+                let acked = c.ncols.as_ref().is_some_and(|s| s.is_subset(&ctx.ack));
+                if !acked {
+                    ctx.sites.push(Site {
+                        span: k.expr.span,
+                        sql: c.sql.clone(),
+                        col: c.col,
+                        effect: if k.desc {
+                            "sort last (SQL's own default would put them first when descending)"
+                                .to_string()
+                        } else {
+                            "sort last".to_string()
+                        },
+                        fixes: vec!["add `nulls: first` or `nulls: last` to the sort key".into()],
+                        observe: None,
+                    });
+                }
+            }
+            self.flush_sites(&before, std::mem::take(&mut ctx.sites));
+            let mut suffix = String::new();
+            if k.desc {
+                suffix.push_str(" DESC");
+            }
+            match k.nulls {
+                Some(NullsOrder::First) => suffix.push_str(" NULLS FIRST"),
+                Some(NullsOrder::Last) => suffix.push_str(" NULLS LAST"),
+                // No policy: nulls go last in either direction. SQL's default puts
+                // them first when descending, so `take 1 by total desc` would
+                // return a row with no total at all.
+                None if c.nullable && k.desc => suffix.push_str(" NULLS LAST"),
+                None => {}
+            }
+            // A text column that holds numbers or times orders them as text:
+            // '10:00.000' sorts before '9:59.000'. The data is asked whether that
+            // is the case here. Left alone: a column that lists its values, an
+            // identifier (part of a key or of a relationship: a code has no
+            // numeric order to get wrong), and anything inside a sub-pipeline.
+            let column = c.base.clone().or_else(|| {
+                c.origin
+                    .as_ref()
+                    .and_then(|(e, name)| rel.ents.get(*e).map(|e| (e.table.clone(), name.clone())))
+            });
+            let quantity = column.as_ref().is_some_and(|(table, col)| {
+                let in_key = self
+                    .cat
+                    .table(table)
+                    .is_some_and(|t| t.keys.iter().chain(&t.uniques).any(|k| k.contains(col)));
+                let in_link = self
+                    .cat
+                    .relationships_from(table)
+                    .any(|r| r.pairs.iter().any(|(from, _)| from == col));
+                !in_key && !in_link
+            });
+            if c.ty == Type::Text
+                && quantity
+                && c.values.is_none()
+                && self.depth == 0
+                && !checked.contains(&c.sql)
+            {
+                checked.push(c.sql.clone());
+                // An optional sign, digits, then groups after ':', '.' or ','.
+                const NUMERIC: &str = "'^-?[0-9]+([:.,][0-9]+)*$'";
+                let sql = format!(
+                    "SELECT CASE WHEN COUNT(DISTINCT length(substring(p from '^-?[0-9]+'))) \
+                     FILTER (WHERE p ~ {NUMERIC}) > 1 AND COUNT(*) FILTER (WHERE p ~ {NUMERIC}) * 2 >= COUNT(p) \
+                     THEN COUNT(*) FILTER (WHERE p ~ {NUMERIC}) ELSE 0 END AS k, COUNT(p) AS n FROM ({}) q",
+                    before.render(&format!("CAST({} AS text) AS p", c.sql), " ")
+                );
+                self.probe(
+                    "text_order",
+                    "fail",
+                    k.expr.span,
+                    "k of n values of this text column look like numbers or times, and they differ in length, so their text order is not their order ('10:00' sorts before '9:59')".to_string(),
+                    vec![
+                        "order by a numeric column that holds the same quantity, if the table has one".to_string(),
+                        "or convert the text: `cast(<column> as num)` for plain numbers".to_string(),
+                    ],
+                    sql,
+                );
+            }
+            rel.block.order_by.push(format!("{}{suffix}", paren(&c, 4)));
+            out.push(SortC {
+                sql: paren(&c, 4),
+                col: c.col,
+                suffix,
+            });
+        }
+        rel.block.phase = Phase::Sorted;
+        rel.sort = Some(out);
+    }
+
+    fn take(&mut self, mut rel: Rel, t: &Take, span: Span) -> Rel {
+        if t.any {
+            if !t.by.is_empty() || t.ties.is_some() {
+                self.err(Diagnostic::error(
+                    "take_any",
+                    span,
+                    "`take any` asks for arbitrary rows, so it takes no order or tie policy",
+                ));
+            }
+            if rel.block.phase >= Phase::Limited {
+                rel = self.wrap(rel, None);
+            }
+            rel.block.limit = Some(format!("LIMIT {}", t.n));
+            rel.block.phase = Phase::Limited;
+            rel.sort = None;
+            return rel;
+        }
+        if !t.by.is_empty() {
+            let sub = t.by.iter().any(|k| has_sub(&k.expr));
+            if rel.block.phase >= Phase::Sorted || (rel.block.phase == Phase::Grouped && sub) {
+                rel = self.wrap(rel, None);
+            }
+            self.order(&mut rel, &t.by);
+        } else if rel.sort.is_none() || rel.block.phase != Phase::Sorted {
+            self.err(
+                Diagnostic::error(
+                    "take_unordered",
+                    span,
+                    format!(
+                        "`take {}` does not say which rows: the relation has no order here",
+                        t.n
+                    ),
+                )
+                .fix_strings(vec![
+                    format!(
+                        "`take {} by <keys> ties: keep | break(<columns>) | error`",
+                        t.n
+                    ),
+                    format!("`take any {}` if any rows will do", t.n),
+                ]),
+            );
+            return rel;
+        }
+        let sort = rel.sort.clone().unwrap_or_default();
+        let mut ids: BTreeSet<u32> = sort.iter().filter_map(|s| s.col).collect();
+        let deterministic = rel.keys.iter().any(|k| k.is_subset(&ids));
+        let mut base = rel.block.clone();
+        base.order_by.clear();
+        let n = t.n;
+        // Do the rows at positions n and n+1 agree on every one of `keys` (sql, order suffix)?
+        let tie_sql_of = |keys: &[(String, String)]| {
+            let items: Vec<String> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, s)| format!("{} AS s{i}", s.0))
+                .collect();
+            let names: Vec<String> = (0..keys.len()).map(|i| format!("s{i}")).collect();
+            let order: Vec<String> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, s)| format!("s{i}{}", s.1))
+                .collect();
+            format!(
+                "SELECT COUNT(*) AS k FROM (SELECT 1 FROM (SELECT {names}, ROW_NUMBER() OVER (ORDER BY {order}) AS rn FROM ({inner}) q) r WHERE rn IN ({n}, {m}) GROUP BY {names} HAVING COUNT(*) = 2) x",
+                names = names.join(", "),
+                order = order.join(", "),
+                inner = base.render(&items.join(", "), " "),
+                m = n.saturating_add(1),
+            )
+        };
+        let sort_keys: Vec<(String, String)> = sort
+            .iter()
+            .map(|s| (s.sql.clone(), s.suffix.clone()))
+            .collect();
+        let tie_sql = tie_sql_of(&sort_keys);
+        match &t.ties {
+            None if deterministic => rel.block.limit = Some(format!("LIMIT {n}")),
+            None => {
+                self.err(
+                    Diagnostic::error("take_ties", span, format!("rows can tie on the sort keys, so which {n} are taken is not determined"))
+                        .fixes(&[
+                            "`ties: keep` returns every row tied with the last one",
+                            "`ties: break(<columns>)` orders tied rows by columns that identify a row",
+                            "`ties: error` fails if there is a tie at the cut",
+                        ]),
+                );
+                return rel;
+            }
+            Some(Ties::Keep) => {
+                rel.block.limit = Some(format!("FETCH FIRST {n} ROWS WITH TIES"));
+                if !deterministic {
+                    self.probe("tie_at_cut", "observe", span, "rows tie at the cut, so more than the requested number are returned (`ties: keep`)".into(), vec![], tie_sql);
+                }
+            }
+            Some(Ties::Error) => {
+                rel.block.limit = Some(format!("LIMIT {n}"));
+                if !deterministic {
+                    self.probe(
+                        "tie_at_cut",
+                        "fail",
+                        span,
+                        "rows tie at the cut and the program says `ties: error`".into(),
+                        vec![],
+                        tie_sql,
+                    );
+                }
+            }
+            Some(Ties::Break(paths)) => {
+                let mut extra: Vec<(String, String)> = Vec::new();
+                for (p, desc) in paths {
+                    if let Some(c) = self.local_col(&rel, p) {
+                        ids.insert(c.id);
+                        // Descending, nulls still go last, as for a sort key.
+                        let suffix = match (desc, c.nullable) {
+                            (false, _) => "",
+                            (true, false) => " DESC",
+                            (true, true) => " DESC NULLS LAST",
+                        };
+                        extra.push((c.sql.clone(), suffix.to_string()));
+                    }
+                }
+                if !rel.keys.iter().any(|k| k.is_subset(&ids)) {
+                    // Not provably a key (a table with no declared key, a group
+                    // whose keys determine one another): the data decides. The
+                    // answer is withheld only if rows really tie at the cut on
+                    // the sort keys and the tie-break columns together.
+                    let mut all: Vec<(String, String)> = sort
+                        .iter()
+                        .map(|s| (s.sql.clone(), s.suffix.clone()))
+                        .collect();
+                    all.extend(extra.iter().cloned());
+                    self.probe(
+                        "tie_at_cut",
+                        "fail",
+                        span,
+                        "rows tie at the cut even on the tie-break columns, which do not identify a row, so which are taken is arbitrary".into(),
+                        vec![
+                            "break ties by columns that identify a row".into(),
+                            "or `ties: keep` to return every tied row".into(),
+                        ],
+                        tie_sql_of(&all),
+                    );
+                } else if !deterministic {
+                    self.probe("tie_at_cut", "observe", span, "rows tie on the sort keys at the cut; the tie-break columns decided which were taken".into(), vec![], tie_sql);
+                }
+                rel.block
+                    .order_by
+                    .extend(extra.into_iter().map(|(x, suffix)| format!("{x}{suffix}")));
+                rel.block.limit = Some(format!("LIMIT {n}"));
+            }
+        }
+        rel.block.phase = Phase::Limited;
+        rel.sort = None;
+        rel
+    }
+
+    fn group(
+        &mut self,
+        mut rel: Rel,
+        keys: &[GroupKey],
+        aggs: &[(Ident, Expr)],
+        span: Span,
+        // A `group` the program wrote (not one a `distinct` makes).
+        written: bool,
+    ) -> Rel {
+        if rel.block.phase != Phase::Rows {
+            rel = self.wrap(rel, None);
+        }
+        if keys.is_empty() && aggs.is_empty() {
+            self.err(Diagnostic::error(
+                "syntax",
+                span,
+                "a group needs keys, aggregates, or both",
+            ));
+            return rel;
+        }
+        let mut new_cols: Vec<Col> = Vec::new();
+        let mut group_by = Vec::new();
+        let mut group_ids = HashSet::new();
+        let mut sites = Vec::new();
+        let mut drops = Vec::new();
+        // Rows whose key a missing link leaves without a value: (SQL true when the
+        // link is there, the probe that counts the others).
+        let mut presences: Vec<String> = Vec::new();
+        let mut link_probes: Vec<(Span, String, String)> = Vec::new();
+        // Keys that divide two ints: (span, operands).
+        let mut fractional: Vec<(Span, String, String)> = Vec::new();
+        for k in keys {
+            let mut ctx = Ctx::row("make the comparison unknown");
+            let errs_before = self.diags.len();
+            let c = self.hosting(&rel, |cx| cx.expr(&rel, &k.expr, &mut ctx));
+            self.take_joins(&mut rel.block);
+            let key_failed = self.diags[errs_before..]
+                .iter()
+                .any(|d| d.severity == Severity::Error);
+            // `group qty / 2`: `/` keeps the fraction, so this makes a group per
+            // value, not the buckets SQL's int division would. Say which is meant.
+            if !key_failed && written {
+                let ops = self
+                    .int_divs
+                    .get(&k.expr.span)
+                    .cloned()
+                    .or_else(|| c.col.and_then(|id| self.int_div_cols.get(&id).cloned()));
+                if let Some((a, b)) = ops {
+                    fractional.push((k.expr.span, a, b));
+                }
+            }
+            sites.append(&mut ctx.sites);
+            if is_literal(&k.expr) {
+                self.err(
+                    Diagnostic::error(
+                        "constant_key",
+                        k.expr.span,
+                        "a constant is not a group key",
+                    )
+                    .fixes(&["to group by a comparison, parenthesize it and name it: `group is_x = (a = 1) : ...`"]),
+                );
+                continue;
+            }
+            let (qual, name) = match (&k.alias, &k.expr.kind) {
+                (Some(a), _) => (None, a.name.clone()),
+                (None, ExprKind::Path(p)) => match find(&rel.cols, p).first() {
+                    Some(col) => (col.qual.clone(), col.name.clone()),
+                    // A key reached through a relationship. Only a key that failed to
+                    // compile (and was reported) is skipped: a column of a type the
+                    // catalog does not know (an enum, an array) is still a key.
+                    None if !key_failed => (None, p[p.len() - 1].name.clone()),
+                    None => continue,
+                },
+                _ => {
+                    self.err(
+                        Diagnostic::error(
+                            "key_needs_name",
+                            k.expr.span,
+                            "a computed group key needs a name",
+                        )
+                        .fixes(&["write `group name = <expression> : ...`"]),
+                    );
+                    continue;
+                }
+            };
+            // `group category.name`: a product with no category has no key. SQL
+            // writers join the category, which leaves such rows out, and so does
+            // this, with a count of them; `nulls: group` keeps them as a group.
+            // A nullable column of the row itself keeps SQL's null group.
+            let mut c = c;
+            if let (None, ExprKind::Path(p), false) = (k.nulls, &k.expr.kind, key_failed) {
+                if let Some(l) = self.link_presence(&rel, p, k.expr.span) {
+                    link_probes.push((
+                        k.expr.span,
+                        format!(
+                            "k of n rows have no {} for the group key `{}`, so they are left out, as an inner join leaves them (`nulls: group` keeps them as a group of their own)",
+                            l.rels,
+                            path_text(p)
+                        ),
+                        format!("CASE WHEN {} THEN 1 END", l.present),
+                    ));
+                    presences.push(l.present);
+                    c.nullable = l.col_nullable;
+                }
+            }
+            let mut nullable = c.nullable;
+            if c.nullable {
+                match k.nulls {
+                    None => sites.push(Site {
+                        span: k.expr.span,
+                        sql: c.sql.clone(),
+                        col: c.col,
+                        effect: "form a group of their own".into(),
+                        fixes: vec![
+                            "`nulls: group` keeps that group on purpose".into(),
+                            "`nulls: drop` leaves those rows out".into(),
+                        ],
+                        observe: None,
+                    }),
+                    Some(GroupNulls::Group) => sites.push(Site {
+                        span: k.expr.span,
+                        sql: c.sql.clone(),
+                        col: c.col,
+                        effect: String::new(),
+                        fixes: vec![],
+                        observe: Some("nulls: group".into()),
+                    }),
+                    Some(GroupNulls::Same) => {}
+                    Some(GroupNulls::Drop) => {
+                        sites.push(Site {
+                            span: k.expr.span,
+                            sql: c.sql.clone(),
+                            col: c.col,
+                            effect: String::new(),
+                            fixes: vec![],
+                            observe: Some("nulls: drop".into()),
+                        });
+                        drops.push(format!("{} IS NOT NULL", paren(&c, 4)));
+                        nullable = false;
+                    }
+                }
+            }
+            if let Some(id) = c.col {
+                group_ids.insert(id);
+            }
+            group_by.push(paren(&c, 4));
+            let id = self.col_id();
+            new_cols.push(Col {
+                id,
+                qual,
+                name,
+                sql: paren(&c, 7),
+                ty: c.ty,
+                nullable,
+                origin: c.origin.clone(),
+                ranges: c.ranges.clone(),
+                values: c.values.clone(),
+            });
+        }
+        // `group h = qty / 2`: `/` keeps the fraction, so this makes a group per
+        // value, not the buckets SQL's int division would. Say which is meant,
+        // unless a key of the rows is among the keys (one row per group anyway).
+        let one_row = rel
+            .keys
+            .iter()
+            .any(|k| !k.is_empty() && k.iter().all(|id| group_ids.contains(id)));
+        for (span, a, b) in std::mem::take(&mut fractional) {
+            if one_row {
+                break;
+            }
+            self.err(
+                Diagnostic::error(
+                    "fractional_group_key",
+                    span,
+                    "this group key divides two ints, and `/` keeps the fraction, so each distinct fraction is its own group (SQL's int division would truncate into buckets)",
+                )
+                .fix_strings(vec![
+                    format!("for buckets, the integer quotient: `div({a}, {b})`"),
+                    format!("for the fractions, say so: `cast({a} as num) / {b}`"),
+                ]),
+            );
+        }
+        // Rows with a missing link are counted before they go; null probes for
+        // the keys run after that, and before `nulls: drop` removes the rows.
+        for (span, message, p) in link_probes {
+            let sql = format!(
+                "SELECT COUNT(*) - COUNT(p) AS k, COUNT(*) AS n FROM ({}) q",
+                rel.block.render(&format!("{p} AS p"), " ")
+            );
+            self.probe("null_policy", "observe", span, message, vec![], sql);
+        }
+        rel.block.wheres.extend(presences);
+        self.flush_sites(&rel.block, sites);
+        rel.block.wheres.extend(drops);
+        let key_ids: BTreeSet<u32> = new_cols.iter().map(|c| c.id).collect();
+        let scope = GroupScope {
+            keys_text: keys
+                .iter()
+                .filter_map(|k| {
+                    let from = k.alias.as_ref().map_or(k.expr.span.0, |a| a.span.0);
+                    self.src.get(from..k.expr.span.1).map(str::to_string)
+                })
+                .collect(),
+            keys_sql: group_by.clone(),
+            one_row,
+        };
+        let saved_scope = std::mem::replace(&mut self.group, scope);
+        let mut ctx = Ctx::row("make the comparison unknown");
+        ctx.group_cols = Some(group_ids);
+        ctx.no_keys = keys.is_empty();
+        for (name, e) in aggs {
+            let before = self.diags.len();
+            let c = self.expr(&rel, e, &mut ctx);
+            if !c.has_agg && self.diags.len() == before {
+                self.err(
+                    Diagnostic::error("not_aggregate", e.span, "after ':' each column is an aggregate over the group's rows")
+                        .fixes(&["use count(), sum(x), avg(x), min(x), max(x); put plain columns among the keys"]),
+                );
+            }
+            if new_cols.iter().any(|x| x.name == name.name) {
+                self.err(Diagnostic::error(
+                    "duplicate_column",
+                    name.span,
+                    format!("a column '{}' already exists", name.name),
+                ));
+                continue;
+            }
+            let id = self.col_id();
+            new_cols.push(Col {
+                id,
+                qual: None,
+                name: name.name.clone(),
+                sql: paren(&c, 7),
+                ty: c.ty,
+                nullable: c.nullable,
+                origin: None,
+                ranges: BTreeSet::new(),
+                values: None,
+            });
+        }
+        self.flush_sites(&rel.block, std::mem::take(&mut ctx.sites));
+        self.group = saved_scope;
+        rel.block.group_by = Some(group_by);
+        rel.block.phase = Phase::Grouped;
+        rel.cols = new_cols;
+        rel.keys = vec![key_ids];
+        for i in 0..rel.ents.len() {
+            let pk = self
+                .cat
+                .table(&rel.ents[i].table)
+                .map(|t| t.primary_key.clone())
+                .unwrap_or_default();
+            let whole = !pk.is_empty() && pk.iter().all(|n| ent_col(&rel, i, n).is_some());
+            rel.ents[i].multiplied = false;
+            rel.ents[i].grouped |= !whole;
+        }
+        rel.had_to_many = false;
+        rel.sort = None;
+        rel
+    }
+
+    // ---- expressions -------------------------------------------------------
+
+    fn site(&mut self, ctx: &mut Ctx, operand: &CExpr, span: Span, fixes: &[&str]) {
+        if !operand.nullable || operand.is_null_lit {
+            return;
+        }
+        if operand
+            .ncols
+            .as_ref()
+            .is_some_and(|s| s.is_subset(&ctx.ack))
+        {
+            return;
+        }
+        ctx.sites.push(Site {
+            span,
+            sql: operand.sql.clone(),
+            col: operand.col,
+            effect: ctx.effect.to_string(),
+            fixes: fixes.iter().map(|s| s.to_string()).collect(),
+            observe: None,
+        });
+    }
+
+    fn ground(&mut self, col: &CExpr, lit: &CExpr, span: Span) {
+        let (Some(values), Some(got)) = (&col.values, &lit.is_str_lit) else {
+            return;
+        };
+        if values.contains(got) {
+            return;
+        }
+        let d = Diagnostic::error(
+            "unknown_value",
+            span,
+            format!("'{got}' is not one of this column's known values, so the comparison would match nothing"),
+        )
+        .candidates(nearest(got, values));
+        self.err(d);
+    }
+
+    /// `race = 'human'` when the column holds 'Human': with no list of known
+    /// values to check against, the data is asked. The check fails only when no
+    /// row has the literal and some row has it in another case or with spaces
+    /// around it; a value that is simply absent is not reported.
+    fn ground_on_data(&mut self, rel: &Rel, col: &CExpr, lit: &CExpr, span: Span) {
+        let Some(got) = &lit.is_str_lit else { return };
+        if !self.positive || col.values.is_some() || col.ty != Type::Text {
+            return;
+        }
+        let base = col.base.clone().or_else(|| {
+            let (ent, name) = col.origin.as_ref()?;
+            Some((rel.ents.get(*ent)?.table.clone(), name.clone()))
+        });
+        let Some((table, column)) = base else { return };
+        if self
+            .cat
+            .table(&table)
+            .is_none_or(|t| t.column(&column).is_none())
+        {
+            return;
+        }
+        let (t, c, v) = (qi(&table), qi(&column), str_lit(got));
+        let sql = format!(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {t} WHERE CAST({c} AS text) = {v}) THEN 0 ELSE COUNT(*) END AS k, NULL AS n, string_agg(quote_literal(x.v), ', ') AS hint FROM (SELECT DISTINCT CAST({c} AS text) AS v FROM {t} WHERE lower(btrim(CAST({c} AS text))) = lower(btrim({v})) LIMIT 5) x"
+        );
+        self.probe(
+            "value_spelling",
+            "fail",
+            span,
+            format!("no row of '{table}' has {column} = {v}, but the column holds {{hint}}; text comparison is exact"),
+            vec![
+                "use the value as it is stored".into(),
+                "or compare without case: `lower(x) = '...'`".into(),
+            ],
+            sql,
+        );
+    }
+
+    /// The value of a column declared `real`.
+    fn single(&self, rel: &Rel, c: &CExpr) -> bool {
+        let at = match (&c.base, &c.origin) {
+            (Some((t, col)), _) => Some((t.as_str(), col.as_str())),
+            (None, Some((e, col))) => rel.ents.get(*e).map(|en| (en.table.as_str(), col.as_str())),
+            _ => None,
+        };
+        at.is_some_and(|(t, col)| {
+            self.cat
+                .table(t)
+                .and_then(|t| t.columns.iter().find(|x| x.name == col))
+                .is_some_and(|x| x.single)
+        })
+    }
+
+    fn comparable(&mut self, a: &CExpr, b: &CExpr, span: Span) {
+        // A quoted date compared with a date column is read as a date, as in SQL.
+        let timely = |t: Type| t.is_temporal() || t == Type::Time;
+        let date_text =
+            (timely(a.ty) && b.is_str_lit.is_some()) || (timely(b.ty) && a.is_str_lit.is_some());
+        if !a.ty.comparable(b.ty) && !date_text {
+            self.err(Diagnostic::error(
+                "type_mismatch",
+                span,
+                format!("cannot compare {} with {}", a.ty.name(), b.ty.name()),
+            ));
+        }
+    }
+
+    /// A sub-pipeline whose source names a table even when the enclosing row
+    /// has a relationship of that name.
+    fn sub_query(&mut self, rel: &Rel, p: &Pipeline) -> Rel {
+        self.table_first = true;
+        let r = self.sub_pipeline(rel, p);
+        self.table_first = false;
+        r
+    }
+
+    fn sub_pipeline(&mut self, rel: &Rel, p: &Pipeline) -> Rel {
+        self.outer.push(rel.cols.clone());
+        self.outer_tables
+            .push(rel.ents.iter().map(|e| e.table.clone()).collect());
+        self.depth += 1;
+        let r = self.pipeline(p, Some(rel));
+        self.depth -= 1;
+        self.outer.pop();
+        self.outer_tables.pop();
+        r
+    }
+
+    fn expr(&mut self, rel: &Rel, e: &Expr, ctx: &mut Ctx) -> CExpr {
+        const CMP_FIXES: [&str; 3] = [
+            "`x ?? <default>` substitutes a value",
+            "`x is not null and ...` drops those rows on purpose",
+            "`x is null or ...` keeps them",
+        ];
+        match &e.kind {
+            ExprKind::Int(n) => CExpr::new(n.to_string(), 7, Type::Int),
+            ExprKind::Num(n) => CExpr::new(n.clone(), 7, Type::Num),
+            ExprKind::Str(s) => {
+                let mut c = CExpr::new(str_lit(s), 7, Type::Text);
+                c.is_str_lit = Some(s.clone());
+                c
+            }
+            ExprKind::Bool(b) => CExpr::new(if *b { "TRUE" } else { "FALSE" }, 7, Type::Bool),
+            ExprKind::Null => {
+                let mut c = CExpr::unknown();
+                c.nullable = true;
+                c.ncols = None;
+                c.is_null_lit = true;
+                c
+            }
+            ExprKind::Typed(kind, text) => {
+                // A date is digits and dashes; a timestamp adds a time of day,
+                // and a time is that alone. An offset (`+05`, `Z`) is refused: the
+                // column types here carry none, and the server would drop it
+                // without a word.
+                let clock = |t: &str| {
+                    !t.is_empty()
+                        && t.contains(':')
+                        && t.chars()
+                            .all(|c| c.is_ascii_digit() || c == ':' || c == '.')
+                };
+                let (day, time) = match text.find([' ', 'T']) {
+                    Some(i) => (&text[..i], Some(&text[i + 1..])),
+                    None => (text.as_str(), None),
+                };
+                let ok = if kind == "time" {
+                    clock(text) && clock_in_range(text)
+                } else {
+                    !day.is_empty()
+                        && day.chars().all(|c| c.is_ascii_digit() || c == '-')
+                        && match time {
+                            None => true,
+                            Some(t) => {
+                                kind == "timestamp"
+                                    && !t.is_empty()
+                                    && t.chars()
+                                        .all(|c| c.is_ascii_digit() || c == ':' || c == '.')
+                                    // `10:30`, or PostgreSQL's `1030`: checked when
+                                    // it has the colons, as before when not.
+                                    && (!t.contains(':') || clock_in_range(t))
+                            }
+                        }
+                        && day_in_range(day)
+                };
+                if !ok {
+                    self.err(
+                        Diagnostic::error(
+                            "bad_literal",
+                            e.span,
+                            format!("'{text}' is not a {kind}"),
+                        )
+                        .fixes(&["write date '2026-01-31', timestamp '2026-01-31 10:00:00' or time '10:00:00', with no time zone offset"]),
+                    );
+                }
+                let ty = match kind.as_str() {
+                    "date" => Type::Date,
+                    "time" => Type::Time,
+                    _ => Type::Timestamp,
+                };
+                CExpr::new(format!("{} {}", kind.to_uppercase(), str_lit(text)), 7, ty)
+            }
+            ExprKind::Duration(n, unit) => {
+                let word = match unit.as_str() {
+                    "s" => "seconds",
+                    "min" => "minutes",
+                    "h" => "hours",
+                    "d" => "days",
+                    "w" => "weeks",
+                    "mo" => "months",
+                    _ => "years",
+                };
+                CExpr::new(format!("interval '{n} {word}'"), 7, Type::Interval)
+            }
+            ExprKind::Path(path) => match self.lookup(rel, path) {
+                Found::Col(c, outer) => {
+                    if let Some(keys) = &ctx.group_cols {
+                        if !ctx.in_agg && (outer || !keys.contains(&c.id)) {
+                            self.err(
+                                Diagnostic::error(
+                                    "not_grouped",
+                                    e.span,
+                                    format!(
+                                        "'{}' is neither a group key nor inside an aggregate",
+                                        path_text(path)
+                                    ),
+                                )
+                                .fixes(&[
+                                    "add it to the group keys",
+                                    "or aggregate it: min(x), max(x), sum(x), ...",
+                                ]),
+                            );
+                        }
+                    }
+                    let mut x = CExpr::new(c.sql.clone(), 7, c.ty);
+                    x.nullable = c.nullable;
+                    x.values = c.values.clone();
+                    if outer {
+                        self.outer_hits.push(c.id);
+                        x.ncols = None;
+                    } else {
+                        x.ncols = Some(if c.nullable {
+                            BTreeSet::from([c.id])
+                        } else {
+                            BTreeSet::new()
+                        });
+                        x.ranges = c.ranges.clone();
+                        x.col = Some(c.id);
+                        x.origin = c.origin.clone();
+                    }
+                    x
+                }
+                Found::Shadowed(q) => {
+                    self.err(
+                        Diagnostic::error(
+                            "same_name_rows",
+                            e.span,
+                            format!(
+                                "'{}' could be the row of this sub-pipeline or the enclosing row: both are called '{q}'",
+                                path_text(path)
+                            ),
+                        )
+                        .fix_strings(vec![
+                            format!("give the inner source another name: `... {q} as x | filter x.col = {q}.col`; then `{q}.` is the enclosing row"),
+                            "a bare column name is the inner row's".to_string(),
+                        ]),
+                    );
+                    CExpr::unknown()
+                }
+                Found::Ambiguous(c) => {
+                    self.err(
+                        Diagnostic::error(
+                            "ambiguous_column",
+                            e.span,
+                            format!("'{}' names more than one column", path_text(path)),
+                        )
+                        .candidates(c),
+                    );
+                    CExpr::unknown()
+                }
+                Found::None => {
+                    match self.json_path(rel, path) {
+                        Some(Ok(x)) => return self.expr(rel, &x, ctx),
+                        Some(Err(())) => return CExpr::unknown(),
+                        None => {}
+                    }
+                    match self.navigate(rel, path, ctx) {
+                        Some(x) => x,
+                        None => {
+                            self.unknown_column(rel, path);
+                            CExpr::unknown()
+                        }
+                    }
+                }
+            },
+            ExprKind::Not(x) => {
+                let positive = std::mem::replace(&mut self.positive, false);
+                let c = self.expr(rel, x, ctx);
+                self.positive = positive;
+                self.need_bool(&c, x.span);
+                self.bool_site(ctx, x, &c);
+                CExpr::new(format!("NOT {}", paren(&c, 3)), 2, Type::Bool).with_parts(&[&c])
+            }
+            ExprKind::Neg(x) => {
+                let c = self.expr(rel, x, ctx);
+                if !c.ty.is_numeric() && !matches!(c.ty, Type::Interval | Type::Unknown) {
+                    self.err(Diagnostic::error(
+                        "type_mismatch",
+                        e.span,
+                        format!("cannot negate {}", c.ty.name()),
+                    ));
+                }
+                CExpr::new(format!("-{}", paren(&c, 7)), 6, c.ty).with_parts(&[&c])
+            }
+            ExprKind::Binary(op, l, r) => {
+                // Only `and` keeps its operands in a position where matching
+                // nothing empties the answer; a comparison's own operands are values.
+                let positive = self.positive;
+                let cmp = matches!(op, BinOp::Eq);
+                self.positive = positive && *op == BinOp::And;
+                let a = self.expr(rel, l, ctx);
+                let b = self.expr(rel, r, ctx);
+                self.positive = positive && (cmp || *op == BinOp::And);
+                // `price = 548.4` on a `real` column: SQL widens the column to
+                // double precision, where the stored value is 548.4000244, and
+                // the comparison is silently false. The literal is read as the
+                // column is stored.
+                let (mut a, mut b) = (a, b);
+                if matches!(
+                    op,
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                ) {
+                    if self.single(rel, &a) && real_lit(r) {
+                        b.sql = format!("CAST({} AS real)", b.sql);
+                        b.prec = 7;
+                    } else if self.single(rel, &b) && real_lit(l) {
+                        a.sql = format!("CAST({} AS real)", a.sql);
+                        a.prec = 7;
+                    }
+                }
+                if matches!(op, BinOp::Or | BinOp::And) {
+                    self.need_bool(&a, l.span);
+                    self.need_bool(&b, r.span);
+                    self.bool_site(ctx, l, &a);
+                    self.bool_site(ctx, r, &b);
+                }
+                match op {
+                    BinOp::Or => CExpr::new(
+                        format!("{} OR {}", paren(&a, 0), paren(&b, 0)),
+                        0,
+                        Type::Bool,
+                    )
+                    .with_parts(&[&a, &b]),
+                    BinOp::And => CExpr::new(
+                        format!("{} AND {}", paren(&a, 1), paren(&b, 1)),
+                        1,
+                        Type::Bool,
+                    )
+                    .with_parts(&[&a, &b]),
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        if a.is_null_lit || b.is_null_lit {
+                            self.err(
+                                Diagnostic::error(
+                                    "null_comparison",
+                                    e.span,
+                                    "a comparison with null is never true",
+                                )
+                                .fixes(&["write `x is null` or `x is not null`"]),
+                            );
+                        }
+                        self.comparable(&a, &b, e.span);
+                        // `orders as o | filter o.placed_at < placed_at`: inside a
+                        // sub-pipeline a bare name is the inner row, so this compares
+                        // a column with itself.
+                        if a.col.is_some() && a.col == b.col {
+                            self.err(
+                                Diagnostic::error(
+                                    "self_comparison",
+                                    e.span,
+                                    "both sides are the same column of the same row, so this compares a value with itself",
+                                )
+                                .fixes(&["inside a sub-pipeline a bare name is the inner row: qualify the enclosing row's column with its table or alias (`orders.placed_at`)"]),
+                            );
+                        }
+                        if matches!(op, BinOp::Eq | BinOp::Ne) {
+                            self.ground(&a, &b, r.span);
+                            self.ground(&b, &a, l.span);
+                            if *op == BinOp::Eq {
+                                self.ground_on_data(rel, &a, &b, r.span);
+                                self.ground_on_data(rel, &b, &a, l.span);
+                            }
+                        }
+                        self.site(ctx, &a, l.span, &CMP_FIXES);
+                        self.site(ctx, &b, r.span, &CMP_FIXES);
+                        let sym = match op {
+                            BinOp::Eq => "=",
+                            BinOp::Ne => "<>",
+                            BinOp::Lt => "<",
+                            BinOp::Le => "<=",
+                            BinOp::Gt => ">",
+                            _ => ">=",
+                        };
+                        CExpr::new(
+                            format!("{} {sym} {}", paren(&a, 4), paren(&b, 4)),
+                            3,
+                            Type::Bool,
+                        )
+                        .with_parts(&[&a, &b])
+                    }
+                    BinOp::Same => {
+                        self.comparable(&a, &b, e.span);
+                        let mut c = CExpr::new(
+                            format!("{} IS NOT DISTINCT FROM {}", paren(&a, 4), paren(&b, 4)),
+                            3,
+                            Type::Bool,
+                        );
+                        c.ranges = a.ranges.union(&b.ranges).copied().collect();
+                        c.has_agg = a.has_agg || b.has_agg;
+                        c
+                    }
+                    BinOp::Default => {
+                        self.comparable(&a, &b, e.span);
+                        if a.nullable {
+                            let text = if b.sql.len() <= 24 {
+                                format!("?? {}", b.sql)
+                            } else {
+                                "??".to_string()
+                            };
+                            ctx.sites.push(Site {
+                                span: l.span,
+                                sql: a.sql.clone(),
+                                col: a.col,
+                                effect: String::new(),
+                                fixes: vec![],
+                                observe: Some(text),
+                            });
+                        }
+                        let ty = if a.ty == Type::Unknown { b.ty } else { a.ty };
+                        let mut c = CExpr::new(format!("COALESCE({}, {})", a.sql, b.sql), 7, ty);
+                        c.ranges = a.ranges.union(&b.ranges).copied().collect();
+                        c.has_agg = a.has_agg || b.has_agg;
+                        c.nullable = b.nullable;
+                        c.ncols = if b.nullable {
+                            b.ncols.clone()
+                        } else {
+                            Some(BTreeSet::new())
+                        };
+                        c
+                    }
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        let additive = matches!(op, BinOp::Add | BinOp::Sub);
+                        let ty = match (a.ty, b.ty) {
+                            (Type::Unknown, _) | (_, Type::Unknown) => Type::Unknown,
+                            (x, y) if x.is_numeric() && y.is_numeric() => {
+                                // `/` keeps the fraction: 7 / 2 is 3.5 (`div` truncates).
+                                if x == Type::Int && y == Type::Int && *op != BinOp::Div {
+                                    Type::Int
+                                } else {
+                                    Type::Num
+                                }
+                            }
+                            // A day and a time of day make a timestamp; a time of day
+                            // moves by a duration (wrapping at midnight, as in SQL).
+                            (Type::Date, Type::Time) | (Type::Time, Type::Date)
+                                if *op == BinOp::Add =>
+                            {
+                                Type::Timestamp
+                            }
+                            // As in PostgreSQL, date - time is the timestamp that
+                            // much before midnight starting the day.
+                            (Type::Date, Type::Time) if *op == BinOp::Sub => Type::Timestamp,
+                            (Type::Time, Type::Interval) if additive => Type::Time,
+                            (Type::Interval, Type::Time) if *op == BinOp::Add => Type::Time,
+                            (Type::Time, Type::Time) if *op == BinOp::Sub => Type::Interval,
+                            (x, Type::Interval) if additive && x.is_temporal() => Type::Timestamp,
+                            (Type::Interval, x) if *op == BinOp::Add && x.is_temporal() => {
+                                Type::Timestamp
+                            }
+                            // In SQL, date - date is a number of days and date + n is a date.
+                            (Type::Date, Type::Date) if *op == BinOp::Sub => Type::Int,
+                            (Type::Date, Type::Int) if additive => Type::Date,
+                            (Type::Int, Type::Date) if *op == BinOp::Add => Type::Date,
+                            (x, y) if *op == BinOp::Sub && x.is_temporal() && y.is_temporal() => {
+                                Type::Interval
+                            }
+                            (Type::Interval, Type::Interval) if additive => Type::Interval,
+                            (Type::Interval, x) | (x, Type::Interval)
+                                if x.is_numeric() && matches!(op, BinOp::Mul | BinOp::Div) =>
+                            {
+                                Type::Interval
+                            }
+                            _ => {
+                                self.err(Diagnostic::error(
+                                    "type_mismatch",
+                                    e.span,
+                                    format!(
+                                        "this arithmetic is not defined for {} and {}",
+                                        a.ty.name(),
+                                        b.ty.name()
+                                    ),
+                                ));
+                                Type::Unknown
+                            }
+                        };
+                        // PostgreSQL adds only a 4-byte integer to a date; a wider count
+                        // (a bigint column, a count) is narrowed, and fails loudly if too big.
+                        let (mut a, mut b) = (a, b);
+                        if ty == Type::Date {
+                            for side in [&mut a, &mut b] {
+                                if side.ty == Type::Int {
+                                    side.sql = format!("CAST({} AS integer)", side.sql);
+                                    side.prec = 7;
+                                }
+                            }
+                        }
+                        // PostgreSQL's int / int drops the fraction (7 / 2 is 3), a wrong
+                        // answer that looks right: `/` here is division, and `div(a, b)`
+                        // is the integer quotient.
+                        if *op == BinOp::Div && a.ty == Type::Int && b.ty == Type::Int {
+                            a.sql = format!("CAST({} AS numeric)", a.sql);
+                            a.prec = 7;
+                            if let ExprKind::Binary(_, x, y) = &e.kind {
+                                let text =
+                                    |s: Span| self.src.get(s.0..s.1).unwrap_or("?").to_string();
+                                let operands = (text(x.span), text(y.span));
+                                self.int_divs.insert(e.span, operands);
+                            }
+                        }
+                        let (sym, prec) = match op {
+                            BinOp::Add => ("+", 4),
+                            BinOp::Sub => ("-", 4),
+                            BinOp::Mul => ("*", 5),
+                            BinOp::Div => ("/", 5),
+                            _ => ("%", 5),
+                        };
+                        CExpr::new(
+                            format!("{} {sym} {}", paren(&a, prec), paren(&b, prec + 1)),
+                            prec,
+                            ty,
+                        )
+                        .with_parts(&[&a, &b])
+                    }
+                }
+            }
+            ExprKind::IsNull { expr, negated } => {
+                let c = self.expr(rel, expr, ctx);
+                let mut out = CExpr::new(
+                    format!(
+                        "{} IS {}NULL",
+                        paren(&c, 4),
+                        if *negated { "NOT " } else { "" }
+                    ),
+                    3,
+                    Type::Bool,
+                );
+                out.ranges = c.ranges.clone();
+                out.has_agg = c.has_agg;
+                out
+            }
+            ExprKind::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let c = self.expr(rel, expr, ctx);
+                self.site(ctx, &c, expr.span, &CMP_FIXES);
+                let mut parts = vec![c.clone()];
+                for item in list {
+                    let mut v = self.expr(rel, item, ctx);
+                    if self.single(rel, &c) && real_lit(item) {
+                        v.sql = format!("CAST({} AS real)", v.sql);
+                        v.prec = 7;
+                    }
+                    self.comparable(&c, &v, item.span);
+                    self.ground(&c, &v, item.span);
+                    if !*negated {
+                        self.ground_on_data(rel, &c, &v, item.span);
+                    }
+                    if v.is_null_lit {
+                        self.err(
+                            Diagnostic::error(
+                                "null_comparison",
+                                item.span,
+                                "null in a list never matches, and makes `not in` match nothing",
+                            )
+                            .fixes(&["test it separately with `x is null`"]),
+                        );
+                    }
+                    self.site(ctx, &v, item.span, &CMP_FIXES);
+                    parts.push(v);
+                }
+                let items: Vec<String> = parts[1..].iter().map(|v| v.sql.clone()).collect();
+                let refs: Vec<&CExpr> = parts.iter().collect();
+                CExpr::new(
+                    format!(
+                        "{} {}IN ({})",
+                        paren(&c, 4),
+                        if *negated { "NOT " } else { "" },
+                        items.join(", ")
+                    ),
+                    3,
+                    Type::Bool,
+                )
+                .with_parts(&refs)
+            }
+            ExprKind::InLast { expr, duration } => {
+                let c = self.expr(rel, expr, ctx);
+                let d = self.expr(rel, duration, ctx);
+                if d.ty != Type::Interval && d.ty != Type::Unknown {
+                    self.err(
+                        Diagnostic::error(
+                            "type_mismatch",
+                            duration.span,
+                            "`in last(...)` takes a duration",
+                        )
+                        .fixes(&["write a count and a unit: last(90d), last(12h), last(3mo)"]),
+                    );
+                }
+                if !c.ty.is_temporal() && c.ty != Type::Unknown {
+                    self.err(Diagnostic::error(
+                        "type_mismatch",
+                        expr.span,
+                        format!(
+                            "`in last(...)` needs a date or timestamp, not {}",
+                            c.ty.name()
+                        ),
+                    ));
+                }
+                self.site(ctx, &c, expr.span, &CMP_FIXES);
+                let x = paren(&c, 4);
+                CExpr::new(
+                    format!("{x} >= now() - {} AND {x} <= now()", paren(&d, 5)),
+                    1,
+                    Type::Bool,
+                )
+                .with_parts(&[&c])
+            }
+            ExprKind::Call { name, args } => self.call(rel, e, name, args, ctx),
+            ExprKind::Window {
+                func,
+                partition,
+                order,
+                frame,
+            } => {
+                // A window's own probes render the block before its stage takes
+                // any join, so a per-row aggregate in it stays a subquery.
+                let host = self.agg_host.take();
+                let out = self.window(rel, e, func, partition, order, frame.as_deref(), ctx);
+                self.agg_host = host;
+                out
+            }
+            ExprKind::Agg {
+                func,
+                distinct,
+                arg,
+                filter,
+                nulls_skip,
+            } => {
+                let ok = std::mem::take(&mut self.window_ok);
+                let out = self.agg(
+                    rel,
+                    e,
+                    func,
+                    *distinct,
+                    arg.as_ref(),
+                    filter.as_deref(),
+                    *nulls_skip,
+                    ctx,
+                );
+                self.window_ok = ok;
+                out
+            }
+            ExprKind::Exists { negated, pipeline } => {
+                self.no_test_in_group(ctx, e.span);
+                let positive = self.positive;
+                self.positive = positive && !*negated;
+                let what = if *negated { "lacks" } else { "has" };
+                let mut sub =
+                    self.correlated_sub(rel, pipeline, what, |cx| cx.sub_pipeline(rel, pipeline));
+                self.positive = positive;
+                if sub.block.group_by.is_some() {
+                    // A keyless group has a row even over no input: keep the aggregate.
+                    sub = self.wrap(sub, None);
+                }
+                let sql = format!("EXISTS ({})", sub.block.render("1", " "));
+                let mut c = if *negated {
+                    CExpr::new(format!("NOT {sql}"), 2, Type::Bool)
+                } else {
+                    CExpr::new(sql, 7, Type::Bool)
+                };
+                c.ranges = (0..rel.ents.len()).collect();
+                c
+            }
+            ExprKind::Scalar(p) => {
+                self.no_sub_in_group(ctx, e.span);
+                let sub = self.sub_query(rel, p);
+                if sub.cols.len() != 1 {
+                    self.err(
+                        Diagnostic::error(
+                            "scalar_shape",
+                            e.span,
+                            format!(
+                                "scalar(...) needs exactly one column; this pipeline has {}",
+                                sub.cols.len()
+                            ),
+                        )
+                        .fixes(&[
+                            "end the pipeline with `keep <column>` or a `group : name = aggregate`",
+                        ]),
+                    );
+                    return CExpr::unknown();
+                }
+                let mut c = CExpr::new(
+                    format!("({})", sub.block.render(&sub.cols[0].sql, " ")),
+                    7,
+                    sub.cols[0].ty,
+                );
+                c.nullable = true;
+                c.ncols = None;
+                c
+            }
+            ExprKind::Case { arms, otherwise } => {
+                let mut sql = String::from("CASE");
+                let mut parts = Vec::new();
+                let mut ty = Type::Unknown;
+                for (cond, val) in arms {
+                    let c = self.expr(rel, cond, ctx);
+                    self.need_bool(&c, cond.span);
+                    let v = self.expr(rel, val, ctx);
+                    if ty == Type::Unknown {
+                        ty = v.ty;
+                    }
+                    self.comparable(&CExpr::new("", 7, ty), &v, val.span);
+                    sql.push_str(&format!(" WHEN {} THEN {}", c.sql, v.sql));
+                    let mut cond_part = c;
+                    cond_part.nullable = false;
+                    parts.push(cond_part);
+                    parts.push(v);
+                }
+                let mut no_else = false;
+                match otherwise {
+                    Some(o) => {
+                        let v = self.expr(rel, o, ctx);
+                        if ty == Type::Unknown {
+                            ty = v.ty;
+                        }
+                        self.comparable(&CExpr::new("", 7, ty), &v, o.span);
+                        sql.push_str(&format!(" ELSE {}", v.sql));
+                        parts.push(v);
+                    }
+                    None => no_else = true,
+                }
+                sql.push_str(" END");
+                let refs: Vec<&CExpr> = parts.iter().collect();
+                let mut c = CExpr::new(sql, 7, ty).with_parts(&refs);
+                if no_else {
+                    c.nullable = true;
+                    c.ncols = None;
+                }
+                c
+            }
+        }
+    }
+
+    fn need_bool(&mut self, c: &CExpr, span: Span) {
+        if c.ty != Type::Bool && c.ty != Type::Unknown {
+            self.err(Diagnostic::error(
+                "type_mismatch",
+                span,
+                format!("a condition is needed here, not {}", c.ty.name()),
+            ));
+        }
+    }
+
+    /// A nullable boolean column used directly as a condition.
+    fn bool_site(&mut self, ctx: &mut Ctx, ast: &Expr, c: &CExpr) {
+        if matches!(ast.kind, ExprKind::Path(_)) && c.ty == Type::Bool {
+            self.site(
+                ctx,
+                c,
+                ast.span,
+                &[
+                    "`x ?? false` (or `?? true`) says what a null means",
+                    "`x is not null and x`",
+                ],
+            );
+        }
+    }
+
+    /// `region.name` on a row of `customers`: the column of the one row a chain of
+    /// to-one relationships leads to, or null when there is none. `None` when
+    /// the path is not such a chain (the caller reports an unknown column).
+    fn navigate(&mut self, rel: &Rel, path: &[Ident], ctx: &Ctx) -> Option<CExpr> {
+        let RelPath::Found {
+            ent,
+            hops,
+            column: Some(column),
+        } = self.resolve_rel_path(rel, path)
+        else {
+            return None;
+        };
+        let span = path_span(path);
+        if let Some(k) = hops.iter().position(|h| !h.to_one) {
+            let many = &hops[k];
+            let mut fixes = vec![
+                "aggregate it: count(...), sum(...), min(...), max(...)".to_string(),
+                "or test for a matching row: has(<relationship> | filter ...)".to_string(),
+            ];
+            if self.keeping {
+                // A row per related row is what a column of them needs.
+                let names: Vec<&str> = hops[..=k].iter().map(|h| h.name.as_str()).collect();
+                let qualified = path.len() > hops.len() + 1;
+                let chain = if qualified {
+                    format!("{}.{}", path[0].name, names.join("."))
+                } else {
+                    names.join(".")
+                };
+                let mut kept: Vec<&str> = hops[k..].iter().map(|h| h.name.as_str()).collect();
+                kept.push(&column);
+                fixes.insert(
+                    0,
+                    format!(
+                        "for a row per related row, join it first: `{} | keep ..., {}`",
+                        join_chain(&chain, qualified),
+                        kept.join(".")
+                    ),
+                );
+            }
+            self.err(
+                Diagnostic::error(
+                    "to_many_path",
+                    span,
+                    format!(
+                        "'{}' leads to many rows of '{}', so '{}' is not one value",
+                        many.name,
+                        many.to,
+                        path_text(path)
+                    ),
+                )
+                .fix_strings(fixes),
+            );
+            return Some(CExpr::unknown());
+        }
+        if ctx.group_cols.is_some() && !ctx.in_agg {
+            // Outside an aggregate, a group's output holds only its keys. Inside one
+            // (`count() where publisher.name = 'x'`) the value is read per row, and
+            // the fan-out rule sees it as a value of the row it starts from.
+            self.err(
+                Diagnostic::error(
+                    "navigate_in_group",
+                    span,
+                    format!(
+                        "'{}' follows a relationship inside a `group`",
+                        path_text(path)
+                    ),
+                )
+                .fix_strings(vec![
+                    {
+                        // One value per group: then it is a key of the group.
+                        let mut keys = self.group.keys_text.clone();
+                        keys.push(path_text(path));
+                        format!(
+                            "if it is one value per group, make it a key: `group {} : ...`",
+                            keys.join(", ")
+                        )
+                    },
+                    format!(
+                        "to aggregate it, aggregate the path: `max({})`; or `join {}` before the `group`, or `derive` the value first",
+                        path_text(path),
+                        hops[0].name
+                    ),
+                ]),
+            );
+            return Some(CExpr::unknown());
+        }
+        // Null when a link column is null, when the row sits on the optional
+        // side of an outer join, or when the column itself is.
+        let mut nullable = rel.ents.get(ent).is_some_and(|e| e.null_ext);
+        let mut table = rel
+            .ents
+            .get(ent)
+            .map(|e| e.table.clone())
+            .unwrap_or_default();
+        for (i, hop) in hops.iter().enumerate() {
+            for (fc, _) in &hop.pairs {
+                nullable |= if i == 0 {
+                    ent_col(rel, ent, fc).is_none_or(|c| c.nullable)
+                } else {
+                    self.cat
+                        .table(&table)
+                        .and_then(|t| t.column(fc))
+                        .is_none_or(|c| c.nullable)
+                };
+            }
+            // Only a foreign key read forwards promises that the row exists.
+            nullable |= !hop.total;
+            table = hop.to.clone();
+        }
+        let key = hops
+            .iter()
+            .map(|h| h.name.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        // Once the block is grouped, a joined column is no longer a value of
+        // the row (only an aggregate's own condition still reads rows).
+        let rows = rel.block.group_by.is_none() || ctx.in_agg;
+        if let Some((_, _, alias)) = rel
+            .block
+            .navs
+            .iter()
+            .find(|(e, k, _)| rows && *e == ent && *k == key)
+        {
+            if let Some(c) = self.cat.table(&table).and_then(|t| t.column(&column)) {
+                nullable |= c.nullable;
+                let mut x = CExpr::new(format!("{}.{}", qi(alias), qi(&column)), 7, c.ty);
+                x.values = c.values.clone();
+                x.base = Some((table.clone(), column.clone()));
+                x.ranges = BTreeSet::from([ent]);
+                x.nullable = nullable;
+                x.ncols = Some(if nullable {
+                    BTreeSet::from([nav_id(path)])
+                } else {
+                    BTreeSet::new()
+                });
+                return Some(x);
+            }
+        }
+        // A missing link gives null either way; keeping the row makes that the
+        // value's own nullability instead of a row dropped inside the lookup.
+        let errors = |d: &[Diagnostic]| d.iter().filter(|d| d.severity == Severity::Error).count();
+        let before = errors(&self.diags);
+        let sub = self.rel_from_hops(rel, ent, &hops, How::KeepLeft, span);
+        if errors(&self.diags) > before {
+            return Some(CExpr::unknown());
+        }
+        let col = ent_col(&sub, sub.ents.len().saturating_sub(1), &column)?.clone();
+        nullable |= col.nullable;
+        let mut x = CExpr::new(format!("({})", sub.block.render(&col.sql, " ")), 7, col.ty);
+        x.values = col.values.clone();
+        x.base = Some((table.clone(), column.clone()));
+        x.ranges = BTreeSet::from([ent]);
+        x.nullable = nullable;
+        x.ncols = Some(if nullable {
+            BTreeSet::from([nav_id(path)])
+        } else {
+            BTreeSet::new()
+        });
+        Some(x)
+    }
+
+    /// As `no_sub_in_group`, but a test (`has`, `lacks`, `in (...)`) is allowed
+    /// inside an aggregate, where it is read per row before the rows fold:
+    /// `count() where has(...)`.
+    fn no_test_in_group(&mut self, ctx: &Ctx, span: Span) {
+        if !ctx.in_agg {
+            self.no_sub_in_group(ctx, span);
+        }
+    }
+
+    /// `max(loan.amount)` on a client, where `loan` is no relationship of the row
+    /// but is reached through `disp.account.loan`: name that path.
+    fn indirect_aggregate(
+        &mut self,
+        rel: &Rel,
+        span: Span,
+        f: &str,
+        arg: Option<&Expr>,
+    ) -> Option<Diagnostic> {
+        let mut x = arg?.clone();
+        // (first name, the shortest paths to it, the path written)
+        let mut found: Vec<(String, Vec<String>, Vec<Ident>)> = Vec::new();
+        paths_mut(&mut x, &mut |p| {
+            if !matches!(self.lookup(rel, p), Found::None)
+                || !matches!(self.resolve_rel_path(rel, p), RelPath::NotRel)
+            {
+                return;
+            }
+            let first = p[0].name.clone();
+            let mut vias = self.paths_to(rel, &|r| r.name == first || r.to == first);
+            let hops = |v: &String| v.matches('.').count();
+            if let Some(min) = vias.iter().map(hops).min() {
+                vias.retain(|v| hops(v) == min);
+                found.push((first, vias, p.to_vec()));
+            }
+        });
+        let (first, vias, path) = found.first()?.clone();
+        let rest: Vec<String> = path[1..].iter().map(|i| i.name.clone()).collect();
+        let call = |via: &str| {
+            let mut full = vec![via.to_string()];
+            full.extend(rest.iter().cloned());
+            format!("`{f}({})`", full.join("."))
+        };
+        if vias.len() > 1 {
+            // Equally short paths reach different rows: the program must choose.
+            let calls: Vec<String> = vias.iter().map(|v| call(v)).collect();
+            return Some(
+                Diagnostic::error(
+                    "unknown_relationship",
+                    span,
+                    format!(
+                        "'{first}' is not a relationship of this row; more than one path reaches it, and each reaches different rows: {}",
+                        vias.iter().map(|v| format!("`{v}`")).collect::<Vec<_>>().join(", ")
+                    ),
+                )
+                .candidates(vias.clone())
+                .fix_strings(vec![format!("write the one meant: {}", calls.join(" or "))]),
+            );
+        }
+        let via = vias[0].clone();
+        let fix = if found.len() == 1 && matches!(arg?.kind, ExprKind::Path(_)) {
+            format!("write {}", call(&via))
+        } else {
+            let names: Vec<String> = found
+                .iter()
+                .map(|(a, v, _)| format!("`{a}.` as `{}.`", v[0]))
+                .collect();
+            format!("write each {}", names.join(", "))
+        };
+        Some(
+            Diagnostic::error(
+                "unknown_relationship",
+                span,
+                format!(
+                    "'{first}' is not a relationship of this row; it is reached through `{via}`"
+                ),
+            )
+            .fix_strings(vec![fix]),
+        )
+    }
+
+    fn no_sub_in_group(&mut self, ctx: &Ctx, span: Span) {
+        if ctx.group_cols.is_some() {
+            self.err(
+                Diagnostic::error("per_row_in_group", span, "this is computed per row, and a group here holds many rows, so it cannot appear among the group's aggregates")
+                    .fixes(&[
+                        "compute it in a `derive` (or `filter`) before the `group`, then aggregate the new column: `derive n = count(...) | group k : total = sum(n)`",
+                        "or group by the rows' key (`group id : ...`), so each group is one row and the per-row value is the group's",
+                    ]),
+            );
+        }
+    }
+
+    fn call(&mut self, rel: &Rel, e: &Expr, name: &Ident, args: &[Expr], ctx: &mut Ctx) -> CExpr {
+        // name, min args, max args, result type (None: type of the first argument),
+        // result is null only when an argument is.
+        const FUNCS: [(&str, usize, usize, Option<Type>, bool); 56] = [
+            ("substring", 2, 3, Some(Type::Text), false),
+            ("split_part", 3, 3, Some(Type::Text), true),
+            ("left", 2, 2, Some(Type::Text), true),
+            ("right", 2, 2, Some(Type::Text), true),
+            ("strpos", 2, 2, Some(Type::Int), true),
+            ("age", 1, 2, Some(Type::Interval), true),
+            ("date_part", 2, 2, Some(Type::Num), true),
+            ("to_char", 2, 2, Some(Type::Text), true),
+            ("date", 1, 1, Some(Type::Date), true),
+            ("trim", 1, 1, Some(Type::Text), true),
+            ("replace", 3, 3, Some(Type::Text), true),
+            ("power", 2, 2, Some(Type::Num), true),
+            ("sqrt", 1, 1, Some(Type::Num), true),
+            ("lower", 1, 1, Some(Type::Text), true),
+            ("upper", 1, 1, Some(Type::Text), true),
+            ("length", 1, 1, Some(Type::Int), true),
+            ("abs", 1, 1, None, true),
+            ("round", 1, 2, None, true),
+            ("floor", 1, 1, None, true),
+            ("ceil", 1, 1, None, true),
+            ("substr", 2, 3, Some(Type::Text), true),
+            ("date_trunc", 2, 2, Some(Type::Timestamp), true),
+            ("now", 0, 0, Some(Type::Timestamp), true),
+            ("concat", 1, 99, Some(Type::Text), false),
+            ("coalesce", 1, 99, None, false),
+            ("nullif", 2, 2, None, false),
+            ("greatest", 1, 99, None, false),
+            ("least", 1, 99, None, false),
+            ("jsonb_extract_path_text", 2, 99, Some(Type::Text), false),
+            ("json_extract_path_text", 2, 99, Some(Type::Text), false),
+            ("jsonb_extract_path", 2, 99, Some(Type::Json), false),
+            ("json_extract_path", 2, 99, Some(Type::Json), false),
+            ("jsonb_array_length", 1, 1, Some(Type::Int), true),
+            ("json_array_length", 1, 1, Some(Type::Int), true),
+            ("jsonb_typeof", 1, 1, Some(Type::Text), true),
+            ("json_typeof", 1, 1, Some(Type::Text), true),
+            ("regexp_replace", 3, 4, Some(Type::Text), true),
+            ("translate", 3, 3, Some(Type::Text), true),
+            ("concat_ws", 2, 99, Some(Type::Text), false),
+            ("initcap", 1, 1, Some(Type::Text), true),
+            ("ltrim", 1, 2, Some(Type::Text), true),
+            ("rtrim", 1, 2, Some(Type::Text), true),
+            ("btrim", 1, 2, Some(Type::Text), true),
+            ("lpad", 2, 3, Some(Type::Text), true),
+            ("rpad", 2, 3, Some(Type::Text), true),
+            ("char_length", 1, 1, Some(Type::Int), true),
+            ("ln", 1, 1, Some(Type::Num), true),
+            ("exp", 1, 1, Some(Type::Num), true),
+            ("log10", 1, 1, Some(Type::Num), true),
+            ("log", 1, 2, Some(Type::Num), true),
+            ("mod", 2, 2, None, true),
+            ("sign", 1, 1, Some(Type::Num), true),
+            ("trunc", 1, 1, Some(Type::Num), true),
+            ("to_date", 2, 2, Some(Type::Date), true),
+            ("to_number", 2, 2, Some(Type::Num), true),
+            ("make_date", 3, 3, Some(Type::Date), true),
+        ];
+        // `a like b` and `cast(x as t)` arrive as calls; they are SQL's own forms.
+        let like = match name.name.as_str() {
+            "like" => Some("LIKE"),
+            "not_like" => Some("NOT LIKE"),
+            "ilike" => Some("ILIKE"),
+            "not_ilike" => Some("NOT ILIKE"),
+            _ => None,
+        };
+        if let (Some(op), [a, b]) = (like, args) {
+            let (a, b) = (self.expr(rel, a, ctx), self.expr(rel, b, ctx));
+            for x in [&a, &b] {
+                if x.ty != Type::Text && x.ty != Type::Unknown {
+                    self.err(Diagnostic::error(
+                        "type_mismatch",
+                        e.span,
+                        format!("a pattern match needs text, not {}", x.ty.name()),
+                    ));
+                }
+            }
+            let fixes = [
+                "`x ?? ''` substitutes a value",
+                "`x is not null and ...` drops those rows on purpose",
+                "`x is null or ...` keeps them",
+            ];
+            self.site(ctx, &a, e.span, &fixes);
+            self.site(ctx, &b, e.span, &fixes);
+            let mut c = CExpr::new(
+                format!("{} {op} {}", paren(&a, 4), paren(&b, 4)),
+                3,
+                Type::Bool,
+            )
+            .with_parts(&[&a, &b]);
+            c.values = None;
+            return c;
+        }
+        if let ("in" | "not in", [x, sub]) = (name.name.as_str(), args) {
+            if let ExprKind::Scalar(p) = &sub.kind {
+                self.no_test_in_group(ctx, e.span);
+                let x = self.expr(rel, x, ctx);
+                let positive = self.positive;
+                self.positive = positive && name.name == "in";
+                let sub = self.sub_query(rel, p);
+                self.positive = positive;
+                if sub.cols.len() != 1 {
+                    self.err(
+                        Diagnostic::error(
+                            "scalar_shape",
+                            e.span,
+                            format!(
+                                "`in (...)` needs a pipeline with exactly one column; this one has {}",
+                                sub.cols.len()
+                            ),
+                        )
+                        .fixes(&["end the pipeline with `keep <column>`"]),
+                    );
+                    return CExpr::unknown();
+                }
+                self.comparable(&x, &CExpr::new("", 7, sub.cols[0].ty), e.span);
+                let item = format!("{} AS v", sub.cols[0].sql);
+                let inner = sub.block.render(&item, " ");
+                // `not in`: a null among the values would make SQL's NOT IN match
+                // nothing at all, so nulls are left out of the list.
+                // Nulls are left out of the list in both forms, so the result is
+                // unknown only when `x` itself is null.
+                self.site(
+                    ctx,
+                    &x,
+                    e.span,
+                    &[
+                        "`x ?? <default>` substitutes a value",
+                        "`x is not null and ...` drops those rows on purpose",
+                        "`x is null or ...` keeps them",
+                    ],
+                );
+                let sql = if name.name == "in" {
+                    format!(
+                        "{} IN (SELECT q.v FROM ({inner}) AS q WHERE q.v IS NOT NULL)",
+                        paren(&x, 4)
+                    )
+                } else {
+                    format!(
+                        "{} NOT IN (SELECT q.v FROM ({inner}) AS q WHERE q.v IS NOT NULL)",
+                        paren(&x, 4)
+                    )
+                };
+                let mut c = CExpr::new(sql, 3, Type::Bool).with_parts(&[&x]);
+                c.values = None;
+                return c;
+            }
+        }
+        if let ("between" | "not between", [x, lo, hi]) = (name.name.as_str(), args) {
+            let (x, lo, hi) = (
+                self.expr(rel, x, ctx),
+                self.expr(rel, lo, ctx),
+                self.expr(rel, hi, ctx),
+            );
+            self.comparable(&x, &lo, e.span);
+            self.comparable(&x, &hi, e.span);
+            let fixes = [
+                "`x ?? <default>` substitutes a value",
+                "`x is not null and ...` drops those rows on purpose",
+                "`x is null or ...` keeps them",
+            ];
+            for v in [&x, &lo, &hi] {
+                self.site(ctx, v, e.span, &fixes);
+            }
+            let op = if name.name == "between" {
+                "BETWEEN"
+            } else {
+                "NOT BETWEEN"
+            };
+            let mut c = CExpr::new(
+                format!(
+                    "{} {op} {} AND {}",
+                    paren(&x, 4),
+                    paren(&lo, 4),
+                    paren(&hi, 4)
+                ),
+                3,
+                Type::Bool,
+            )
+            .with_parts(&[&x, &lo, &hi]);
+            c.values = None;
+            return c;
+        }
+        if let ("||", [a, b]) = (name.name.as_str(), args) {
+            let (a, b) = (self.expr(rel, a, ctx), self.expr(rel, b, ctx));
+            for x in [&a, &b] {
+                if x.ty != Type::Text && x.ty != Type::Unknown {
+                    self.err(
+                        Diagnostic::error(
+                            "type_mismatch",
+                            e.span,
+                            format!("`||` joins text, not {}", x.ty.name()),
+                        )
+                        .fixes(&["`cast(x as text)` first"]),
+                    );
+                }
+            }
+            return CExpr::new(
+                format!("{} || {}", paren(&a, 5), paren(&b, 5)),
+                4,
+                Type::Text,
+            )
+            .with_parts(&[&a, &b]);
+        }
+        if let (Some(t), [x]) = (name.name.strip_prefix("cast "), args) {
+            // `numeric(10,2)`, `varchar(3)`: the modifier is kept, as it changes the value.
+            let (t, modifier) = match t.find('(') {
+                Some(i) => (&t[..i], &t[i..]),
+                None => (t, ""),
+            };
+            let target = match t {
+                "int" | "integer" | "bigint" | "smallint" => Some(("bigint", Type::Int)),
+                "num" | "numeric" | "decimal" => Some(("numeric", Type::Num)),
+                "real" | "float" | "double" => Some(("double precision", Type::Num)),
+                "text" | "varchar" | "char" | "character" | "string" => Some(("text", Type::Text)),
+                "date" => Some(("date", Type::Date)),
+                "timestamp" | "datetime" => Some(("timestamp", Type::Timestamp)),
+                "time" => Some(("time", Type::Time)),
+                "bool" | "boolean" => Some(("boolean", Type::Bool)),
+                _ => None,
+            };
+            let x = self.expr(rel, x, ctx);
+            if x.ty == Type::Json && matches!(target, Some((_, Type::Text))) {
+                self.err(
+                    Diagnostic::error(
+                        "type_mismatch",
+                        e.span,
+                        "a json value cast to text keeps its quotes (\"Error\", not Error)",
+                    )
+                    .fixes(&["read the field as text with `->>`: `col -> 'a' ->> 'b'`"]),
+                );
+            }
+            let Some((sql_ty, ty)) = target else {
+                self.err(
+                    Diagnostic::error("unknown_type", name.span, format!("no type '{t}'"))
+                        .fixes(&["cast to one of: int, num, text, date, timestamp, time, bool"]),
+                );
+                return CExpr::unknown();
+            };
+            let sql_ty = match (sql_ty, modifier) {
+                (_, "") => sql_ty.to_string(),
+                ("numeric", m) => format!("numeric{m}"),
+                ("text", m) => format!("varchar{m}"),
+                (_, m) => {
+                    self.err(Diagnostic::error(
+                        "unknown_type",
+                        name.span,
+                        format!("'{t}' takes no length or precision ({m})"),
+                    ));
+                    return CExpr::unknown();
+                }
+            };
+            return CExpr::new(format!("CAST({} AS {sql_ty})", x.sql), 7, ty).with_parts(&[&x]);
+        }
+        if let (op @ ("->" | "->>"), [a, k]) = (name.name.as_str(), args) {
+            let (a, k) = (self.expr(rel, a, ctx), self.expr(rel, k, ctx));
+            if a.ty != Type::Json && a.ty != Type::Unknown {
+                self.err(
+                    Diagnostic::error(
+                        "type_mismatch",
+                        e.span,
+                        format!("`{op}` reads a field of a json value, not of {}", a.ty.name()),
+                    )
+                    .fixes(&["`->` and `->>` apply to json and jsonb columns (and to the result of `->`)"]),
+                );
+            }
+            if !matches!(k.ty, Type::Text | Type::Int | Type::Unknown) {
+                self.err(Diagnostic::error(
+                    "type_mismatch",
+                    e.span,
+                    format!(
+                        "a json field is named by text (or an array position by int), not {}",
+                        k.ty.name()
+                    ),
+                ));
+            }
+            let ty = if op == "->>" { Type::Text } else { Type::Json };
+            // PostgreSQL's array position is an int (`jsonb ->> bigint` does not exist).
+            let key = if k.ty == Type::Int && !matches!(args[1].kind, ExprKind::Int(_)) {
+                format!("CAST({} AS int)", k.sql)
+            } else {
+                paren(&k, 7)
+            };
+            // Parenthesized: SQL's `+` binds tighter than `->>`.
+            let mut c =
+                CExpr::new(format!("({} {op} {key})", paren(&a, 7)), 7, ty).with_parts(&[&a, &k]);
+            // A missing key gives null even when the column is not null; a field with
+            // literal keys has an id of its own, so `is not null` can guard it.
+            c.nullable = true;
+            c.ncols = json_field_id(rel, e).map(|id| BTreeSet::from([id]));
+            c.values = None;
+            return c;
+        }
+        if name.name == "div" {
+            // The integer quotient, truncated toward zero as PostgreSQL's int / int is.
+            let [a, b] = args else {
+                self.err(Diagnostic::error(
+                    "wrong_arguments",
+                    e.span,
+                    format!("div takes 2 arguments, got {}", args.len()),
+                ));
+                return CExpr::unknown();
+            };
+            let (a, b) = (self.expr(rel, a, ctx), self.expr(rel, b, ctx));
+            for x in [&a, &b] {
+                if !x.ty.is_numeric() && x.ty != Type::Unknown {
+                    self.err(Diagnostic::error(
+                        "type_mismatch",
+                        e.span,
+                        format!("div needs numbers, not {}", x.ty.name()),
+                    ));
+                }
+            }
+            let (sql, ty) = if a.ty == Type::Int && b.ty == Type::Int {
+                (format!("({} / {})", paren(&a, 5), paren(&b, 6)), Type::Int)
+            } else {
+                (
+                    format!(
+                        "div(CAST({} AS numeric), CAST({} AS numeric))",
+                        a.sql, b.sql
+                    ),
+                    Type::Num,
+                )
+            };
+            return CExpr::new(sql, 7, ty).with_parts(&[&a, &b]);
+        }
+        if let ("round" | "trunc", [x, n]) = (name.name.as_str(), args) {
+            // PostgreSQL rounds to a number of places only for numeric:
+            // round(double precision, int) does not exist.
+            let (x, n) = (self.expr(rel, x, ctx), self.expr(rel, n, ctx));
+            if n.ty != Type::Int && n.ty != Type::Unknown {
+                self.err(
+                    Diagnostic::error(
+                        "type_mismatch",
+                        e.span,
+                        format!("the number of places is an int, not {}", n.ty.name()),
+                    )
+                    .fixes(&[
+                        "`div(a, b)` is the integer quotient of two ints (`/` keeps the fraction)",
+                    ]),
+                );
+            }
+            if !x.ty.is_numeric() && x.ty != Type::Unknown {
+                self.err(Diagnostic::error(
+                    "type_mismatch",
+                    e.span,
+                    format!("{} needs a number, not {}", name.name, x.ty.name()),
+                ));
+            }
+            return CExpr::new(
+                format!("{}(CAST({} AS numeric), {})", name.name, x.sql, n.sql),
+                7,
+                Type::Num,
+            )
+            .with_parts(&[&x, &n]);
+        }
+        let Some((fname, min, max, ret, propagates)) =
+            FUNCS.iter().find(|f| f.0 == name.name).copied()
+        else {
+            let opts: Vec<String> = FUNCS
+                .iter()
+                .map(|f| f.0.to_string())
+                .chain(["div".to_string()])
+                .chain(AGGS.iter().map(|a| a.to_string()))
+                .collect();
+            self.err(
+                Diagnostic::error(
+                    "unknown_function",
+                    name.span,
+                    format!("no function '{}'", name.name),
+                )
+                .candidates(nearest(&name.name, &opts)),
+            );
+            for a in args {
+                self.expr(rel, a, ctx);
+            }
+            return CExpr::unknown();
+        };
+        if args.len() < min || args.len() > max {
+            self.err(Diagnostic::error(
+                "wrong_arguments",
+                e.span,
+                format!(
+                    "{fname} takes {} argument(s), got {}",
+                    if min == max {
+                        min.to_string()
+                    } else {
+                        format!("{min} or more")
+                    },
+                    args.len()
+                ),
+            ));
+        }
+        let cs: Vec<CExpr> = args.iter().map(|a| self.expr(rel, a, ctx)).collect();
+        // Positions, lengths and parts of a date are ints in PostgreSQL:
+        // left(text, numeric) does not exist. A `/` gives a fraction here.
+        let int_args: &[usize] = match fname {
+            "substring" | "substr" => &[1, 2],
+            "left" | "right" | "lpad" | "rpad" => &[1],
+            "split_part" => &[2],
+            "make_date" => &[0, 1, 2],
+            _ => &[],
+        };
+        for &i in int_args {
+            if cs.get(i).is_some_and(|c| c.ty == Type::Num) {
+                self.err(
+                    Diagnostic::error(
+                        "type_mismatch",
+                        args[i].span,
+                        format!(
+                            "argument {} of {fname} is an int, and this is a fraction (num)",
+                            i + 1
+                        ),
+                    )
+                    .fixes(&[
+                        "`div(a, b)` is the integer quotient of two ints (`/` keeps the fraction)",
+                        "or `cast(<value> as int)` rounds it",
+                    ]),
+                );
+            }
+        }
+        let is_json_fn = fname.starts_with("json_") || fname.starts_with("jsonb_");
+        if is_json_fn {
+            if let Some(j) = cs.first() {
+                if j.ty != Type::Json && j.ty != Type::Unknown {
+                    self.err(Diagnostic::error(
+                        "type_mismatch",
+                        e.span,
+                        format!("{fname} reads a json value, not {}", j.ty.name()),
+                    ));
+                }
+            }
+        }
+        if matches!(fname, "concat" | "concat_ws") && cs.iter().any(|c| c.ty == Type::Json) {
+            self.err(
+                Diagnostic::error(
+                    "type_mismatch",
+                    e.span,
+                    "a json value made into text keeps its quotes (\"Error\", not Error)",
+                )
+                .fixes(&["read the field as text with `->>`: `col -> 'a' ->> 'b'`"]),
+            );
+        }
+        // PostgreSQL has mod and two-argument log for integers and numeric only.
+        let to_numeric = matches!(fname, "mod" | "log") && cs.iter().any(|c| c.ty == Type::Num);
+        let rendered: Vec<String> = cs
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if is_json_fn && i == 0 {
+                    // json and jsonb both arrive as Json: one set of functions serves both.
+                    format!("CAST({} AS jsonb)", c.sql)
+                } else if is_json_fn && c.ty != Type::Text {
+                    format!("CAST({} AS text)", c.sql)
+                } else if to_numeric {
+                    format!("CAST({} AS numeric)", c.sql)
+                } else {
+                    c.sql.clone()
+                }
+            })
+            .collect();
+        // json_* and jsonb_* are the same functions here, applied to jsonb.
+        let fname_sql = fname
+            .strip_prefix("json_")
+            .map_or(fname.to_string(), |r| format!("jsonb_{r}"));
+        let sql = format!("{fname_sql}({})", rendered.join(", "));
+        let ty = match fname {
+            "mod" if cs.iter().any(|c| c.ty == Type::Num) => Type::Num,
+            _ => ret.unwrap_or_else(|| cs.first().map(|c| c.ty).unwrap_or(Type::Unknown)),
+        };
+        let refs: Vec<&CExpr> = cs.iter().collect();
+        let mut out = CExpr::new(sql, 7, ty).with_parts(&refs);
+        if !propagates {
+            match fname {
+                "concat" => {
+                    out.nullable = false;
+                    out.ncols = Some(BTreeSet::new());
+                }
+                "coalesce" => {
+                    out.nullable = cs.iter().all(|c| c.nullable);
+                    out.ncols = if out.nullable {
+                        None
+                    } else {
+                        Some(BTreeSet::new())
+                    };
+                }
+                // a missing key or path gives null even from a column that is not null
+                "nullif"
+                | "jsonb_extract_path_text"
+                | "json_extract_path_text"
+                | "jsonb_extract_path"
+                | "json_extract_path" => {
+                    out.nullable = true;
+                    out.ncols = None;
+                }
+                // null only when the separator is
+                "concat_ws" => {
+                    out.nullable = cs.first().is_some_and(|c| c.nullable);
+                    out.ncols = if out.nullable {
+                        None
+                    } else {
+                        Some(BTreeSet::new())
+                    };
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// `f(...) over (partition ... order ... frame)`.
+    ///
+    /// Where SQL's defaults differ from what the words mean, the meaning wins:
+    /// an ordered aggregate with no frame is a running one over rows (SQL's
+    /// default also takes in the rows tied with the current one), and
+    /// `first_value` / `last_value` / `nth_value` see the whole partition.
+    /// When the result depends on the order of tied rows, the data is asked.
+    #[allow(clippy::too_many_arguments)]
+    fn window(
+        &mut self,
+        rel: &Rel,
+        e: &Expr,
+        func: &Expr,
+        partition: &[Expr],
+        order: &[SortKey],
+        frame: Option<&str>,
+        ctx: &mut Ctx,
+    ) -> CExpr {
+        if !self.window_ok || ctx.group_cols.is_some() {
+            self.err(
+                Diagnostic::error(
+                    "window_placement",
+                    e.span,
+                    "a window function is computed in a `derive` (or `window`) stage of its own",
+                )
+                .fixes(&[
+                    "`derive rk = rank() over (...)`, then `filter rk <= 3` or `sort rk` on the new column",
+                    "over a group's result: `group ... | derive rk = rank() over (order n desc)`",
+                ]),
+            );
+            return CExpr::unknown();
+        }
+        // No window inside a window's own arguments.
+        self.window_ok = false;
+        #[derive(PartialEq)]
+        enum Kind {
+            Rank,
+            Offset,
+            Value,
+            Agg,
+        }
+        let mut cond_sql = None;
+        // An argument the order already fixes: tied rows cannot change the result.
+        let mut det_arg: Option<String> = None;
+        let (kind, head, ty, nullable, arg_ranges): (
+            Kind,
+            String,
+            Type,
+            bool,
+            Option<BTreeSet<usize>>,
+        ) = match &func.kind {
+            ExprKind::Call { name, args } => {
+                let f = name.name.as_str();
+                let cs: Vec<CExpr> = args.iter().map(|a| self.expr(rel, a, ctx)).collect();
+                let list = cs
+                    .iter()
+                    .map(|c| c.sql.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let first_ty = cs.first().map_or(Type::Unknown, |c| c.ty);
+                let spec = match (f, cs.len()) {
+                    ("row_number" | "rank" | "dense_rank", 0) | ("ntile", 1) => {
+                        Some((Kind::Rank, Type::Int, false))
+                    }
+                    ("percent_rank" | "cume_dist", 0) => Some((Kind::Rank, Type::Num, false)),
+                    ("lag" | "lead", 1..=3) => Some((Kind::Offset, first_ty, true)),
+                    ("first_value" | "last_value", 1) | ("nth_value", 2) => {
+                        Some((Kind::Value, first_ty, true))
+                    }
+                    _ => None,
+                };
+                let mut spec = spec;
+                let int_arg =
+                    |c: Option<&CExpr>| c.is_none_or(|c| matches!(c.ty, Type::Int | Type::Unknown));
+                let bad = match f {
+                    "ntile" if !int_arg(cs.first()) => {
+                        Some("ntile takes a whole number of buckets")
+                    }
+                    "lag" | "lead" | "nth_value" if !int_arg(cs.get(1)) => {
+                        Some("the second argument is a whole number of rows")
+                    }
+                    _ => None,
+                };
+                if let Some(msg) = bad {
+                    self.err(Diagnostic::error("type_mismatch", name.span, msg));
+                }
+                if let (true, Some(d)) = (matches!(f, "lag" | "lead"), cs.get(2)) {
+                    if first_ty.is_numeric() && d.ty.is_numeric() {
+                        if d.ty != first_ty {
+                            spec = Some((Kind::Offset, Type::Num, true));
+                        }
+                    } else if d.ty != first_ty && d.ty != Type::Unknown && first_ty != Type::Unknown
+                    {
+                        self.err(Diagnostic::error(
+                            "type_mismatch",
+                            name.span,
+                            format!(
+                                "the default is {}, the value is {}",
+                                d.ty.name(),
+                                first_ty.name()
+                            ),
+                        ));
+                    }
+                }
+                if matches!(f, "first_value" | "last_value" | "nth_value") {
+                    det_arg = cs.first().map(|c| c.sql.clone());
+                }
+                let Some((kind, ty, nullable)) = spec else {
+                    self.err(
+                            Diagnostic::error(
+                                "unknown_function",
+                                name.span,
+                                format!("no window function '{f}' with {} argument(s)", cs.len()),
+                            )
+                            .fixes(&["window functions: row_number() rank() dense_rank() ntile(n) percent_rank() cume_dist() lag(x[, n[, default]]) lead(...) first_value(x) last_value(x) nth_value(x, n), and sum avg min max count stddev stddev_pop stddev_samp variance var_pop var_samp"]),
+                        );
+                    self.window_ok = true;
+                    return CExpr::unknown();
+                };
+                (kind, format!("{f}({list})"), ty, nullable, None)
+            }
+            ExprKind::Agg {
+                func: f,
+                distinct,
+                arg,
+                filter,
+                nulls_skip,
+            } => {
+                if *distinct || matches!(arg, Some(AggArg::Pipeline(_))) {
+                    self.err(Diagnostic::error(
+                        "wrong_arguments",
+                        func.span,
+                        "a window aggregate takes a plain expression (no `distinct`, no pipeline)",
+                    ));
+                    self.window_ok = true;
+                    return CExpr::unknown();
+                }
+                let a = match arg {
+                    Some(AggArg::Expr(x)) => Some(self.expr(rel, x, ctx)),
+                    _ => None,
+                };
+                if a.is_none() && f.name != "count" {
+                    self.err(Diagnostic::error(
+                        "wrong_arguments",
+                        func.span,
+                        format!("{} needs an argument", f.name),
+                    ));
+                }
+                if let Some(x) = filter {
+                    let c = self.expr(rel, x, ctx);
+                    self.need_bool(&c, x.span);
+                    cond_sql = Some(c.sql);
+                }
+                if let Some(a) = &a {
+                    let fname = f.name.as_str();
+                    if matches!(
+                        fname,
+                        "sum"
+                            | "avg"
+                            | "stddev"
+                            | "stddev_pop"
+                            | "stddev_samp"
+                            | "variance"
+                            | "var_pop"
+                            | "var_samp"
+                    ) && !a.ty.is_numeric()
+                        && a.ty != Type::Unknown
+                    {
+                        self.err(Diagnostic::error(
+                            "type_mismatch",
+                            func.span,
+                            format!("{fname} needs a number, not {}", a.ty.name()),
+                        ));
+                    }
+                    if matches!(fname, "min" | "max") {
+                        det_arg = Some(a.sql.clone());
+                    }
+                    // The null rule, as for a group's aggregates.
+                    if a.nullable && !a.is_null_lit {
+                        let acked = a.ncols.as_ref().is_some_and(|s| s.is_subset(&ctx.ack));
+                        if *nulls_skip {
+                            ctx.sites.push(Site {
+                                span: func.span,
+                                sql: a.sql.clone(),
+                                col: a.col,
+                                effect: String::new(),
+                                fixes: vec![],
+                                observe: Some("nulls: skip".into()),
+                            });
+                        } else if !acked {
+                            ctx.sites.push(Site {
+                                span: func.span,
+                                sql: a.sql.clone(),
+                                col: a.col,
+                                effect: format!("are skipped by {fname}"),
+                                fixes: vec![
+                                    format!("`{fname}(x) nulls: skip over (...)` says skipping is intended"),
+                                    format!("`{fname}(x ?? <default>)` counts them with a value"),
+                                ],
+                                observe: None,
+                            });
+                        }
+                    }
+                }
+                let ty = match f.name.as_str() {
+                    "count" => Type::Int,
+                    "avg" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop"
+                    | "var_samp" => Type::Num,
+                    "bool_and" | "bool_or" => Type::Bool,
+                    _ => a.as_ref().map_or(Type::Unknown, |a| a.ty),
+                };
+                let head = match &a {
+                    Some(a) => format!("{}({})", f.name.to_uppercase(), a.sql),
+                    None => "COUNT(*)".to_string(),
+                };
+                let ranges = a.as_ref().map(|a| a.ranges.clone()).unwrap_or_default();
+                // The fan-out rule covers window aggregates too.
+                if matches!(
+                    f.name.as_str(),
+                    "count"
+                        | "sum"
+                        | "avg"
+                        | "stddev"
+                        | "stddev_pop"
+                        | "stddev_samp"
+                        | "variance"
+                        | "var_pop"
+                        | "var_samp"
+                ) {
+                    let hit = if ranges.is_empty() {
+                        rel.had_to_many
+                    } else {
+                        ranges
+                            .iter()
+                            .filter_map(|i| rel.ents.get(*i))
+                            .any(|en| en.multiplied)
+                    };
+                    if hit {
+                        self.fanout(
+                            e.span,
+                            "a to-many join repeated the rows this aggregates",
+                            vec!["aggregate before the join".into()],
+                        );
+                    }
+                }
+                (Kind::Agg, head, ty, f.name != "count", Some(ranges))
+            }
+            _ => unreachable!("the parser attaches `over` to a call or an aggregate"),
+        };
+        let _ = arg_ranges;
+        let mut ids: BTreeSet<u32> = BTreeSet::new();
+        let mut all_cols = true;
+        let mut tie_items: Vec<String> = Vec::new();
+        let mut parts = Vec::new();
+        for p in partition {
+            let c = self.expr(rel, p, ctx);
+            match c.col {
+                Some(id) => {
+                    ids.insert(id);
+                }
+                None => all_cols = false,
+            }
+            // Rows with no partition key share a partition, as a group's would.
+            if c.nullable && !c.ncols.as_ref().is_some_and(|s| s.is_subset(&ctx.ack)) {
+                ctx.sites.push(Site {
+                    span: p.span,
+                    sql: c.sql.clone(),
+                    col: c.col,
+                    effect: String::new(),
+                    fixes: vec![],
+                    observe: Some("rows with no partition key form one partition".into()),
+                });
+            }
+            tie_items.push(c.sql.clone());
+            parts.push(c.sql);
+        }
+        let mut keys = Vec::new();
+        for k in order {
+            let c = self.expr(rel, &k.expr, ctx);
+            match c.col {
+                Some(id) => {
+                    ids.insert(id);
+                }
+                None => all_cols = false,
+            }
+            // The null rule, as for `sort`.
+            if c.nullable && !c.ncols.as_ref().is_some_and(|s| s.is_subset(&ctx.ack)) {
+                let stated = match k.nulls {
+                    Some(NullsOrder::First) => Some("nulls: first"),
+                    Some(NullsOrder::Last) => Some("nulls: last"),
+                    None => None,
+                };
+                ctx.sites.push(Site {
+                    span: k.expr.span,
+                    sql: c.sql.clone(),
+                    col: c.col,
+                    effect: if stated.is_some() {
+                        String::new()
+                    } else {
+                        "are ordered last".to_string()
+                    },
+                    fixes: if stated.is_some() {
+                        vec![]
+                    } else {
+                        vec!["add `nulls: first` or `nulls: last` to the window's order key".into()]
+                    },
+                    observe: stated.map(str::to_string),
+                });
+            }
+            let mut s = paren(&c, 4);
+            tie_items.push(s.clone());
+            if k.desc {
+                s.push_str(" DESC");
+            }
+            match k.nulls {
+                Some(NullsOrder::First) => s.push_str(" NULLS FIRST"),
+                Some(NullsOrder::Last) => s.push_str(" NULLS LAST"),
+                None if c.nullable && k.desc => s.push_str(" NULLS LAST"),
+                None => {}
+            }
+            keys.push(s);
+        }
+        self.window_ok = true;
+        self.saw_window = true;
+        if order.is_empty() && kind != Kind::Agg {
+            self.err(
+                Diagnostic::error(
+                    "window_order",
+                    e.span,
+                    "this window function depends on the order of the rows, and none is stated",
+                )
+                .fixes(&["`over (partition <columns> order <keys>)`"]),
+            );
+            return CExpr::unknown();
+        }
+        if let Some(f) = frame {
+            let problem = if order.is_empty() {
+                Some("a frame counts rows in the window's order, and none is stated".to_string())
+            } else {
+                check_frame(f).err()
+            };
+            if let Some(msg) = problem {
+                self.err(
+                    Diagnostic::error("window_frame", e.span, msg).fixes(&[
+                        "`rows between <start> and <end>`, each of `unbounded preceding`, `<n> preceding`, `current row`, `<n> following`, `unbounded following`, start before end",
+                    ]),
+                );
+                return CExpr::unknown();
+            }
+        }
+        if frame.is_some() && matches!(kind, Kind::Rank | Kind::Offset) {
+            self.err(Diagnostic::error(
+                "wrong_arguments",
+                e.span,
+                "this window function takes no frame",
+            ));
+            return CExpr::unknown();
+        }
+        let frame_sql = match (frame, &kind) {
+            (Some(f), _) => Some(f.to_string()),
+            (None, Kind::Agg) if !order.is_empty() => {
+                Some("ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".to_string())
+            }
+            (None, Kind::Value) => {
+                Some("ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING".to_string())
+            }
+            _ => None,
+        };
+        // Does the result depend on how tied rows are ordered?
+        let rank_like = match &func.kind {
+            ExprKind::Call { name, .. } => {
+                matches!(
+                    name.name.as_str(),
+                    "rank" | "dense_rank" | "percent_rank" | "cume_dist"
+                )
+            }
+            _ => false,
+        };
+        let row_frame = frame_sql.as_deref().is_some_and(|f| f.starts_with("ROWS"));
+        let whole = frame_sql.as_deref()
+            == Some("ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING");
+        let _ = all_cols;
+        let fixed = det_arg.is_some_and(|a| tie_items.contains(&a))
+            || frame_sql.as_deref() == Some("ROWS BETWEEN CURRENT ROW AND CURRENT ROW");
+        let order_matters = !order.is_empty()
+            && !rank_like
+            && !fixed
+            && (kind != Kind::Agg || (row_frame && !whole));
+        // More columns than a key still identify a row.
+        let unique = rel.keys.iter().any(|k| k.is_subset(&ids));
+        if order_matters && !unique {
+            let items: Vec<String> = tie_items
+                .iter()
+                .enumerate()
+                .map(|(i, s)| format!("{s} AS w{i}"))
+                .collect();
+            let names: Vec<String> = (0..tie_items.len()).map(|i| format!("w{i}")).collect();
+            let mut base = rel.block.clone();
+            base.order_by.clear();
+            let sql = format!(
+                "SELECT COUNT(*) AS k FROM (SELECT 1 FROM ({inner}) q GROUP BY {names} HAVING COUNT(*) > 1) x",
+                inner = base.render(&items.join(", "), " "),
+                names = names.join(", "),
+            );
+            self.probe(
+                "window_ties",
+                "fail",
+                e.span,
+                "k sets of rows tie on this window's partition and order, so which comes first is arbitrary and the result depends on it".into(),
+                vec![
+                    "add columns to the window's order until it identifies a row".into(),
+                    "or use rank() / dense_rank(), which give tied rows the same value".into(),
+                ],
+                sql,
+            );
+        }
+        let mut over = Vec::new();
+        if !parts.is_empty() {
+            over.push(format!("PARTITION BY {}", parts.join(", ")));
+        }
+        if !keys.is_empty() {
+            over.push(format!("ORDER BY {}", keys.join(", ")));
+        }
+        if let Some(f) = frame_sql {
+            over.push(f);
+        }
+        let filter = cond_sql.map_or(String::new(), |c| format!(" FILTER (WHERE {c})"));
+        let mut out = CExpr::new(format!("{head}{filter} OVER ({})", over.join(" ")), 7, ty);
+        out.nullable = nullable;
+        out.ncols = None;
+        out.ranges = (0..rel.ents.len()).collect();
+        out
+    }
+
+    fn fanout(&mut self, span: Span, what: &str, fixes: Vec<String>) {
+        self.err(
+            Diagnostic::error(
+                "fanout",
+                span,
+                format!("{what}, so the result would count some rows more than once"),
+            )
+            .fix_strings(fixes),
+        );
+    }
+
+    fn agg(
+        &mut self,
+        rel: &Rel,
+        e: &Expr,
+        func: &Ident,
+        distinct: bool,
+        arg: Option<&AggArg>,
+        filter: Option<&Expr>,
+        nulls_skip: bool,
+        ctx: &mut Ctx,
+    ) -> CExpr {
+        let f = func.name.as_str();
+        let dup_sensitive = !distinct
+            && matches!(
+                f,
+                "count"
+                    | "sum"
+                    | "avg"
+                    | "stddev"
+                    | "stddev_pop"
+                    | "stddev_samp"
+                    | "variance"
+                    | "var_pop"
+                    | "var_samp"
+            );
+        let in_group = ctx.group_cols.is_some() && !ctx.in_agg;
+
+        // What does the argument name?
+        let mut rel_path: Option<(usize, Vec<Relationship>, Option<String>)> = None;
+        let mut entity: Option<usize> = None;
+        let mut pipe: Option<&Pipeline> = None;
+        let mut plain: Option<&Expr> = None;
+        match arg {
+            None => {}
+            Some(AggArg::Pipeline(p)) => pipe = Some(p),
+            Some(AggArg::Expr(x)) => {
+                plain = Some(x);
+                if let ExprKind::Path(path) = &x.kind {
+                    if matches!(self.lookup(rel, path), Found::None) {
+                        let ent = if path.len() == 1 {
+                            rel.ents.iter().position(|en| en.qual == path[0].name)
+                        } else {
+                            None
+                        };
+                        if let (true, Some(i)) = (in_group, ent) {
+                            entity = Some(i);
+                            plain = None;
+                        } else {
+                            match self.resolve_rel_path(rel, path) {
+                                // Among a group's aggregates, `avg(customer.credit)`
+                                // reads one value per row: a plain aggregate.
+                                RelPath::Found { hops, column, .. }
+                                    if in_group
+                                        && column.is_some()
+                                        && hops.iter().all(|h| h.to_one) => {}
+                                RelPath::Found { ent, hops, column } => {
+                                    rel_path = Some((ent, hops, column));
+                                    plain = None;
+                                }
+                                RelPath::Bad(d) => {
+                                    self.err(d);
+                                    return CExpr::unknown();
+                                }
+                                RelPath::NotRel => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // sum(items.qty * items.price): an expression over the rows of one path.
+        let mut over: Option<Expr> = None;
+        if let (Some(x), false, None) = (plain, in_group, &rel_path) {
+            if !matches!(x.kind, ExprKind::Path(_)) && ctx.group_cols.is_none() {
+                let mut found: Vec<(usize, Vec<Relationship>)> = Vec::new();
+                let mut bad = None;
+                let mut probe = x.clone();
+                paths_mut(&mut probe, &mut |p| {
+                    if !matches!(self.lookup(rel, p), Found::None) {
+                        return;
+                    }
+                    match self.resolve_rel_path(rel, p) {
+                        RelPath::Found {
+                            ent,
+                            hops,
+                            column: Some(_),
+                        } => {
+                            let same = |(e2, h2): &(usize, Vec<Relationship>)| {
+                                *e2 == ent
+                                    && h2.len() == hops.len()
+                                    && h2.iter().zip(&hops).all(|(a, b)| a.name == b.name)
+                            };
+                            if !found.iter().any(same) {
+                                found.push((ent, hops));
+                            }
+                        }
+                        RelPath::Bad(d) => bad = Some(d),
+                        _ => {}
+                    }
+                });
+                if let Some(d) = bad {
+                    self.err(d);
+                    return CExpr::unknown();
+                }
+                if found.len() > 1 {
+                    let names: Vec<String> = found
+                        .iter()
+                        .map(|(_, h)| {
+                            h.iter()
+                                .map(|r| r.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(".")
+                        })
+                        .collect();
+                    self.err(
+                        Diagnostic::error(
+                            "mixed_paths",
+                            e.span,
+                            format!("{f}(...) combines values from different sets of related rows: {}", names.join(", ")),
+                        )
+                        .fixes(&[
+                            "aggregate each path on its own, then combine the results",
+                            "or write the aggregate over a sub-pipeline: sum(<relationship> | join ... | keep <expression>)",
+                        ]),
+                    );
+                    return CExpr::unknown();
+                }
+                if let Some((ent, hops)) = found.pop() {
+                    // Inside the related rows, each such path is `<last hop>.<column>`.
+                    let last = hops[hops.len() - 1].name.clone();
+                    paths_mut(&mut probe, &mut |p| {
+                        if matches!(self.lookup(rel, p), Found::None)
+                            && matches!(
+                                self.resolve_rel_path(rel, p),
+                                RelPath::Found {
+                                    column: Some(_),
+                                    ..
+                                }
+                            )
+                        {
+                            let col = p[p.len() - 1].clone();
+                            let q = Ident {
+                                name: last.clone(),
+                                span: p[0].span,
+                            };
+                            *p = vec![q, col];
+                        }
+                    });
+                    rel_path = Some((ent, hops, None));
+                    over = Some(probe);
+                    plain = None;
+                }
+            }
+        }
+        let upper = f.to_uppercase();
+        let result_ty = |arg_ty: Type| match f {
+            "count" => Type::Int,
+            "avg" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop"
+            | "var_samp" => Type::Num,
+            "bool_and" | "bool_or" => Type::Bool,
+            _ => arg_ty,
+        };
+
+        // 1. count(<entity in scope>) inside a group: rows of that entity.
+        if let Some(i) = entity {
+            let en = rel.ents[i].clone();
+            if en.grouped {
+                self.err(
+                    Diagnostic::error(
+                        "no_entity",
+                        e.span,
+                        format!("an earlier `group` folded the rows of '{}', so they can no longer be counted here", en.qual),
+                    )
+                    .fixes(&["count them in that `group` and sum the counts here"]),
+                );
+                return CExpr::unknown();
+            }
+            if f != "count" {
+                self.err(
+                    Diagnostic::error(
+                        "wrong_arguments",
+                        e.span,
+                        format!("'{}' is a relation; only count(...) takes one", en.qual),
+                    )
+                    .fixes(&["name a column: sum(<relation>.<column>)"]),
+                );
+                return CExpr::unknown();
+            }
+            let pk: Vec<Col> = self
+                .cat
+                .table(&en.table)
+                .map(|t| t.primary_key.clone())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|n| ent_col(rel, i, n).cloned())
+                .collect();
+            let single_pk = if pk.len() == 1 {
+                Some(pk[0].sql.clone())
+            } else {
+                None
+            };
+            let mut c = if distinct {
+                match &single_pk {
+                    Some(k) => CExpr::new(format!("COUNT(DISTINCT {k})"), 7, Type::Int),
+                    None => {
+                        self.err(Diagnostic::error("wrong_arguments", e.span, format!("count(distinct {}) needs its single-column primary key in the relation", en.qual)));
+                        CExpr::unknown()
+                    }
+                }
+            } else if en.multiplied {
+                self.fanout(
+                    e.span,
+                    &format!("a join repeated the rows of '{}'", en.qual),
+                    vec![
+                        format!("`count(distinct {})` counts each one once", en.qual),
+                        "or aggregate before the join".into(),
+                    ],
+                );
+                CExpr::unknown()
+            } else if en.null_ext {
+                match &single_pk {
+                    Some(k) => CExpr::new(format!("COUNT({k})"), 7, Type::Int),
+                    None => {
+                        self.err(Diagnostic::error("wrong_arguments", e.span, format!("counting '{}' across an outer join needs its primary key in the relation", en.qual)));
+                        CExpr::unknown()
+                    }
+                }
+            } else {
+                CExpr::new("COUNT(*)", 7, Type::Int)
+            };
+            if let Some(x) = filter {
+                ctx.in_agg = true;
+                let saved = ctx.effect;
+                ctx.effect = "are not counted";
+                let cond = self.expr(rel, x, ctx);
+                ctx.effect = saved;
+                ctx.in_agg = false;
+                self.need_bool(&cond, x.span);
+                if c.ty != Type::Unknown {
+                    c.sql.push_str(&format!(" FILTER (WHERE {})", cond.sql));
+                }
+            }
+            c.has_agg = true;
+            return c;
+        }
+
+        // 2. An aggregate over related rows: evaluated per row of this relation.
+        if rel_path.is_some() || pipe.is_some() {
+            // Among a group's aggregates it is one value per group only when each
+            // group is one row: the keys hold a key of the rows, and the columns
+            // the relationship starts from are keys (so SQL may read them).
+            let per_group = ctx.group_cols.is_some() && !ctx.in_agg;
+            if ctx.group_cols.is_some() && !(per_group && self.group.one_row && pipe.is_none()) {
+                self.no_sub_in_group(ctx, e.span);
+                return CExpr::unknown();
+            }
+            // Hosted here: this aggregate may become a join of the block (below).
+            let saved_host = self.agg_host.take();
+            let host = saved_host
+                .clone()
+                .filter(|h| *h == rel.block.from && pipe.is_none());
+            let enclosing: HashSet<u32> = rel
+                .cols
+                .iter()
+                .chain(self.outer.iter().flatten())
+                .map(|c| c.id)
+                .collect();
+            let hits = self.outer_hits.len();
+            self.outer.push(rel.cols.clone());
+            self.outer_tables
+                .push(rel.ents.iter().map(|e| e.table.clone()).collect());
+            self.depth += 1;
+            // The pairs that tie the related rows to this row, for a path.
+            let mut ties: Vec<(String, String)> = Vec::new();
+            let mut last_hop = String::new();
+            let (mut sub, column, ranges): (Rel, Option<Col>, BTreeSet<usize>) =
+                match (&rel_path, pipe) {
+                    (Some((ent, hops, column)), _) => {
+                        let (sub, t) = self.hops_rel(rel, *ent, hops, How::Pair, e.span);
+                        ties = t;
+                        last_hop = hops[hops.len() - 1].name.clone();
+                        let last = sub.ents.len().saturating_sub(1);
+                        let col = column
+                            .as_ref()
+                            .and_then(|n| ent_col(&sub, last, n).cloned());
+                        (sub, col, BTreeSet::from([*ent]))
+                    }
+                    (None, Some(p)) => {
+                        let sub = self.correlated_sub(rel, p, f, |cx| cx.pipeline(p, Some(rel)));
+                        let col = if sub.cols.len() == 1 && f != "count" {
+                            Some(sub.cols[0].clone())
+                        } else {
+                            None
+                        };
+                        (sub, col, (0..rel.ents.len()).collect())
+                    }
+                    (None, None) => unreachable!("guarded above"),
+                };
+            if sub.block.phase != Phase::Rows {
+                sub = self.wrap(sub, None);
+            }
+            if let Some(cond) = filter {
+                let mut paths = Vec::new();
+                nav_paths(cond, &mut paths);
+                for p in paths {
+                    self.prejoin(&mut sub, p);
+                }
+            }
+            if let Some(cond) = filter {
+                let mut fctx = Ctx::row("are not aggregated");
+                null_tests(cond, &sub, &mut fctx.ack);
+                let c = self.expr(&sub, cond, &mut fctx);
+                self.flush_sites(&sub.block, std::mem::take(&mut fctx.sites));
+                sub.block.wheres.push(paren(&c, 1));
+            }
+            // The value aggregated, when it is an expression over the related rows.
+            let column = match &over {
+                None => column,
+                Some(x) => {
+                    let mut xctx = Ctx::row("make the value null");
+                    let v = self.expr(&sub, x, &mut xctx);
+                    self.flush_sites(&sub.block, std::mem::take(&mut xctx.sites));
+                    Some(Col {
+                        id: 0,
+                        qual: None,
+                        name: String::new(),
+                        sql: v.sql.clone(),
+                        ty: v.ty,
+                        nullable: v.nullable,
+                        origin: None,
+                        ranges: v.ranges.clone(),
+                        values: None,
+                    })
+                }
+            };
+            self.depth -= 1;
+            self.outer.pop();
+            self.outer_tables.pop();
+            self.agg_host = saved_host;
+            let inner = match (&column, f) {
+                (Some(c), _) => {
+                    if c.nullable && !nulls_skip {
+                        self.null_site_unprobed(&Site {
+                            span: e.span,
+                            sql: c.sql.clone(),
+                            col: None,
+                            effect: format!("are skipped by {f}"),
+                            fixes: vec![format!(
+                                "`{f}(...) nulls: skip` says skipping is intended"
+                            )],
+                            observe: None,
+                        });
+                    }
+                    if dup_sensitive
+                        && c.ranges
+                            .iter()
+                            .any(|i| sub.ents.get(*i).is_some_and(|en| en.multiplied))
+                    {
+                        self.fanout(e.span, "the path repeats the rows this column comes from", vec!["aggregate over a path that ends at the column's own table".into()]);
+                    }
+                    if matches!(
+                        f,
+                        "sum"
+                            | "avg"
+                            | "stddev"
+                            | "stddev_pop"
+                            | "stddev_samp"
+                            | "variance"
+                            | "var_pop"
+                            | "var_samp"
+                    ) && !c.ty.is_numeric()
+                        && c.ty != Type::Unknown
+                    {
+                        self.err(Diagnostic::error(
+                            "type_mismatch",
+                            e.span,
+                            format!("{f} needs a number, not {}", c.ty.name()),
+                        ));
+                    }
+                    format!(
+                        "{upper}({}{})",
+                        if distinct { "DISTINCT " } else { "" },
+                        c.sql
+                    )
+                }
+                (None, "count") if !distinct => "COUNT(*)".to_string(),
+                _ => {
+                    self.err(
+                        Diagnostic::error(
+                            "wrong_arguments",
+                            e.span,
+                            format!("{f} needs a column: which value of the related rows?"),
+                        )
+                        .fixes(&["write the path to a column, for example sum(orders.total)"]),
+                    );
+                    return CExpr::unknown();
+                }
+            };
+            let ty = result_ty(column.as_ref().map(|c| c.ty).unwrap_or(Type::Int));
+            // The rows of a path, aggregated per row of this relation, are one
+            // grouped pass joined on the relationship's columns:
+            //   LEFT JOIN (SELECT k, agg(..) AS v FROM <path> GROUP BY k) ON k = <row>
+            // rather than a subquery run once per row (98 s on a table with no
+            // index on the foreign key, where the join took 0.06 s). The value is
+            // the same: no related rows gives no joined row, so a count is 0
+            // (COALESCE) and the other aggregates null, as over an empty set; a
+            // null link matches no group in either form. It stays a subquery when
+            // the condition or the aggregated value reads the enclosing row (one
+            // grouping cannot serve every row), for a pipeline (which may take or
+            // group its rows), inside a sub-pipeline or a window, and where the
+            // stage cannot take a join (`hosting`).
+            let reads_row = self.outer_hits[hits..]
+                .iter()
+                .any(|id| enclosing.contains(id));
+            if per_group
+                && (reads_row || ties.iter().any(|(_, o)| !self.group.keys_sql.contains(o)))
+            {
+                self.no_sub_in_group(ctx, e.span);
+                return CExpr::unknown();
+            }
+            // The grouped pass evaluates the value and the condition over every
+            // related row, also those of rows a filter leaves out, so an error
+            // there (a cast, a division by zero) would fail the whole query where
+            // the subquery never meets it. Only what cannot raise goes into it.
+            let safe = filter.is_none_or(cannot_raise) && over.as_ref().is_none_or(cannot_raise);
+            let joined = match host {
+                Some(host) if safe && !reads_row && !ties.is_empty() && rel_path.is_some() => {
+                    let mut b = sub.block.clone();
+                    b.group_by = Some(ties.iter().map(|(i, _)| i.clone()).collect());
+                    if let Some(r) = self.key_restriction(&rel.block, &ties) {
+                        b.wheres.push(r);
+                    }
+                    let mut items: Vec<String> = ties
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (k, _))| format!("{k} AS k{i}"))
+                        .collect();
+                    items.push(format!("{inner} AS v"));
+                    let alias = self.alias(&format!("{last_hop}_agg"));
+                    self.agg_aliases.push(alias.clone());
+                    let on: Vec<String> = ties
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (_, o))| format!("{}.k{i} = {o}", qi(&alias)))
+                        .collect();
+                    self.pending_joins.push((
+                        host,
+                        format!(
+                            "LEFT JOIN ({}) AS {} ON {}",
+                            b.render(&items.join(", "), " "),
+                            qi(&alias),
+                            on.join(" AND ")
+                        ),
+                    ));
+                    Some(if f == "count" {
+                        format!("COALESCE({}.v, 0)", qi(&alias))
+                    } else {
+                        format!("{}.v", qi(&alias))
+                    })
+                }
+                _ => None,
+            };
+            let mut c = match joined {
+                Some(sql) => CExpr::new(sql, 7, ty),
+                None => {
+                    let t: Vec<String> = ties.iter().map(|(i, o)| format!("{i} = {o}")).collect();
+                    sub.block.wheres.splice(0..0, t);
+                    CExpr::new(format!("({})", sub.block.render(&inner, " ")), 7, ty)
+                }
+            };
+            c.ranges = ranges;
+            c.has_agg |= per_group;
+            if f != "count" {
+                c.nullable = true;
+                c.ncols = None;
+            }
+            return c;
+        }
+
+        // 3. A plain aggregate over the rows of a group.
+        if !in_group {
+            let d = if ctx.in_agg {
+                Diagnostic::error(
+                    "nested_aggregate",
+                    e.span,
+                    "an aggregate cannot contain another aggregate",
+                )
+                .fixes(&[
+                    "an aggregate's `where` takes everything after it: to combine two aggregates, parenthesize each with its `where`: `(count() where a = 1) / count()`",
+                    "to aggregate an aggregate, use one `group`, then a second `group` over its result",
+                ])
+            } else if let Some(d) = self.indirect_aggregate(rel, e.span, f, plain) {
+                d
+            } else {
+                Diagnostic::error("aggregate_outside_group", e.span, format!("{f}(...) over a column needs a `group`; here every row stands alone"))
+                    .fixes(&[
+                        "`group <keys> : name = aggregate(...)` aggregates rows",
+                        "an aggregate over a relationship is allowed here: count(orders), sum(orders.total)",
+                    ])
+            };
+            self.err(d);
+            return CExpr::unknown();
+        }
+        ctx.in_agg = true;
+        let a = plain.map(|x| self.expr(rel, x, ctx));
+        let cond = filter.map(|x| {
+            let saved = ctx.effect;
+            ctx.effect = "are not aggregated";
+            let c = self.expr(rel, x, ctx);
+            ctx.effect = saved;
+            c
+        });
+        ctx.in_agg = false;
+        if a.is_none() && f != "count" {
+            self.err(Diagnostic::error(
+                "wrong_arguments",
+                e.span,
+                format!("{f} needs an argument"),
+            ));
+            return CExpr::unknown();
+        }
+        if let Some(a) = &a {
+            if matches!(
+                f,
+                "sum"
+                    | "avg"
+                    | "stddev"
+                    | "stddev_pop"
+                    | "stddev_samp"
+                    | "variance"
+                    | "var_pop"
+                    | "var_samp"
+            ) && !a.ty.is_numeric()
+                && a.ty != Type::Unknown
+            {
+                self.err(Diagnostic::error(
+                    "type_mismatch",
+                    e.span,
+                    format!("{f} needs a number, not {}", a.ty.name()),
+                ));
+            }
+            if a.nullable && nulls_skip {
+                ctx.sites.push(Site {
+                    span: e.span,
+                    sql: a.sql.clone(),
+                    col: a.col,
+                    effect: String::new(),
+                    fixes: vec![],
+                    observe: Some("nulls: skip".into()),
+                });
+            }
+            if a.nullable && !nulls_skip && !a.is_null_lit {
+                let mut ack = ctx.ack.clone();
+                if let Some(cond) = filter {
+                    not_null_conjuncts_b(cond, rel, &mut ack);
+                }
+                let acked = a.ncols.as_ref().is_some_and(|s| s.is_subset(&ack));
+                if !acked {
+                    ctx.sites.push(Site {
+                        span: e.span,
+                        sql: a.sql.clone(),
+                        col: a.col,
+                        effect: format!("are skipped by {f}"),
+                        fixes: vec![
+                            format!("`{f}(x) nulls: skip` says skipping is intended"),
+                            format!("`{f}(x ?? <default>)` counts them with a value"),
+                        ],
+                        observe: None,
+                    });
+                }
+            }
+        }
+        if dup_sensitive {
+            let hit: Vec<String> = match &a {
+                Some(a) if !a.ranges.is_empty() => a
+                    .ranges
+                    .iter()
+                    .filter_map(|i| rel.ents.get(*i))
+                    .filter(|en| en.multiplied)
+                    .map(|en| en.qual.clone())
+                    .collect(),
+                _ if rel.had_to_many => vec![String::new()],
+                _ => Vec::new(),
+            };
+            if let Some(q) = hit.first() {
+                if q.is_empty() {
+                    let ents: Vec<String> = rel
+                        .ents
+                        .iter()
+                        .map(|en| format!("`count({})`", en.qual))
+                        .collect();
+                    self.fanout(
+                        e.span,
+                        "a to-many join came before this, and the aggregate does not say which rows it ranges over",
+                        vec![format!("say what to count: {}", ents.join(" or ")), "or aggregate before the join".into()],
+                    );
+                } else {
+                    self.fanout(
+                        e.span,
+                        &format!("a join repeated the rows of '{q}' that this aggregates"),
+                        vec![
+                            "aggregate before the join".into(),
+                            format!("or compute it per row of '{q}' with an aggregate over a relationship"),
+                        ],
+                    );
+                }
+            }
+        }
+        let mut sql = match &a {
+            None => "COUNT(*)".to_string(),
+            Some(a) => format!(
+                "{upper}({}{})",
+                if distinct { "DISTINCT " } else { "" },
+                a.sql
+            ),
+        };
+        if let Some(c) = &cond {
+            sql.push_str(&format!(" FILTER (WHERE {})", c.sql));
+        }
+        let mut out = CExpr::new(
+            sql,
+            7,
+            result_ty(a.as_ref().map(|a| a.ty).unwrap_or(Type::Int)),
+        );
+        out.has_agg = true;
+        // A sample standard deviation or variance is null for a group of one row.
+        if f != "count"
+            && (ctx.no_keys
+                || cond.is_some()
+                || matches!(f, "stddev" | "stddev_samp" | "variance" | "var_samp")
+                || a.as_ref().is_some_and(|a| a.nullable))
+        {
+            out.nullable = true;
+            out.ncols = None;
+        }
+        out
+    }
+}
+
+/// Columns the predicate tests with `is null` / `is not null` anywhere in its
+/// and/or/not structure: the program has said what it wants for their nulls.
+fn null_tests(e: &Expr, rel: &Rel, out: &mut BTreeSet<u32>) {
+    match &e.kind {
+        ExprKind::Binary(BinOp::And | BinOp::Or, a, b) => {
+            null_tests(a, rel, out);
+            null_tests(b, rel, out);
+        }
+        ExprKind::Not(x) => null_tests(x, rel, out),
+        ExprKind::IsNull { expr, .. } => {
+            if let ExprKind::Path(p) = &expr.kind {
+                if let Some(id) = tested_col(rel, p) {
+                    out.insert(id);
+                }
+            } else if let Some(id) = json_field_id(rel, expr) {
+                out.insert(id);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// An id for `col -> 'a' ->> 'b'` (literal keys, operators included: `->` can give a json
+/// null where `->>` gives SQL's null), so that `x ->> 'a' is not null and ...` guards it
+/// as it guards a column.
+fn json_field_id(rel: &Rel, e: &Expr) -> Option<u32> {
+    let mut steps = Vec::new();
+    let mut cur = e;
+    loop {
+        match &cur.kind {
+            ExprKind::Call { name, args }
+                if (name.name == "->" || name.name == "->>") && args.len() == 2 =>
+            {
+                let key = match &args[1].kind {
+                    ExprKind::Str(s) => format!("s{}:{s}", s.len()),
+                    ExprKind::Int(i) => format!("i{i}"),
+                    _ => return None,
+                };
+                steps.push(format!("{}{key}", name.name));
+                cur = &args[0];
+            }
+            ExprKind::Path(p) => {
+                steps.reverse();
+                // Reached through relationships (`site.env.temp`): the id is the one a
+                // dotted path gets (`nav_id`), so `site.env.temp is not null` guards
+                // `site.env ->> 'temp'` and the dotted form alike.
+                if find(&rel.cols, p).is_empty() && p.len() >= 2 {
+                    let n = steps.len();
+                    let mut full = p.clone();
+                    for (i, s) in steps.iter().enumerate() {
+                        let op = if i + 1 == n { "->>" } else { "->" };
+                        let key = s.strip_prefix(op)?.strip_prefix('s')?;
+                        let (_, name) = key.split_once(':')?;
+                        full.push(Ident {
+                            name: name.to_string(),
+                            span: p[0].span,
+                        });
+                    }
+                    return Some(nav_id(&full));
+                }
+                let base = tested_col(rel, p)?;
+                let mut h: u32 = 0x811c_9dc5;
+                for b in format!("json|{base}|{}", steps.join("|")).bytes() {
+                    h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+                }
+                return Some(h | 0x8000_0000);
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Columns a filter proves non-null for later stages: top-level `x is not null` conjuncts.
+fn not_null_conjuncts(e: &Expr, rel: &Rel, out: &mut HashSet<u32>) {
+    match &e.kind {
+        ExprKind::Binary(BinOp::And, a, b) => {
+            not_null_conjuncts(a, rel, out);
+            not_null_conjuncts(b, rel, out);
+        }
+        ExprKind::IsNull {
+            expr,
+            negated: true,
+        } => {
+            if let ExprKind::Path(p) = &expr.kind {
+                if let Some(id) = tested_col(rel, p) {
+                    out.insert(id);
+                }
+            } else if let Some(id) = json_field_id(rel, expr) {
+                out.insert(id);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn not_null_conjuncts_b(e: &Expr, rel: &Rel, out: &mut BTreeSet<u32>) {
+    let mut h = HashSet::new();
+    not_null_conjuncts(e, rel, &mut h);
+    out.extend(h);
+}
+
+fn is_literal(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Int(_)
+            | ExprKind::Num(_)
+            | ExprKind::Str(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Null
+            | ExprKind::Typed(..)
+    )
+}
+
+/// Top-level `a = b` conjuncts between two column paths.
+fn eq_pairs<'e>(e: &'e Expr, out: &mut Vec<(&'e [Ident], &'e [Ident])>) {
+    match &e.kind {
+        ExprKind::Binary(BinOp::And, a, b) => {
+            eq_pairs(a, out);
+            eq_pairs(b, out);
+        }
+        ExprKind::Binary(BinOp::Eq, a, b) => {
+            if let (ExprKind::Path(p), ExprKind::Path(q)) = (&a.kind, &b.kind) {
+                out.push((p, q));
+            }
+        }
+        _ => {}
+    }
+}

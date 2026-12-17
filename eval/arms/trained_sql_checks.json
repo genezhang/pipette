@@ -1,0 +1,14 @@
+{
+  "name": "trained_sql_checks",
+  "description": "For a model trained on SQL with the checks (S2): the trained_sql prompt; queries run through pipette run --lang sql.",
+  "system_prompt": "prompts/trained_sql.md",
+  "schema_render": "sql_ddl",
+  "executor": [
+    "python3",
+    "executors/pipette_run.py"
+  ],
+  "env": {
+    "PIPETTE_RUN_FLAGS": "--lang sql --observe-nulls --probe-timeout-ms 30000"
+  },
+  "empty_feedback": true
+}

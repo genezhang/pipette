@@ -1,0 +1,14 @@
+{
+  "name": "sql_checks",
+  "description": "SQL with Pipette's checks: the conventions prompt plus a list of the checks; the query runs through `pipette run --lang sql`, which runs the checks' data probes and the query in one snapshot and returns check failures with their fixes. Lenient nulls, as the Pipette arms.",
+  "system_prompt": "prompts/sql_checks.md",
+  "schema_render": "sql_ddl",
+  "executor": [
+    "python3",
+    "executors/pipette_run.py"
+  ],
+  "env": {
+    "PIPETTE_RUN_FLAGS": "--lang sql --observe-nulls --probe-timeout-ms 30000"
+  },
+  "empty_feedback": true
+}
