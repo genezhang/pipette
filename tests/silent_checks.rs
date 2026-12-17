@@ -469,3 +469,110 @@ fn an_unknown_listed_value_says_which_other_column_lists_it() {
         out.errors()[0].message
     );
 }
+
+// ---- 5. a percentage computed as a fraction ----------------------------------
+
+#[test]
+fn a_percent_named_column_computed_as_a_fraction_is_refused() {
+    let d = error("sale | group : pct = (count() where amount > 10) * 1.0 / count()");
+    assert_eq!(d.kind, "percent_fraction");
+    assert!(d.fixes[0].starts_with("`pct = 100.0 * ("), "{:?}", d.fixes);
+    let d = error("store | derive size_percent = size / 1000.0 | keep size_percent");
+    assert_eq!(d.kind, "percent_fraction");
+}
+
+#[test]
+fn a_percentage_with_100_or_a_fraction_named_as_one_passes() {
+    no_error("sale | group : pct = 100.0 * (count() where amount > 10) / count()");
+    no_error("sale | group : percent = round((count() where amount > 10) * 100.0 / count(), 2)");
+    no_error("sale | group : share = (count() where amount > 10) * 1.0 / count()");
+    // No division: not a ratio at all.
+    no_error("store | derive pct_size = size | keep pct_size");
+}
+
+// ---- 7. a many-to-many join, then a take or a count ---------------------------
+
+#[test]
+fn a_take_after_a_many_to_many_join_is_refused() {
+    let d = error(
+        "store | join visit as v on store.region_id = v.store_id expect many_to_many | take 1 by v.day ties: break(store.id) | keep city",
+    );
+    assert_eq!(d.kind, "chasm_join");
+    assert!(d.message.contains("expect many_to_many"), "{}", d.message);
+    assert!(d.fixes.iter().any(|f| f.contains("has(")), "{:?}", d.fixes);
+    // An aggregate that counts the pairs is the fan-out rule's.
+    assert_eq!(
+        error("store | join visit as v on store.region_id = v.store_id expect many_to_many | group store.city : n = count()").kind,
+        "fanout"
+    );
+}
+
+#[test]
+fn a_many_to_many_join_read_only_row_by_row_or_by_distinct_aggregates_passes() {
+    no_error("store | join visit as v on store.region_id = v.store_id expect many_to_many | keep city, v.day");
+    no_error(
+        "store | join visit as v on store.region_id = v.store_id expect many_to_many | group store.city : n = count(distinct v.day), last = max(v.day)",
+    );
+    // A to-many join that is not stated many-to-many is the fan-out rule's.
+    no_error("store | join visit as v on store.id = v.store_id expect one_to_many | take 1 by v.day ties: break(store.id, v.day) | keep city");
+}
+
+// ---- 8. the sum or average of an identifier ------------------------------------
+
+#[test]
+fn the_sum_or_average_of_an_identifier_is_refused() {
+    let d = error("sale | group : s = sum(id) where amount > 10");
+    assert_eq!(d.kind, "aggregate_of_id");
+    assert!(d.fixes[0].contains("count()"), "{:?}", d.fixes);
+    assert_eq!(
+        error("sale | group : a = avg(store_id)").kind,
+        "aggregate_of_id"
+    );
+    // Over a relationship, per row.
+    assert_eq!(
+        error("store | derive s = sum(sale.id) | keep s").kind,
+        "aggregate_of_id"
+    );
+}
+
+#[test]
+fn quantities_and_counts_of_identifiers_pass() {
+    no_error("sale | group : s = sum(amount), n = count(distinct store_id), m = max(id)");
+    no_error("store | derive s = sum(sale.amount) | keep s");
+}
+
+// ---- 10. `and` and `or` without parentheses -----------------------------------
+
+#[test]
+fn and_mixed_with_or_needs_parentheses() {
+    let d = error("store | filter city = 'Lyon' and size > 10 or size < 2 | keep id");
+    assert_eq!(d.kind, "and_or");
+    assert_eq!(
+        d.fixes,
+        [
+            "`(city = 'Lyon' and size > 10) or size < 2` (how it reads now)",
+            "`city = 'Lyon' and (size > 10 or size < 2)`"
+        ]
+    );
+    let d = error("store | filter size < 2 or city = 'Lyon' and size > 10 | keep id");
+    assert_eq!(
+        d.fixes,
+        [
+            "`size < 2 or (city = 'Lyon' and size > 10)` (how it reads now)",
+            "`(size < 2 or city = 'Lyon') and size > 10`"
+        ]
+    );
+}
+
+#[test]
+fn parenthesized_or_unmixed_conditions_pass() {
+    no_error("store | filter (city = 'Lyon' and size > 10) or size < 2 | keep id");
+    no_error("store | filter city = 'Lyon' and (size > 10 or size < 2) | keep id");
+    no_error("store | filter city = 'Lyon' or city = 'Turin' or size < 2 | keep id");
+    no_error("store | filter city = 'Lyon' and size > 10 and size < 20 | keep id");
+    // Parentheses that do not enclose the `and` itself do not count.
+    assert_eq!(
+        error("store | filter (city = 'Lyon') and (size > 10) or size < 2 | keep id").kind,
+        "and_or"
+    );
+}

@@ -1265,6 +1265,72 @@ fn ent_col<'c>(rel: &'c Rel, ent: usize, name: &str) -> Option<&'c Col> {
 }
 
 /// Does the expression contain a sub-pipeline (which cannot go in `HAVING` safely)?
+/// Is the text at `span` one parenthesized whole: `(` at its start whose
+/// matching `)` ends it?
+fn wrapped(src: &str, span: Span) -> bool {
+    let Some(text) = src.get(span.0..span.1) else {
+        return false;
+    };
+    if !text.starts_with('(') {
+        return false;
+    }
+    let (mut depth, mut quote) = (0usize, None::<char>);
+    for (i, ch) in text.char_indices() {
+        match (quote, ch) {
+            (Some(q), _) if ch == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, '(') => depth += 1,
+            (None, ')') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1 == text.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The number 100 written in an expression (`100`, `100.0`), outside
+/// sub-pipelines: what turns a fraction into a percentage.
+fn has_hundred(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(n) => *n == 100,
+        ExprKind::Num(n) => n.parse::<f64>().is_ok_and(|v| v == 100.0),
+        ExprKind::Not(x) | ExprKind::Neg(x) => has_hundred(x),
+        ExprKind::Binary(_, a, b) => has_hundred(a) || has_hundred(b),
+        ExprKind::Call { args, .. } => args.iter().any(has_hundred),
+        ExprKind::Case { arms, otherwise } => {
+            arms.iter().any(|(_, v)| has_hundred(v))
+                || otherwise.as_ref().is_some_and(|o| has_hundred(o))
+        }
+        _ => false,
+    }
+}
+
+/// A `/` in an expression, outside sub-pipelines.
+fn has_division(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Binary(BinOp::Div, _, _) => true,
+        ExprKind::Call { name, args } => name.name == "div" || args.iter().any(has_division),
+        ExprKind::Not(x) | ExprKind::Neg(x) => has_division(x),
+        ExprKind::Binary(_, a, b) => has_division(a) || has_division(b),
+        ExprKind::Case { arms, otherwise } => {
+            arms.iter().any(|(_, v)| has_division(v))
+                || otherwise.as_ref().is_some_and(|o| has_division(o))
+        }
+        _ => false,
+    }
+}
+
+/// A column name that says it holds a percentage.
+fn percent_name(name: &str) -> bool {
+    let l = name.to_lowercase();
+    l.contains("percent") || l.contains("pct")
+}
+
 fn has_sub(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Exists { .. } | ExprKind::Scalar(_) | ExprKind::Agg { .. } => true,
@@ -3141,7 +3207,15 @@ impl<'a> Cx<'a> {
 
     fn pipeline_stages(&mut self, p: &Pipeline, encl: Option<&Rel>, top: bool) -> Rel {
         let mut rel = self.source(&p.source, encl);
+        // A join stated `many_to_many`, until something reads its pairs.
+        let mut chasm: Option<&Stage> = None;
         for (i, st) in p.stages.iter().enumerate() {
+            if let StageKind::Join(j) = &st.kind {
+                if matches!(j.expect, Some((Card::ManyToMany, _))) {
+                    chasm = chasm.or(Some(st));
+                }
+            }
+            let reads_pairs = chasm.is_some() && matches!(st.kind, StageKind::Take(_));
             // `sort n desc | take 5 by n desc ties: ...`: the take states the order
             // itself, so the sort before it says nothing more and is dropped.
             if matches!(st.kind, StageKind::Sort(_))
@@ -3206,6 +3280,9 @@ impl<'a> Cx<'a> {
                 }
             }
             rel = self.stage(rel, st);
+            if let (true, Some(join)) = (reads_pairs, chasm) {
+                self.chasm_join(join, st);
+            }
         }
         rel
     }
@@ -3450,6 +3527,7 @@ impl<'a> Cx<'a> {
                     }
                     let mut ctx = Ctx::row("make the comparison unknown");
                     self.window_ok = !in_place;
+                    self.percent_fraction(name, e);
                     let c = self.hosting(&rel, |cx| cx.expr(&rel, e, &mut ctx));
                     self.take_joins(&mut rel.block);
                     self.window_ok = false;
@@ -4271,6 +4349,7 @@ impl<'a> Cx<'a> {
         ctx.no_keys = keys.is_empty();
         for (name, e) in aggs {
             let before = self.diags.len();
+            self.percent_fraction(name, e);
             let c = self.expr(&rel, e, &mut ctx);
             if !c.has_agg && self.diags.len() == before {
                 self.err(
@@ -4548,6 +4627,152 @@ impl<'a> Cx<'a> {
             ),
             vec![],
             sql,
+        );
+    }
+
+    /// `a | join b on ... expect many_to_many | take 1 by ...`: the join pairs
+    /// every row with every matching row of the other side, so a row is paired
+    /// with rows it has nothing to do with (a client with every account of her
+    /// district), and a `take` then picks among those pairs as if they were
+    /// facts. Refused. (An aggregate over them that counts rows is refused by
+    /// the fan-out rule; `distinct`, `min` and `max` read them safely.)
+    fn chasm_join(&mut self, join: &Stage, st: &Stage) {
+        let join_text = self
+            .src
+            .get(join.span.0..join.span.1)
+            .unwrap_or("join")
+            .trim()
+            .to_string();
+        self.err(
+            Diagnostic::error(
+                "chasm_join",
+                st.span,
+                format!(
+                    "`{join_text}` pairs every row with every matching row of the other side, also rows that have nothing to do with each other, and this `take` picks among those pairs"
+                ),
+            )
+            .fix_strings(vec![
+                "test the other side without joining it: `filter has(<relationship> | filter ...)`".to_string(),
+                "or join through the table that records which rows belong together, if there is one".to_string(),
+                "or reduce one side to one row per key first (`group`, in a `let`) and join on that key".to_string(),
+            ]),
+        );
+    }
+
+    /// `a and b or c`: SQL's precedence reads `(a and b) or c`, which a writer
+    /// who meant `a and (b or c)` does not see. An `or` whose operand is an
+    /// unparenthesized `and` is refused, with both readings.
+    fn and_or(&mut self, l: &Expr, r: &Expr) {
+        let bare_and = |x: &Expr| {
+            matches!(x.kind, ExprKind::Binary(BinOp::And, _, _)) && !wrapped(self.src, x.span)
+        };
+        let (left_and, right_and) = (bare_and(l), bare_and(r));
+        if !left_and && !right_and {
+            return;
+        }
+        let text = |x: &Expr| {
+            self.src
+                .get(x.span.0..x.span.1)
+                .unwrap_or("...")
+                .trim()
+                .to_string()
+        };
+        // The `and` and the operand on the other side of the `or`.
+        let (and, other) = if left_and { (l, r) } else { (r, l) };
+        let ExprKind::Binary(BinOp::And, a1, a2) = &and.kind else {
+            return;
+        };
+        let (near, far) = if left_and { (a2, a1) } else { (a1, a2) };
+        let (as_read, other_reading) = if left_and {
+            (
+                format!("({}) or {}", text(and), text(other)),
+                format!("{} and ({} or {})", text(far), text(near), text(other)),
+            )
+        } else {
+            (
+                format!("{} or ({})", text(other), text(and)),
+                format!("({} or {}) and {}", text(other), text(near), text(far)),
+            )
+        };
+        let span = (l.span.0.min(r.span.0), l.span.1.max(r.span.1));
+        self.err(
+            Diagnostic::error(
+                "and_or",
+                span,
+                "this condition mixes `and` and `or` without parentheses; `and` binds tighter, which is easy to misread, so say which is meant",
+            )
+            .fix_strings(vec![
+                format!("`{as_read}` (how it reads now)"),
+                format!("`{other_reading}`"),
+            ]),
+        );
+    }
+
+    /// `pct = count() where x / count()`: a column named as a percentage whose
+    /// value is a fraction (a division, and no 100 anywhere) is refused: 0.39
+    /// reads as 0.39 %, where the data says 39 %.
+    fn percent_fraction(&mut self, name: &Ident, e: &Expr) {
+        if !percent_name(&name.name) || !has_division(e) || has_hundred(e) {
+            return;
+        }
+        let text = self
+            .src
+            .get(e.span.0..e.span.1)
+            .unwrap_or("...")
+            .trim()
+            .to_string();
+        self.err(
+            Diagnostic::error(
+                "percent_fraction",
+                e.span,
+                format!(
+                    "'{}' is named as a percentage, but `{text}` divides without multiplying by 100, so it is a fraction (0.25 where the percentage is 25)",
+                    name.name
+                ),
+            )
+            .fix_strings(vec![
+                format!("`{} = 100.0 * ({text})`", name.name),
+                "or, if a fraction is meant, name it as one (`share`, `ratio`)".to_string(),
+            ]),
+        );
+    }
+
+    /// `sum(id)`, `avg(account_id)`: identifiers are labels, and their sum or
+    /// average has no meaning. A column is one when it is part of its table's
+    /// key or of a relationship, or is named `id` or `..._id`.
+    fn aggregate_of_id(&mut self, f: &str, e: &Expr, base: Option<(String, String)>) {
+        if !matches!(f, "sum" | "avg") {
+            return;
+        }
+        let Some((table, col)) = base else { return };
+        let Some(t) = self.cat.table(&table) else {
+            return;
+        };
+        let lower = col.to_lowercase();
+        let named = lower == "id" || lower.ends_with("_id");
+        let in_key = t.primary_key.contains(&col);
+        let in_link = self
+            .cat
+            .relationships_from(&table)
+            .any(|r| r.to_one && r.pairs.iter().any(|(from, _)| *from == col));
+        if !(named || in_key || in_link) {
+            return;
+        }
+        let text = self.src.get(e.span.0..e.span.1).unwrap_or("").to_string();
+        self.err(
+            Diagnostic::error(
+                "aggregate_of_id",
+                e.span,
+                format!(
+                    "`{text}` takes the {} of identifiers: '{col}' {} '{table}', a label with no quantity to add",
+                    if f == "sum" { "sum" } else { "average" },
+                    if in_key { "is the key of" } else { "identifies rows for" }
+                ),
+            )
+            .fix_strings(vec![
+                "to count the rows: `count()` (with the same `where`)".to_string(),
+                format!("to count different ones: `count(distinct {col})`"),
+            ]),
         );
     }
 
@@ -4867,6 +5092,9 @@ impl<'a> Cx<'a> {
                         a.sql = format!("CAST({} AS real)", a.sql);
                         a.prec = 7;
                     }
+                }
+                if *op == BinOp::Or {
+                    self.and_or(l, r);
                 }
                 if matches!(op, BinOp::Or | BinOp::And) {
                     self.need_bool(&a, l.span);
@@ -6883,6 +7111,14 @@ impl<'a> Cx<'a> {
             self.outer.pop();
             self.outer_tables.pop();
             self.agg_host = saved_host;
+            if over.is_none() {
+                if let Some(c) = &column {
+                    let base = c.origin.as_ref().and_then(|(ent, name)| {
+                        Some((sub.ents.get(*ent)?.table.clone(), name.clone()))
+                    });
+                    self.aggregate_of_id(f, e, base);
+                }
+            }
             let inner = match (&column, f) {
                 (Some(c), _) => {
                     if c.nullable && !nulls_skip {
@@ -7066,6 +7302,11 @@ impl<'a> Cx<'a> {
             return CExpr::unknown();
         }
         if let Some(a) = &a {
+            let base = a.base.clone().or_else(|| {
+                let (ent, name) = a.origin.as_ref()?;
+                Some((rel.ents.get(*ent)?.table.clone(), name.clone()))
+            });
+            self.aggregate_of_id(f, e, base);
             if matches!(
                 f,
                 "sum"

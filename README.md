@@ -364,6 +364,10 @@ customer | readings
 | Join | `a \| join b on a.x = b.y` when no key proves the cardinality | add `expect many_to_one` (checked) |
 | Values | `filter status = 'Shipped'` when the catalog lists the column's values | candidates are returned |
 | Names | unknown table, column, relationship, function | nearest names are returned |
+| Percent | `group : pct = (count() where x) * 1.0 / count()` | named as a percentage (`pct`, `percent`), computed as a fraction: a `/` and no `100` (`percent_fraction`). Write `100.0 * (...)`, or name it `share` |
+| Identifiers | `group : s = sum(id)`, `avg(account_id)` | the sum or average of a key, a foreign key, or a column named `id` / `..._id` (`aggregate_of_id`): count the rows instead |
+| Chasm | `a \| join b on a.k = b.k expect many_to_many \| take 1 by ...` | the join pairs rows that need not be related, and the `take` picks among the pairs (`chasm_join`); test the other side with `has(...)`, or join through a link table. A counting aggregate there is already a fan-out error |
+| `and`/`or` | `filter a and b or c` | an `or` beside an unparenthesized `and` (`and_or`): the error gives both readings, `(a and b) or c` and `a and (b or c)` |
 
 Every diagnostic is JSON with a kind, a source span, a message, candidates and fixes.
 
