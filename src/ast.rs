@@ -12,6 +12,32 @@ pub struct Ident {
 pub struct Program {
     pub lets: Vec<Let>,
     pub body: Pipeline,
+    /// `| fork a = (...), b = (...)` or `| readings ...`: the program's last stage.
+    pub fork: Option<Fork>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkKind {
+    /// Several named results from one input.
+    Fork,
+    /// Several readings of one question: same columns, answers compared.
+    Readings,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fork {
+    pub kind: ForkKind,
+    pub branches: Vec<Branch>,
+    pub span: Span,
+}
+
+/// A branch of a fork: stages without a source; its input is the pipeline
+/// before the fork.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Branch {
+    pub name: Ident,
+    pub stages: Vec<Stage>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]

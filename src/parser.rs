@@ -33,6 +33,7 @@ pub fn parse(src: &str) -> Result<Program, Diagnostic> {
         pos: 0,
         depth: 0,
         wide_where: false,
+        fork_ok: false,
     };
     p.program()
 }
@@ -48,7 +49,13 @@ struct Parser {
     /// take the `and`. In a `filter` it takes one condition, because
     /// `0 = count(orders) where a and b` would be ambiguous.
     wide_where: bool,
+    /// The pipeline being parsed is the program's body, where a final
+    /// `| fork` or `| readings` may follow.
+    fork_ok: bool,
 }
+
+/// The most branches a fork or readings may have.
+pub const MAX_BRANCHES: usize = 4;
 
 const MAX_DEPTH: usize = 64;
 
@@ -195,28 +202,134 @@ impl Parser {
             self.eat_sym(";");
             lets.push(Let { name, pipeline });
         }
+        self.fork_ok = true;
         let body = self.pipeline()?;
+        let fork = if self.at_fork() {
+            self.next();
+            // Pipelines inside a branch (`has(...)`, a sub-source) may not fork.
+            self.fork_ok = false;
+            Some(self.fork()?)
+        } else {
+            None
+        };
         self.eat_sym(";");
         if !matches!(self.peek().tok, Tok::Eof) {
-            return Err(self.unexpected("'|' and another stage, or the end of the program"));
+            return Err(self.unexpected(if fork.is_some() {
+                "the end of the program: a fork or readings is the last stage"
+            } else {
+                "'|' and another stage, or the end of the program"
+            }));
         }
-        Ok(Program { lets, body })
+        Ok(Program { lets, body, fork })
+    }
+
+    /// At `| fork` or `| readings` followed by a branch name and `=`.
+    fn at_fork(&self) -> bool {
+        self.is_sym("|")
+            && (self.is_word_at(1, "fork") || self.is_word_at(1, "readings"))
+            && self.is_name_at(2)
+            && self.is_sym_at(3, "=")
+    }
+
+    fn fork(&mut self) -> PResult<Fork> {
+        let head = self.peek().clone();
+        let kind = if self.eat_word("fork") {
+            ForkKind::Fork
+        } else {
+            self.next();
+            ForkKind::Readings
+        };
+        let what = match kind {
+            ForkKind::Fork => "fork",
+            ForkKind::Readings => "readings",
+        };
+        let mut branches: Vec<Branch> = Vec::new();
+        loop {
+            let start = self.peek().span.0;
+            let name = self.ident("a branch name")?;
+            if branches.iter().any(|b| b.name.name == name.name) {
+                return Err(Diagnostic::error(
+                    "duplicate_name",
+                    name.span,
+                    format!("the {what} already has a branch '{}'", name.name),
+                ));
+            }
+            self.expect_sym("=")?;
+            if !self.is_sym("(") {
+                return Err(self
+                    .unexpected("'(' and the branch's stages, as in `n = (group : n = count())`"));
+            }
+            self.next();
+            let save = (self.depth, self.wide_where);
+            self.deeper()?;
+            self.wide_where = false;
+            let mut stages = Vec::new();
+            self.eat_sym("|");
+            if !self.is_sym(")") {
+                loop {
+                    stages.push(self.stage()?);
+                    if !self.eat_sym("|") {
+                        break;
+                    }
+                }
+            }
+            (self.depth, self.wide_where) = save;
+            self.expect_sym(")")?;
+            branches.push(Branch {
+                name,
+                stages,
+                span: (start, self.prev_end()),
+            });
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        let span = (head.span.0, self.prev_end());
+        if branches.len() < 2 || branches.len() > MAX_BRANCHES {
+            return Err(Diagnostic::error(
+                "fork_branches",
+                span,
+                format!(
+                    "a {what} has 2 to {MAX_BRANCHES} branches; this one has {}",
+                    branches.len()
+                ),
+            ));
+        }
+        Ok(Fork {
+            kind,
+            branches,
+            span,
+        })
     }
 
     fn pipeline(&mut self) -> PResult<Pipeline> {
-        let save = (self.depth, self.wide_where);
+        let save = (self.depth, self.wide_where, self.fork_ok);
         self.deeper()?;
         self.wide_where = false;
         let p = self.pipeline_inner();
-        (self.depth, self.wide_where) = save;
+        (self.depth, self.wide_where, self.fork_ok) = save;
         p
     }
 
     fn pipeline_inner(&mut self) -> PResult<Pipeline> {
+        // Only the program's own body may end in a fork; nested pipelines may not.
+        let fork_ok = std::mem::replace(&mut self.fork_ok, false);
         let start = self.peek().span.0;
         let source = self.source()?;
         let mut stages = Vec::new();
-        while self.eat_sym("|") {
+        while self.is_sym("|") {
+            if self.at_fork() {
+                if fork_ok {
+                    break;
+                }
+                let at = self.peek_at(1).span;
+                return Err(Diagnostic::error(
+                    "fork_position",
+                    at,
+                    "a fork or readings is the program's last stage: it cannot be inside a let, a sub-pipeline or a branch",
+                ));
+            }
+            self.next();
             stages.push(self.stage()?);
         }
         Ok(Pipeline {
@@ -313,6 +426,13 @@ impl Parser {
             );
         };
         let kind = match w.as_str() {
+            "fork" | "readings" if self.is_name_at(1) && self.is_sym_at(2, "=") => {
+                return Err(Diagnostic::error(
+                    "fork_position",
+                    head.span,
+                    "a fork or readings is the program's last stage: it cannot be inside a let, a sub-pipeline or a branch",
+                ));
+            }
             "filter" => {
                 self.next();
                 StageKind::Filter(self.expr()?)

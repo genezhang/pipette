@@ -5,6 +5,8 @@
 //! The database is anything that runs a SQL string and returns text rows
 //! ([`Database`]); [`crate::pg`] implements it for PostgreSQL-compatible servers.
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 
 use crate::catalog::Catalog;
@@ -85,7 +87,10 @@ pub struct Failure {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunOutput {
     /// `ok`; `rejected` (the program has an error); `failed` (a check failed
-    /// on the data); `error` (the database refused a statement).
+    /// on the data); `error` (the database refused a statement). For a fork:
+    /// `ok` when every branch is, `partial` when some are, otherwise the
+    /// branches' `failed` or `error`. For readings that ran: `ok` when they
+    /// agree (the rows are the primary reading's) and `differ` when they do not.
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sql: Option<String>,
@@ -104,7 +109,56 @@ pub struct RunOutput {
     pub diagnostics: Vec<Diagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A fork's or readings' branches, each with its own result.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<BranchResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readings: Option<Readings>,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BranchResult {
+    pub name: String,
+    #[serde(flatten)]
+    pub result: RunOutput,
+}
+
+/// How readings' answers compare on this data.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Readings {
+    /// `agree`, `differ`, or `incomplete` (a reading did not run).
+    pub verdict: String,
+    pub primary: String,
+    /// The primary reading's column names; the rows below follow this order.
+    pub columns: Vec<String>,
+    /// Rows per reading, in the program's order.
+    pub counts: Vec<ReadingCount>,
+    /// For each reading whose answer differs from the primary's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub differences: Vec<Difference>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReadingCount {
+    pub name: String,
+    /// `None` (null) for a reading that did not run.
+    pub rows: Option<usize>,
+}
+
+/// Rows (as bags: a duplicate row counts) in one answer and not the other.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Difference {
+    pub reading: String,
+    /// Rows the reading has and the primary does not: how many, and up to 5.
+    pub only_here: usize,
+    pub only_here_rows: Vec<Vec<Option<String>>>,
+    /// Rows the primary has and the reading does not.
+    pub only_in_primary: usize,
+    pub only_in_primary_rows: Vec<Vec<Option<String>>>,
+}
+
+/// Rows of a difference shown at most.
+const DIFF_ROWS: usize = 5;
 
 fn count(cell: Option<&Option<String>>) -> Option<u64> {
     cell.and_then(|c| c.as_deref())
@@ -131,7 +185,337 @@ fn fill(message: &str, k: u64, n: Option<u64>) -> String {
 }
 
 pub fn run(db: &mut dyn Database, src: &str, catalog: &Catalog, opts: &RunOptions) -> RunOutput {
-    run_output(db, compile(src, catalog, &opts.compile), opts, false)
+    let out = compile(src, catalog, &opts.compile);
+    if out.fork.is_some() {
+        return run_fork(db, out, opts);
+    }
+    run_output(db, out, opts, false)
+}
+
+fn empty(status: &str, out: &crate::compile::Output) -> RunOutput {
+    RunOutput {
+        status: status.to_string(),
+        sql: out.sql.clone(),
+        columns: Vec::new(),
+        rows: Vec::new(),
+        row_count: 0,
+        truncated: false,
+        observations: Vec::new(),
+        failures: Vec::new(),
+        diagnostics: out.diagnostics.clone(),
+        error: None,
+        branches: Vec::new(),
+        readings: None,
+    }
+}
+
+/// Open the snapshot and select the schema, run `f`, and roll back.
+fn in_snapshot(
+    db: &mut dyn Database,
+    opts: &RunOptions,
+    f: &mut dyn FnMut(&mut dyn Database, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut in_txn = false;
+    if let Some(begin) = &opts.begin {
+        db.query(begin)
+            .map_err(|e| format!("could not open a snapshot ({begin}): {e}"))?;
+        in_txn = true;
+    }
+    let outcome = match &opts.schema {
+        Some(s) => db
+            .query(&format!(
+                "SET {}search_path TO \"{}\", pg_catalog",
+                if in_txn { "LOCAL " } else { "" },
+                s.replace('"', "\"\"")
+            ))
+            .map(|_| ())
+            .map_err(|e| format!("could not select schema '{s}': {e}")),
+        None => Ok(()),
+    }
+    .and_then(|()| f(db, in_txn));
+    if in_txn {
+        // Read-only work: nothing to keep. A failed rollback does not change the answer.
+        let _ = db.query("ROLLBACK");
+    }
+    outcome
+}
+
+/// Run every branch of a fork in one snapshot, each with its own probes; a
+/// branch that fails or errs withholds its own rows only. Readings' answers
+/// are then compared.
+fn run_fork(db: &mut dyn Database, out: crate::compile::Output, opts: &RunOptions) -> RunOutput {
+    let mut result = empty("error", &out);
+    let Some(fork) = &out.fork else {
+        result.status = "rejected".to_string();
+        return result;
+    };
+    let mut full: Vec<Vec<Vec<Option<String>>>> = Vec::new();
+    let mut branches: Vec<BranchResult> = Vec::new();
+    let outcome = in_snapshot(db, opts, &mut |db, in_txn| {
+        for b in &fork.branches {
+            let one = crate::compile::Output {
+                sql: Some(b.sql.clone()),
+                columns: b.columns.clone(),
+                probes: b.probes.clone(),
+                diagnostics: Vec::new(),
+                fork: None,
+            };
+            let mut r = empty("error", &one);
+            if in_txn {
+                db.query("SAVEPOINT pipette_branch")?;
+            }
+            match execute(db, &b.sql, &one, opts, &mut r, false, in_txn) {
+                Ok(rows) => {
+                    if in_txn {
+                        db.query("RELEASE SAVEPOINT pipette_branch")?;
+                    }
+                    // Only readings compare whole answers; a fork's branches keep `max_rows`.
+                    full.push(if fork.kind == "readings" {
+                        rows
+                    } else {
+                        Vec::new()
+                    });
+                }
+                Err(e) => {
+                    if in_txn {
+                        db.query("ROLLBACK TO SAVEPOINT pipette_branch")?;
+                    }
+                    r.status = "error".to_string();
+                    r.error = Some(e);
+                    r.rows.clear();
+                    r.columns.clear();
+                    r.observations.clear();
+                    full.push(Vec::new());
+                }
+            }
+            branches.push(BranchResult {
+                name: b.name.clone(),
+                result: r,
+            });
+        }
+        Ok(())
+    });
+    if let Err(e) = outcome {
+        result.status = "error".to_string();
+        result.error = Some(e);
+        return result;
+    }
+    let ok = branches.iter().filter(|b| b.result.status == "ok").count();
+    result.status = if ok == branches.len() {
+        "ok"
+    } else if ok > 0 {
+        "partial"
+    } else if branches.iter().any(|b| b.result.status == "error") {
+        "error"
+    } else {
+        "failed"
+    }
+    .to_string();
+    if ok == 0 {
+        let why: Vec<String> = branches
+            .iter()
+            .map(|b| {
+                let r = &b.result;
+                let reason = r.error.clone().unwrap_or_else(|| {
+                    r.failures
+                        .iter()
+                        .map(|f| f.message.clone())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                });
+                format!("'{}': {reason}", b.name)
+            })
+            .collect();
+        result.error = Some(format!("no branch produced an answer: {}", why.join(" | ")));
+    }
+    if fork.kind == "readings" {
+        let readings = compare_readings(&branches, &fork.branches, &full);
+        if readings.verdict == "agree" {
+            let p = &branches[0].result;
+            result.columns = p.columns.clone();
+            result.rows = p.rows.clone();
+            result.row_count = p.row_count;
+            result.truncated = p.truncated;
+            result.observations = p.observations.clone();
+            result.observations.push(Observation {
+                kind: "readings_agree".to_string(),
+                span: [0, 0],
+                message: format!(
+                    "the {} readings give the same {} rows on this data; the answer is the primary reading's ('{}'). \
+                     They agree on this data only.",
+                    branches.len(),
+                    p.row_count,
+                    branches[0].name
+                ),
+                rows: p.row_count as u64,
+                of: None,
+            });
+        } else if readings.verdict == "differ" {
+            result.status = "differ".to_string();
+        }
+        result.readings = Some(readings);
+    }
+    result.branches = branches;
+    result
+}
+
+/// A cell as compared between readings: in a numeric column, numbers by
+/// exact decimal value, so `2`, `2.0` and `2e0` (an integer count, a numeric
+/// sum, a float PostgreSQL prints in exponent form) are the same. Text that is
+/// not a plain number (`NaN`, `Infinity`, money) is compared as written.
+fn canon(cell: &Option<String>, numeric: bool) -> Option<String> {
+    let s = cell.as_deref()?;
+    if !numeric {
+        return Some(s.to_string());
+    }
+    Some(decimal(s.trim()).unwrap_or_else(|| s.to_string()))
+}
+
+/// A number's canonical form `[-]digits e exponent` (digits without leading
+/// or trailing zeros; zero is `0`), or `None` when `s` is not one.
+fn decimal(s: &str) -> Option<String> {
+    let (neg, s) = match s.as_bytes().first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let (mant, exp) = match s.find(['e', 'E']) {
+        Some(i) => (&s[..i], s[i + 1..].parse::<i64>().ok()?),
+        None => (s, 0),
+    };
+    let (int, frac) = match mant.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (mant, ""),
+    };
+    if int.is_empty() && frac.is_empty()
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    // value = 0.digits * 10^point
+    let digits = format!("{int}{frac}");
+    let lead = digits.len() - digits.trim_start_matches('0').len();
+    let digits = digits.trim_matches('0');
+    if digits.is_empty() {
+        return Some("0".to_string());
+    }
+    let point = int.len() as i64 - lead as i64 + exp;
+    Some(format!("{}{digits}e{point}", if neg { "-" } else { "" }))
+}
+
+fn compare_readings(
+    branches: &[BranchResult],
+    compiled: &[crate::compile::BranchOutput],
+    full: &[Vec<Vec<Option<String>>>],
+) -> Readings {
+    let primary = &branches[0];
+    let columns: Vec<String> = compiled[0].columns.iter().map(|c| c.name.clone()).collect();
+    // A column is compared by value when every reading types it as a number,
+    // or as unknown with at least one reading typing it as a number.
+    let numeric: Vec<bool> = columns
+        .iter()
+        .map(|n| {
+            let types: Vec<&str> = compiled
+                .iter()
+                .filter_map(|b| b.columns.iter().find(|c| &c.name == n))
+                .map(|c| c.ty.as_str())
+                .collect();
+            types
+                .iter()
+                .all(|t| matches!(*t, "int" | "numeric" | "unknown"))
+                && types.iter().any(|t| matches!(*t, "int" | "numeric"))
+        })
+        .collect();
+    let key = |r: &Vec<Option<String>>| -> Vec<Option<String>> {
+        r.iter().zip(&numeric).map(|(c, &n)| canon(c, n)).collect()
+    };
+    let counts = branches
+        .iter()
+        .zip(full)
+        .map(|(b, rows)| ReadingCount {
+            name: b.name.clone(),
+            rows: (b.result.status == "ok").then_some(rows.len()),
+        })
+        .collect();
+    let mut readings = Readings {
+        verdict: "incomplete".to_string(),
+        primary: primary.name.clone(),
+        columns: columns.clone(),
+        counts,
+        differences: Vec::new(),
+    };
+    if branches.iter().any(|b| b.result.status != "ok") {
+        return readings;
+    }
+    // Each reading's rows in the primary's column order, as a bag of canonical rows.
+    let aligned = |b: &BranchResult, rows: &[Vec<Option<String>>]| -> Vec<Vec<Option<String>>> {
+        let pos: Vec<Option<usize>> = columns
+            .iter()
+            .map(|n| b.result.columns.iter().position(|c| &c.name == n))
+            .collect();
+        rows.iter()
+            .map(|r| {
+                pos.iter()
+                    .map(|p| p.and_then(|i| r.get(i).cloned().flatten()))
+                    .collect()
+            })
+            .collect()
+    };
+    let bag = |rows: &[Vec<Option<String>>]| {
+        let mut m: HashMap<Vec<Option<String>>, (usize, Vec<Option<String>>)> = HashMap::new();
+        for r in rows {
+            m.entry(key(r)).or_insert((0, r.clone())).0 += 1;
+        }
+        m
+    };
+    let p_rows = aligned(primary, &full[0]);
+    let p_bag = bag(&p_rows);
+    let minus = |a: &HashMap<Vec<Option<String>>, (usize, Vec<Option<String>>)>,
+                 b: &HashMap<Vec<Option<String>>, (usize, Vec<Option<String>>)>,
+                 order: &[Vec<Option<String>>]| {
+        // Rows of `a` beyond their count in `b`, in `a`'s row order.
+        let mut left: HashMap<Vec<Option<String>>, usize> = a
+            .iter()
+            .map(|(k, (n, _))| (k.clone(), n.saturating_sub(b.get(k).map_or(0, |x| x.0))))
+            .collect();
+        let total: usize = left.values().sum();
+        let mut shown = Vec::new();
+        for r in order {
+            if shown.len() == DIFF_ROWS {
+                break;
+            }
+            if let Some(n) = left.get_mut(&key(r)) {
+                if *n > 0 {
+                    *n -= 1;
+                    shown.push(r.clone());
+                }
+            }
+        }
+        (total, shown)
+    };
+    for (b, rows) in branches.iter().zip(full).skip(1) {
+        let r_rows = aligned(b, rows);
+        let r_bag = bag(&r_rows);
+        let (only_here, only_here_rows) = minus(&r_bag, &p_bag, &r_rows);
+        let (only_in_primary, only_in_primary_rows) = minus(&p_bag, &r_bag, &p_rows);
+        if only_here + only_in_primary > 0 {
+            readings.differences.push(Difference {
+                reading: b.name.clone(),
+                only_here,
+                only_here_rows,
+                only_in_primary,
+                only_in_primary_rows,
+            });
+        }
+    }
+    readings.verdict = if readings.differences.is_empty() {
+        "agree"
+    } else {
+        "differ"
+    }
+    .to_string();
+    readings
 }
 
 /// Run a SQL query with the same checks ([`crate::check_sql`]): its probes,
@@ -164,44 +548,11 @@ fn run_output(
     opts: &RunOptions,
     sql_lang: bool,
 ) -> RunOutput {
-    let mut result = RunOutput {
-        status: "rejected".to_string(),
-        sql: out.sql.clone(),
-        columns: Vec::new(),
-        rows: Vec::new(),
-        row_count: 0,
-        truncated: false,
-        observations: Vec::new(),
-        failures: Vec::new(),
-        diagnostics: out.diagnostics.clone(),
-        error: None,
-    };
+    let mut result = empty("rejected", &out);
     let Some(sql) = &out.sql else {
         return result;
     };
-    let mut in_txn = false;
-    if let Some(begin) = &opts.begin {
-        match db.query(begin) {
-            Ok(_) => in_txn = true,
-            Err(e) => {
-                result.status = "error".to_string();
-                result.error = Some(format!("could not open a snapshot ({begin}): {e}"));
-                return result;
-            }
-        }
-    }
-    let outcome = match &opts.schema {
-        Some(s) => db
-            .query(&format!(
-                "SET {}search_path TO \"{}\", pg_catalog",
-                if in_txn { "LOCAL " } else { "" },
-                s.replace('"', "\"\"")
-            ))
-            .map(|_| ())
-            .map_err(|e| format!("could not select schema '{s}': {e}")),
-        None => Ok(()),
-    }
-    .and_then(|()| {
+    let outcome = in_snapshot(db, opts, &mut |db, in_txn| {
         if sql_lang {
             // Text the model wrote: the server must read it as one statement
             // before any of it runs (the checker's own count can be fooled).
@@ -218,25 +569,20 @@ fn run_output(
                 );
             }
         }
-        execute(db, sql, &out, opts, &mut result, sql_lang, in_txn)
+        execute(db, sql, &out, opts, &mut result, sql_lang, in_txn).map(|_| ())
     });
-    if in_txn {
-        // Read-only work: nothing to keep. A failed rollback does not change the answer.
-        let _ = db.query("ROLLBACK");
-    }
-    match outcome {
-        Ok(()) => {}
-        Err(e) => {
-            result.status = "error".to_string();
-            result.error = Some(e);
-            result.rows.clear();
-            result.columns.clear();
-            result.observations.clear();
-        }
+    if let Err(e) = outcome {
+        result.status = "error".to_string();
+        result.error = Some(e);
+        result.rows.clear();
+        result.columns.clear();
+        result.observations.clear();
     }
     result
 }
 
+/// Run the probes, then the query unless a check failed. Returns every row
+/// the query produced (`result.rows` keeps the first `max_rows`).
 fn execute(
     db: &mut dyn Database,
     sql: &str,
@@ -246,7 +592,7 @@ fn execute(
     // SQL mode, where a refused probe is skipped.
     sql_lang: bool,
     in_txn: bool,
-) -> Result<(), String> {
+) -> Result<Vec<Vec<Option<String>>>, String> {
     // SQL mode: bound the probes' time inside the snapshot, then restore the
     // limit the query runs under.
     let mut restore = None;
@@ -367,7 +713,7 @@ fn execute(
     if !result.failures.is_empty() {
         result.status = "failed".to_string();
         result.observations.clear();
-        return Ok(());
+        return Ok(Vec::new());
     }
     if let Some(before) = restore {
         db.query(&format!(
@@ -390,9 +736,9 @@ fn execute(
     } else {
         out.columns.clone()
     };
-    result.rows = r.rows.into_iter().take(opts.max_rows).collect();
+    result.rows = r.rows.iter().take(opts.max_rows).cloned().collect();
     result.status = "ok".to_string();
-    Ok(())
+    Ok(r.rows)
 }
 
 /// A `statement_timeout` as `SHOW` prints it (`0`, `250ms`, `10s`, `2min`,

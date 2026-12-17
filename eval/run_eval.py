@@ -449,6 +449,8 @@ def run_question(q, set_name, arm, system, backend, gold_rows, env, max_turns):
             t.update(columns=res["columns"], row_count=len(res["rows"]),
                      rows=res["rows"][:MAX_STORED_ROWS], notes=res.get("notes", []),
                      matches_gold=same, compare=why)
+            if res.get("readings"):
+                t["readings"] = res["readings"]
             rec["turns"].append(t)
             outcome = ("correct_first_try" if turn == 1 else "correct_after_repair") if same else "wrong_silent"
             break
@@ -576,6 +578,10 @@ def question_env(env, q):
         env["PGDATABASE"] = q["dbname"]
     if DB_USER:                         # --db-user: the role model-written (and gold) queries run as
         env["PGUSER"] = DB_USER
+    if q.get("branch"):                 # a question answered by one branch of a fork
+        env["PIPETTE_EVAL_BRANCH"] = q["branch"]
+    else:
+        env.pop("PIPETTE_EVAL_BRANCH", None)
     path = schema_path(q)
     if path:
         env[SCHEMA_ENV] = path

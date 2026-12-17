@@ -50,14 +50,43 @@ pub struct Probe {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Output {
-    /// The translated program; absent when a diagnostic is an error.
+    /// The translated program; absent when a diagnostic is an error, and for a
+    /// program that ends in a fork (its branches are in `fork`).
     pub sql: Option<String>,
     pub columns: Vec<OutColumn>,
     pub probes: Vec<Probe>,
     pub diagnostics: Vec<Diagnostic>,
+    /// A program ending in `fork` or `readings`: one translated query per
+    /// branch. Absent when a diagnostic is an error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork: Option<ForkOutput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ForkOutput {
+    /// `fork` or `readings`.
+    pub kind: String,
+    /// In the program's order; for `readings` the first is the primary reading.
+    pub branches: Vec<BranchOutput>,
+}
+
+/// One branch, translated as if the pipeline before the fork were written out
+/// in front of its stages: its own query, columns and probes.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BranchOutput {
+    pub name: String,
+    pub span: [usize; 2],
+    pub sql: String,
+    pub columns: Vec<OutColumn>,
+    pub probes: Vec<Probe>,
 }
 
 impl Output {
+    /// The program translated without an error: one query, or one per branch.
+    pub fn is_ok(&self) -> bool {
+        self.sql.is_some() || self.fork.is_some()
+    }
+
     pub fn errors(&self) -> Vec<&Diagnostic> {
         self.diagnostics
             .iter()
@@ -75,9 +104,139 @@ pub fn compile(src: &str, cat: &Catalog, opts: &Options) -> Output {
                 columns: Vec::new(),
                 probes: Vec::new(),
                 diagnostics: vec![d],
+                fork: None,
             }
         }
     };
+    match &program.fork {
+        None => compile_program(&program, src, cat, opts),
+        Some(f) => compile_fork(&program, f, src, cat, opts),
+    }
+}
+
+/// `fork` is sugar: each branch is the program with the pipeline before the
+/// fork written out in front of the branch's stages, so it is checked exactly
+/// as that program would be. Diagnostics of the shared part appear once.
+fn compile_fork(program: &Program, f: &Fork, src: &str, cat: &Catalog, opts: &Options) -> Output {
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let push = |d: Diagnostic, diagnostics: &mut Vec<Diagnostic>| {
+        if !diagnostics.contains(&d) {
+            diagnostics.push(d);
+        }
+    };
+    let mut branches = Vec::new();
+    for b in &f.branches {
+        let name = &b.name.name;
+        if cat.table(name).is_some() || program.lets.iter().any(|l| &l.name.name == name) {
+            push(
+                Diagnostic::error(
+                    "duplicate_name",
+                    b.name.span,
+                    format!(
+                        "'{name}' is already a table or a binding; name the branch differently"
+                    ),
+                ),
+                &mut diagnostics,
+            );
+            continue;
+        }
+        let mut stages = program.body.stages.clone();
+        stages.extend(b.stages.iter().cloned());
+        let whole = Program {
+            lets: program.lets.clone(),
+            body: Pipeline {
+                source: program.body.source.clone(),
+                stages,
+                span: (program.body.span.0, b.span.1),
+            },
+            fork: None,
+        };
+        let out = compile_program(&whole, src, cat, opts);
+        for d in out.diagnostics {
+            push(d, &mut diagnostics);
+        }
+        if let Some(sql) = out.sql {
+            branches.push(BranchOutput {
+                name: name.clone(),
+                span: [b.span.0, b.span.1],
+                sql,
+                columns: out.columns,
+                probes: out.probes,
+            });
+        }
+    }
+    let ok = branches.len() == f.branches.len()
+        && !diagnostics.iter().any(|d| d.severity == Severity::Error);
+    if ok && f.kind == ForkKind::Readings {
+        // Every reading answers the same question: the same columns.
+        let primary = &branches[0];
+        for (b, ast) in branches.iter().zip(&f.branches).skip(1) {
+            if let Some(why) = readings_mismatch(&primary.columns, &b.columns) {
+                push(
+                    Diagnostic::error(
+                        "readings_columns",
+                        ast.span,
+                        format!(
+                            "every reading returns the same columns, since each answers the same question; \
+                             '{}' differs from the primary reading '{}': {why}",
+                            b.name, primary.name
+                        ),
+                    ),
+                    &mut diagnostics,
+                );
+            }
+        }
+    }
+    let ok = ok && !diagnostics.iter().any(|d| d.severity == Severity::Error);
+    Output {
+        sql: None,
+        columns: Vec::new(),
+        probes: Vec::new(),
+        diagnostics,
+        fork: ok.then(|| ForkOutput {
+            kind: match f.kind {
+                ForkKind::Fork => "fork",
+                ForkKind::Readings => "readings",
+            }
+            .to_string(),
+            branches,
+        }),
+    }
+}
+
+/// Why two readings' columns are not the same (names, and types that compare:
+/// int and numeric do), or `None`.
+fn readings_mismatch(a: &[OutColumn], b: &[OutColumn]) -> Option<String> {
+    let names = |cs: &[OutColumn]| cs.iter().map(|c| c.name.clone()).collect::<BTreeSet<_>>();
+    let (na, nb) = (names(a), names(b));
+    if na != nb {
+        let only = |x: &BTreeSet<String>, y: &BTreeSet<String>| {
+            x.difference(y).cloned().collect::<Vec<_>>().join(", ")
+        };
+        let mut parts = Vec::new();
+        if !na.is_subset(&nb) {
+            parts.push(format!("it lacks {}", only(&na, &nb)));
+        }
+        if !nb.is_subset(&na) {
+            parts.push(format!("it adds {}", only(&nb, &na)));
+        }
+        return Some(parts.join("; "));
+    }
+    let numeric = |t: &str| t == "int" || t == "numeric";
+    for c in a {
+        let d = b.iter().find(|d| d.name == c.name)?;
+        let same = c.ty == d.ty
+            || (numeric(&c.ty) && numeric(&d.ty))
+            || c.ty == "unknown"
+            || d.ty == "unknown";
+        if !same {
+            return Some(format!("'{}' is {} there and {} here", c.name, c.ty, d.ty));
+        }
+    }
+    None
+}
+
+fn compile_program(program: &Program, src: &str, cat: &Catalog, opts: &Options) -> Output {
     let mut cx = Cx {
         cat,
         src,
@@ -166,6 +325,7 @@ pub fn compile(src: &str, cat: &Catalog, opts: &Options) -> Output {
         columns: if failed { Vec::new() } else { columns },
         probes: if failed { Vec::new() } else { probes },
         diagnostics: cx.diags,
+        fork: None,
     }
 }
 

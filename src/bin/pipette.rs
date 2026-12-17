@@ -212,10 +212,14 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                 if let Some(sql) = &out.sql {
                     println!("{sql}");
                 }
+                for b in out.fork.iter().flat_map(|f| &f.branches) {
+                    // A quoted branch name may hold anything: keep it inside the comment.
+                    println!("-- branch {}\n{};", b.name.escape_debug(), b.sql);
+                }
             } else {
                 print_json(&out);
             }
-            Ok(out.sql.is_some())
+            Ok(out.is_ok())
         }
         "describe" if a.catalog.is_some() => {
             print!(
@@ -264,7 +268,8 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                 pipette::run(&mut db, &text, &catalog, &ropts)
             };
             print_json(&out);
-            Ok(out.status == "ok")
+            // Readings that differ ran correctly: the caller chooses.
+            Ok(out.status == "ok" || out.status == "differ")
         }
         other => Err(format!(
             "usage: '{other}' needs a build with the `runner` feature"
