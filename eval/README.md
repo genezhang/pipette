@@ -311,6 +311,38 @@ python3 bird/setup_bird.py stop $B    # and `start $B` again later
   table whose default names would collide (two foreign keys to one table whose columns
   do not end in `_id`), since the tool rejects such a catalog.
 
+## Held-out sets, LiveSQLBench and small-model training
+
+These sets were added to test small models trained on Pipette and on SQL
+(`docs/design/pipette_small_model.md`). Each script's docstring has the details.
+
+- **BIRD train and dev without Mini-Dev.** `bird/convert_sqlite.py` loads BIRD's SQLite
+  databases into PostgreSQL, one database each, following the conventions of BIRD's own
+  PostgreSQL edition. `bird/build_split.py` writes the question sets: `--split train` for
+  training (`bird/train/`), and dev with `--exclude-minidev` for the held-out set
+  `bird/devx/` (977 questions). Gold answers come from BIRD's gold SQL run on the original
+  SQLite files. All of it is generated and ignored by git.
+- **LiveSQLBench-Base-Full v1** (SELECT tasks only). `livesql/load.py` loads the
+  benchmark's PostgreSQL dumps; `livesql/build_questions.py` writes the question sets. The
+  ground truth is not public: the benchmark's authors send it on request. Neither it nor
+  anything derived from it (questions, gold rows, hints) is in this repository, and
+  `livesql/data/` is ignored. `livesql/split.json` fixes a dev/test split by database
+  (11 and 11, by a hash of the name); the test half is for final results only. The dataset
+  card gives its licence as CC BY-SA 4.0 (CC BY 4.0 in its metadata).
+- **Training data.** `train/gen_coverage.py` asks a teacher model for questions on query
+  patterns BIRD's train split rarely has. A teacher run of `run_eval.py` on the training
+  questions (arms `sql_checks` and `pipette_conv`) gives the conversations;
+  `train/export_sft.py` turns them into training sets on the same questions for every arm,
+  optionally adding the trained model's own runs (`--sql-self`, `--pipette-self`): correct
+  answers for questions the teacher missed, and repairs of the model's own refused programs.
+  `train/recheck.py` replays a teacher's captured conversations through a newer compiler,
+  without calling the model.
+- **Training and serving.** `train/sft.py` (LoRA fine-tuning, thinking off as in
+  evaluation), `train/merge_lora.py` (merge for GGUF conversion). The trained arms
+  (`trained_sql`, `trained_pipette`, `trained_sql_checks`) give the model only the schema
+  and the question, and run through `--backend openai-compat` against a local server; pass
+  `--extra-body '{"chat_template_kwargs":{"enable_thinking":false}}'` for a Qwen3.5 model.
+
 ## What was verified, and what was not
 
 Verified on PostgreSQL 17:
