@@ -1346,6 +1346,25 @@ fn text_numbers_sql(rows: &Block, value: &str) -> String {
     )
 }
 
+/// The columns (`table.column`) whose listed values hold `got`, ignoring
+/// case and surrounding spaces.
+fn listed_holders(cat: &Catalog, got: &str) -> Vec<String> {
+    let lower = got.trim().to_lowercase();
+    let mut out = Vec::new();
+    for t in &cat.tables {
+        for c in &t.columns {
+            let holds = c
+                .values
+                .as_ref()
+                .is_some_and(|vs| vs.iter().any(|v| v.trim().to_lowercase() == lower));
+            if holds {
+                out.push(format!("{}.{}", t.name, c.name));
+            }
+        }
+    }
+    out
+}
+
 /// A column name that says it holds a percentage.
 fn percent_name(name: &str) -> bool {
     let l = name.to_lowercase();
@@ -4580,21 +4599,10 @@ impl<'a> Cx<'a> {
             return;
         }
         // Another column may list it: the literal was looked up in the wrong one.
-        let lower = got.trim().to_lowercase();
-        let elsewhere: Vec<String> = self
-            .cat
-            .tables
-            .iter()
-            .flat_map(|t| {
-                let lower = &lower;
-                t.columns.iter().filter_map(move |c| {
-                    c.values
-                        .as_ref()
-                        .is_some_and(|vs| vs.iter().any(|v| v.trim().to_lowercase() == *lower))
-                        .then(|| format!("{}.{}", t.name, c.name))
-                })
-            })
-            .filter(|w| Some(w) != col.base.as_ref().map(|(t, c)| format!("{t}.{c}")).as_ref())
+        let here = col.base.as_ref().map(|(t, c)| format!("{t}.{c}"));
+        let elsewhere: Vec<String> = listed_holders(self.cat, got)
+            .into_iter()
+            .filter(|w| Some(w) != here.as_ref())
             .take(5)
             .collect();
         let also = if elsewhere.is_empty() {
@@ -4723,20 +4731,9 @@ impl<'a> Cx<'a> {
         // Same-named columns are the likeliest place, so they go first.
         places.sort_by_key(|(_, cl)| !cl.eq_ignore_ascii_case(column));
         places.truncate(20);
-        let lower = got.trim().to_lowercase();
-        let lower = lower.as_str();
-        let listed: Vec<String> = self
-            .cat
-            .tables
-            .iter()
-            .flat_map(|tb| {
-                tb.columns.iter().filter_map(move |x| {
-                    x.values
-                        .as_ref()
-                        .is_some_and(|vs| vs.iter().any(|w| w.trim().to_lowercase() == lower))
-                        .then(|| format!("{}.{} (a listed value)", tb.name, x.name))
-                })
-            })
+        let listed: Vec<String> = listed_holders(self.cat, got)
+            .into_iter()
+            .map(|w| format!("{w} (a listed value)"))
             .collect();
         let mut arms: Vec<String> = places
             .iter()
