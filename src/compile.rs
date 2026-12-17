@@ -117,7 +117,7 @@ pub fn compile(src: &str, cat: &Catalog, opts: &Options) -> Output {
         }
     };
     match &program.fork {
-        None => compile_program(&program, src, cat, opts, true),
+        None => compile_program(&program, src, cat, opts, true, None),
         Some(f) => compile_fork(&program, f, src, cat, opts),
     }
 }
@@ -159,7 +159,7 @@ fn compile_fork(program: &Program, f: &Fork, src: &str, cat: &Catalog, opts: &Op
             },
             fork: None,
         };
-        let out = compile_program(&whole, src, cat, opts, true);
+        let out = compile_program(&whole, src, cat, opts, true, None);
         for d in out.diagnostics {
             push(d, &mut diagnostics);
         }
@@ -252,6 +252,8 @@ fn compile_program(
     cat: &Catalog,
     opts: &Options,
     variants: bool,
+    // The take whose tie-break this compilation reverses.
+    reversed_at: Option<Span>,
 ) -> Output {
     let mut cx = Cx {
         cat,
@@ -280,6 +282,7 @@ fn compile_program(
         int_div_cols: HashMap::new(),
         agg_aliases: Vec::new(),
         break_takes: Vec::new(),
+        reversed_at,
         parent_aggs: Vec::new(),
         parent_agg_cols: HashMap::new(),
         fraction_cols: HashSet::new(),
@@ -427,7 +430,10 @@ fn tie_variant_probe(
         }
     });
     let reversed = reversed?;
-    let var_sql = compile_program(&variant, src, cat, opts, false).sql?;
+    // Reversed, the nulls of a nullable tie-break column go to the other end
+    // too: otherwise both versions take the same null rows.
+    let reversed_at = (!rows_out).then_some(span);
+    let var_sql = compile_program(&variant, src, cat, opts, false, reversed_at).sql?;
     let text = src.get(span.0..span.1).unwrap_or("take");
     let head = text.find("ties:").map_or(text, |i| text[..i].trim_end());
     // Each version runs once (a CTE named twice is computed once); whole rows
@@ -810,6 +816,9 @@ struct Cx<'a> {
     /// can tie: the program is run again with `ties: keep` there, to see
     /// whether the tie-break decided the answer (`tie_changes_answer`).
     break_takes: Vec<Span>,
+    /// The take whose tie-break is reversed (a `tie_changes_answer` variant):
+    /// its nullable break columns put nulls first.
+    reversed_at: Option<Span>,
     /// Per-row aggregates over a to-one parent's to-many rows (`count(molecule.atom)`
     /// on a bond): span, and what it is.
     parent_aggs: Vec<(Span, String)>,
@@ -1375,6 +1384,19 @@ fn ent_col<'c>(rel: &'c Rel, ent: usize, name: &str) -> Option<&'c Col> {
     })
 }
 
+/// What identifies a relation's rows: each key whose columns are all table
+/// columns carried unchanged, as `(entity, column)`.
+fn pair_identity(rel: &Rel, keys: &[BTreeSet<u32>]) -> Vec<Vec<(usize, String)>> {
+    keys.iter()
+        .filter(|k| !k.is_empty())
+        .filter_map(|k| {
+            k.iter()
+                .map(|id| rel.cols.iter().find(|c| c.id == *id)?.origin.clone())
+                .collect::<Option<Vec<_>>>()
+        })
+        .collect()
+}
+
 /// Is the text at `span` one parenthesized whole: `(` at its start whose
 /// matching `)` ends it?
 fn wrapped(src: &str, span: Span) -> bool {
@@ -1440,19 +1462,52 @@ fn any_expr(e: &Expr, f: &dyn Fn(&Expr) -> bool) -> bool {
     f(e) || sub_exprs(e).into_iter().any(|x| any_expr(x, f))
 }
 
-/// The number 100 written in an expression (`100`, `100.0`), aggregate
-/// arguments included: what turns a fraction into a percentage.
+/// The expressions whose value becomes `e`'s value: arithmetic operands,
+/// function arguments, an aggregate's argument, a `case`'s results. Not a
+/// condition (a comparison, a `case`'s tests, an aggregate's `where`), whose
+/// numbers decide which rows count, not the value.
+fn value_exprs(e: &Expr) -> Vec<&Expr> {
+    match &e.kind {
+        ExprKind::Neg(x) => vec![x],
+        ExprKind::Binary(
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Default,
+            a,
+            b,
+        ) => vec![a, b],
+        ExprKind::Call { args, .. } => args.iter().collect(),
+        ExprKind::Agg {
+            arg: Some(AggArg::Expr(x)),
+            ..
+        } => vec![x],
+        ExprKind::Window { func, .. } => vec![func],
+        ExprKind::Case { arms, otherwise } => arms
+            .iter()
+            .map(|(_, v)| v)
+            .chain(otherwise.as_deref())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Does `e`, or an expression its value comes from, satisfy `f`?
+fn any_value(e: &Expr, f: &dyn Fn(&Expr) -> bool) -> bool {
+    f(e) || value_exprs(e).into_iter().any(|x| any_value(x, f))
+}
+
+/// The number 100 where it makes the value (`100.0 * ...`, inside an
+/// aggregate's argument too): what turns a fraction into a percentage. A 100
+/// in a condition (`where a >= 100`) does not.
 fn has_hundred(e: &Expr) -> bool {
-    any_expr(e, &|x| match &x.kind {
+    any_value(e, &|x| match &x.kind {
         ExprKind::Int(n) => *n == 100,
         ExprKind::Num(n) => n.parse::<f64>().is_ok_and(|v| v == 100.0),
         _ => false,
     })
 }
 
-/// A `/` (or `div`) in an expression, aggregate arguments included.
+/// A `/` (or `div`) where it makes the value, not in a condition.
 fn has_division(e: &Expr) -> bool {
-    any_expr(e, &|x| match &x.kind {
+    any_value(e, &|x| match &x.kind {
         ExprKind::Binary(BinOp::Div, _, _) => true,
         ExprKind::Call { name, .. } => name.name == "div",
         _ => false,
@@ -3414,6 +3469,9 @@ impl<'a> Cx<'a> {
         let mut rel = self.source(&p.source, encl);
         // A join stated `many_to_many` (its text), until a `group` or a
         // `distinct` reduces its pairs; a binding made of such pairs carries it.
+        // With it, what identifies each side's rows (`sides`), when known: a
+        // reduction that keeps both still has a row per pair.
+        let mut sides: Option<[Vec<Vec<(usize, String)>>; 2]> = None;
         let mut chasm: Option<String> = match &p.source.kind {
             SourceKind::Path(path) if path.len() == 1 => {
                 self.chasm_lets.get(&path[0].name).cloned()
@@ -3421,9 +3479,12 @@ impl<'a> Cx<'a> {
             _ => None,
         };
         for (i, st) in p.stages.iter().enumerate() {
+            let mut opened = false;
             match &st.kind {
                 StageKind::Join(j) if matches!(j.expect, Some((Card::ManyToMany, _))) => {
                     if chasm.is_none() {
+                        sides = Some([pair_identity(&rel, &rel.keys), Vec::new()]);
+                        opened = true;
                         chasm = Some(
                             self.src
                                 .get(st.span.0..st.span.1)
@@ -3433,7 +3494,6 @@ impl<'a> Cx<'a> {
                         );
                     }
                 }
-                StageKind::Group { .. } | StageKind::Distinct => chasm = None,
                 _ => {}
             }
             let reads_pairs = chasm.is_some() && matches!(st.kind, StageKind::Take(_));
@@ -3500,7 +3560,38 @@ impl<'a> Cx<'a> {
                     );
                 }
             }
+            let ents_before = rel.ents.len();
             rel = self.stage(rel, st);
+            match &st.kind {
+                // The right side's rows: those of a table the join brought in.
+                StageKind::Join(_) if opened => {
+                    if let Some([_, right]) = sides.as_mut() {
+                        for i in ents_before..rel.ents.len() {
+                            let pk = self
+                                .cat
+                                .table(&rel.ents[i].table)
+                                .map(|t| t.primary_key.clone())
+                                .unwrap_or_default();
+                            if !pk.is_empty() {
+                                right.push(pk.into_iter().map(|n| (i, n)).collect());
+                            }
+                        }
+                    }
+                }
+                // Reduced pairs: lifted unless both sides' rows are still told
+                // apart (`group region.name, s.id` keeps a row per pair).
+                StageKind::Group { .. } | StageKind::Distinct => {
+                    let keeps = |ids: &Vec<Vec<(usize, String)>>| {
+                        ids.iter()
+                            .any(|k| k.iter().all(|(e, n)| ent_col(&rel, *e, n).is_some()))
+                    };
+                    if !sides.as_ref().is_some_and(|[l, r]| keeps(l) && keeps(r)) {
+                        chasm = None;
+                        sides = None;
+                    }
+                }
+                _ => {}
+            }
             if let (true, Some(join)) = (reads_pairs, &chasm) {
                 let join = join.clone();
                 self.chasm_join(&join, st);
@@ -4350,11 +4441,15 @@ impl<'a> Cx<'a> {
                 for (p, desc) in paths {
                     if let Some(c) = self.local_col(&rel, p) {
                         ids.insert(c.id);
-                        // Descending, nulls still go last, as for a sort key.
-                        let suffix = match (desc, c.nullable) {
-                            (false, _) => "",
-                            (true, false) => " DESC",
-                            (true, true) => " DESC NULLS LAST",
+                        // Descending, nulls still go last, as for a sort key; in
+                        // a reversed variant they go first.
+                        let reversed = self.reversed_at == Some(span);
+                        let suffix = match (desc, c.nullable, reversed) {
+                            (false, true, true) => " NULLS FIRST",
+                            (true, true, true) => " DESC NULLS FIRST",
+                            (false, _, _) => "",
+                            (true, false, _) => " DESC",
+                            (true, true, false) => " DESC NULLS LAST",
                         };
                         extra.push((c.sql.clone(), suffix.to_string()));
                     }
@@ -4797,17 +4892,30 @@ impl<'a> Cx<'a> {
 
     /// `min(time)` / `max(time)` over a text column: per group (`keys`: the
     /// group's keys, or the link to the row a per-row aggregate is for), the
-    /// probe compares the text extreme of the values that look like numbers or
-    /// times with the extreme in number order (longer leading digits first,
-    /// then the text), and fails when some group's differ. A group whose values
-    /// share a length, as most codes do, passes. Only at the top level, as
-    /// `text_order`.
+    /// probe reads each value as a number (digits with an optional fraction) or
+    /// a time (`m:s`, `h:m:s`, in seconds), and fails when some group's text
+    /// extreme, the value the program returns, is not its extreme in number
+    /// order. Values that read as neither are left out, and a group whose text
+    /// extreme is one of them, or where most values are, passes: so do zero
+    /// padded codes ('007' and '10'), whose text order is their number order.
+    /// Only at the top level, as `text_order`.
     fn text_extreme(&mut self, f: &str, e: &Expr, rows: &Block, keys: &[String], value: &str) {
         if self.depth > 0 {
             return;
         }
-        const NUMERIC: &str = "'^[0-9]+([:.,][0-9]+)*$'";
         let dir = if f == "max" { "DESC" } else { "ASC" };
+        // The value as a number, or as seconds for a time; NULL otherwise.
+        let num = |i: u8| format!("CAST(split_part(p, ':', {i}) AS numeric)");
+        let parsed = format!(
+            "CASE WHEN p ~ '^[0-9]+([.][0-9]+)?$' THEN CAST(p AS numeric) \
+             WHEN p ~ '^[0-9]+:[0-9]+([.][0-9]+)?$' THEN {} * 60 + {} \
+             WHEN p ~ '^[0-9]+:[0-9]+:[0-9]+([.][0-9]+)?$' THEN {} * 3600 + {} * 60 + {} END",
+            num(1),
+            num(2),
+            num(1),
+            num(2),
+            num(3)
+        );
         let mut items: Vec<String> = keys
             .iter()
             .enumerate()
@@ -4821,14 +4929,14 @@ impl<'a> Cx<'a> {
             format!(" GROUP BY {}", g.join(", "))
         };
         let sql = format!(
-            "SELECT COUNT(*) FILTER (WHERE t <> m) AS k, COUNT(*) AS n, \
-             MIN(concat('''', t, ''' where the number order gives ''', m, '''')) FILTER (WHERE t <> m) AS hint FROM (\
-             SELECT {}(p) FILTER (WHERE p ~ {NUMERIC}) AS t, \
-             (array_agg(p ORDER BY length(substring(p from '^[0-9]+')) {dir}, p {dir}) FILTER (WHERE p ~ {NUMERIC}))[1] AS m, \
-             COUNT(*) FILTER (WHERE p ~ {NUMERIC}) AS c, COUNT(p) AS a FROM ({}) q{group_by}) x \
-             WHERE c > 0 AND c * 2 >= a",
-            f.to_uppercase(),
-            rows.render(&items.join(", "), " ")
+            "SELECT COUNT(*) FILTER (WHERE tv <> mv) AS k, COUNT(*) AS n, \
+             MIN(concat('''', t, ''' where the number order gives ''', m, '''')) FILTER (WHERE tv <> mv) AS hint FROM (\
+             SELECT {fu}(p) AS t, (array_agg(v ORDER BY p {dir}) FILTER (WHERE p IS NOT NULL))[1] AS tv, \
+             {fu}(v) AS mv, (array_agg(p ORDER BY v {dir}, p {dir}) FILTER (WHERE v IS NOT NULL))[1] AS m, \
+             COUNT(v) AS c, COUNT(p) AS a FROM (SELECT q.*, {parsed} AS v FROM ({}) q) q{group_by}) x \
+             WHERE tv IS NOT NULL AND c * 2 >= a",
+            rows.render(&items.join(", "), " "),
+            fu = f.to_uppercase(),
         );
         let text = self.src.get(e.span.0..e.span.1).unwrap_or(f).to_string();
         self.probe(
@@ -4836,7 +4944,7 @@ impl<'a> Cx<'a> {
             "fail",
             e.span,
             format!(
-                "k of n groups that `{text}` aggregates hold text that looks like numbers or times of different lengths, so {f} picks by text order, not number order: {{hint}}"
+                "k of n groups that `{text}` aggregates hold numbers or times stored as text, and {f} picks by text order, not number order: {{hint}}"
             ),
             vec![
                 "aggregate a numeric column that holds the same quantity, if the table has one".to_string(),
@@ -5201,7 +5309,7 @@ impl<'a> Cx<'a> {
             return false;
         }
         has_division(e)
-            || any_expr(e, &|x| match &x.kind {
+            || any_value(e, &|x| match &x.kind {
                 ExprKind::Path(p) => find(&rel.cols, p)
                     .first()
                     .is_some_and(|c| self.fraction_cols.contains(&c.id)),

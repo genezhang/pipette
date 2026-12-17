@@ -19,13 +19,18 @@ const CATALOG: &str = r#"{
       {"name": "id", "type": "int"},
       {"name": "region_id", "type": "int", "nullable": false},
       {"name": "size", "type": "numeric", "nullable": false},
-      {"name": "code", "type": "text", "nullable": false}],
+      {"name": "code", "type": "text", "nullable": false},
+      {"name": "email", "type": "text"}],
      "foreign_keys": [{"columns": ["region_id"], "references": "region", "ref_columns": ["id"]}]},
     {"name": "sale", "primary_key": ["id"], "columns": [
       {"name": "id", "type": "int"},
       {"name": "store_id", "type": "int", "nullable": false},
       {"name": "amount", "type": "numeric", "nullable": false}],
      "foreign_keys": [{"columns": ["store_id"], "references": "store", "ref_columns": ["id"]}]},
+    {"name": "lap", "primary_key": ["id"], "columns": [
+      {"name": "id", "type": "int"},
+      {"name": "heat", "type": "int", "nullable": false},
+      {"name": "t", "type": "text", "nullable": false}]},
     {"name": "big", "primary_key": ["id"], "columns": [
       {"name": "id", "type": "int"},
       {"name": "name", "type": "text", "nullable": false}]}
@@ -34,11 +39,13 @@ const CATALOG: &str = r#"{
 
 const DATA: &str = "
 CREATE TABLE region (id int PRIMARY KEY, name text NOT NULL);
-CREATE TABLE store (id int PRIMARY KEY, region_id int NOT NULL REFERENCES region, size numeric NOT NULL, code text NOT NULL);
+CREATE TABLE store (id int PRIMARY KEY, region_id int NOT NULL REFERENCES region, size numeric NOT NULL, code text NOT NULL, email text);
 CREATE TABLE sale (id int PRIMARY KEY, store_id int NOT NULL REFERENCES store, amount numeric NOT NULL);
+CREATE TABLE lap (id int PRIMARY KEY, heat int NOT NULL, t text NOT NULL);
 CREATE TABLE big (id int PRIMARY KEY, name text NOT NULL);
 INSERT INTO region VALUES (1, 'North'), (2, 'South');
-INSERT INTO store VALUES (1, 1, 10, '9'), (2, 1, 20, '8'), (3, 2, 30, '100');
+INSERT INTO store VALUES (1, 1, 10, '9', 'a'), (2, 1, 20, '8', 'b'), (3, 2, 30, '100', 'c'), (4, 2, 30, '050', NULL);
+INSERT INTO lap VALUES (1, 1, '007'), (2, 1, '10'), (3, 2, '59.123'), (4, 2, '1:20.411'), (5, 3, '1:02:03'), (6, 3, '59:59.9'), (7, 3, 'DNF');
 INSERT INTO sale VALUES (1, 1, 90), (2, 1, 80), (3, 2, 80), (4, 2, 70), (5, 3, 60);
 ";
 
@@ -131,6 +138,18 @@ fn ties_are_judged_by_whether_other_tied_rows_change_the_answer() {
     assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
     let m = &out.failures[0].message;
     assert!(m.contains("(3) in place of (2)"), "{m}");
+    // Stores 3 and 4 tie at size 30; the break column is null for store 4.
+    // Reversed, the null goes to the other end too, so the reversal takes
+    // store 4 where the program takes store 3.
+    let out = live.run("store | take 1 by size desc ties: break(email) | group : m = max(id)");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(m.contains("(4) in place of (3)"), "{m}");
+    // Descending, nulls still go last in the program, and first reversed.
+    let out = live.run("store | take 1 by size desc ties: break(email desc) | group : m = max(id)");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(m.contains("(4) in place of (3)"), "{m}");
     // A single answer whose tied rows print the same passes, though they are
     // different rows: ids 2 and 3 both have amount 80.
     let out =
@@ -140,11 +159,6 @@ fn ties_are_judged_by_whether_other_tied_rows_change_the_answer() {
     let out =
         live.run("sale | filter amount < 90 | take 1 by amount desc ties: break(id) | keep id");
     assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
-    assert!(
-        out.failures[0].fixes[0].contains("<deciding column>"),
-        "{:?}",
-        out.failures[0].fixes
-    );
     assert!(
         out.failures[0].fixes[0].contains("<deciding column>"),
         "{:?}",
@@ -179,7 +193,7 @@ fn min_and_max_of_text_are_judged_per_group() {
     let Some(live) = Live::new("textmax", 1) else {
         return;
     };
-    // Within each region the codes have one length: text order is number order.
+    // Within each region text order is number order ('050' is zero padded).
     let out = live.run("store | group region_id : m = max(code)");
     assert_eq!(out.status, "ok", "{out:#?}");
     // Over all stores '9' is the text maximum and 100 the number's.
@@ -188,6 +202,29 @@ fn min_and_max_of_text_are_judged_per_group() {
     let m = &out.failures[0].message;
     assert!(m.starts_with("1 of 1 groups"), "{m}");
     assert!(m.contains("'9' where the number order gives '100'"), "{m}");
+    // Zero padded numbers: the text maximum '10' is the number's.
+    let out = live.run("lap | filter heat = 1 | group : m = max(t)");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("10".to_string())]]);
+    // A time in m:s is read as seconds: 59.123 is less than 1:20.411.
+    let out = live.run("lap | filter heat = 2 | group : m = min(t)");
+    assert_eq!(failed_kinds(&out), ["text_order"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(
+        m.contains("'1:20.411' where the number order gives '59.123'"),
+        "{m}"
+    );
+    // h:m:s against m:s; 'DNF' reads as neither and is left out.
+    let out = live.run("lap | filter heat = 3 | group : m = min(t)");
+    assert_eq!(failed_kinds(&out), ["text_order"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(
+        m.contains("'1:02:03' where the number order gives '59:59.9'"),
+        "{m}"
+    );
+    // A text maximum that reads as neither ('DNF') is not judged.
+    let out = live.run("lap | filter heat = 3 | group : m = max(t)");
+    assert_eq!(out.status, "ok", "{out:#?}");
 }
 
 #[test]
@@ -199,17 +236,20 @@ fn a_slow_optional_probe_is_skipped_with_a_note_and_the_answer_still_comes() {
         optional_probe_timeout_ms: Some(1),
         ..RunOptions::default()
     };
-    let out = live.run_with("big | filter name = 'nope' | keep id", opts);
-    assert_eq!(out.status, "ok", "{out:#?}");
+    // The tie probe runs before the program, under the 1 ms limit: comparing
+    // 300,000 rows takes longer, so the server cancels it.
+    let out = live.run_with("big | take 1 by name desc ties: break(id) | keep id", opts);
     assert!(
         out.observations.iter().any(|o| o.kind == "probe_skipped"
-            && o.message.contains("value_elsewhere")
+            && o.message.contains("tie_changes_answer")
             && o.message.contains("its limit of 1 ms")),
         "{:#?}",
         out.observations
     );
-    // The limit did not reach the program: it ran, and found nothing.
-    assert!(out.observations.iter().any(|o| o.kind == "empty_answer"));
+    // The limit did not reach the program that ran after it: the answer came.
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(out.failures.is_empty(), "{out:#?}");
+    assert_eq!(out.rows, [[Some("99999".to_string())]]);
     // With the default limit the lookup completes on this table.
     let out = live.run("big | filter name = 'name 7x' | keep id");
     assert!(

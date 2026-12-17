@@ -680,13 +680,13 @@ fn min_or_max_of_a_text_column_asks_the_rows_it_aggregates() {
     // The rows aggregated, the filter's, pooled per group: not the whole column.
     assert!(
         p.sql.contains(
-            "SELECT sale.store_id AS g0, CAST(sale.lap AS text) AS p FROM sale WHERE sale.amount > 5) q GROUP BY g0"
+            "SELECT sale.store_id AS g0, CAST(sale.lap AS text) AS p FROM sale WHERE sale.amount > 5) q) q GROUP BY g0"
         ),
         "{}",
         p.sql
     );
     // The text minimum against the one in number order.
-    assert!(p.sql.contains("WHERE t <> m"), "{}", p.sql);
+    assert!(p.sql.contains("WHERE tv <> mv"), "{}", p.sql);
     // Over a relationship, per row.
     let out = no_error("store | derive best = max(sale.lap) | keep city, best");
     assert!(probe(&out, "text_order").is_some(), "{:#?}", out.probes);
@@ -977,4 +977,46 @@ fn the_lookup_tries_related_tables_before_the_tables_own_columns_and_skips_long_
         "{}",
         p.sql
     );
+}
+
+// ---- review round 2: regressions ----------------------------------------------
+
+#[test]
+fn a_hundred_in_a_condition_does_not_make_a_percentage() {
+    let d = error("sale | group store_id : pct = (count() where amount >= 100) * 1.0 / count()");
+    assert_eq!(d.kind, "percent_fraction");
+    let d = error("sale | derive pct = case when amount > 100 then amount * 1.0 / 7 else 0 end");
+    assert_eq!(d.kind, "percent_fraction");
+}
+
+#[test]
+fn a_division_in_a_condition_does_not_make_a_fraction() {
+    no_error(
+        "sale | derive amount_pct = amount | group store_id : pct = avg(amount_pct) where amount / 2 > 1",
+    );
+    no_error(
+        "sale | derive amount_pct = amount \
+         | derive pct = case when amount / 2 > 1 then amount_pct else 0 end",
+    );
+}
+
+#[test]
+fn a_reduction_that_keeps_both_sides_rows_apart_still_reads_pairs() {
+    const J: &str = "store | join sale as s on store.region_id = s.store_id expect many_to_many";
+    // Grouped by both sides' keys: still one row per pair.
+    let d = error(&format!(
+        "{J} | group store.id, s.id : a = max(s.amount) | take 1 by a desc ties: break(store.id, s.id)"
+    ));
+    assert_eq!(d.kind, "chasm_join", "{d:#?}");
+    let d = error(&format!(
+        "{J} | keep store.id, s.id as sid, s.amount | distinct | take 1 by amount desc ties: break(id, sid)"
+    ));
+    assert_eq!(d.kind, "chasm_join", "{d:#?}");
+    // Dropping one side's key reduces the pairs.
+    no_error(&format!(
+        "{J} | group store.id : a = max(s.amount) | take 1 by a desc ties: break(id)"
+    ));
+    no_error(&format!(
+        "{J} | keep store.city, s.amount | distinct | take 1 by amount desc ties: break(city)"
+    ));
 }
