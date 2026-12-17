@@ -38,15 +38,13 @@
 \newcommand{\pip}{\textsc{Pipette}}
 \newcommand{\code}[1]{\texttt{#1}}
 
-% TODO(author): replace before submission.
-\newcommand{\authorname}{AUTHOR NAME}
-\newcommand{\authoraffil}{AFFILIATION}
-\newcommand{\authoremail}{EMAIL}
 \newcommand{\repourl}{\url{https://github.com/genezhang/pipette}}
 
-\title{\pip: A Query Language for LLM Agents, and Why It Did Not Beat SQL}
-\author{\authorname\\\authoraffil\\\texttt{\authoremail}}
-\date{December 2026}
+\title{\pip: A Self-Checking Query Language for LLM Agents\\[2pt]
+\large Learned from One Page, Trained into a 4B Model}
+\author{Gene Zhang\thanks{Correspondence: \texttt{genegzhang@gmail.com}}\\
+System \& code: \repourl{}}
+\date{December 2026, v0.1 preview}
 
 \begin{document}
 \maketitle
@@ -70,7 +68,7 @@ difference is significant. \pip{} costs about 1.5 times the prompt tokens. The s
 rules target are now rare in these models' SQL: plain SQL answered 95--100\% of our trap questions.
 As a by-product, two blind readers agree that 63 of the 495 gold answers we kept are wrong, which
 caps a fully correct system at about 87\% against the benchmark's own gold. We report the design,
-the iterations that brought \pip{} to parity, and the negative result.
+the iterations that brought \pip{} to parity, and why it stopped at parity.
 
 We then trained a 4B-parameter model (Qwen3.5-4B) on \pip{} and, on the same questions, on SQL,
 from a frontier teacher's verified answers. Untrained, the small model used \pip{} poorly from the
@@ -111,8 +109,8 @@ The contributions of this report are:
         (\emph{probes}) run in the same snapshot as the query (\S\ref{sec:design}, \S\ref{sec:lang}).
   \item An implementation that compiles to PostgreSQL SQL, and an evaluation harness that compares a
         new language with SQL arm by arm on the same questions (\S\ref{sec:impl}, \S\ref{sec:setup}).
-  \item A same-question comparison with three current models, and a negative result: parity in
-        accuracy, at higher cost (\S\ref{sec:results}).
+  \item A same-question comparison with three current models: parity with SQL in
+        accuracy from a one-page reference, at higher prompt cost (\S\ref{sec:results}).
   \item A study of a small model trained on \pip{} and on SQL from the same verified teacher
         answers, with a control arm that applies \pip{}'s checks to SQL: parity on BIRD questions held
         out from training after two rounds, a larger gain from repair turns for \pip{}, and no gain from the checks
@@ -586,8 +584,8 @@ move the headline only by that much.
 The frontier models above know SQL well and learned \pip{} from a page. A small model knows less
 SQL, and a page of reference costs it relatively more, so we asked whether a small model trained on
 \pip{} does better than the same model trained on SQL. The plan and every arm are in the
-repository (\code{docs/design/pipette\_small\_model.md}); the results are in
-\code{eval/results/2026-12-16-small-model/}.
+repository, in \code{docs/design/}\allowbreak\code{pipette\_small\_model.md}; the results are in
+\code{eval/results/}\allowbreak\code{2026-12-16-small-model/}.
 
 \paragraph{Model and training.} The base model is Qwen3.5-4B \citep{qwen35}, fine-tuned with LoRA
 \citep{lora} for one epoch on a single machine with 128~GB of unified memory (AMD Ryzen AI Max+
@@ -643,6 +641,7 @@ trained arms get neither.}
 \begin{tabular}{lrrrrrr}
 \toprule
  & \multicolumn{2}{c}{Clean suite} & BIRD dev & \multicolumn{2}{c}{LiveSQLBench} & Out \\
+\cmidrule(lr){2-3}\cmidrule(lr){5-6}
 Arm & correct & silent & w/o Mini-Dev & dev & test & tok. \\
 \midrule
 Untrained, SQL & 78.7 & 20.5 & 59.0 & 7.7 & 5.9 & 75 \\
