@@ -109,25 +109,69 @@ fn go(src: &str, rules: Rules) -> (pipette::RunOutput, Vec<String>) {
 
 // ---- 1. ties that change the answer -----------------------------------------
 
-/// The probe that compares the program with `ties: keep` at the cut.
-const TIE_VARIANT: &str = "EXCEPT SELECT CAST(b AS text)";
+/// The probe that compares the answer with every tied row kept (where the
+/// answer is the taken rows themselves).
+const TIE_VARIANT: &str = "EXCEPT SELECT CAST(ROW(pipette_ans.*) AS text) FROM pipette_ans";
+/// The probe that compares the answer with the tie-break reversed (where more
+/// rows would change it by themselves: an aggregate, a sub-pipeline).
+const TIE_REVERSED: &str = "EXCEPT ALL SELECT CAST(ROW(pipette_ans.*) AS text)";
 
-#[test]
-fn a_tie_break_on_a_key_compares_the_answer_with_every_tied_row_kept() {
-    let out = no_error("store | take 1 by size desc ties: break(id) | keep city");
-    let p = out
-        .probes
+fn tie_probe(out: &Output) -> &pipette::Probe {
+    out.probes
         .iter()
         .find(|p| p.kind == "tie_changes_answer")
-        .expect("probe");
+        .expect("tie_changes_answer probe")
+}
+
+#[test]
+fn a_tie_break_whose_rows_are_the_answer_is_compared_with_every_tied_row_kept() {
+    let out = no_error("store | take 1 by size desc ties: break(id) | keep city");
+    let p = tie_probe(&out);
     assert_eq!(p.on_hit, "fail");
     assert!(p.optional);
-    // The program as written, and again with the tied rows kept.
-    assert!(p.sql.contains("FETCH FIRST 1 ROWS WITH TIES"), "{}", p.sql);
-    assert!(p.sql.contains("LIMIT 1"), "{}", p.sql);
-    assert!(p.sql.contains(TIE_VARIANT), "{}", p.sql);
+    // The program as written, and again with the tied rows kept; each once.
     assert!(
-        p.fixes[0].contains("take 1 by size desc ties: keep"),
+        p.sql
+            .contains("ORDER BY store.size DESC, store.id\nLIMIT 1"),
+        "{}",
+        p.sql
+    );
+    assert!(p.sql.contains("FETCH FIRST 1 ROWS WITH TIES"), "{}", p.sql);
+    assert!(p.sql.starts_with("WITH pipette_var AS ("), "{}", p.sql);
+    assert!(p.sql.contains(TIE_VARIANT), "{}", p.sql);
+}
+
+#[test]
+fn a_tie_break_under_an_aggregate_is_compared_with_the_tie_break_reversed() {
+    let out = no_error("store | take 2 by size desc ties: break(id) | group : s = sum(size)");
+    let p = tie_probe(&out);
+    // Not `ties: keep`: more rows would change the sum by themselves.
+    assert!(!p.sql.contains("WITH TIES"), "{}", p.sql);
+    assert!(p.sql.contains("store.id DESC"), "{}", p.sql);
+    assert!(p.sql.contains(TIE_REVERSED), "{}", p.sql);
+    assert!(
+        p.message.contains("`ties: break(id desc)`"),
+        "{}",
+        p.message
+    );
+}
+
+#[test]
+fn the_first_fix_follows_the_programs_shape() {
+    // One answer: which tied row is meant.
+    let out = no_error("store | take 1 by size desc ties: break(id) | keep city");
+    let p = tie_probe(&out);
+    assert!(p.fixes[0].contains("<deciding column>"), "{:?}", p.fixes);
+    assert!(p.fixes[1].contains("ties: keep"), "{:?}", p.fixes);
+    // An aggregate over the taken rows: the same.
+    let out = no_error("store | take 3 by size desc ties: break(id) | group : s = sum(size)");
+    let p = tie_probe(&out);
+    assert!(p.fixes[0].contains("<deciding column>"), "{:?}", p.fixes);
+    // A listing of the taken rows: every tied row.
+    let out = no_error("store | take 3 by size desc ties: break(id) | keep city");
+    let p = tie_probe(&out);
+    assert!(
+        p.fixes[0].starts_with("`take 3 by size desc ties: keep`"),
         "{:?}",
         p.fixes
     );
@@ -148,16 +192,13 @@ fn a_tie_break_inside_a_sub_pipeline_is_compared_on_the_whole_answer() {
     let out = no_error(
         "sale | filter store_id in (store | take 1 by size desc ties: break(id) | keep id) | keep amount",
     );
-    let p = out
-        .probes
-        .iter()
-        .find(|p| p.kind == "tie_changes_answer")
-        .expect("probe");
-    assert!(p.sql.contains("WITH TIES"), "{}", p.sql);
+    let p = tie_probe(&out);
+    assert!(p.sql.contains("store.id DESC LIMIT 1"), "{}", p.sql);
+    assert!(p.sql.contains(TIE_REVERSED), "{}", p.sql);
 }
 
 #[test]
-fn tied_rows_that_add_answer_rows_withhold_the_answer() {
+fn tied_rows_that_change_the_answer_withhold_it() {
     let (out, _) = go(
         "store | take 1 by size desc ties: break(id) | keep city",
         vec![
@@ -173,7 +214,8 @@ fn tied_rows_that_add_answer_rows_withhold_the_answer() {
     let f = &out.failures[0];
     assert_eq!(f.kind, "tie_changes_answer");
     assert!(
-        f.message.starts_with("2 answer rows appear"),
+        f.message
+            .starts_with("2 answer rows would come from other rows tied"),
         "{}",
         f.message
     );
@@ -201,7 +243,7 @@ fn a_tie_comparison_the_server_refuses_is_skipped_not_an_error() {
         vec![
             (
                 TIE_VARIANT,
-                Err("canceling statement due to statement timeout"),
+                Err("canceling statement due to statement timeout (SQLSTATE 57014)"),
             ),
             ("AS k", Ok(vec![vec![Some("0")]])),
             ("SELECT store.city", Ok(vec![vec![Some("Bonn")]])),
@@ -212,6 +254,54 @@ fn a_tie_comparison_the_server_refuses_is_skipped_not_an_error() {
         .observations
         .iter()
         .any(|o| o.kind == "probe_skipped" && o.message.contains("tie_changes_answer")));
+}
+
+/// An optional probe runs under the short limit, inside its own savepoint, and
+/// the rollback to it drops the limit before the program runs.
+#[test]
+fn optional_probes_run_under_a_short_limit_that_the_program_does_not_inherit() {
+    let (out, log) = go(
+        "store | take 1 by size desc ties: break(id) | keep city",
+        vec![
+            ("SHOW statement_timeout", Ok(vec![vec![Some("0")]])),
+            (
+                TIE_VARIANT,
+                Err("canceling statement due to statement timeout (SQLSTATE 57014)"),
+            ),
+            ("AS k", Ok(vec![vec![Some("0")]])),
+            ("SELECT store.city", Ok(vec![vec![Some("Bonn")]])),
+        ],
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let at = log.iter().position(|s| s.contains(TIE_VARIANT)).unwrap();
+    assert_eq!(log[at - 2], "SAVEPOINT pipette_probe", "{log:#?}");
+    assert_eq!(
+        log[at - 1],
+        "SET LOCAL statement_timeout = 2000",
+        "{log:#?}"
+    );
+    assert_eq!(
+        log[at + 1],
+        "ROLLBACK TO SAVEPOINT pipette_probe",
+        "{log:#?}"
+    );
+    assert!(log[at + 2].starts_with("SELECT store.city"), "{log:#?}");
+    let o = out
+        .observations
+        .iter()
+        .find(|o| o.kind == "probe_skipped")
+        .expect("note");
+    assert!(o.message.contains("its limit of 2000 ms"), "{}", o.message);
+    // A session limit already tighter is left alone.
+    let (_, log) = go(
+        "store | take 1 by size desc ties: break(id) | keep city",
+        vec![
+            ("SHOW statement_timeout", Ok(vec![vec![Some("500ms")]])),
+            (TIE_VARIANT, Ok(vec![vec![Some("0"), None, None]])),
+            ("AS k", Ok(vec![vec![Some("0")]])),
+        ],
+    );
+    assert!(!log.iter().any(|s| s.starts_with("SET LOCAL")), "{log:#?}");
 }
 
 // ---- 2, 3, 9. where a literal is, and an answer that looks like nothing matched ----
@@ -225,11 +315,13 @@ fn an_equality_literal_is_looked_up_in_the_column_and_elsewhere() {
     let out = no_error("store | filter city = 'Lyon' | keep id");
     let p = probe(&out, "value_elsewhere").expect("value_elsewhere");
     assert_eq!(p.on_hit, "observe");
+    // It runs under the short limit of optional probes.
+    assert!(p.optional);
     // Values of the column like it, the other text columns of the table, of the
     // tables one relationship away, and same-named columns.
     assert!(
         p.sql
-            .contains("strpos(lower(CAST(city AS text)), lower('Lyon'))"),
+            .contains("FROM (SELECT CAST(city AS text) AS v FROM store) s WHERE strpos(lower(s.v), lower('Lyon'))"),
         "{}",
         p.sql
     );
@@ -585,13 +677,16 @@ fn min_or_max_of_a_text_column_asks_the_rows_it_aggregates() {
     let p = probe(&out, "text_order").expect("text_order");
     assert_eq!(p.on_hit, "fail");
     assert!(p.optional);
-    // The rows aggregated: the filter's, not the whole column.
+    // The rows aggregated, the filter's, pooled per group: not the whole column.
     assert!(
-        p.sql
-            .contains("SELECT CAST(sale.lap AS text) AS p FROM sale WHERE sale.amount > 5"),
+        p.sql.contains(
+            "SELECT sale.store_id AS g0, CAST(sale.lap AS text) AS p FROM sale WHERE sale.amount > 5) q GROUP BY g0"
+        ),
         "{}",
         p.sql
     );
+    // The text minimum against the one in number order.
+    assert!(p.sql.contains("WHERE t <> m"), "{}", p.sql);
     // Over a relationship, per row.
     let out = no_error("store | derive best = max(sale.lap) | keep city, best");
     assert!(probe(&out, "text_order").is_some(), "{:#?}", out.probes);
@@ -622,7 +717,14 @@ fn text_that_orders_wrongly_under_min_withholds_the_answer() {
     let (out, _) = go(
         src,
         vec![
-            (TEXT_NUMBERS, Ok(vec![vec![Some("40"), Some("40")]])),
+            (
+                TEXT_NUMBERS,
+                Ok(vec![vec![
+                    Some("1"),
+                    Some("4"),
+                    Some("'13:29.130' where the number order gives '1:20.411'"),
+                ]]),
+            ),
             (
                 "SELECT sale.store_id",
                 Ok(vec![vec![Some("1"), Some("13:29.130")]]),
@@ -630,15 +732,16 @@ fn text_that_orders_wrongly_under_min_withholds_the_answer() {
         ],
     );
     assert_eq!(out.status, "failed", "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(m.starts_with("1 of 4 groups"), "{m}");
     assert!(
-        out.failures[0].message.starts_with("40 of 40 values"),
-        "{}",
-        out.failures[0].message
+        m.contains("'13:29.130' where the number order gives '1:20.411'"),
+        "{m}"
     );
     let (out, _) = go(
         src,
         vec![
-            (TEXT_NUMBERS, Ok(vec![vec![Some("0"), Some("40")]])),
+            (TEXT_NUMBERS, Ok(vec![vec![Some("0"), Some("4"), None]])),
             (
                 "SELECT sale.store_id",
                 Ok(vec![vec![Some("1"), Some("1:20.411")]]),
@@ -657,11 +760,14 @@ fn a_parents_column_averaged_over_child_rows_asks_whether_parents_repeat() {
     assert_eq!(p.on_hit, "fail");
     assert!(p.sql.contains("sale.store_id AS f"), "{}", p.sql);
     assert!(p.sql.contains("WHERE sale.amount > 5"), "{}", p.sql);
+    // Each row weighted by one over its parent's rows; only groups of two
+    // or more parents.
     assert!(
-        p.sql.contains("HAVING COUNT(f) > COUNT(DISTINCT f)"),
+        p.sql.contains("1.0 / COUNT(*) OVER (PARTITION BY f) AS w"),
         "{}",
         p.sql
     );
+    assert!(p.sql.contains("HAVING COUNT(DISTINCT f) > 1"), "{}", p.sql);
     assert!(
         p.fixes[0].contains("store | filter has(sale | filter ...)"),
         "{:?}",
@@ -675,6 +781,7 @@ fn a_parents_column_averaged_over_child_rows_asks_whether_parents_repeat() {
     // Per group: the keys are the probe's groups.
     let out = no_error("sale | group store.region_id : a = sum(store.size)");
     let p = probe(&out, "parent_over_children").expect("probe");
+    assert!(p.sql.contains("PARTITION BY g0, f"), "{}", p.sql);
     assert!(p.sql.contains("GROUP BY g0"), "{}", p.sql);
 }
 
@@ -693,7 +800,7 @@ fn a_parents_column_read_by_a_join_distinct_or_min_is_not_asked() {
 
 #[test]
 fn repeated_parents_withhold_the_average() {
-    const REPEATS: &str = "HAVING COUNT(f) > COUNT(DISTINCT f)";
+    const REPEATS: &str = "HAVING COUNT(DISTINCT f) > 1";
     let (out, _) = go(
         "sale | group : a = avg(store.size)",
         vec![
@@ -722,4 +829,152 @@ fn a_per_row_count_of_the_parents_children_summed_is_refused() {
     no_error("store | derive n = count(sale) | group region_id : s = sum(n)");
     // Kept per row, not summed.
     no_error("sale | derive n = count(store.sale) | keep id, n");
+}
+
+// ---- review round 1: regressions ----------------------------------------------
+
+#[test]
+fn a_hundred_inside_an_aggregate_makes_a_percentage() {
+    no_error("sale | group : pct = sum(case when amount > 5 then 100.0 else 0 end) / count()");
+    no_error("sale | group : pct = sum(amount * 100.0) / sum(amount)");
+    // A division inside an aggregate is still a fraction, fixed once.
+    let d = error("sale | group : pct = avg(amount / 10.0)");
+    assert_eq!(d.kind, "percent_fraction");
+    assert_eq!(d.fixes[0], "`pct = 100.0 * (avg(amount / 10.0))`");
+}
+
+#[test]
+fn a_fraction_renamed_as_a_percentage_by_keep_is_refused() {
+    let d = error("sale | group : n = count(), t = sum(amount) | keep n * 1.0 / t as pct");
+    assert_eq!(d.kind, "percent_fraction");
+    assert_eq!(d.fixes[0], "`keep ... 100.0 * (n * 1.0 / t) as pct`");
+    let out = compiled("sale | group : n = count(), t = sum(amount) | keep n * 1.0 / t as pct");
+    assert_eq!(out.errors().len(), 1, "{:#?}", out.diagnostics);
+    let d = error(
+        "sale | group : n = count(), t = sum(amount) | derive r = n * 1.0 / t | keep r as pct",
+    );
+    assert_eq!(d.kind, "percent_fraction");
+    assert!(
+        d.message.contains("`r` was computed by a division"),
+        "{}",
+        d.message
+    );
+    assert_eq!(d.fixes[0], "`keep ... 100.0 * (r) as pct`");
+    no_error(
+        "sale | group : n = count(), t = sum(amount) | derive r = 100.0 * n / t | keep r as pct",
+    );
+    no_error(
+        "sale | group : n = count(), t = sum(amount) | derive r = n * 1.0 / t | keep r as share",
+    );
+}
+
+#[test]
+fn a_parents_value_inside_an_expression_is_still_asked() {
+    for src in [
+        "sale | group : a = avg(store.size * 1)",
+        "sale | group : a = avg(cast(store.size as num) * 2)",
+        "sale | group : a = sum(store.size + store.size)",
+    ] {
+        assert!(
+            probe(&no_error(src), "parent_over_children").is_some(),
+            "{src}"
+        );
+    }
+    // A column of the row itself in the expression: each row's own value.
+    let out = no_error("sale | group : a = avg(store.size + amount)");
+    assert!(probe(&out, "parent_over_children").is_none());
+}
+
+#[test]
+fn the_per_row_fix_keeps_the_aggregates_condition() {
+    let out = no_error("sale | group : a = avg(store.size) where amount > 5");
+    let p = probe(&out, "parent_over_children").expect("probe");
+    assert!(
+        p.fixes[1].contains("`| derive v = store.size | group ... : avg(v) where amount > 5`"),
+        "{:?}",
+        p.fixes
+    );
+    // And the fix it offers compiles, with no probe.
+    let out = no_error("sale | derive v = store.size | group : a = avg(v) where amount > 5");
+    assert!(probe(&out, "parent_over_children").is_none());
+}
+
+#[test]
+fn a_flag_computed_from_a_parents_count_may_be_summed() {
+    no_error("sale | derive n = count(store.sale) | derive flag = case when n > 5 then 1 else 0 end | group : s = sum(flag)");
+    no_error("sale | derive flag = case when count(store.sale) > 5 then 1 else 0 end | group : s = sum(flag)");
+    // The count itself, renamed or shifted, is still refused.
+    assert_eq!(
+        error("sale | derive n = count(store.sale) | derive m = n + 0 | group : s = sum(m)").kind,
+        "parent_aggregate_summed"
+    );
+    assert_eq!(
+        error("sale | derive n = count(store.sale) * 2 | group : s = sum(n)").kind,
+        "parent_aggregate_summed"
+    );
+}
+
+#[test]
+fn pairs_reduced_by_group_or_distinct_may_be_taken() {
+    no_error("store | join visit as v on store.region_id = v.store_id expect many_to_many | group store.city : m = max(v.day) | take 1 by city");
+    no_error("store | join visit as v on store.region_id = v.store_id expect many_to_many | keep city | distinct | take 3 by city");
+}
+
+#[test]
+fn pairs_bound_by_a_let_are_still_pairs() {
+    let d = error(
+        "let p = store | join visit as v on store.region_id = v.store_id expect many_to_many | keep city, v.day as day\np | take 1 by day ties: break(city)",
+    );
+    assert_eq!(d.kind, "chasm_join");
+    assert!(d.message.contains("expect many_to_many"), "{}", d.message);
+    // A binding that reduced them is not.
+    no_error(
+        "let p = store | join visit as v on store.region_id = v.store_id expect many_to_many | group city : last = max(v.day)\np | take 1 by last ties: break(city)",
+    );
+}
+
+#[test]
+fn the_readme_chasm_example_is_refused_and_its_fix_compiles() {
+    let shop = Catalog::from_json(include_str!("../examples/shop.json")).unwrap();
+    let out = compile(
+        "customer | join orders as o on customer.region = o.status expect many_to_many | take 1 by o.total desc ties: break(customer.id, o.id) | keep customer.name",
+        &shop,
+        &Options::default(),
+    );
+    assert_eq!(out.errors()[0].kind, "chasm_join", "{:#?}", out.diagnostics);
+    let out = compile(
+        "customer | filter has(orders | filter total > 100) | take 1 by name ties: break(id) | keep name",
+        &shop,
+        &Options::default(),
+    );
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+}
+
+#[test]
+fn a_range_comparison_through_a_default_or_a_cast_finds_its_column() {
+    for src in [
+        "sale | filter (amount ?? 0) < 5 | keep id",
+        "sale | filter cast(amount as num) > 5 | keep id",
+    ] {
+        let out = no_error(src);
+        let p = probe(&out, "value_range").unwrap_or_else(|| panic!("{src}"));
+        assert!(p.sql.contains("MIN(amount)"), "{}", p.sql);
+    }
+    // A cast of text to a number has no range to report.
+    let out = no_error("store | filter cast(manager as num) > 5 | keep id");
+    assert!(probe(&out, "value_range").is_none());
+}
+
+#[test]
+fn the_lookup_tries_related_tables_before_the_tables_own_columns_and_skips_long_text_cheaply() {
+    let out = no_error("store | filter city = 'Lyon' | keep id");
+    let p = probe(&out, "value_elsewhere").expect("value_elsewhere");
+    let related = p.sql.find("'region.name'").expect("region.name");
+    let own = p.sql.find("'store.manager'").expect("store.manager");
+    assert!(related < own, "{}", p.sql);
+    assert!(
+        p.sql.contains("WHERE octet_length(CAST(manager AS text)) <= octet_length('Lyon') + 16 AND lower(btrim(CAST(manager AS text)))"),
+        "{}",
+        p.sql
+    );
 }

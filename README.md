@@ -250,18 +250,25 @@ column names. Whether one is to-one is derived from the keys.
 - Ordering by a text column (`sort`, `take ... by`) asks the data whether the column holds numbers or
   times of different lengths, whose text order is not their order (`'10:00'` before `'9:59'`). If
   so the answer is withheld (`text_order`) with the fix: cast it, or use the numeric column.
-  `min` and `max` over such a column are checked the same way, on the rows they aggregate (a
-  group's rows after its filters, or the related rows of a per-row aggregate), not the whole column.
+  `min` and `max` over such a column are checked per group, on the rows each group aggregates (after
+  its filters; for a per-row aggregate, each row's related rows): the answer is withheld only when
+  some group's text extreme differs from its extreme in number order (`max` of '9' and '100' is
+  '9'). Codes of one length within each group pass.
 - **A parent's value aggregated over its children's rows.** Among a group's aggregates,
   `sum` or `avg` of a column reached through a to-one relationship (`account | group : a =
-  avg(district.a15)`) reads the district's value once per account. A probe
-  (`parent_over_children`, fail) asks whether, in some group, one parent is reached from more than
-  one aggregated row; if so a parent with more children weighs more, and the fixes are to
+  avg(district.a15)`) reads the district's value once per account; so does an expression whose
+  columns all come from that parent (`avg(district.a15 ?? 0)`, `sum(cast(district.a15 as num) * 1)`).
+  A probe (`parent_over_children`, fail) computes each group's value again with every parent counted
+  once, and withholds the answer when a group of two or more parents gets a different one (one
+  parent per group, or parents repeated equally often, pass); a parent with more children then
+  weighs more, and the fixes are to
   aggregate over the parent (`district | filter has(account | filter ...) | group : avg(a15)`) or,
   when each child row is meant to count, to name the value per row first (`derive v =
-  district.a15 | group : avg(v)`). A per-row aggregate that goes up to the parent and down to its
-  rows (`bond | derive n = count(molecule.atom)`) summed or averaged in a later group
-  (`parent_aggregate_summed`) is refused: each molecule's atoms are counted once per bond.
+  district.a15 | group : avg(v)`, with the aggregate's `where` and `nulls:` kept). A per-row
+  aggregate that goes up to the parent and down to its rows (`bond | derive n =
+  count(molecule.atom)`) summed or averaged in a later group (`parent_aggregate_summed`) is refused:
+  each molecule's atoms are counted once per bond. So is a column that is a linear function of it
+  (`m = n + 0`, `n * 2`); a flag computed from it (`case when n > 5 then 1 else 0 end`) is not.
 - SQL's `interval '24 hours'` is accepted and means the duration `24h` (one number, one unit).
 - A decimal literal compared with a column declared `real` is read at that precision:
   `price = 548.4` is true of a stored 548.4, which in SQL it is not.
@@ -376,9 +383,9 @@ customer | readings
 | Join | `a \| join b on a.x = b.y` when no key proves the cardinality | add `expect many_to_one` (checked) |
 | Values | `filter status = 'Shipped'` when the catalog lists the column's values | candidates are returned |
 | Names | unknown table, column, relationship, function | nearest names are returned |
-| Percent | `group : pct = (count() where x) * 1.0 / count()` | named as a percentage (`pct`, `percent`), computed as a fraction: a `/` and no `100` (`percent_fraction`). Write `100.0 * (...)`, or name it `share` |
+| Percent | `group : pct = (count() where x) * 1.0 / count()` | named as a percentage (`pct`, `percent`), computed as a fraction: a `/` and no `100`, anywhere in the expression, aggregate arguments included (`percent_fraction`). Also a `keep ... as pct` of such an expression or of a column computed as one. Write `100.0 * (...)`, or name it `share` |
 | Identifiers | `group : s = sum(id)`, `avg(account_id)` | the sum or average of a key, a foreign key, or a column named `id` / `..._id` (`aggregate_of_id`): count the rows instead |
-| Chasm | `a \| join b on a.k = b.k expect many_to_many \| take 1 by ...` | the join pairs rows that need not be related, and the `take` picks among the pairs (`chasm_join`); test the other side with `has(...)`, or join through a link table. A counting aggregate there is already a fan-out error |
+| Chasm | `customer \| join orders as o on customer.region = o.status expect many_to_many \| take 1 by o.total desc ties: break(customer.id, o.id)` | the join pairs rows that need not be related, and the `take` picks among the pairs (`chasm_join`), also when the pairs were bound by a `let`; test the other side instead (`customer \| filter has(orders \| filter total > 100) \| take 1 by name ties: break(id)`), or join through a link table. A `group` or `distinct` after the join reduces the pairs and lifts the rule; a counting aggregate there is already a fan-out error |
 | `and`/`or` | `filter a and b or c` | an `or` beside an unparenthesized `and` (`and_or`): the error gives both readings, `(a and b) or c` and `a and (b or c)` |
 
 Every diagnostic is JSON with a kind, a source span, a message, candidates and fixes.
@@ -395,11 +402,18 @@ skipped (`probe_skipped`) instead of stopping the run.
 |---|---|
 | `null_effect` (fail) | a nullable operand in a comparison, aggregate, group key or sort key states no policy. Policies: `x ?? d`, `is [not] null` in the same condition, `same`, `nulls: skip`, `nulls: group \| drop`, `nulls: first \| last` |
 | `value_elsewhere` (observe) | a text literal compared with `=` or `in` that no row of its column holds, but which is like values of that column or held by another column (above) |
-| `value_absent`, `value_range` (explain) | run only after an answer that looks like nothing matched (above) |
+| `value_absent`, `value_range` (explain) | run only after an answer that looks like nothing matched (above). `value_range` finds the column inside `x ?? d` and `cast(x as ...)` |
 | `null_policy` (observe) | how many rows a `??` or `nulls:` policy applied to, an inner `join` left out because their link was null (`join keep_left` keeps them), or a group key through a relationship left out because the related row was missing (`nulls: group` keeps them) |
 | `tie_at_cut` | rows tie at a `take` cut: observe for `keep` and `break`, fail for `error` |
-| `tie_changes_answer` (fail) | a `take ... ties: break(...)` whose sort keys alone can tie, anywhere in the program (a sub-pipeline's too): the program is run again with `ties: keep` there, and the check fails when that adds answer rows, listing up to 5 of them. The tie-break then chose among tied rows that the question does not tell apart. Tied rows that give the same answer rows pass with the `tie_at_cut` note. A server that refuses or cancels this comparison skips it (`probe_skipped`) |
+| `tie_changes_answer` (fail) | a `take ... ties: break(...)` whose sort keys alone can tie, anywhere in the program (a sub-pipeline's too): does the answer depend on which tied rows `break` takes? Where the answer is the taken rows themselves (only `keep`, `sort` and row-wise `derive` follow the take), the program is run again with `ties: keep` there and the check fails when that adds distinct answer rows (tied rows that print the same pass). Where more rows would change the answer by themselves (an aggregate after the take, a take in a sub-pipeline), it is run again with the tie-break reversed (each `break` column's direction flipped: the other tied rows) and the check fails when the answer differs, so a sum of the sort key over tied rows passes. Up to 5 differing rows are shown. The first fix follows the program's shape: for one row or an aggregate, sort by the column that decides; for a listing of several rows, `ties: keep`. Tied rows that give the same answer pass with the `tie_at_cut` note; a server that refuses or cancels the comparison skips it (`probe_skipped`) |
 | `expect_unique`, `expect_not_empty`, `join_cardinality` (fail) | an expectation the keys do not prove |
+
+Probes that rerun the program in another form or look a value up elsewhere
+(`tie_changes_answer`, `parent_over_children`, `text_order` on `min`/`max`, `value_elsewhere`,
+`value_absent`, `value_range`) are optional: each runs under its own limit,
+`--optional-probe-timeout-ms` (default 2000; `0`: the session's limit), and one that the server
+refuses or that runs longer is skipped with a `probe_skipped` note on the answer instead of
+stopping the run.
 
 `Options::static_nulls` rejects an unacknowledged nullable operand before running,
 with no probe.
@@ -534,7 +548,10 @@ Differences from design draft 0.4, to settle there:
 
 ## How it was checked
 
-`cargo test` pins the generated SQL and the diagnostics. Separately
+`cargo test` pins the generated SQL and the diagnostics. The checks that ask the data
+also run against a real server in `tests/live_pg.rs` when `PIPETTE_TEST_PG` holds a
+connection string for one where the user may create a schema (a scratch cluster from
+`eval/pg_scratch.py start DIR` will do); without it those tests say so and pass. Separately
 (2026-12-11), 29 programs on a small fixture were compiled and run on PostgreSQL 17
 beside hand-written SQL, and every result matched. An earlier build ran the same 29 on
 that engine's 2026-10-25 build: 28 matched, and the other differed only in the order of

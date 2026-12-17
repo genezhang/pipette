@@ -1,6 +1,6 @@
 //! ```text
 //! pipette [compile] --catalog <catalog.json> [--lang pipette|sql] [--static-nulls] [--sql] [<program>]
-//! pipette run       --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--static-nulls] [<program>]
+//! pipette run       --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [<program>]
 //! pipette catalog   --conn <conninfo> [--schema public] [--values N]
 //! pipette describe  (--catalog <catalog.json> | --conn <conninfo>)
 //! ```
@@ -31,7 +31,7 @@ use pipette::{check_sql, compile, Catalog, Options};
 
 const USAGE: &str = "usage:
   pipette [compile] --catalog <catalog.json> [--lang pipette|sql] [--static-nulls] [--sql] [<program file>]
-  pipette run --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--static-nulls] [<program file>]
+  pipette run --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [<program file>]
   pipette catalog --conn <conninfo> [--schema public] [--values N]
   pipette describe (--catalog <catalog.json> | --conn <conninfo>)";
 
@@ -47,6 +47,7 @@ struct Args {
     sql_only: bool,
     /// `--lang sql`: the longest a probe may run (0: no limit).
     probe_timeout_ms: Option<u64>,
+    optional_probe_timeout_ms: Option<u64>,
     /// The input is SQL (checked with `check_sql`), not Pipette.
     sql_lang: bool,
     program: Option<String>,
@@ -65,6 +66,7 @@ fn parse_args() -> Result<Args, String> {
         sql_only: false,
         sql_lang: false,
         probe_timeout_ms: None,
+        optional_probe_timeout_ms: None,
         program: None,
     };
     let mut args = std::env::args().skip(1).peekable();
@@ -89,6 +91,13 @@ fn parse_args() -> Result<Args, String> {
                     value("--probe-timeout-ms")?
                         .parse()
                         .map_err(|_| "--probe-timeout-ms needs a number".to_string())?,
+                )
+            }
+            "--optional-probe-timeout-ms" => {
+                a.optional_probe_timeout_ms = Some(
+                    value("--optional-probe-timeout-ms")?
+                        .parse()
+                        .map_err(|_| "--optional-probe-timeout-ms needs a number".to_string())?,
                 )
             }
             "--max-rows" => {
@@ -260,6 +269,9 @@ fn dispatch(a: &Args) -> Result<bool, String> {
             }
             if let Some(ms) = a.probe_timeout_ms {
                 ropts.probe_timeout_ms = (ms > 0).then_some(ms);
+            }
+            if let Some(ms) = a.optional_probe_timeout_ms {
+                ropts.optional_probe_timeout_ms = (ms > 0).then_some(ms);
             }
             let text = read_program(&a.program)?;
             let out = if a.sql_lang {

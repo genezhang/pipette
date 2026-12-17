@@ -46,6 +46,11 @@ pub struct RunOptions {
     /// For SQL text (`run_sql`): the longest a probe may run, in milliseconds;
     /// a probe that takes longer is skipped with a warning. `None`: no limit.
     pub probe_timeout_ms: Option<u64>,
+    /// For a Pipette program: the longest an `optional` probe may run (a
+    /// rerun of the program in another form, a lookup of where a value
+    /// occurs), in milliseconds; one that takes longer is skipped with a note.
+    /// `None`: no limit beyond the session's.
+    pub optional_probe_timeout_ms: Option<u64>,
 }
 
 impl Default for RunOptions {
@@ -56,6 +61,7 @@ impl Default for RunOptions {
             begin: Some("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY".to_string()),
             schema: None,
             probe_timeout_ms: Some(10_000),
+            optional_probe_timeout_ms: Some(2_000),
         }
     }
 }
@@ -626,6 +632,9 @@ fn execute(
             }
         }
     }
+    // Pipette mode: optional probes run under a short limit of their own,
+    // read when the first of them runs.
+    let mut short: Option<Option<u64>> = None;
     for p in &out.probes {
         // Run after the answer, and only when it looks like nothing matched.
         if p.on_hit == "explain" {
@@ -642,48 +651,11 @@ fn execute(
                 .query(&p.sql)
                 .map_err(|e| format!("probe {}: {e}", p.kind))?,
             true => {
-                if in_txn {
-                    db.query("SAVEPOINT pipette_probe")?;
-                }
-                match db.query(&p.sql) {
-                    Ok(r) => {
-                        if in_txn {
-                            db.query("RELEASE SAVEPOINT pipette_probe")?;
-                        }
-                        r
-                    }
+                let limit = optional_limit(db, opts, p, sql_lang, in_txn, &mut short);
+                match tolerant_probe(db, p, in_txn, limit)? {
+                    Ok(r) => r,
                     Err(e) => {
-                        if in_txn {
-                            db.query("ROLLBACK TO SAVEPOINT pipette_probe")?;
-                        }
-                        let why = if e.contains("57014") {
-                            format!("it ran longer than the probe limit ({e})")
-                        } else {
-                            e
-                        };
-                        let message =
-                            format!("the {} check could not run and was skipped: {why}", p.kind);
-                        if !sql_lang {
-                            // Where the answer is read: what it was not checked for.
-                            result.observations.push(Observation {
-                                kind: "probe_skipped".to_string(),
-                                span: p.span,
-                                message: if p.optional {
-                                    format!("{message}; the answer is returned unchecked for it")
-                                } else {
-                                    format!(
-                                        "{message}; it only reports, so the answer is returned without its count"
-                                    )
-                                },
-                                rows: 0,
-                                of: None,
-                            });
-                        }
-                        result.diagnostics.push(Diagnostic::warning(
-                            "probe_skipped",
-                            (p.span[0], p.span[1]),
-                            message,
-                        ));
+                        skipped(result, p, &e, sql_lang, limit);
                         continue;
                     }
                 }
@@ -756,7 +728,7 @@ fn execute(
                 rows: r.rows.len() as u64,
                 of: None,
             });
-            explain(db, out, result, in_txn)?;
+            explain(db, out, opts, result, in_txn, &mut short)?;
         }
     }
     Ok(r.rows)
@@ -822,8 +794,10 @@ fn answer_shape(
 fn explain(
     db: &mut dyn Database,
     out: &crate::compile::Output,
+    opts: &RunOptions,
     result: &mut RunOutput,
     in_txn: bool,
+    short: &mut Option<Option<u64>>,
 ) -> Result<(), String> {
     for p in out.probes.iter().filter(|p| p.on_hit == "explain") {
         // A value located elsewhere was reported already, with more.
@@ -834,25 +808,11 @@ fn explain(
         if p.kind == "value_absent" && located {
             continue;
         }
-        if in_txn {
-            db.query("SAVEPOINT pipette_probe")?;
-        }
-        let r = match db.query(&p.sql) {
-            Ok(r) => {
-                if in_txn {
-                    db.query("RELEASE SAVEPOINT pipette_probe")?;
-                }
-                r
-            }
+        let limit = optional_limit(db, opts, p, false, in_txn, short);
+        let r = match tolerant_probe(db, p, in_txn, limit)? {
+            Ok(r) => r,
             Err(e) => {
-                if in_txn {
-                    db.query("ROLLBACK TO SAVEPOINT pipette_probe")?;
-                }
-                result.diagnostics.push(Diagnostic::warning(
-                    "probe_skipped",
-                    (p.span[0], p.span[1]),
-                    format!("the {} check could not run and was skipped: {e}", p.kind),
-                ));
+                skipped(result, p, &e, false, limit);
                 continue;
             }
         };
@@ -870,6 +830,101 @@ fn explain(
         }
     }
     Ok(())
+}
+
+/// The limit an `optional` probe runs under in Pipette mode: the short one,
+/// where it tightens the limit in force (read once, into `cache`).
+fn optional_limit(
+    db: &mut dyn Database,
+    opts: &RunOptions,
+    p: &crate::compile::Probe,
+    sql_lang: bool,
+    in_txn: bool,
+    cache: &mut Option<Option<u64>>,
+) -> Option<u64> {
+    if sql_lang || !in_txn || !p.optional {
+        return None;
+    }
+    *cache.get_or_insert_with(|| {
+        opts.optional_probe_timeout_ms.filter(|&ms| {
+            db.query("SHOW statement_timeout")
+                .ok()
+                .and_then(|r| {
+                    r.rows
+                        .first()
+                        .and_then(|row| row.first().cloned().flatten())
+                })
+                .as_deref()
+                .and_then(timeout_ms)
+                .is_some_and(|b| b == 0 || b > ms)
+        })
+    })
+}
+
+/// Run a probe whose failure does not stop the run, inside a savepoint so
+/// that an error leaves the snapshot usable. With `limit`, the probe runs
+/// under `SET LOCAL statement_timeout`, which the rollback to the savepoint
+/// undoes. The outer error is the database's; the inner one, the probe's.
+fn tolerant_probe(
+    db: &mut dyn Database,
+    p: &crate::compile::Probe,
+    in_txn: bool,
+    limit: Option<u64>,
+) -> Result<Result<QueryResult, String>, String> {
+    if !in_txn {
+        return Ok(db.query(&p.sql));
+    }
+    db.query("SAVEPOINT pipette_probe")?;
+    let limited = match limit {
+        Some(ms) => db
+            .query(&format!("SET LOCAL statement_timeout = {ms}"))
+            .is_ok(),
+        None => false,
+    };
+    let r = db.query(&p.sql);
+    if limited || r.is_err() {
+        // The probe only reads: rolling back keeps its rows and drops the limit.
+        db.query("ROLLBACK TO SAVEPOINT pipette_probe")?;
+    } else {
+        db.query("RELEASE SAVEPOINT pipette_probe")?;
+    }
+    Ok(r)
+}
+
+/// A probe that could not run: a warning, and in Pipette mode a note on the
+/// answer saying what it was not checked for.
+fn skipped(
+    result: &mut RunOutput,
+    p: &crate::compile::Probe,
+    e: &str,
+    sql_lang: bool,
+    limit: Option<u64>,
+) {
+    let why = match (e.contains("57014"), limit) {
+        (true, Some(ms)) => format!("it ran longer than its limit of {ms} ms"),
+        (true, None) => format!("it ran longer than the probe limit ({e})"),
+        _ => e.to_string(),
+    };
+    let message = format!("the {} check could not run and was skipped: {why}", p.kind);
+    if !sql_lang {
+        // Where the answer is read: what it was not checked for.
+        result.observations.push(Observation {
+            kind: "probe_skipped".to_string(),
+            span: p.span,
+            message: if p.on_hit == "fail" {
+                format!("{message}; the answer is returned unchecked for it")
+            } else {
+                format!("{message}; it only reports, so the answer is returned without it")
+            },
+            rows: 0,
+            of: None,
+        });
+    }
+    result.diagnostics.push(Diagnostic::warning(
+        "probe_skipped",
+        (p.span[0], p.span[1]),
+        message,
+    ));
 }
 
 /// A `statement_timeout` as `SHOW` prints it (`0`, `250ms`, `10s`, `2min`,

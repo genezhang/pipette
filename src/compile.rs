@@ -282,6 +282,9 @@ fn compile_program(
         break_takes: Vec::new(),
         parent_aggs: Vec::new(),
         parent_agg_cols: HashMap::new(),
+        fraction_cols: HashSet::new(),
+        chasm_lets: HashMap::new(),
+        last_chasm: None,
     };
     for l in &program.lets {
         let name = &l.name.name;
@@ -293,7 +296,11 @@ fn compile_program(
             ));
             continue;
         }
+        cx.last_chasm = None;
         let rel = cx.pipeline(&l.pipeline, None);
+        if let Some(j) = cx.last_chasm.take() {
+            cx.chasm_lets.insert(name.clone(), j);
+        }
         let names = out_names(&rel.cols);
         cx.ctes.push((
             name.clone(),
@@ -356,12 +363,17 @@ fn compile_program(
     }
 }
 
-/// `take n by k ties: break(id)` where rows tie on `k` at the cut: run the
-/// program again with `ties: keep` at that take, and fail when that adds
-/// answer rows the tie-break left out. Then the answer depends on which of the
-/// tied rows `break` happened to keep, which the question rarely says. Tied
-/// rows that make the same answer rows do not change it, and pass (the
-/// `tie_at_cut` note still says they were there).
+/// `take n by k ties: break(id)` where rows tie on `k` at the cut: does the
+/// answer depend on which of the tied rows `break` takes? The program is run
+/// again in a variant and compared with the answer. Where the answer is the
+/// taken rows themselves (only `keep`, `sort` and row-wise `derive` follow the
+/// take, at the top), the variant keeps every tied row (`ties: keep`) and the
+/// check fails when that adds distinct answer rows. Elsewhere (an aggregate
+/// after the take, a take in a sub-pipeline), more rows would change the
+/// answer by themselves, so the variant reverses the tie-break instead
+/// (`break(id desc)`, the other tied rows) and the check fails when the
+/// answer differs. Tied rows that make the same answer pass; the `tie_at_cut`
+/// note still says they were there.
 fn tie_variant_probe(
     program: &Program,
     src: &str,
@@ -370,43 +382,128 @@ fn tie_variant_probe(
     span: Span,
     sql: &str,
 ) -> Option<Probe> {
-    let mut keep = program.clone();
-    let mut found = false;
-    walk_program_mut(&mut keep, &mut |st| {
+    let row_wise = |e: &Expr| {
+        !any_expr(e, &|x| {
+            matches!(
+                x.kind,
+                ExprKind::Window { .. } | ExprKind::Agg { .. } | ExprKind::Scalar(_)
+            )
+        })
+    };
+    let rows_out = program
+        .body
+        .stages
+        .iter()
+        .position(|st| st.span == span)
+        .is_some_and(|i| {
+            program.body.stages[i + 1..]
+                .iter()
+                .all(|st| match &st.kind {
+                    StageKind::Keep { items, .. } => {
+                        items.iter().all(|it| it.expr.as_ref().is_none_or(row_wise))
+                    }
+                    StageKind::Sort(_) => true,
+                    StageKind::Derive(items) => items.iter().all(|(_, e)| row_wise(e)),
+                    _ => false,
+                })
+        });
+    let mut variant = program.clone();
+    let mut reversed: Option<Vec<(Vec<Ident>, bool)>> = None;
+    let mut n = 0;
+    walk_program_mut(&mut variant, &mut |st| {
         if st.span == span {
             if let StageKind::Take(t) = &mut st.kind {
-                t.ties = Some(Ties::Keep);
-                found = true;
+                if let Some(Ties::Break(cols)) = &mut t.ties {
+                    for (_, desc) in cols.iter_mut() {
+                        *desc = !*desc;
+                    }
+                    reversed = Some(cols.clone());
+                    n = t.n;
+                    if rows_out {
+                        t.ties = Some(Ties::Keep);
+                    }
+                }
             }
         }
     });
-    if !found {
-        return None;
-    }
-    let keep_sql = compile_program(&keep, src, cat, opts, false).sql?;
+    let reversed = reversed?;
+    let var_sql = compile_program(&variant, src, cat, opts, false).sql?;
     let text = src.get(span.0..span.1).unwrap_or("take");
     let head = text.find("ties:").map_or(text, |i| text[..i].trim_end());
-    let probe_sql = format!(
-        "SELECT COUNT(*) AS k, NULL AS n, string_agg(r, '; ' ORDER BY r) FILTER (WHERE i <= 5) AS hint \
-         FROM (SELECT r, ROW_NUMBER() OVER (ORDER BY r) AS i FROM (\
-         SELECT CAST(a AS text) AS r FROM ({keep_sql}) a EXCEPT SELECT CAST(b AS text) FROM ({sql}) b) d) e"
-    );
+    // Each version runs once (a CTE named twice is computed once); whole rows
+    // are compared as text, and `alias.*` names the relation even when a
+    // column has the alias's name.
+    let (probe_sql, message) = if rows_out {
+        (
+            format!(
+                "WITH pipette_var AS ({var_sql}), pipette_ans AS ({sql}) \
+                 SELECT COUNT(*) AS k, NULL AS n, string_agg(r, '; ' ORDER BY r) FILTER (WHERE i <= 5) AS hint \
+                 FROM (SELECT r, ROW_NUMBER() OVER (ORDER BY r) AS i FROM (\
+                 SELECT CAST(ROW(pipette_var.*) AS text) AS r FROM pipette_var \
+                 EXCEPT SELECT CAST(ROW(pipette_ans.*) AS text) FROM pipette_ans) d) e"
+            ),
+            format!(
+                "k answer rows would come from other rows tied at `{head}`: {{hint}}. Which tied rows `break` takes is arbitrary, so the answer depends on it"
+            ),
+        )
+    } else {
+        let rev_text = reversed
+            .iter()
+            .map(|(p, desc)| {
+                let name = p
+                    .iter()
+                    .map(|i| i.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if *desc {
+                    format!("{name} desc")
+                } else {
+                    name
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        (
+            format!(
+                "WITH pipette_var AS ({var_sql}), pipette_ans AS ({sql}) \
+                 SELECT COUNT(*) AS k, NULL AS n, concat(COALESCE(string_agg(r, '; ' ORDER BY r) FILTER (WHERE s = 1 AND i <= 5), 'fewer rows'), ' in place of ', COALESCE(string_agg(r, '; ' ORDER BY r) FILTER (WHERE s = 0 AND i <= 5), 'nothing')) AS hint \
+                 FROM (SELECT r, s, ROW_NUMBER() OVER (PARTITION BY s ORDER BY r) AS i FROM (\
+                 (SELECT CAST(ROW(pipette_var.*) AS text) AS r, 1 AS s FROM pipette_var \
+                 EXCEPT ALL SELECT CAST(ROW(pipette_ans.*) AS text), 1 FROM pipette_ans) \
+                 UNION ALL (SELECT CAST(ROW(pipette_ans.*) AS text), 0 FROM pipette_ans \
+                 EXCEPT ALL SELECT CAST(ROW(pipette_var.*) AS text), 0 FROM pipette_var)) d) e"
+            ),
+            format!(
+                "k answer rows change when other rows tied at `{head}` are taken: with the tie-break reversed (`ties: break({rev_text})`) the answer has {{hint}}. Which tied rows `break` takes is arbitrary, so the answer depends on it"
+            ),
+        )
+    };
+    // A listing of several taken rows asks for every tied row; one answer, or
+    // an aggregate over the taken rows, asks which row is meant.
+    let listing = rows_out && n > 1;
     let deciding = if head.contains(" by ") {
         format!("`{head}, <deciding column> ties: break(...)`")
     } else {
         "add it to the `sort` before the take".to_string()
     };
+    let keep = format!("`{head} ties: keep` returns every tied row");
+    let decide = format!(
+        "if the question says which of the tied rows it means, sort by what decides it: {deciding}"
+    );
+    let fixes = if listing {
+        vec![keep, format!("or, {decide}")]
+    } else {
+        vec![
+            decide,
+            format!("or, if every tied row belongs in the answer, {keep}"),
+        ]
+    };
     Some(Probe {
         kind: "tie_changes_answer".to_string(),
         on_hit: "fail".to_string(),
         span: [span.0, span.1],
-        message: format!(
-            "k answer rows appear only when the rows tied at `{head}` are all kept: the tie-break chose among tied rows arbitrarily, so the answer depends on it. The rows it left out: {{hint}}"
-        ),
-        fixes: vec![
-            format!("`{head} ties: keep` returns every tied row"),
-            format!("or, if the question says which of the tied rows it means, order by that too: {deciding}"),
-        ],
+        message,
+        fixes,
         sql: probe_sql,
         optional: true,
     })
@@ -718,6 +815,13 @@ struct Cx<'a> {
     parent_aggs: Vec<(Span, String)>,
     /// Columns a `derive` made of one of those.
     parent_agg_cols: HashMap<u32, String>,
+    /// Columns computed as a fraction: a division and no 100.
+    fraction_cols: HashSet<u32>,
+    /// Bindings whose rows are the unreduced pairs of a `many_to_many` join:
+    /// the join's text.
+    chasm_lets: HashMap<String, String>,
+    /// The unreduced `many_to_many` join at the end of the last pipeline.
+    last_chasm: Option<String>,
 }
 
 #[derive(Default, Clone)]
@@ -1271,7 +1375,6 @@ fn ent_col<'c>(rel: &'c Rel, ent: usize, name: &str) -> Option<&'c Col> {
     })
 }
 
-/// Does the expression contain a sub-pipeline (which cannot go in `HAVING` safely)?
 /// Is the text at `span` one parenthesized whole: `(` at its start whose
 /// matching `)` ends it?
 fn wrapped(src: &str, span: Span) -> bool {
@@ -1300,36 +1403,60 @@ fn wrapped(src: &str, span: Span) -> bool {
     false
 }
 
-/// The number 100 written in an expression (`100`, `100.0`), outside
-/// sub-pipelines: what turns a fraction into a percentage.
-fn has_hundred(e: &Expr) -> bool {
+/// The expressions directly inside `e`, aggregate arguments and conditions
+/// included, sub-pipelines not.
+fn sub_exprs(e: &Expr) -> Vec<&Expr> {
     match &e.kind {
-        ExprKind::Int(n) => *n == 100,
-        ExprKind::Num(n) => n.parse::<f64>().is_ok_and(|v| v == 100.0),
-        ExprKind::Not(x) | ExprKind::Neg(x) => has_hundred(x),
-        ExprKind::Binary(_, a, b) => has_hundred(a) || has_hundred(b),
-        ExprKind::Call { args, .. } => args.iter().any(has_hundred),
-        ExprKind::Case { arms, otherwise } => {
-            arms.iter().any(|(_, v)| has_hundred(v))
-                || otherwise.as_ref().is_some_and(|o| has_hundred(o))
+        ExprKind::Not(x) | ExprKind::Neg(x) => vec![x],
+        ExprKind::Binary(_, a, b) => vec![a, b],
+        ExprKind::IsNull { expr, .. } => vec![expr],
+        ExprKind::InList { expr, list, .. } => std::iter::once(&**expr).chain(list).collect(),
+        ExprKind::InLast { expr, duration } => vec![expr, duration],
+        ExprKind::Call { args, .. } => args.iter().collect(),
+        ExprKind::Agg { arg, filter, .. } => {
+            let mut v: Vec<&Expr> = Vec::new();
+            if let Some(AggArg::Expr(x)) = arg {
+                v.push(x);
+            }
+            if let Some(f) = filter {
+                v.push(f);
+            }
+            v
         }
-        _ => false,
+        ExprKind::Window {
+            func, partition, ..
+        } => std::iter::once(&**func).chain(partition).collect(),
+        ExprKind::Case { arms, otherwise } => arms
+            .iter()
+            .flat_map(|(c, v)| [c, v])
+            .chain(otherwise.as_deref())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
-/// A `/` in an expression, outside sub-pipelines.
-fn has_division(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Binary(BinOp::Div, _, _) => true,
-        ExprKind::Call { name, args } => name.name == "div" || args.iter().any(has_division),
-        ExprKind::Not(x) | ExprKind::Neg(x) => has_division(x),
-        ExprKind::Binary(_, a, b) => has_division(a) || has_division(b),
-        ExprKind::Case { arms, otherwise } => {
-            arms.iter().any(|(_, v)| has_division(v))
-                || otherwise.as_ref().is_some_and(|o| has_division(o))
-        }
+/// Does `e`, or any expression inside it (outside sub-pipelines), satisfy `f`?
+fn any_expr(e: &Expr, f: &dyn Fn(&Expr) -> bool) -> bool {
+    f(e) || sub_exprs(e).into_iter().any(|x| any_expr(x, f))
+}
+
+/// The number 100 written in an expression (`100`, `100.0`), aggregate
+/// arguments included: what turns a fraction into a percentage.
+fn has_hundred(e: &Expr) -> bool {
+    any_expr(e, &|x| match &x.kind {
+        ExprKind::Int(n) => *n == 100,
+        ExprKind::Num(n) => n.parse::<f64>().is_ok_and(|v| v == 100.0),
         _ => false,
-    }
+    })
+}
+
+/// A `/` (or `div`) in an expression, aggregate arguments included.
+fn has_division(e: &Expr) -> bool {
+    any_expr(e, &|x| match &x.kind {
+        ExprKind::Binary(BinOp::Div, _, _) => true,
+        ExprKind::Call { name, .. } => name.name == "div",
+        _ => false,
+    })
 }
 
 /// Of the values `value` takes on the rows of `rows`, the count `k` that look
@@ -1365,12 +1492,45 @@ fn listed_holders(cat: &Catalog, got: &str) -> Vec<String> {
     out
 }
 
+/// Is `e` a linear function of expressions `base` accepts: one of them, or one
+/// with a constant added, subtracted, multiplied or divided, negated, cast,
+/// rounded or defaulted (`??`)?
+fn linear_of(e: &Expr, base: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    fn constant(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Num(_) => true,
+            ExprKind::Neg(x) => constant(x),
+            _ => false,
+        }
+    }
+    if base(e) {
+        return true;
+    }
+    match &e.kind {
+        ExprKind::Neg(x) => linear_of(x, base),
+        ExprKind::Binary(BinOp::Add | BinOp::Sub, a, b) => {
+            (linear_of(a, base) && (constant(b) || linear_of(b, base)))
+                || (constant(a) && linear_of(b, base))
+        }
+        ExprKind::Binary(BinOp::Mul, a, b) => {
+            (linear_of(a, base) && constant(b)) || (constant(a) && linear_of(b, base))
+        }
+        ExprKind::Binary(BinOp::Div | BinOp::Default, a, b) => linear_of(a, base) && constant(b),
+        ExprKind::Call { name, args } => {
+            (name.name.starts_with("cast") || matches!(name.name.as_str(), "round" | "coalesce"))
+                && args.first().is_some_and(|a| linear_of(a, base))
+        }
+        _ => false,
+    }
+}
+
 /// A column name that says it holds a percentage.
 fn percent_name(name: &str) -> bool {
     let l = name.to_lowercase();
     l.contains("percent") || l.contains("pct")
 }
 
+/// Does the expression contain a sub-pipeline (which cannot go in `HAVING` safely)?
 fn has_sub(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Exists { .. } | ExprKind::Scalar(_) | ExprKind::Agg { .. } => true,
@@ -3154,7 +3314,12 @@ impl<'a> Cx<'a> {
             message,
             fixes,
             sql,
-            optional: false,
+            // Lookups of where a value occurs and reruns in another form:
+            // a refusal or a timeout skips them instead of stopping the run.
+            optional: matches!(
+                kind,
+                "value_elsewhere" | "value_absent" | "value_range" | "parent_over_children"
+            ),
         });
     }
 
@@ -3247,13 +3412,29 @@ impl<'a> Cx<'a> {
 
     fn pipeline_stages(&mut self, p: &Pipeline, encl: Option<&Rel>, top: bool) -> Rel {
         let mut rel = self.source(&p.source, encl);
-        // A join stated `many_to_many`, until something reads its pairs.
-        let mut chasm: Option<&Stage> = None;
+        // A join stated `many_to_many` (its text), until a `group` or a
+        // `distinct` reduces its pairs; a binding made of such pairs carries it.
+        let mut chasm: Option<String> = match &p.source.kind {
+            SourceKind::Path(path) if path.len() == 1 => {
+                self.chasm_lets.get(&path[0].name).cloned()
+            }
+            _ => None,
+        };
         for (i, st) in p.stages.iter().enumerate() {
-            if let StageKind::Join(j) = &st.kind {
-                if matches!(j.expect, Some((Card::ManyToMany, _))) {
-                    chasm = chasm.or(Some(st));
+            match &st.kind {
+                StageKind::Join(j) if matches!(j.expect, Some((Card::ManyToMany, _))) => {
+                    if chasm.is_none() {
+                        chasm = Some(
+                            self.src
+                                .get(st.span.0..st.span.1)
+                                .unwrap_or("join")
+                                .trim()
+                                .to_string(),
+                        );
+                    }
                 }
+                StageKind::Group { .. } | StageKind::Distinct => chasm = None,
+                _ => {}
             }
             let reads_pairs = chasm.is_some() && matches!(st.kind, StageKind::Take(_));
             // `sort n desc | take 5 by n desc ties: ...`: the take states the order
@@ -3320,10 +3501,12 @@ impl<'a> Cx<'a> {
                 }
             }
             rel = self.stage(rel, st);
-            if let (true, Some(join)) = (reads_pairs, chasm) {
-                self.chasm_join(join, st);
+            if let (true, Some(join)) = (reads_pairs, &chasm) {
+                let join = join.clone();
+                self.chasm_join(&join, st);
             }
         }
+        self.last_chasm = chasm;
         rel
     }
 
@@ -3567,7 +3750,8 @@ impl<'a> Cx<'a> {
                     }
                     let mut ctx = Ctx::row("make the comparison unknown");
                     self.window_ok = !in_place;
-                    self.percent_fraction(name, e);
+                    self.percent_fraction(name, e, &rel);
+                    let fraction = self.fraction(e, &rel);
                     let c = self.hosting(&rel, |cx| cx.expr(&rel, e, &mut ctx));
                     self.take_joins(&mut rel.block);
                     self.window_ok = false;
@@ -3597,15 +3781,37 @@ impl<'a> Cx<'a> {
                         None => paren(&c, 7),
                     };
                     let id = self.col_id();
+                    if fraction {
+                        self.fraction_cols.insert(id);
+                    }
                     if let Some(ops) = self.int_divs.get(&e.span).cloned() {
                         self.int_div_cols.insert(id, ops);
                     }
-                    if let Some((_, what)) = self
-                        .parent_aggs
-                        .iter()
-                        .find(|(s, _)| s.0 >= e.span.0 && s.1 <= e.span.1)
-                    {
-                        self.parent_agg_cols.insert(id, what.clone());
+                    // The count itself, or a linear function of it (`n + 0`,
+                    // `n * 2`), of a per-row parent aggregate or of a column made
+                    // of one; not a flag computed from it.
+                    let mut what = None;
+                    let base = |x: &Expr| -> bool {
+                        let hit = match &x.kind {
+                            ExprKind::Agg { .. } => self
+                                .parent_aggs
+                                .iter()
+                                .find(|(s, _)| *s == x.span)
+                                .map(|(_, w)| w.clone()),
+                            ExprKind::Path(p) => find(&rel.cols, p)
+                                .first()
+                                .and_then(|c| self.parent_agg_cols.get(&c.id).cloned()),
+                            _ => None,
+                        };
+                        let found = hit.is_some();
+                        if let Some(w) = hit {
+                            what.get_or_insert(w);
+                        }
+                        found
+                    };
+                    let linear = linear_of(e, &mut { base });
+                    if let (true, Some(w)) = (linear, what) {
+                        self.parent_agg_cols.insert(id, w);
                     }
                     rel.cols.push(Col {
                         id,
@@ -3649,6 +3855,9 @@ impl<'a> Cx<'a> {
                 let mut derived = Vec::new();
                 let mut kept = Vec::new();
                 for (i, it) in items.iter().enumerate() {
+                    if let (Some(x), Some(a)) = (&it.expr, &it.alias) {
+                        self.percent_fraction(a, x, &rel);
+                    }
                     if let Some(x) = &it.expr {
                         // `keep first || ' ' || last as name`: a computed column.
                         let tmp = Ident {
@@ -3741,6 +3950,22 @@ impl<'a> Cx<'a> {
                 for it in items {
                     if let Some(mut c) = self.local_col(&rel, &it.path) {
                         if let Some(a) = &it.alias {
+                            // `keep r as pct` (a computed `keep` item was checked
+                            // under its own text already).
+                            let temp = it.path.len() == 1
+                                && it.path[0].name.starts_with("nav")
+                                && it.path[0].name.contains(' ');
+                            if !*except && !temp {
+                                let span = (it.path[0].span.0, it.path[it.path.len() - 1].span.1);
+                                self.percent_fraction(
+                                    a,
+                                    &Expr {
+                                        kind: ExprKind::Path(it.path.clone()),
+                                        span,
+                                    },
+                                    &rel,
+                                );
+                            }
                             c.name = a.name.clone();
                             c.qual = None;
                         }
@@ -4381,7 +4606,8 @@ impl<'a> Cx<'a> {
         ctx.no_keys = keys.is_empty();
         for (name, e) in aggs {
             let before = self.diags.len();
-            self.percent_fraction(name, e);
+            self.percent_fraction(name, e, &rel);
+            let fraction = self.fraction(e, &rel);
             let c = self.expr(&rel, e, &mut ctx);
             if !c.has_agg && self.diags.len() == before {
                 self.err(
@@ -4398,6 +4624,9 @@ impl<'a> Cx<'a> {
                 continue;
             }
             let id = self.col_id();
+            if fraction {
+                self.fraction_cols.insert(id);
+            }
             new_cols.push(Col {
                 id,
                 qual: None,
@@ -4450,9 +4679,12 @@ impl<'a> Cx<'a> {
     /// `account | group : a = avg(district.a15)`: a column of a to-one parent
     /// summed or averaged over the rows that point at it counts each parent
     /// once per such row, so a district with more accounts weighs more. A fail
-    /// probe asks whether, in some group, one parent is reached by more than one
-    /// aggregated row (by the first hop's link, which repeats whenever a farther
-    /// parent does through it).
+    /// probe computes, per group, the aggregate over the rows and the same
+    /// aggregate with each parent counted once (each row weighted by one over
+    /// its parent's rows in the group, by the first hop's link), and fails when
+    /// a group of two or more parents gets a different value. One parent per
+    /// group, or parents repeated equally, give the same answer and pass.
+    #[allow(clippy::too_many_arguments)]
     fn parent_over_children(
         &mut self,
         rel: &Rel,
@@ -4461,6 +4693,8 @@ impl<'a> Cx<'a> {
         ent: usize,
         hops: &[Relationship],
         rows: &Block,
+        arg: &Expr,
+        value: &str,
     ) {
         if self.depth > 0 {
             return;
@@ -4474,6 +4708,9 @@ impl<'a> Cx<'a> {
         };
         let child = rel.ents[ent].table.clone();
         let parent = hops[hops.len() - 1].to.clone();
+        let g: Vec<String> = (0..self.group.keys_sql.len())
+            .map(|i| format!("g{i}"))
+            .collect();
         let mut items: Vec<String> = self
             .group
             .keys_sql
@@ -4482,20 +4719,31 @@ impl<'a> Cx<'a> {
             .map(|(i, k)| format!("{k} AS g{i}"))
             .collect();
         items.push(format!("{} AS f", link.sql));
-        let group_by = if self.group.keys_sql.is_empty() {
+        items.push(format!("{value} AS v"));
+        let part = g
+            .iter()
+            .map(String::as_str)
+            .chain(["f"])
+            .collect::<Vec<_>>()
+            .join(", ");
+        let group_by = if g.is_empty() {
             String::new()
         } else {
-            let g: Vec<String> = (0..self.group.keys_sql.len())
-                .map(|i| format!("g{i}"))
-                .collect();
             format!(" GROUP BY {}", g.join(", "))
         };
+        let by_parent = if f == "sum" {
+            "SUM(v * w)".to_string()
+        } else {
+            "SUM(v * w) / NULLIF(SUM(w) FILTER (WHERE v IS NOT NULL), 0)".to_string()
+        };
         let sql = format!(
-            "SELECT COUNT(*) AS k FROM (SELECT 1 FROM ({}) q{group_by} HAVING COUNT(f) > COUNT(DISTINCT f)) x",
+            "SELECT COUNT(*) AS k FROM (SELECT CAST({}(v) AS double precision) AS r, CAST({by_parent} AS double precision) AS p \
+             FROM (SELECT q.*, 1.0 / COUNT(*) OVER (PARTITION BY {part}) AS w FROM ({}) q) q2{group_by} \
+             HAVING COUNT(DISTINCT f) > 1) x WHERE abs(r - p) > 1e-9 * greatest(1, abs(p))",
+            f.to_uppercase(),
             rows.render(&items.join(", "), " ")
         );
         let text = self.src.get(e.span.0..e.span.1).unwrap_or(f).to_string();
-        let path: Vec<&str> = hops.iter().map(|h| h.name.as_str()).collect();
         let back = self
             .cat
             .relationships_from(&first.to)
@@ -4509,51 +4757,86 @@ impl<'a> Cx<'a> {
             .map(|r| r.name.clone());
         let at_parent = match (&back, hops.len()) {
             (Some(b), 1) => format!(
-                "to count each {parent} once, aggregate over {parent}: `{parent} | filter has({b} | filter ...) | group ... : {f}(<column>)`"
+                "to count each '{parent}' row once, aggregate over {parent}: `{parent} | filter has({b} | filter ...) | group ... : {f}(<column>)`"
             ),
-            _ => format!("to count each {parent} once, aggregate over {parent}, testing its {child} rows with `has(...)`"),
+            _ => format!("to count each '{parent}' row once, aggregate over {parent}, testing its '{child}' rows with `has(...)`"),
+        };
+        // The aggregate with its argument replaced by the per-row name, its
+        // `where` and `nulls:` kept.
+        let arg_text = self
+            .src
+            .get(arg.span.0..arg.span.1)
+            .unwrap_or("...")
+            .trim()
+            .to_string();
+        let per_row = match (
+            arg.span.0.checked_sub(e.span.0),
+            arg.span.1.checked_sub(e.span.0),
+        ) {
+            (Some(i), Some(j)) if j <= text.len() && i <= j => {
+                format!("{}v{}", &text[..i], &text[j..])
+            }
+            _ => format!("{f}(v)"),
         };
         self.probe(
             "parent_over_children",
             "fail",
             e.span,
             format!(
-                "k group(s) read the same {} row more than once: `{text}` takes the value of the {child} row's {} once for every {child} row, so a {parent} with more {child} rows counts more",
-                first.to,
-                path.join(".")
+                "k group(s) of several '{parent}' rows get a different value when each '{parent}' row counts once: `{text}` reads `{arg_text}` once for every '{child}' row, so a '{parent}' row with more '{child}' rows weighs more"
             ),
             vec![
                 at_parent,
                 format!(
-                    "or, if each {child} row is meant to count, give the value a name per row first: `| derive v = {} | group ... : {f}(v)`",
-                    text.trim_start_matches(f).trim_start_matches('(').trim_end_matches(')')
+                    "or, if each '{child}' row is meant to count, give the value a name per row first: `| derive v = {arg_text} | group ... : {per_row}`"
                 ),
             ],
             sql,
         );
-        if let Some(p) = self.probes.last_mut() {
-            if p.kind == "parent_over_children" {
-                p.optional = true;
-            }
-        }
     }
 
-    /// `min(time)` / `max(time)` over a text column: like `text_order`, the
-    /// rows aggregated (`rows`) are asked whether they hold numbers or times of
-    /// different lengths, whose text order is not their order. Only at the top
-    /// level, as `text_order`.
-    fn text_extreme(&mut self, f: &str, e: &Expr, rows: &Block, value: &str) {
+    /// `min(time)` / `max(time)` over a text column: per group (`keys`: the
+    /// group's keys, or the link to the row a per-row aggregate is for), the
+    /// probe compares the text extreme of the values that look like numbers or
+    /// times with the extreme in number order (longer leading digits first,
+    /// then the text), and fails when some group's differ. A group whose values
+    /// share a length, as most codes do, passes. Only at the top level, as
+    /// `text_order`.
+    fn text_extreme(&mut self, f: &str, e: &Expr, rows: &Block, keys: &[String], value: &str) {
         if self.depth > 0 {
             return;
         }
-        let sql = text_numbers_sql(rows, value);
+        const NUMERIC: &str = "'^[0-9]+([:.,][0-9]+)*$'";
+        let dir = if f == "max" { "DESC" } else { "ASC" };
+        let mut items: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| format!("{k} AS g{i}"))
+            .collect();
+        items.push(format!("CAST({value} AS text) AS p"));
+        let group_by = if keys.is_empty() {
+            String::new()
+        } else {
+            let g: Vec<String> = (0..keys.len()).map(|i| format!("g{i}")).collect();
+            format!(" GROUP BY {}", g.join(", "))
+        };
+        let sql = format!(
+            "SELECT COUNT(*) FILTER (WHERE t <> m) AS k, COUNT(*) AS n, \
+             MIN(concat('''', t, ''' where the number order gives ''', m, '''')) FILTER (WHERE t <> m) AS hint FROM (\
+             SELECT {}(p) FILTER (WHERE p ~ {NUMERIC}) AS t, \
+             (array_agg(p ORDER BY length(substring(p from '^[0-9]+')) {dir}, p {dir}) FILTER (WHERE p ~ {NUMERIC}))[1] AS m, \
+             COUNT(*) FILTER (WHERE p ~ {NUMERIC}) AS c, COUNT(p) AS a FROM ({}) q{group_by}) x \
+             WHERE c > 0 AND c * 2 >= a",
+            f.to_uppercase(),
+            rows.render(&items.join(", "), " ")
+        );
         let text = self.src.get(e.span.0..e.span.1).unwrap_or(f).to_string();
         self.probe(
             "text_order",
             "fail",
             e.span,
             format!(
-                "k of n values that `{text}` compares are text that looks like numbers or times of different lengths, so {f} compares them as text: the text minimum of '13:29.130' and '1:20.411' is '13:29.130'"
+                "k of n groups that `{text}` aggregates hold text that looks like numbers or times of different lengths, so {f} picks by text order, not number order: {{hint}}"
             ),
             vec![
                 "aggregate a numeric column that holds the same quantity, if the table has one".to_string(),
@@ -4672,7 +4955,8 @@ impl<'a> Cx<'a> {
     /// literal, values of the same column that contain it or that it contains,
     /// and other text columns that hold it (ignoring case and surrounding
     /// spaces): the column's own table, the tables one relationship away, and
-    /// columns of the same name anywhere, at most 20, and listed values.
+    /// columns of the same name anywhere, at most 12, and listed values. Both
+    /// are `optional`: they run under the runner's short limit.
     /// `value_absent` (`explain`: run only after an answer that is empty, zero
     /// or null) says that no row has it.
     fn locate_literal(&mut self, table: &str, column: &str, got: &str, span: Span) {
@@ -4728,9 +5012,23 @@ impl<'a> Cx<'a> {
                 push(&mut places, &tb.name, &cl.name);
             }
         }
-        // Same-named columns are the likeliest place, so they go first.
-        places.sort_by_key(|(_, cl)| !cl.eq_ignore_ascii_case(column));
-        places.truncate(20);
+        // Same-named columns are the likeliest place, then columns whose name
+        // contains the other's (`ownerdisplayname`, `displayname`), then the
+        // related tables', then the table's own.
+        let lc = column.to_lowercase();
+        places.sort_by_key(|(tb, cl)| {
+            let l = cl.to_lowercase();
+            if l == lc {
+                0
+            } else if l.len() >= 4 && (lc.contains(&l) || l.contains(&lc)) {
+                1
+            } else if tb != table {
+                2
+            } else {
+                3
+            }
+        });
+        places.truncate(12);
         let listed: Vec<String> = listed_holders(self.cat, got)
             .into_iter()
             .map(|w| format!("{w} (a listed value)"))
@@ -4739,10 +5037,13 @@ impl<'a> Cx<'a> {
             .iter()
             .map(|(tb, cl)| {
                 format!(
-                    "CASE WHEN EXISTS (SELECT 1 FROM {} WHERE lower(btrim(CAST({} AS text))) = lower(btrim({v}))) THEN {} END",
+                    // The size test reads a long value's stored size without
+                    // fetching it, so long text is skipped cheaply.
+                    "CASE WHEN EXISTS (SELECT 1 FROM {} WHERE octet_length(CAST({c2} AS text)) <= octet_length({v}) + 16 \
+                     AND lower(btrim(CAST({c2} AS text))) = lower(btrim({v}))) THEN {} END",
                     qi(tb),
-                    qi(cl),
-                    str_lit(&format!("{tb}.{cl}"))
+                    str_lit(&format!("{tb}.{cl}")),
+                    c2 = qi(cl),
                 )
             })
             .collect();
@@ -4752,17 +5053,19 @@ impl<'a> Cx<'a> {
         } else {
             format!("array_remove(ARRAY[{}]::text[], NULL)", arms.join(", "))
         };
+        // Values of the column that contain the literal or that it contains
+        // (one scan, read once).
         let near = format!(
-            "SELECT DISTINCT CAST({c} AS text) AS v FROM {t} WHERE strpos(lower(CAST({c} AS text)), lower({v})) > 0 \
-             OR (length(btrim(CAST({c} AS text))) >= 4 AND strpos(lower({v}), lower(btrim(CAST({c} AS text)))) > 0) LIMIT 3"
+            "SELECT DISTINCT s.v FROM (SELECT CAST({c} AS text) AS v FROM {t}) s \
+             WHERE strpos(lower(s.v), lower({v})) > 0 \
+             OR (length(btrim(s.v)) >= 4 AND strpos(lower({v}), lower(btrim(s.v))) > 0) LIMIT 3"
         );
         let sql = format!(
             "SELECT COALESCE(MAX(y.k), 0) AS k, NULL AS n, MAX(y.h) AS hint FROM (\
-             SELECT x.nn + cardinality(x.o) AS k, concat_ws('; ', \
-             CASE WHEN x.nn > 0 THEN 'values of that column like it: ' || x.nv END, \
+             SELECT cardinality(x.nv) + cardinality(x.o) AS k, concat_ws('; ', \
+             CASE WHEN cardinality(x.nv) > 0 THEN 'values of that column like it: ' || array_to_string(x.nv, ', ') END, \
              CASE WHEN cardinality(x.o) > 0 THEN 'the same value (ignoring case and surrounding spaces) is in ' || array_to_string(x.o, ', ') END) AS h \
-             FROM (SELECT (SELECT COUNT(*) FROM ({near}) a) AS nn, \
-             (SELECT string_agg(quote_literal(a.v), ', ') FROM ({near}) a) AS nv, {others} AS o \
+             FROM (SELECT ARRAY(SELECT quote_literal(a.v) FROM ({near}) a) AS nv, {others} AS o \
              WHERE NOT {present}) x) y"
         );
         self.probe(
@@ -4783,13 +5086,7 @@ impl<'a> Cx<'a> {
     /// district), and a `take` then picks among those pairs as if they were
     /// facts. Refused. (An aggregate over them that counts rows is refused by
     /// the fan-out rule; `distinct`, `min` and `max` read them safely.)
-    fn chasm_join(&mut self, join: &Stage, st: &Stage) {
-        let join_text = self
-            .src
-            .get(join.span.0..join.span.1)
-            .unwrap_or("join")
-            .trim()
-            .to_string();
+    fn chasm_join(&mut self, join_text: &str, st: &Stage) {
         self.err(
             Diagnostic::error(
                 "chasm_join",
@@ -4858,30 +5155,58 @@ impl<'a> Cx<'a> {
     /// `pct = count() where x / count()`: a column named as a percentage whose
     /// value is a fraction (a division, and no 100 anywhere) is refused: 0.39
     /// reads as 0.39 %, where the data says 39 %.
-    fn percent_fraction(&mut self, name: &Ident, e: &Expr) {
-        if !percent_name(&name.name) || !has_division(e) || has_hundred(e) {
+    fn percent_fraction(&mut self, name: &Ident, e: &Expr, rel: &Rel) {
+        if !percent_name(&name.name) || !self.fraction(e, rel) {
             return;
         }
-        let text = self
+        let mut text = self
             .src
             .get(e.span.0..e.span.1)
             .unwrap_or("...")
             .trim()
             .to_string();
+        if let ExprKind::Path(p) = &e.kind {
+            // `keep r as pct`: the expression is the column's name.
+            text = p
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+        }
         self.err(
             Diagnostic::error(
                 "percent_fraction",
                 e.span,
                 format!(
-                    "'{}' is named as a percentage, but `{text}` divides without multiplying by 100, so it is a fraction (0.25 where the percentage is 25)",
-                    name.name
+                    "'{}' is named as a percentage, but `{text}` {} without multiplying by 100, so it is a fraction (0.25 where the percentage is 25)",
+                    name.name,
+                    if matches!(e.kind, ExprKind::Path(_)) { "was computed by a division" } else { "divides" }
                 ),
             )
             .fix_strings(vec![
-                format!("`{} = 100.0 * ({text})`", name.name),
+                if name.span.0 >= e.span.1 {
+                    // `keep x / y as pct`
+                    format!("`keep ... 100.0 * ({text}) as {}`", name.name)
+                } else {
+                    format!("`{} = 100.0 * ({text})`", name.name)
+                },
                 "or, if a fraction is meant, name it as one (`share`, `ratio`)".to_string(),
             ]),
         );
+    }
+
+    /// A fraction: a division, or a column computed as one, and no 100.
+    fn fraction(&self, e: &Expr, rel: &Rel) -> bool {
+        if has_hundred(e) {
+            return false;
+        }
+        has_division(e)
+            || any_expr(e, &|x| match &x.kind {
+                ExprKind::Path(p) => find(&rel.cols, p)
+                    .first()
+                    .is_some_and(|c| self.fraction_cols.contains(&c.id)),
+                _ => false,
+            })
     }
 
     /// `sum(id)`, `avg(account_id)`: identifiers are labels, and their sum or
@@ -4927,10 +5252,12 @@ impl<'a> Cx<'a> {
     /// that is empty, zero or null, the runner reports the column's range
     /// (`value_range`, explain) and how many rows the comparison alone keeps.
     /// `around`: the SQL before and after the column in the comparison.
+    #[allow(clippy::too_many_arguments)]
     fn range_site(
         &mut self,
         rel: &Rel,
         col: &CExpr,
+        col_expr: &Expr,
         lits: &[&Expr],
         text_span: Span,
         around: (String, String),
@@ -4938,14 +5265,38 @@ impl<'a> Cx<'a> {
         if !lits.iter().all(|l| is_literal(l)) {
             return;
         }
-        let ordered = col.ty.is_numeric() || col.ty.is_temporal() || col.ty == Type::Time;
-        if !ordered {
-            return;
-        }
-        let base = col.base.clone().or_else(|| {
+        let mut base = col.base.clone().or_else(|| {
             let (ent, name) = col.origin.as_ref()?;
             Some((rel.ents.get(*ent)?.table.clone(), name.clone()))
         });
+        let mut ty = col.ty;
+        if base.is_none() {
+            // `x ?? 0 < 5`, `cast(x as num) > 3`: the column inside.
+            let mut inner = col_expr;
+            loop {
+                match &inner.kind {
+                    ExprKind::Binary(BinOp::Default, a, _) => inner = a,
+                    ExprKind::Call { name, args }
+                        if name.name.starts_with("cast") && !args.is_empty() =>
+                    {
+                        inner = &args[0]
+                    }
+                    _ => break,
+                }
+            }
+            if let ExprKind::Path(p) = &inner.kind {
+                if let [c] = find(&rel.cols, p).as_slice() {
+                    ty = c.ty;
+                    base = c.origin.as_ref().and_then(|(ent, name)| {
+                        Some((rel.ents.get(*ent)?.table.clone(), name.clone()))
+                    });
+                }
+            }
+        }
+        let ordered = ty.is_numeric() || ty.is_temporal() || ty == Type::Time;
+        if !ordered {
+            return;
+        }
         let Some((table, column)) = base else { return };
         if self
             .cat
@@ -5308,10 +5659,10 @@ impl<'a> Cx<'a> {
                         if positive && matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
                             if is_literal(r) {
                                 let around = (String::new(), format!(" {sym} {}", paren(&b, 4)));
-                                self.range_site(rel, &a, &[r], e.span, around);
+                                self.range_site(rel, &a, l, &[r], e.span, around);
                             } else if is_literal(l) {
                                 let around = (format!("{} {sym} ", paren(&a, 4)), String::new());
-                                self.range_site(rel, &b, &[l], e.span, around);
+                                self.range_site(rel, &b, r, &[l], e.span, around);
                             }
                         }
                         CExpr::new(
@@ -6131,7 +6482,7 @@ impl<'a> Cx<'a> {
                     String::new(),
                     format!(" BETWEEN {} AND {}", paren(&lo, 4), paren(&hi, 4)),
                 );
-                self.range_site(rel, &x, &[&args[1], &args[2]], e.span, around);
+                self.range_site(rel, &x, &args[0], &[&args[1], &args[2]], e.span, around);
             }
             let mut c = CExpr::new(
                 format!(
@@ -6995,6 +7346,43 @@ impl<'a> Cx<'a> {
                 }
             }
         }
+        // `avg(products.buyprice ?? 0)`: an expression whose columns all come
+        // from one to-one parent reads it once per row, as a bare path does.
+        if let (true, None, Some(x)) = (in_group, &parent, plain) {
+            if !matches!(x.kind, ExprKind::Path(_)) {
+                let mut found: Vec<(usize, Vec<Relationship>)> = Vec::new();
+                let mut other = false;
+                let mut probe = x.clone();
+                paths_mut(&mut probe, &mut |p| {
+                    if !matches!(self.lookup(rel, p), Found::None) {
+                        other = true;
+                        return;
+                    }
+                    match self.resolve_rel_path(rel, p) {
+                        RelPath::Found {
+                            ent,
+                            hops,
+                            column: Some(_),
+                        } if hops.iter().all(|h| h.to_one) => {
+                            let same = found.iter().all(|(e2, h2)| {
+                                *e2 == ent
+                                    && h2.len() == hops.len()
+                                    && h2.iter().zip(&hops).all(|(a, b)| a.name == b.name)
+                            });
+                            if same {
+                                found.push((ent, hops));
+                            } else {
+                                other = true;
+                            }
+                        }
+                        _ => other = true,
+                    }
+                });
+                if !other {
+                    parent = found.into_iter().next();
+                }
+            }
+        }
         // sum(items.qty * items.price): an expression over the rows of one path.
         let mut over: Option<Expr> = None;
         if let (Some(x), false, None) = (plain, in_group, &rel_path) {
@@ -7296,7 +7684,8 @@ impl<'a> Cx<'a> {
                         // The related rows of the rows here, when they can be named.
                         let mut rows = sub.block.clone();
                         rows.wheres.extend(self.key_restriction(&rel.block, &ties));
-                        self.text_extreme(f, e, &rows, &c.sql);
+                        let keys: Vec<String> = ties.iter().map(|(i, _)| i.clone()).collect();
+                        self.text_extreme(f, e, &rows, &keys, &c.sql);
                     }
                     self.aggregate_of_id(f, e, base);
                 }
@@ -7495,13 +7884,16 @@ impl<'a> Cx<'a> {
             {
                 let mut rows = rel.block.clone();
                 rows.wheres.extend(cond.as_ref().map(|c| paren(c, 1)));
-                self.text_extreme(f, e, &rows, &a.sql);
+                let keys = self.group.keys_sql.clone();
+                self.text_extreme(f, e, &rows, &keys, &a.sql);
             }
             self.aggregate_of_id(f, e, base);
-            if let (Some((ent, hops)), "sum" | "avg", false) = (&parent, f, distinct) {
+            if let (Some((ent, hops)), "sum" | "avg", false, Some(x)) =
+                (&parent, f, distinct, plain)
+            {
                 let mut rows = rel.block.clone();
                 rows.wheres.extend(cond.as_ref().map(|c| paren(c, 1)));
-                self.parent_over_children(rel, e, f, *ent, hops, &rows);
+                self.parent_over_children(rel, e, f, *ent, hops, &rows, x, &a.sql);
             }
             // `derive n = count(molecule.atom) | group : s = sum(n)`.
             if let (Some(id), "sum" | "avg") = (a.col, f) {
