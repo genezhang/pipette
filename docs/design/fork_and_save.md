@@ -226,6 +226,26 @@ same questions recur, this is likely where most of the saving lies.
 
 ### 4.6 Measuring it
 
+A first measurement, 2026-12-17: the 1,567 reference queries of the coverage set on the 69 BIRD
+training databases (PostgreSQL 17, one machine, no other load), each run twice with `EXPLAIN
+ANALYZE`, timing the second run. Execution times ran from under 2 ms (median) to 15 s.
+
+| Signal | Result |
+|---|---|
+| Planner cost against time, log-log correlation, all databases | 0.96 |
+| Milliseconds per cost unit, 10th to 90th percentile | 0.002 to 0.027 (13x apart) |
+| One fit for all databases: actual / predicted, 10th to 90th percentile | 0.48x to 2.4x |
+| A fit per database (68 with 15+ queries): actual / predicted, 10th to 90th percentile | 0.57x to 1.8x |
+| The 176 queries over 100 ms: median rank of their planner cost | 94th percentile |
+| First run against second (cold cache against warm), 90th percentile | 14.9x |
+
+So on one machine with fresh statistics the planner ranks queries well, and a fitted conversion
+is within about 2x for 80% of queries; no fixed rate is (13x spread). The largest error is the
+cache: a cold first run took up to 15 times as long. A prediction therefore needs a per-database
+fit and a margin for the cache, and the timeout stays the hard stop. These databases are small
+and their statistics fresh; a warehouse, a loaded server and stale statistics are where C5 must
+check whether this holds.
+
 The databases used so far are too small to show any of this. The evaluation needs one large
 fact table (a BIRD training database scaled to tens of millions of rows, or TPC-H at scale 10)
 and ambiguous questions over it, and records per run: each statement's estimate and actual time,
