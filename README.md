@@ -361,6 +361,7 @@ reports it.
 | `null_effect` (fail) | a nullable operand in a comparison, aggregate, group key or sort key states no policy. Policies: `x ?? d`, `is [not] null` in the same condition, `same`, `nulls: skip`, `nulls: group \| drop`, `nulls: first \| last` |
 | `null_policy` (observe) | how many rows a `??` or `nulls:` policy applied to, an inner `join` left out because their link was null (`join keep_left` keeps them), or a group key through a relationship left out because the related row was missing (`nulls: group` keeps them) |
 | `tie_at_cut` | rows tie at a `take` cut: observe for `keep` and `break`, fail for `error` |
+| `tie_changes_answer` (fail) | a `take ... ties: break(...)` whose sort keys alone can tie, anywhere in the program (a sub-pipeline's too): the program is run again with `ties: keep` there, and the check fails when that adds answer rows, listing up to 5 of them. The tie-break then chose among tied rows that the question does not tell apart. Tied rows that give the same answer rows pass with the `tie_at_cut` note. A server that refuses or cancels this comparison skips it (`probe_skipped`) |
 | `expect_unique`, `expect_not_empty`, `join_cardinality` (fail) | an expectation the keys do not prove |
 
 `Options::static_nulls` rejects an unacknowledged nullable operand before running,

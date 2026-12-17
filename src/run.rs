@@ -630,8 +630,9 @@ fn execute(
         // A probe the server refuses is skipped in SQL mode (an error in the
         // query is then reported by the query), and in both modes when it only
         // reports (`observe`): a count that would add a note never costs the
-        // answer. A check that can fail it stops the run.
-        let tolerant = sql_lang || p.on_hit == "observe";
+        // answer. A check that can fail it stops the run, unless it is
+        // `optional` (a rerun of the program in another form).
+        let tolerant = sql_lang || p.on_hit == "observe" || p.optional;
         let r = match tolerant {
             false => db
                 .query(&p.sql)
@@ -663,9 +664,13 @@ fn execute(
                             result.observations.push(Observation {
                                 kind: "probe_skipped".to_string(),
                                 span: p.span,
-                                message: format!(
-                                    "{message}; it only reports, so the answer is returned without its count"
-                                ),
+                                message: if p.optional {
+                                    format!("{message}; the answer is returned unchecked for it")
+                                } else {
+                                    format!(
+                                        "{message}; it only reports, so the answer is returned without its count"
+                                    )
+                                },
                                 rows: 0,
                                 of: None,
                             });

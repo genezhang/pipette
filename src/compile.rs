@@ -46,6 +46,11 @@ pub struct Probe {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fixes: Vec<String>,
     pub sql: String,
+    /// A check whose query the server refuses or cancels is skipped, with a
+    /// `probe_skipped` observation, instead of stopping the run: it reruns the
+    /// program in another form, which costs as much as the program itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -109,7 +114,7 @@ pub fn compile(src: &str, cat: &Catalog, opts: &Options) -> Output {
         }
     };
     match &program.fork {
-        None => compile_program(&program, src, cat, opts),
+        None => compile_program(&program, src, cat, opts, true),
         Some(f) => compile_fork(&program, f, src, cat, opts),
     }
 }
@@ -151,7 +156,7 @@ fn compile_fork(program: &Program, f: &Fork, src: &str, cat: &Catalog, opts: &Op
             },
             fork: None,
         };
-        let out = compile_program(&whole, src, cat, opts);
+        let out = compile_program(&whole, src, cat, opts, true);
         for d in out.diagnostics {
             push(d, &mut diagnostics);
         }
@@ -236,7 +241,15 @@ fn readings_mismatch(a: &[OutColumn], b: &[OutColumn]) -> Option<String> {
     None
 }
 
-fn compile_program(program: &Program, src: &str, cat: &Catalog, opts: &Options) -> Output {
+/// `variants`: also compile the forms of the program that data checks compare
+/// it with (`tie_changes_answer`); off when compiling such a form.
+fn compile_program(
+    program: &Program,
+    src: &str,
+    cat: &Catalog,
+    opts: &Options,
+    variants: bool,
+) -> Output {
     let mut cx = Cx {
         cat,
         src,
@@ -263,6 +276,7 @@ fn compile_program(program: &Program, src: &str, cat: &Catalog, opts: &Options) 
         int_divs: HashMap::new(),
         int_div_cols: HashMap::new(),
         agg_aliases: Vec::new(),
+        break_takes: Vec::new(),
     };
     for l in &program.lets {
         let name = &l.name.name;
@@ -316,6 +330,14 @@ fn compile_program(program: &Program, src: &str, cat: &Catalog, opts: &Options) 
     for p in &mut probes {
         p.sql = format!("{with}{}", p.sql);
     }
+    if !failed && variants {
+        let sql = format!("{with}{body}");
+        for span in &cx.break_takes {
+            if let Some(p) = tie_variant_probe(program, src, cat, opts, *span, &sql) {
+                probes.push(p);
+            }
+        }
+    }
     Output {
         sql: if failed {
             None
@@ -327,6 +349,62 @@ fn compile_program(program: &Program, src: &str, cat: &Catalog, opts: &Options) 
         diagnostics: cx.diags,
         fork: None,
     }
+}
+
+/// `take n by k ties: break(id)` where rows tie on `k` at the cut: run the
+/// program again with `ties: keep` at that take, and fail when that adds
+/// answer rows the tie-break left out. Then the answer depends on which of the
+/// tied rows `break` happened to keep, which the question rarely says. Tied
+/// rows that make the same answer rows do not change it, and pass (the
+/// `tie_at_cut` note still says they were there).
+fn tie_variant_probe(
+    program: &Program,
+    src: &str,
+    cat: &Catalog,
+    opts: &Options,
+    span: Span,
+    sql: &str,
+) -> Option<Probe> {
+    let mut keep = program.clone();
+    let mut found = false;
+    walk_program_mut(&mut keep, &mut |st| {
+        if st.span == span {
+            if let StageKind::Take(t) = &mut st.kind {
+                t.ties = Some(Ties::Keep);
+                found = true;
+            }
+        }
+    });
+    if !found {
+        return None;
+    }
+    let keep_sql = compile_program(&keep, src, cat, opts, false).sql?;
+    let text = src.get(span.0..span.1).unwrap_or("take");
+    let head = text.find("ties:").map_or(text, |i| text[..i].trim_end());
+    let probe_sql = format!(
+        "SELECT COUNT(*) AS k, NULL AS n, string_agg(r, '; ' ORDER BY r) FILTER (WHERE i <= 5) AS hint \
+         FROM (SELECT r, ROW_NUMBER() OVER (ORDER BY r) AS i FROM (\
+         SELECT CAST(a AS text) AS r FROM ({keep_sql}) a EXCEPT SELECT CAST(b AS text) FROM ({sql}) b) d) e"
+    );
+    let deciding = if head.contains(" by ") {
+        format!("`{head}, <deciding column> ties: break(...)`")
+    } else {
+        "add it to the `sort` before the take".to_string()
+    };
+    Some(Probe {
+        kind: "tie_changes_answer".to_string(),
+        on_hit: "fail".to_string(),
+        span: [span.0, span.1],
+        message: format!(
+            "k answer rows appear only when the rows tied at `{head}` are all kept: the tie-break chose among tied rows arbitrarily, so the answer depends on it. The rows it left out: {{hint}}"
+        ),
+        fixes: vec![
+            format!("`{head} ties: keep` returns every tied row"),
+            format!("or, if the question says which of the tied rows it means, order by that too: {deciding}"),
+        ],
+        sql: probe_sql,
+        optional: true,
+    })
 }
 
 // ---- relations ------------------------------------------------------------
@@ -626,6 +704,10 @@ struct Cx<'a> {
     int_div_cols: HashMap<u32, (String, String)>,
     /// Aliases of the grouped passes joined for per-row aggregates.
     agg_aliases: Vec<String>,
+    /// `take ... ties: break(...)` stages (their spans) whose sort keys alone
+    /// can tie: the program is run again with `ties: keep` there, to see
+    /// whether the tie-break decided the answer (`tie_changes_answer`).
+    break_takes: Vec<Span>,
 }
 
 #[derive(Default, Clone)]
@@ -2954,6 +3036,7 @@ impl<'a> Cx<'a> {
             message,
             fixes,
             sql,
+            optional: false,
         });
     }
 
@@ -3913,6 +3996,9 @@ impl<'a> Cx<'a> {
                 }
             }
             Some(Ties::Break(paths)) => {
+                if !deterministic && !self.break_takes.contains(&span) {
+                    self.break_takes.push(span);
+                }
                 let mut extra: Vec<(String, String)> = Vec::new();
                 for (p, desc) in paths {
                     if let Some(c) = self.local_col(&rel, p) {
