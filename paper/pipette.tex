@@ -70,9 +70,17 @@ difference is significant. \pip{} costs about 1.5 times the prompt tokens. The s
 rules target are now rare in these models' SQL: plain SQL answered 95--100\% of our trap questions.
 As a by-product, two blind readers agree that 63 of the 495 gold answers we kept are wrong, which
 caps a fully correct system at about 87\% against the benchmark's own gold. We report the design,
-the iterations that brought \pip{} to parity, and the negative result. We did not run SQL with
-\pip{}'s data checks, so whether those checks are worth more than the syntax, as we suspect, remains
-to be tested.
+the iterations that brought \pip{} to parity, and the negative result.
+
+We then trained a 4B-parameter model (Qwen3.5-4B) on \pip{} and, on the same questions, on SQL,
+from a frontier teacher's verified answers. Untrained, the small model used \pip{} poorly from the
+reference (38.0\% on BIRD questions held out from training, against 59.0\% in SQL). Trained, it first
+trailed SQL by 4.8 points; after compiler fixes and a second round that added repairs of the
+model's own refused programs, the two tie (66.3\% and 66.5\%), with no reference in the prompt and
+the same output cost. In that round \pip{} gained more from repair turns (+3.7 points against +2.2)
+and was silently wrong less often on our suite (12 questions against 18), but no difference between
+the second-round models is significant. SQL trained and run with \pip{}'s data checks did not beat
+plain SQL at this size.
 \end{abstract}
 
 \section{Introduction}
@@ -105,6 +113,10 @@ The contributions of this report are:
         new language with SQL arm by arm on the same questions (\S\ref{sec:impl}, \S\ref{sec:setup}).
   \item A same-question comparison with three current models, and a negative result: parity in
         accuracy, at higher cost (\S\ref{sec:results}).
+  \item A study of a small model trained on \pip{} and on SQL from the same verified teacher
+        answers, with a control arm that applies \pip{}'s checks to SQL: parity on BIRD questions held
+        out from training after two rounds, a larger gain from repair turns for \pip{}, and no gain from the checks
+        alone (\S\ref{sec:small}).
   \item A blind two-reader audit of the BIRD Mini-Dev gold answers, showing that the benchmark's own
         answers cap measurable accuracy well below 100\%, and that for the strongest model prompt lines
         tuned to its conventions raise the score while lowering correctness (\S\ref{sec:audit}).
@@ -184,8 +196,9 @@ add three things: a per-row aggregate over a relationship (\code{count(orders)} 
 customer's orders, 0 if none, with no join to get wrong), one-word forms for semi- and anti-joins
 (\code{has}, \code{lacks}), and a place for definitions and effect previews. The design planned to
 separate the two with an arm that runs SQL under the same checks and diagnostics: if \pip{} did not
-beat that arm, the value would lie in the checks, not the language. That arm was not built. The
-evaluation below compares \pip{}, with its checks, against plain SQL without them.
+beat that arm, the value would lie in the checks, not the language. For the frontier models that
+arm was not built; it ran only in the small-model study (\S\ref{sec:small}). The frontier
+evaluation compares \pip{}, with its checks, against plain SQL without them.
 
 \section{The language}
 \label{sec:lang}
@@ -331,15 +344,17 @@ were silent empty answers on BIRD. \\
 \section{Implementation}
 \label{sec:impl}
 
-\pip{} is an open-source Rust crate (\code{pipette-ql}, about 8,600
-lines): a lexer, a recursive-descent parser, a checker and SQL emitter, a runner, and catalog
+\pip{} is an open-source Rust crate (\code{pipette-ql}, about 14,700
+lines at the time of the small-model study): a lexer, a recursive-descent parser, a checker and SQL emitter, a runner, and catalog
 introspection that reads tables, keys and foreign keys from a live PostgreSQL-compatible server. It
 emits PostgreSQL-dialect SQL and does not depend on any one engine; all results below were measured
 on PostgreSQL~17. A command-line tool compiles, runs, and renders a schema description for a
-prompt. There are 117 compiler tests and 9 runner tests; each defect found by review or evaluation
-has a regression test. The design document, survey and language reference are in the repository.
-Not built: correlated \code{apply}, set operations, recursion, parameters, writes with effect
-previews, and the catalog of named operators the design describes.
+prompt. It also applies the same checks to PostgreSQL SQL (\code{--lang sql}), for the control arm of
+\S\ref{sec:small}, and reads JSON columns. The test suite has 257 tests; each defect found by review or
+evaluation has a regression test. The design document, survey and language reference are in the
+repository. The figures in \S\ref{sec:results} were measured with the compiler as it stood then
+(117 compiler tests). Not built: correlated \code{apply}, set operations, recursion, parameters,
+writes with effect previews, and the catalog of named operators the design describes.
 
 \section{Evaluation setup}
 \label{sec:setup}
@@ -348,8 +363,8 @@ previews, and the catalog of named operators the design describes.
 Haiku~5.5 through the Claude Code command-line interface, one fresh context per question. Sonnet
 and Haiku answered every question; Fable answered the trap questions and BIRD. Each question got at
 most three turns: if a query failed (a database error, a compiler rejection, or a failed data
-check), the model saw the error and could reply with a fix. One sample per question; no model was
-trained or fine-tuned on \pip{}.
+check), the model saw the error and could reply with a fix. One sample per question; in this evaluation no
+model was trained or fine-tuned on \pip{}.
 
 \paragraph{Arms.} An arm is a prompt plus an executor. The SQL arms received the schema, the
 question, and five lines of instructions (\code{sql\_raw}); a variant added an 18-item checklist of
@@ -565,6 +580,126 @@ questions, and each of those ended correct; the fan-out rule fired on 1, 3 and 3
 Sonnet cases ended correct while Haiku's three did not. Checks that fire on 1--5\% of questions can
 move the headline only by that much.
 
+\section{Small models trained on \pip{}}
+\label{sec:small}
+
+The frontier models above know SQL well and learned \pip{} from a page. A small model knows less
+SQL, and a page of reference costs it relatively more, so we asked whether a small model trained on
+\pip{} does better than the same model trained on SQL. The plan and every arm are in the
+repository (\code{docs/design/pipette\_small\_model.md}); the results are in
+\code{eval/results/2026-12-16-small-model/}.
+
+\paragraph{Model and training.} The base model is Qwen3.5-4B \citep{qwen35}, fine-tuned with LoRA
+\citep{lora} for one epoch on a single machine with 128~GB of unified memory (AMD Ryzen AI Max+
+395), at a median of 535 tokens per second; an epoch took 5.1 to 7.5 hours. Training and evaluation use the
+model with its thinking mode off. A trained model is served with llama.cpp \citep{llamacpp} at
+bf16 and sees only the schema and the question: no language reference. Decoding is greedy, with at
+most three turns as before.
+
+\paragraph{Training data.} Sonnet~5.5 was the teacher. It answered BIRD's training questions (8,631
+of 9,428 after the exclusions of \S\ref{sec:setup}) and 1,567 \emph{coverage} questions it had
+written itself, each with a reference query, for patterns BIRD's training questions rarely need
+(anti-joins, top-$N$ per group with ties, groups that must show zero, running totals, ``all of''
+questions). It answered each question twice from scratch, once in SQL under the data checks and
+once in \pip{}, and a question entered training only when both answers matched its gold, so the
+arms train on the same questions and differ only in language. That left 7,362 questions. Three
+models were trained: S1 on SQL (question and final query), S2 on SQL with the checks' repair
+conversations, and P1 on \pip{} with its repair conversations; loss is on the final answer of a
+repair. S2 is the control the frontier evaluation lacked: SQL with \pip{}'s checks in training
+and at inference (\code{pipette run --lang sql} applies them to SQL).
+
+\paragraph{Test sets.} Our suite (122 questions, called the clean suite below); BIRD dev without
+Mini-Dev (977 of the 1,039 dev questions not in Mini-Dev; most of the others were excluded because
+their gold query timed out or returned no rows or too many), on databases the training never saw;
+and LiveSQLBench-Base-Full~v1 \citep{livesqlbench}, its 411 SELECT tasks split by database into
+dev (208) and test (203), with the knowledge entries each task uses given as a hint, as BIRD's
+evidence is. LiveSQLBench's schemas are larger and its queries use JSON columns and
+domain-specific definitions, unlike anything in the training data.
+
+\paragraph{Iteration.} After the first round (v1) we read P1's 107 BIRD dev questions that S1 got
+right and P1 did not. By our classification, 62 were the model's own errors, 24 benchmark
+artifacts (debatable gold, answer shape), 15 cases where a check or its diagnostic was wrong or
+unhelpful, 3 gaps in the language and 3 semantic traps (two of \pip{}'s own, one PostgreSQL's
+integer division carried over). We fixed the compiler
+(among other things: a group key reached through a missing link now drops those rows, as an SQL
+inner join does, with an observation; \code{/} keeps the fraction, with \code{div} for integer
+division; a per-row aggregate over a to-many relationship compiles to one grouped pass, which took
+one query from 164~s to 1.7~s), checked the fixes by running all 23,906 \pip{} programs the models
+had written through both compilers, and re-scored P1 without retraining. For the second round (v2),
+the teacher's captured conversations were replayed through the fixed compiler, and each trained
+model answered every training question once more at temperature 0.8. A program it wrote that the
+executor refused became a repair example: the question, that program, the diagnostic, and the
+correct answer (the teacher's where there was one). This gave 890 such examples for P1 and 608 for
+S1, and 259 more usable questions (7,621), 240 of them through the model's own correct answer. P1 and S1 were retrained from the base model on the new
+sets; S2 was not.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Qwen3.5-4B. Correct on any turn, except the ``wrong, silent'' column; the last column is
+mean output tokens per BIRD question. Untrained arms get the reference (\pip{}) or nothing (SQL);
+trained arms get neither.}
+\label{tab:small}
+\begin{tabular}{lrrrrrr}
+\toprule
+ & \multicolumn{2}{c}{Clean suite} & BIRD dev & \multicolumn{2}{c}{LiveSQLBench} & Out \\
+Arm & correct & silent & w/o Mini-Dev & dev & test & tok. \\
+\midrule
+Untrained, SQL & 78.7 & 20.5 & 59.0 & 7.7 & 5.9 & 75 \\
+Untrained, \pip{} + reference & -- & -- & 38.0 & 1.4 & 1.0 & 156 \\
+\midrule
+S1 v1, SQL & 85.2 & 14.8 & \textbf{67.9} & 5.3 & 4.9 & 59 \\
+S2 v1, SQL + checks & 82.8 & 13.1 & 66.5 & 5.8 & 3.9 & 60 \\
+P1 v1, \pip{} & 82.0 & 12.3 & 63.1 & 9.1 & 4.4 & 61 \\
+P1 v1, fixed compiler & 86.9 & \textbf{9.8} & 64.4 & \textbf{10.1} & 4.9 & 60 \\
+\midrule
+S1 v2, SQL & 83.6 & 14.8 & 66.5 & 6.2 & 3.0 & 60 \\
+P1 v2, \pip{} & \textbf{87.7} & \textbf{9.8} & 66.3 & \textbf{10.1} & \textbf{5.4} & 61 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Results.} Table~\ref{tab:small} has the numbers; paired tests are on the same questions.
+\begin{itemize}
+  \item \textbf{Untrained, the 4B model uses \pip{} poorly.} From the reference alone it scored 38.0\%
+        on BIRD dev against 59.0\% in SQL, with 36.8\% of questions ending in failure. At this size
+        the language has to be trained.
+  \item \textbf{Trained once, SQL led.} S1 v1 beat P1 v1 on BIRD dev by 4.8 points (107 questions
+        against 60, $p<0.001$). The compiler fixes alone, without retraining, recovered 1.3 points
+        (15 questions gained, 2 lost, $p=0.002$), measured on the questions the fixes were found on.
+  \item \textbf{After the second round, they tie.} P1 v2 and S1 v2 score 66.3\% and 66.5\% on BIRD
+        dev (66 questions against 68, $p=0.93$). Of the 4.8-point gap, P1 closed 3.2 points (1.3 from
+        the fixes, 1.9 from its second round: 59 questions against 40, $p=0.07$); the rest is S1
+        falling 1.4 points in its second round (35 against 48, $p=0.19$, not significant).
+  \item \textbf{In the second round, \pip{} recovered more in repair turns.} P1 v2 went from 62.6\%
+        on the first try to 66.3\% on BIRD dev, S1 v2 from 64.3\% to 66.5\%; on the clean suite, from
+        82.8\% to 87.7\% against no gain at all for SQL (83.6\%). P1 v2's first turns were also refused
+        more often (104 questions against 71); per first-try miss on BIRD dev it recovered 9.9\%
+        against 6.3\%.
+        In the first round the two recovered equally on BIRD dev (+4.1 and +4.0 points). The model's
+        own repairs were in both second-round training sets; \pip{}'s diagnostics name the problem
+        and a fix, where a database error mostly does not. We did not test this difference
+        statistically.
+  \item \textbf{Fewer silent errors on the clean suite, not significant.} P1 v2 was silently wrong
+        on 12 questions and S1 v2 on 18 (paired: 8 against 14, $p=0.29$); in total correct, 13
+        against 8 ($p=0.38$). On BIRD dev the silent-error counts are nearly equal (286 and 291).
+  \item \textbf{LiveSQLBench is at the floor for every arm.} P1 v2 leads on both halves (dev: 11
+        questions against 3, $p=0.06$; test: 9 against 4, $p=0.27$), but every arm is below 11\%.
+        Most failures are real errors on schemas unlike the training data's (mixed-case names, JSON
+        fields, invented columns); the training data, drawn from BIRD, does not cover them.
+  \item \textbf{The checks did not help SQL at this size.} S2 v1, trained and run with the data
+        checks on SQL, scored below S1 v1 on both sets (BIRD dev: 36 against 49 questions,
+        $p=0.19$; clean suite: 4 against 7). This is the control the frontier study lacked, run at 4B
+        only.
+  \item \textbf{Cost is the same.} Trained models write about 60 output tokens per BIRD question in
+        either language. \pip{}'s schema rendering makes its first prompt about 16\% longer (2,249
+        tokens against 1,937 on BIRD dev). In training, P1 v2's answers were 397k tokens over
+        8,907 examples and S1 v2's 488k over 8,229: \pip{} programs are shorter.
+\end{itemize}
+
+An early P1 evaluation ran with the thinking mode on, which the model was not trained for; it
+reasoned at length and often ran out of tokens before answering. Those runs are excluded.
+
 \section{Discussion}
 \label{sec:discussion}
 
@@ -587,7 +722,18 @@ checks on the gold queries. None of these checks needs a new language: each is a
 query and a snapshot, and could be computed for SQL. Our results are therefore consistent with the
 fallback the design named in advance (ship the catalog, the data checks and the diagnostics for SQL,
 and keep the language only where it adds something SQL cannot express, such as effect previews for
-writes), but they do not test it, because no SQL arm ran with the checks.
+writes), but they do not test it at the frontier, because no frontier SQL arm ran with the checks.
+At 4B the control did run, and it did not support the fallback: SQL trained and run under the checks
+scored slightly, not significantly, below plain SQL (\S\ref{sec:small}).
+
+\paragraph{What training changed.} For the small model the language was not free: untrained, it
+used \pip{} poorly from a page, and its first trained version trailed SQL. Two thirds of the gap
+closed through the compiler's fit to what the model wrote (fixes found by reading its misses) and
+training on repairs of its own refused programs; the remaining third was SQL's own second round
+scoring lower, within noise. In the second round, \pip{}'s diagnostics, which name the problem
+and propose a fix, turned more first-try failures into correct answers than database errors did,
+at the same output cost; in the first round they did not. If the checks are worth something at this size, it is through the diagnostics that come with
+the language, not through refusing SQL.
 
 \paragraph{Benchmarks.} Measured accuracy on BIRD Mini-Dev is bounded well below 100\% by its gold
 answers, and for the strongest model, prompts that align with its conventions raised the score
@@ -613,32 +759,46 @@ scores, or at least a paired comparison, since a shared ceiling compresses real 
   \item \textbf{Our suite.} The trap and ordinary questions were written for this evaluation from
         known pitfalls, not from observed failures; they state their tie and null policies, and the
         strongest models saturate them.
-  \item \textbf{No SQL arm with the checks.} The design's control arm, SQL run under \pip{}'s data
-        checks and structured diagnostics, was not built, so we cannot say how much of \pip{}'s
-        behavior comes from the checks and how much from the language. Other planned controls were
-        also not run: a pre-registered margin with a power calculation, grading on several data
-        instances, and SQL worked examples matching \pip{}'s.
+  \item \textbf{The checks on SQL, at 4B only.} The design's control arm, SQL run under \pip{}'s
+        data checks and structured diagnostics, ran only in the small-model study, and only in its
+        first round. For the frontier models we cannot say how much of \pip{}'s behavior comes from
+        the checks and how much from the language. Other planned controls were not run: a
+        pre-registered margin with a power calculation, grading on several data instances, and SQL
+        worked examples matching \pip{}'s.
+  \item \textbf{The small-model study.} One base model, one training seed, one epoch, one sample per
+        question, and a teacher from the same model family as the auditors. The compiler fixes
+        between rounds came from reading P1's misses on BIRD dev and on our suite, so those two sets
+        are not held out for the fixes; LiveSQLBench's test half was never read. The training data
+        comes from BIRD's databases only, which is likely why every arm is near the floor on
+        LiveSQLBench. S2 was not retrained in the second round.
   \item \textbf{Harness details.} The client added about 1,200 tokens and possibly user-level
         context to every request (\S\ref{sec:setup}). Scoring is more lenient than BIRD's
         own. The empty-result turn also fires on a single all-null row, which is the correct answer on
         two BIRD entries. For ties, only gold's row or the full tie set is accepted. Above 20,000 rows
         the \pip{} executor truncates where the SQL executor fails (one BIRD question).
-  \item \textbf{Scope.} No writes, no schemas without declared keys, no domain definitions, no
-        weaker or locally hosted models, and no constrained decoding. These are where the design
-        expected the largest gains, and they remain untested.
+  \item \textbf{Scope.} No writes, no schemas without declared keys, no domain definitions, one
+        small model, and no constrained decoding. These are where the design expected the largest
+        gains, and apart from the small model they remain untested.
 \end{itemize}
 
 \section{Future work}
 \label{sec:future}
-The next step is to train a small, locally hosted model on \pip{}. Two observations motivate it.
-The survey found that constrained decoding helps small models far more than large ones, and our
-smallest model, Haiku, gained least from \pip{}: its \pip{} scores were at or slightly below its SQL
-scores against audited answers in every configuration of Table~\ref{tab:paired}, and it used the most completion tokens on
-the unfamiliar language. A small model trained on programs generated and
-verified by the compiler and the data checks could test whether the language helps where SQL
-knowledge is thin, and whether the reference's token cost disappears once the language is learned.
-Beyond that: writes with effect previews on a branch, which SQL cannot express; schemas with no
-declared foreign keys, where relationships must be proposed and confirmed; and a catalog of named
+\paragraph{Ambiguity.} The largest loss no check catches is a question with two readings. We are
+adding \code{fork}, which continues one pipeline along several named paths on one snapshot, and
+\code{readings}, a fork whose paths are readings of the same question: the runner compares their
+answers and reports whether the choice matters on this data, instead of the model guessing. A
+question set with deliberate ambiguity, built from training data only, will measure how often a
+model flags it and how often it flags a question that has one reading. Saved results that keep their
+keys and relationships across an agent's steps are the second addition (design in
+\code{docs/design/fork\_and\_save.md}).
+
+\paragraph{Small models.} More and broader training data (schemas like LiveSQLBench's, JSON, domain
+definitions), the rest of the planned model sizes (0.8B to 9B), constrained decoding from \pip{}'s
+grammar, and reinforcement from execution feedback. Each also needs the SQL-with-checks control
+retrained alongside.
+
+\paragraph{Beyond.} Writes with effect previews on a branch, which SQL cannot express; schemas with
+no declared foreign keys, where relationships must be proposed and confirmed; and a catalog of named
 operators and domain definitions retrieved per question, which the semantic-layer evidence
 \citep{semlayer} suggests is worth more than syntax.
 
@@ -648,7 +808,10 @@ SQL, the silent wrong answer, built it, and compared it with SQL on the same que
 current models. It was learnable from a page of reference, reaching SQL's accuracy without training.
 It was not more accurate, and it cost more tokens. Where its checks fired they mostly led to a
 correct answer, but they fired rarely, and they belong to the system rather than to the syntax;
-testing them on SQL is the obvious next comparison. Along the
+testing them on SQL at the frontier is the obvious next comparison. Trained into a 4B model, the
+language reached SQL's accuracy on BIRD questions held out from training, with no reference in the
+prompt; in the second round it recovered more often from its own errors and was silently wrong less
+often on our suite, though none of these differences is significant; the checks applied to SQL did not help at that size. Along the
 way we found that roughly one in eight of the BIRD Mini-Dev gold answers we used is wrong by two
 blind readers' judgment, which limits what that benchmark can show.
 
@@ -656,16 +819,20 @@ blind readers' judgment, which limits what that benchmark can show.
 The language design, the survey, the implementation, the evaluation harness, the question suite, the
 gold audits and drafts of this report were produced with Claude agents (Anthropic) working under
 the author's direction; the author made the design decisions and reviewed the results. Independent
-review agents checked the code and the reported figures. The evaluated models belong to the same
-family, which is a threat to validity discussed in \S\ref{sec:limits}.
+review agents checked the code and the reported figures. The frontier models evaluated, and the
+teacher of the small-model study, belong to the same family, which is a threat to validity
+discussed in \S\ref{sec:limits}.
 
 \section*{Availability}
 The compiler, the language reference, the design document, the survey, the evaluation harness, the
 question suite with its fixture, and the per-run summaries are at \repourl{}
 (MIT or Apache-2.0): \code{src/}, \code{docs/design/pipette.md},
-\code{docs/design/pipette\_survey.md} and \code{eval/}. BIRD Mini-Dev is licensed
+\code{docs/design/pipette\_survey.md} and \code{eval/}; the small-model plan is
+\code{docs/design/pipette\_small\_model.md} and its results are in
+\code{eval/results/2026-12-16-small-model/}. BIRD Mini-Dev is licensed
 CC~BY-SA~4.0 and is not redistributed; the harness builds it from the public download, and the audit
-verdicts are published by question identifier only.
+verdicts are published by question identifier only. LiveSQLBench's ground truth is distributed by its
+authors on request; neither it nor anything derived from it is redistributed.
 
 \bibliographystyle{plainnat}
 \bibliography{references}
