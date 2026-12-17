@@ -627,6 +627,10 @@ fn execute(
         }
     }
     for p in &out.probes {
+        // Run after the answer, and only when it looks like nothing matched.
+        if p.on_hit == "explain" {
+            continue;
+        }
         // A probe the server refuses is skipped in SQL mode (an error in the
         // query is then reported by the query), and in both modes when it only
         // reports (`observe`): a count that would add a note never costs the
@@ -743,7 +747,129 @@ fn execute(
     };
     result.rows = r.rows.iter().take(opts.max_rows).cloned().collect();
     result.status = "ok".to_string();
+    if !sql_lang {
+        if let Some((kind, message)) = answer_shape(&result.columns, &r.rows) {
+            result.observations.push(Observation {
+                kind: kind.to_string(),
+                span: [0, 0],
+                message,
+                rows: r.rows.len() as u64,
+                of: None,
+            });
+            explain(db, out, result, in_txn)?;
+        }
+    }
     Ok(r.rows)
+}
+
+/// An answer that looks like nothing matched: no rows, one row of nulls, one
+/// row of zeros and nulls (a count or a sum over no rows), or a column that is
+/// null in every row. The kind and what to say.
+fn answer_shape(
+    columns: &[OutColumn],
+    rows: &[Vec<Option<String>>],
+) -> Option<(&'static str, String)> {
+    let numeric = |i: usize| {
+        columns
+            .get(i)
+            .is_none_or(|c| matches!(c.ty.as_str(), "int" | "numeric" | "unknown"))
+    };
+    let zero = |i: usize, c: &Option<String>| {
+        numeric(i) && c.as_deref().and_then(|s| decimal(s.trim())).as_deref() == Some("0")
+    };
+    match rows {
+        [] => Some(("empty_answer", "the answer has no rows".to_string())),
+        [row] if !row.is_empty() && row.iter().all(Option::is_none) => Some((
+            "null_answer",
+            "the answer is one row in which every value is null".to_string(),
+        )),
+        [row] if !row.is_empty()
+            && row.iter().enumerate().all(|(i, c)| c.is_none() || zero(i, c)) =>
+        {
+            Some((
+                "zero_answer",
+                "the answer is one row in which every value is 0 or null, which a count or a sum over no rows gives".to_string(),
+            ))
+        }
+        _ => {
+            let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+            let empty: Vec<String> = (0..width)
+                .filter(|&i| rows.iter().all(|r| r.get(i).is_none_or(Option::is_none)))
+                .map(|i| {
+                    columns
+                        .get(i)
+                        .map_or_else(|| format!("column {}", i + 1), |c| format!("'{}'", c.name))
+                })
+                .collect();
+            (!empty.is_empty()).then(|| {
+                (
+                    "null_column",
+                    format!(
+                        "{} {} null in every one of the {} rows",
+                        empty.join(", "),
+                        if empty.len() == 1 { "is" } else { "are" },
+                        rows.len()
+                    ),
+                )
+            })
+        }
+    }
+}
+
+/// After an answer that looks like nothing matched, the `explain` probes say
+/// what the data holds where the program's literals looked (a value no row
+/// has, a column's range). Each only reports; one the server refuses is skipped.
+fn explain(
+    db: &mut dyn Database,
+    out: &crate::compile::Output,
+    result: &mut RunOutput,
+    in_txn: bool,
+) -> Result<(), String> {
+    for p in out.probes.iter().filter(|p| p.on_hit == "explain") {
+        // A value located elsewhere was reported already, with more.
+        let located = result
+            .observations
+            .iter()
+            .any(|o| o.kind == "value_elsewhere" && o.span == p.span);
+        if p.kind == "value_absent" && located {
+            continue;
+        }
+        if in_txn {
+            db.query("SAVEPOINT pipette_probe")?;
+        }
+        let r = match db.query(&p.sql) {
+            Ok(r) => {
+                if in_txn {
+                    db.query("RELEASE SAVEPOINT pipette_probe")?;
+                }
+                r
+            }
+            Err(e) => {
+                if in_txn {
+                    db.query("ROLLBACK TO SAVEPOINT pipette_probe")?;
+                }
+                result.diagnostics.push(Diagnostic::warning(
+                    "probe_skipped",
+                    (p.span[0], p.span[1]),
+                    format!("the {} check could not run and was skipped: {e}", p.kind),
+                ));
+                continue;
+            }
+        };
+        let row = r.rows.first();
+        let k = count(row.and_then(|r| r.first())).unwrap_or(0);
+        if k > 0 {
+            let n = count(row.and_then(|r| r.get(1)));
+            result.observations.push(Observation {
+                kind: p.kind.clone(),
+                span: p.span,
+                message: with_hint(fill(&p.message, k, n), row),
+                rows: k,
+                of: n,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// A `statement_timeout` as `SHOW` prints it (`0`, `250ms`, `10s`, `2min`,

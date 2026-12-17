@@ -44,7 +44,7 @@ its SQL on a PostgreSQL-compatible server. It prints JSON with a `status`:
 
 | Status | Meaning |
 |---|---|
-| `ok` | `rows` (the first `--max-rows`, default 200; `row_count` is the total) and `observations`: each stated policy that changed something on this data, with its row count |
+| `ok` | `rows` (the first `--max-rows`, default 200; `row_count` is the total) and `observations`: each stated policy that changed something on this data, with its row count, and what the data says about an answer that looks like nothing matched (below) |
 | `failed` | a check failed on the data, for example nulls reached an operand with no policy. `failures` gives the count and the fixes; no rows are returned and the program's SQL is not run |
 | `rejected` | the program has an error; nothing was executed |
 | `error` | the server refused a statement |
@@ -53,6 +53,23 @@ A probe that only reports (`observe`) and that the server refuses or cancels (a
 `statement_timeout`) is skipped inside a savepoint: the answer is returned with a
 `probe_skipped` observation saying which count is missing. A probe that can fail the
 answer still stops the run with `error`.
+
+**An answer that looks like nothing matched.** When the answer has no rows, is one row of
+nulls (`null_answer`) or of zeros and nulls (`zero_answer`, what a count or a sum over no rows
+gives), or has a column null in every row (`null_column`), `run` says so in an observation
+(`empty_answer` for no rows) and then, in the same snapshot, runs the program's `explain`
+probes, which read only the tables: for each text literal compared with `=` or `in`, whether
+any row of its column holds it (`value_absent`: "no row of 'circuits' has location =
+'Melbourne'"), and for each comparison of a column with a literal by `<`, `<=`, `>`, `>=` or
+`between` in a filter's `and` chain, the column's range and how many rows the comparison alone
+keeps (`value_range`: "transactions_1k.date holds values from 2012-08-23 to 2012-08-26"). They
+only report. Separately, for every such text literal, a `value_elsewhere` observation (run with
+the other probes, whatever the answer) says, when no row of the column holds it, which values of
+the same column contain it or are contained in it, and which other text columns hold it
+(ignoring case and surrounding spaces): the table's own, those of the tables one relationship
+away, and columns of the same name anywhere, at most 20, and listed values. An agent's host can
+treat these as the empty-result case: the evaluation harness asks the model once whether such an
+answer is right, with the notes.
 
 Without `--catalog`, `run` reads the tables, keys and foreign keys of one schema
 (`--schema`, default `public`) from the server, and selects that schema for the
@@ -354,11 +371,15 @@ Every diagnostic is JSON with a kind, a source span, a message, candidates and f
 the host runs beside the program. Each returns one row with a count `k` (null probes
 also return the row count `n`). If `k > 0` and `on_hit` is `fail`, the answer must not
 be used; if `on_hit` is `observe`, a stated policy changed the answer and the host
-reports it.
+reports it; `explain` probes are run only after an answer that looks like nothing
+matched, and report. A probe marked `optional` that the server refuses or cancels is
+skipped (`probe_skipped`) instead of stopping the run.
 
 | Probe | When |
 |---|---|
 | `null_effect` (fail) | a nullable operand in a comparison, aggregate, group key or sort key states no policy. Policies: `x ?? d`, `is [not] null` in the same condition, `same`, `nulls: skip`, `nulls: group \| drop`, `nulls: first \| last` |
+| `value_elsewhere` (observe) | a text literal compared with `=` or `in` that no row of its column holds, but which is like values of that column or held by another column (above) |
+| `value_absent`, `value_range` (explain) | run only after an answer that looks like nothing matched (above) |
 | `null_policy` (observe) | how many rows a `??` or `nulls:` policy applied to, an inner `join` left out because their link was null (`join keep_left` keeps them), or a group key through a relationship left out because the related row was missing (`nulls: group` keeps them) |
 | `tie_at_cut` | rows tie at a `take` cut: observe for `keep` and `break`, fail for `error` |
 | `tie_changes_answer` (fail) | a `take ... ties: break(...)` whose sort keys alone can tie, anywhere in the program (a sub-pipeline's too): the program is run again with `ties: keep` there, and the check fails when that adds answer rows, listing up to 5 of them. The tie-break then chose among tied rows that the question does not tell apart. Tied rows that give the same answer rows pass with the `tie_at_cut` note. A server that refuses or cancels this comparison skips it (`probe_skipped`) |

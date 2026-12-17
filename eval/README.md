@@ -247,6 +247,13 @@ An arm is a JSON file in `arms/`:
   `{"status": "ok", "columns": [...], "rows": [[...]], "notes": [...]}` or
   `{"status": "error", "diagnostic": "..."}`. Cells are strings as the database
   prints them, or `null`. The diagnostic is what the model sees on a repair turn.
+- An executor may add `"feedback": {"kind": ..., "notes": [...]}` to an `ok` answer
+  that looks like nothing matched. With `empty_feedback` set, the arm's one
+  empty-result turn then also fires for it, with the notes under "What the data
+  says". `pipette_run.py` sets it from the runner's observations: an answer of one row
+  of zeros and nulls (`zero_answer`), a column null in every row (`null_column`), or a
+  filter value the column does not hold but another place does (`value_elsewhere`);
+  the notes add where the program's literals and ranges are in the data.
 - Optional: `repair_template` (text containing `{{DIAGNOSTIC}}`) and `env` (extra
   environment for the executor; setting `PGHOST`/`PGPORT` there points one arm at a
   different server while gold still runs on the main connection).
@@ -380,7 +387,8 @@ Not verified:
   `run_eval.py` uses all rows; anything that re-scores records must run the query again, as
   `bird/rescore_verified.py` does. `bird/rescore_column_tolerant.py` does not, and is kept only as
   the record of a rough check.
-- The empty-result turn (`empty_feedback`) also fires on a single all-NULL row. Where that is the
+- The empty-result turn (`empty_feedback`) also fires on a single all-NULL row (and, for the
+  Pipette executor, on the answers listed under "Add an arm"). Where that is the
   right answer (two BIRD questions) the model is asked to reconsider a correct answer: if it changes
   it, the question is scored wrong, and if it repeats it, `correct_after_repair`.
 - Above 20,000 rows the SQL executor reports an error (and the model gets a turn), while the Pipette

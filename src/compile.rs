@@ -36,7 +36,10 @@ pub struct OutColumn {
 /// A query the host runs beside the program. It returns one row with a count
 /// `k` (and, for null probes, the row count `n`). When `k > 0`: `on_hit:
 /// "fail"` means the program's answer must not be used; `"observe"` means the
-/// stated policy changed the answer on this data and is reported.
+/// stated policy changed the answer on this data and is reported; `"explain"`
+/// is run only after an answer that looks like nothing matched (no rows, one
+/// row of zeros or nulls, a column null in every row) and says what the data
+/// holds where the program looked.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Probe {
     pub kind: String,
@@ -3013,7 +3016,13 @@ impl<'a> Cx<'a> {
         fixes: Vec<String>,
         sql: String,
     ) {
-        if self.depth > 0 && kind != "value_spelling" {
+        // These read only tables, never the program's rows, so they run from
+        // inside a sub-pipeline too.
+        let table_only = matches!(
+            kind,
+            "value_spelling" | "value_absent" | "value_elsewhere" | "value_range"
+        );
+        if self.depth > 0 && !table_only {
             if on_hit == "fail" {
                 self.err(
                     Diagnostic::error(
@@ -3027,6 +3036,9 @@ impl<'a> Cx<'a> {
                     ]),
                 );
             }
+            return;
+        }
+        if table_only && self.probes.iter().any(|p| p.kind == kind && p.sql == sql) {
             return;
         }
         self.probes.push(Probe {
@@ -4338,10 +4350,36 @@ impl<'a> Cx<'a> {
         if values.contains(got) {
             return;
         }
+        // Another column may list it: the literal was looked up in the wrong one.
+        let lower = got.trim().to_lowercase();
+        let elsewhere: Vec<String> = self
+            .cat
+            .tables
+            .iter()
+            .flat_map(|t| {
+                let lower = &lower;
+                t.columns.iter().filter_map(move |c| {
+                    c.values
+                        .as_ref()
+                        .is_some_and(|vs| vs.iter().any(|v| v.trim().to_lowercase() == *lower))
+                        .then(|| format!("{}.{}", t.name, c.name))
+                })
+            })
+            .filter(|w| Some(w) != col.base.as_ref().map(|(t, c)| format!("{t}.{c}")).as_ref())
+            .take(5)
+            .collect();
+        let also = if elsewhere.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; it is a known value of {} (filter on that column, through its relationship or a join, if it is the one meant)",
+                elsewhere.join(", ")
+            )
+        };
         let d = Diagnostic::error(
             "unknown_value",
             span,
-            format!("'{got}' is not one of this column's known values, so the comparison would match nothing"),
+            format!("'{got}' is not one of this column's known values, so the comparison would match nothing{also}"),
         )
         .candidates(nearest(got, values));
         self.err(d);
@@ -4353,7 +4391,7 @@ impl<'a> Cx<'a> {
     /// around it; a value that is simply absent is not reported.
     fn ground_on_data(&mut self, rel: &Rel, col: &CExpr, lit: &CExpr, span: Span) {
         let Some(got) = &lit.is_str_lit else { return };
-        if !self.positive || col.values.is_some() || col.ty != Type::Text {
+        if col.values.is_some() || col.ty != Type::Text {
             return;
         }
         let base = col.base.clone().or_else(|| {
@@ -4366,6 +4404,12 @@ impl<'a> Cx<'a> {
             .table(&table)
             .is_none_or(|t| t.column(&column).is_none())
         {
+            return;
+        }
+        // Where else the value is: wherever the comparison is (an aggregate's
+        // condition, a `case`), since it only reports.
+        self.locate_literal(&table, &column, got, span);
+        if !self.positive {
             return;
         }
         let (t, c, v) = (qi(&table), qi(&column), str_lit(got));
@@ -4381,6 +4425,181 @@ impl<'a> Cx<'a> {
                 "use the value as it is stored".into(),
                 "or compare without case: `lower(x) = '...'`".into(),
             ],
+            sql,
+        );
+    }
+
+    /// Where does a literal that the column may not hold occur instead? Two
+    /// checks that read only the tables, not the program's rows:
+    /// `value_elsewhere` (observe, always run) counts, when no row has the
+    /// literal, values of the same column that contain it or that it contains,
+    /// and other text columns that hold it (ignoring case and surrounding
+    /// spaces): the column's own table, the tables one relationship away, and
+    /// columns of the same name anywhere, at most 20, and listed values.
+    /// `value_absent` (`explain`: run only after an answer that is empty, zero
+    /// or null) says that no row has it.
+    fn locate_literal(&mut self, table: &str, column: &str, got: &str, span: Span) {
+        let (t, c, v) = (qi(table), qi(column), str_lit(got));
+        let present = format!("EXISTS (SELECT 1 FROM {t} WHERE CAST({c} AS text) = {v})");
+        self.probe(
+            "value_absent",
+            "explain",
+            span,
+            format!("no row of '{table}' has {column} = {v}"),
+            vec![],
+            format!("SELECT CASE WHEN {present} THEN 0 ELSE 1 END AS k"),
+        );
+        let mut places: Vec<(String, String)> = Vec::new();
+        let push = |places: &mut Vec<(String, String)>, tb: &str, cl: &str| {
+            if (tb, cl) != (table, column)
+                && !places
+                    .iter()
+                    .any(|(a, b)| (a.as_str(), b.as_str()) == (tb, cl))
+            {
+                places.push((tb.to_string(), cl.to_string()));
+            }
+        };
+        let text_cols = |tb: &str| -> Vec<String> {
+            self.cat
+                .table(tb)
+                .map(|t| {
+                    t.columns
+                        .iter()
+                        .filter(|c| c.ty == Type::Text && c.values.is_none())
+                        .map(|c| c.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for cl in text_cols(table) {
+            push(&mut places, table, &cl);
+        }
+        let related: Vec<String> = self
+            .cat
+            .relationships_from(table)
+            .map(|r| r.to.clone())
+            .collect();
+        for tb in &related {
+            for cl in text_cols(tb) {
+                push(&mut places, tb, &cl);
+            }
+        }
+        for tb in &self.cat.tables {
+            if let Some(cl) = tb.columns.iter().find(|x| {
+                x.name.eq_ignore_ascii_case(column) && x.ty == Type::Text && x.values.is_none()
+            }) {
+                push(&mut places, &tb.name, &cl.name);
+            }
+        }
+        // Same-named columns are the likeliest place, so they go first.
+        places.sort_by_key(|(_, cl)| !cl.eq_ignore_ascii_case(column));
+        places.truncate(20);
+        let lower = got.trim().to_lowercase();
+        let lower = lower.as_str();
+        let listed: Vec<String> = self
+            .cat
+            .tables
+            .iter()
+            .flat_map(|tb| {
+                tb.columns.iter().filter_map(move |x| {
+                    x.values
+                        .as_ref()
+                        .is_some_and(|vs| vs.iter().any(|w| w.trim().to_lowercase() == lower))
+                        .then(|| format!("{}.{} (a listed value)", tb.name, x.name))
+                })
+            })
+            .collect();
+        let mut arms: Vec<String> = places
+            .iter()
+            .map(|(tb, cl)| {
+                format!(
+                    "CASE WHEN EXISTS (SELECT 1 FROM {} WHERE lower(btrim(CAST({} AS text))) = lower(btrim({v}))) THEN {} END",
+                    qi(tb),
+                    qi(cl),
+                    str_lit(&format!("{tb}.{cl}"))
+                )
+            })
+            .collect();
+        arms.extend(listed.iter().map(|w| str_lit(w)));
+        let others = if arms.is_empty() {
+            "ARRAY[]::text[]".to_string()
+        } else {
+            format!("array_remove(ARRAY[{}]::text[], NULL)", arms.join(", "))
+        };
+        let near = format!(
+            "SELECT DISTINCT CAST({c} AS text) AS v FROM {t} WHERE strpos(lower(CAST({c} AS text)), lower({v})) > 0 \
+             OR (length(btrim(CAST({c} AS text))) >= 4 AND strpos(lower({v}), lower(btrim(CAST({c} AS text)))) > 0) LIMIT 3"
+        );
+        let sql = format!(
+            "SELECT COALESCE(MAX(y.k), 0) AS k, NULL AS n, MAX(y.h) AS hint FROM (\
+             SELECT x.nn + cardinality(x.o) AS k, concat_ws('; ', \
+             CASE WHEN x.nn > 0 THEN 'values of that column like it: ' || x.nv END, \
+             CASE WHEN cardinality(x.o) > 0 THEN 'the same value (ignoring case and surrounding spaces) is in ' || array_to_string(x.o, ', ') END) AS h \
+             FROM (SELECT (SELECT COUNT(*) FROM ({near}) a) AS nn, \
+             (SELECT string_agg(quote_literal(a.v), ', ') FROM ({near}) a) AS nv, {others} AS o \
+             WHERE NOT {present}) x) y"
+        );
+        self.probe(
+            "value_elsewhere",
+            "observe",
+            span,
+            format!(
+                "no row of '{table}' has {column} = {v}, but {{hint}}. If one of those is the value meant, compare with it, or filter on the column that holds it (through a relationship, `has(...)` or a join)"
+            ),
+            vec![],
+            sql,
+        );
+    }
+
+    /// `sold_on >= date '2013-09-01'` on a column of a table: after an answer
+    /// that is empty, zero or null, the runner reports the column's range
+    /// (`value_range`, explain) and how many rows the comparison alone keeps.
+    /// `around`: the SQL before and after the column in the comparison.
+    fn range_site(
+        &mut self,
+        rel: &Rel,
+        col: &CExpr,
+        lits: &[&Expr],
+        text_span: Span,
+        around: (String, String),
+    ) {
+        if !lits.iter().all(|l| is_literal(l)) {
+            return;
+        }
+        let ordered = col.ty.is_numeric() || col.ty.is_temporal() || col.ty == Type::Time;
+        if !ordered {
+            return;
+        }
+        let base = col.base.clone().or_else(|| {
+            let (ent, name) = col.origin.as_ref()?;
+            Some((rel.ents.get(*ent)?.table.clone(), name.clone()))
+        });
+        let Some((table, column)) = base else { return };
+        if self
+            .cat
+            .table(&table)
+            .is_none_or(|t| t.column(&column).is_none())
+        {
+            return;
+        }
+        let text = self
+            .src
+            .get(text_span.0..text_span.1)
+            .unwrap_or("")
+            .to_string();
+        let c = qi(&column);
+        let cond = format!("{}{c}{}", around.0, around.1);
+        let sql = format!(
+            "SELECT CASE WHEN COUNT({c}) > 0 THEN 1 ELSE 0 END AS k, NULL AS n, \
+             concat(MIN({c}), ' to ', MAX({c}), '; the comparison alone holds for ', COUNT(*) FILTER (WHERE {cond}), ' of its ', COUNT(*), ' rows') AS hint FROM {}",
+            qi(&table)
+        );
+        self.probe(
+            "value_range",
+            "explain",
+            text_span,
+            format!("`{text}`: {table}.{column} holds values from {{hint}}"),
+            vec![],
             sql,
         );
     }
@@ -4627,6 +4846,9 @@ impl<'a> Cx<'a> {
                 let cmp = matches!(op, BinOp::Eq);
                 self.positive = positive && *op == BinOp::And;
                 let a = self.expr(rel, l, ctx);
+                // A comparison leaves the flag as its own position wants it, so
+                // the right operand of an `and` is set again.
+                self.positive = positive && *op == BinOp::And;
                 let b = self.expr(rel, r, ctx);
                 self.positive = positive && (cmp || *op == BinOp::And);
                 // `price = 548.4` on a `real` column: SQL widens the column to
@@ -4708,6 +4930,15 @@ impl<'a> Cx<'a> {
                             BinOp::Gt => ">",
                             _ => ">=",
                         };
+                        if positive && matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                            if is_literal(r) {
+                                let around = (String::new(), format!(" {sym} {}", paren(&b, 4)));
+                                self.range_site(rel, &a, &[r], e.span, around);
+                            } else if is_literal(l) {
+                                let around = (format!("{} {sym} ", paren(&a, 4)), String::new());
+                                self.range_site(rel, &b, &[l], e.span, around);
+                            }
+                        }
                         CExpr::new(
                             format!("{} {sym} {}", paren(&a, 4), paren(&b, 4)),
                             3,
@@ -5520,6 +5751,13 @@ impl<'a> Cx<'a> {
             } else {
                 "NOT BETWEEN"
             };
+            if self.positive && op == "BETWEEN" {
+                let around = (
+                    String::new(),
+                    format!(" BETWEEN {} AND {}", paren(&lo, 4), paren(&hi, 4)),
+                );
+                self.range_site(rel, &x, &[&args[1], &args[2]], e.span, around);
+            }
             let mut c = CExpr::new(
                 format!(
                     "{} {op} {} AND {}",

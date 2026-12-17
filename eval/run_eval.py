@@ -39,6 +39,8 @@ DEFAULT_REPAIR = ("Your query could not be executed. The error was:\n\n{{DIAGNOS
 EMPTY_FEEDBACK = ("Your query ran and returned {{WHAT}}. If a value in a filter may be spelled differently "
                   "in the data, or a condition or join may match nothing, reply with a corrected query. "
                   "If that result is the correct answer, reply with the same query again.")
+FEEDBACK_WHAT = {"zero_answer": "only 0 or NULL", "null_column": "a column that is NULL in every row",
+                 "value_elsewhere": "rows, but a value in a filter is not in the column it is compared with"}
 MAX_STORED_ROWS = 50
 FIXTURE_SCHEMA = os.path.join(HERE, "fixture", "schema.json")
 DB_USER = None                        # set from --db-user in main()
@@ -398,6 +400,19 @@ class OpenAiCompatBackend:
 
 # --------------------------------------------------------------------------- one question
 
+def empty_feedback_text(rows, nothing, feedback):
+    """EMPTY_FEEDBACK for an answer that looks like nothing matched, with what the data says."""
+    if nothing:
+        what = "no rows" if not rows else "only NULL"
+    else:
+        what = FEEDBACK_WHAT.get(feedback["kind"], "an answer that may mean a condition matched nothing")
+    text = EMPTY_FEEDBACK.replace("{{WHAT}}", what)
+    notes = (feedback or {}).get("notes") or []
+    if notes:
+        text += "\n\nWhat the data says:\n" + "\n".join("- " + n for n in notes)
+    return text
+
+
 _FENCE = re.compile(r"```[^\n`]*\n(.*?)```", re.S)
 
 
@@ -435,13 +450,17 @@ def run_question(q, set_name, arm, system, backend, gold_rows, env, max_turns):
                         status=res["status"])
         rows = res.get("rows") or []
         nothing = res["status"] == "ok" and (not rows or (len(rows) == 1 and all(v is None for v in rows[0])))
-        if nothing and arm.empty_feedback and not nudged and turn < max_turns:
+        # The Pipette runner also flags an answer of zeros, a column null in every row, and a filter
+        # value found in another place than the column it is compared with, and says what the data holds.
+        flagged = res["status"] == "ok" and res.get("feedback")
+        if (nothing or flagged) and arm.empty_feedback and not nudged and turn < max_turns:
             nudged = True
             t.update(row_count=len(rows), empty_feedback=True)
+            if flagged:
+                t["feedback"] = res["feedback"]
             rec["turns"].append(t)
             messages.append({"role": "assistant", "content": text})
-            messages.append({"role": "user", "content": EMPTY_FEEDBACK.replace(
-                "{{WHAT}}", "no rows" if not rows else "only NULL")})
+            messages.append({"role": "user", "content": empty_feedback_text(rows, nothing, res.get("feedback"))})
             continue
         if res["status"] == "ok":
             same, why = scoring.compare(gold_rows, res["rows"], q["ordered"], as_set=as_set,
