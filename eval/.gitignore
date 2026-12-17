@@ -8,4 +8,5 @@ bird/report.json
 bird/train/
 bird/devx/
 bird/coverage/
+bird/ambiguity/
 livesql/data/
