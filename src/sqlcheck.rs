@@ -1063,6 +1063,7 @@ impl<'a> Ck<'a> {
             message,
             fixes,
             sql: format!("{prefix}{sql}"),
+            optional: false,
         };
         if let Some(col) = defer {
             self.deferred.push((col, p));

@@ -1,0 +1,277 @@
+//! The data-dependent checks against a real PostgreSQL server: what they
+//! compute, not only the text they send. Set `PIPETTE_TEST_PG` to a libpq
+//! connection string for a server where the user may create a schema (for
+//! example a scratch cluster from `eval/pg_scratch.py start DIR`); without it
+//! each test says so and passes. Every test makes its own schema of made-up
+//! tables and drops it at the end.
+
+#![cfg(feature = "runner")]
+
+use pipette::pg::PgDatabase;
+use pipette::{run, Catalog, Database, RunOptions, RunOutput};
+
+const CATALOG: &str = r#"{
+  "tables": [
+    {"name": "region", "primary_key": ["id"], "columns": [
+      {"name": "id", "type": "int"},
+      {"name": "name", "type": "text", "nullable": false}]},
+    {"name": "store", "primary_key": ["id"], "columns": [
+      {"name": "id", "type": "int"},
+      {"name": "region_id", "type": "int", "nullable": false},
+      {"name": "size", "type": "numeric", "nullable": false},
+      {"name": "code", "type": "text", "nullable": false},
+      {"name": "email", "type": "text"}],
+     "foreign_keys": [{"columns": ["region_id"], "references": "region", "ref_columns": ["id"]}]},
+    {"name": "sale", "primary_key": ["id"], "columns": [
+      {"name": "id", "type": "int"},
+      {"name": "store_id", "type": "int", "nullable": false},
+      {"name": "amount", "type": "numeric", "nullable": false}],
+     "foreign_keys": [{"columns": ["store_id"], "references": "store", "ref_columns": ["id"]}]},
+    {"name": "lap", "primary_key": ["id"], "columns": [
+      {"name": "id", "type": "int"},
+      {"name": "heat", "type": "int", "nullable": false},
+      {"name": "t", "type": "text", "nullable": false}]},
+    {"name": "big", "primary_key": ["id"], "columns": [
+      {"name": "id", "type": "int"},
+      {"name": "name", "type": "text", "nullable": false}]}
+  ]
+}"#;
+
+const DATA: &str = "
+CREATE TABLE region (id int PRIMARY KEY, name text NOT NULL);
+CREATE TABLE store (id int PRIMARY KEY, region_id int NOT NULL REFERENCES region, size numeric NOT NULL, code text NOT NULL, email text);
+CREATE TABLE sale (id int PRIMARY KEY, store_id int NOT NULL REFERENCES store, amount numeric NOT NULL);
+CREATE TABLE lap (id int PRIMARY KEY, heat int NOT NULL, t text NOT NULL);
+CREATE TABLE big (id int PRIMARY KEY, name text NOT NULL);
+INSERT INTO region VALUES (1, 'North'), (2, 'South');
+INSERT INTO store VALUES (1, 1, 10, '9', 'a'), (2, 1, 20, '8', 'b'), (3, 2, 30, '100', 'c'), (4, 2, 30, '050', NULL);
+INSERT INTO lap VALUES (1, 1, '007'), (2, 1, '10'), (3, 2, '59.123'), (4, 2, '1:20.411'), (5, 3, '1:02:03'), (6, 3, '59:59.9'), (7, 3, 'DNF');
+INSERT INTO sale VALUES (1, 1, 90), (2, 1, 80), (3, 2, 80), (4, 2, 70), (5, 3, 60);
+";
+
+/// A schema of the made-up tables, dropped when the test ends.
+struct Live {
+    conn: String,
+    schema: String,
+}
+
+impl Live {
+    fn new(name: &str, big_rows: u32) -> Option<Live> {
+        let Ok(conn) = std::env::var("PIPETTE_TEST_PG") else {
+            eprintln!("PIPETTE_TEST_PG is not set: {name} did not run against a server");
+            return None;
+        };
+        let schema = format!("pipette_live_{name}_{}", std::process::id());
+        let mut db = PgDatabase::connect(&conn).expect("connect");
+        db.query(&format!(
+            "BEGIN READ WRITE; DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}; \
+             SET LOCAL search_path TO {schema}; {DATA} \
+             INSERT INTO big SELECT g, 'name ' || g FROM generate_series(1, {big_rows}) g; COMMIT"
+        ))
+        .expect("create the tables");
+        Some(Live { conn, schema })
+    }
+
+    fn run_with(&self, src: &str, opts: RunOptions) -> RunOutput {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        let catalog = Catalog::from_json(CATALOG).expect("catalog");
+        let opts = RunOptions {
+            schema: Some(self.schema.clone()),
+            ..opts
+        };
+        run(&mut db, src, &catalog, &opts)
+    }
+
+    fn run(&self, src: &str) -> RunOutput {
+        self.run_with(src, RunOptions::default())
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Ok(mut db) = PgDatabase::connect(&self.conn) {
+            let _ = db.query(&format!(
+                "BEGIN READ WRITE; DROP SCHEMA IF EXISTS {} CASCADE; COMMIT",
+                self.schema
+            ));
+        }
+    }
+}
+
+fn failed_kinds(out: &RunOutput) -> Vec<&str> {
+    out.failures.iter().map(|f| f.kind.as_str()).collect()
+}
+
+#[test]
+fn ties_are_judged_by_whether_other_tied_rows_change_the_answer() {
+    let Some(live) = Live::new("ties", 1) else {
+        return;
+    };
+    // No tie at the cut, and output columns named like the probe's aliases
+    // used to be (`a`, `b`): the answer comes.
+    let out = live.run("sale | take 1 by amount desc ties: break(id) | keep amount as a, id as b");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("90".to_string()), Some("1".to_string())]]);
+    // Ids 2 and 3 tie at 80 at the cut: which one is taken changes the answer.
+    let out = live.run("sale | take 2 by amount desc ties: break(id) | keep amount as a, id as b");
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"]);
+    let m = &out.failures[0].message;
+    assert!(
+        m.starts_with("1 answer rows would come from other rows tied"),
+        "{m}"
+    );
+    assert!(m.contains("(80,3)"), "{m}");
+    // A listing: every tied row is the first fix.
+    assert!(
+        out.failures[0].fixes[0].contains("ties: keep"),
+        "{:?}",
+        out.failures[0].fixes
+    );
+    // The same tie under an aggregate of the sort key: the sum is 170 either
+    // way, so it passes (`ties: keep` would give 250).
+    let out = live.run("sale | take 2 by amount desc ties: break(id) | group : s = sum(amount)");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("170".to_string())]]);
+    // Under an aggregate of another column it does not.
+    let out = live.run("sale | take 2 by amount desc ties: break(id) | group : m = max(id)");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(m.contains("(3) in place of (2)"), "{m}");
+    // Stores 3 and 4 tie at size 30; the break column is null for store 4.
+    // Reversed, the null goes to the other end too, so the reversal takes
+    // store 4 where the program takes store 3.
+    let out = live.run("store | take 1 by size desc ties: break(email) | group : m = max(id)");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(m.contains("(4) in place of (3)"), "{m}");
+    // Descending, nulls still go last in the program, and first reversed.
+    let out = live.run("store | take 1 by size desc ties: break(email desc) | group : m = max(id)");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(m.contains("(4) in place of (3)"), "{m}");
+    // A single answer whose tied rows print the same passes, though they are
+    // different rows: ids 2 and 3 both have amount 80.
+    let out =
+        live.run("sale | filter amount < 90 | take 1 by amount desc ties: break(id) | keep amount");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // A single answer whose tied rows print differently does not.
+    let out =
+        live.run("sale | filter amount < 90 | take 1 by amount desc ties: break(id) | keep id");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    assert!(
+        out.failures[0].fixes[0].contains("<deciding column>"),
+        "{:?}",
+        out.failures[0].fixes
+    );
+}
+
+#[test]
+fn a_parents_value_is_flagged_only_where_counting_each_parent_once_differs() {
+    let Some(live) = Live::new("parent", 1) else {
+        return;
+    };
+    // One store per group: nothing to weigh.
+    let out = live.run("sale | group store_id : p = avg(store.size), s = sum(store.size)");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // Stores 1 and 2 have two sales each: weighted equally, same average.
+    let out = live.run("sale | filter store_id <= 2 | group : p = avg(store.size)");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // With store 3's single sale, the sales' average (18) is not the stores' (20).
+    let out = live.run("sale | group : p = avg(store.size)");
+    assert_eq!(failed_kinds(&out), ["parent_over_children"], "{out:#?}");
+    let out = live.run("sale | group : p = avg(store.size * 1) where amount > 0");
+    assert_eq!(failed_kinds(&out), ["parent_over_children"], "{out:#?}");
+    // The fix it offers runs, and is not asked again.
+    let out = live.run("sale | derive v = store.size * 1 | group : p = avg(v) where amount > 0");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("18.0000000000000000".to_string())]]);
+}
+
+#[test]
+fn min_and_max_of_text_are_judged_per_group() {
+    let Some(live) = Live::new("textmax", 1) else {
+        return;
+    };
+    // Within each region text order is number order ('050' is zero padded).
+    let out = live.run("store | group region_id : m = max(code)");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // Over all stores '9' is the text maximum and 100 the number's.
+    let out = live.run("store | group : m = max(code)");
+    assert_eq!(failed_kinds(&out), ["text_order"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(m.starts_with("1 of 1 groups"), "{m}");
+    assert!(m.contains("'9' where the number order gives '100'"), "{m}");
+    // Zero padded numbers: the text maximum '10' is the number's.
+    let out = live.run("lap | filter heat = 1 | group : m = max(t)");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("10".to_string())]]);
+    // A time in m:s is read as seconds: 59.123 is less than 1:20.411.
+    let out = live.run("lap | filter heat = 2 | group : m = min(t)");
+    assert_eq!(failed_kinds(&out), ["text_order"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(
+        m.contains("'1:20.411' where the number order gives '59.123'"),
+        "{m}"
+    );
+    // h:m:s against m:s; 'DNF' reads as neither and is left out.
+    let out = live.run("lap | filter heat = 3 | group : m = min(t)");
+    assert_eq!(failed_kinds(&out), ["text_order"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(
+        m.contains("'1:02:03' where the number order gives '59:59.9'"),
+        "{m}"
+    );
+    // A text maximum that reads as neither ('DNF') is not judged.
+    let out = live.run("lap | filter heat = 3 | group : m = max(t)");
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+#[test]
+fn a_slow_optional_probe_is_skipped_with_a_note_and_the_answer_still_comes() {
+    let Some(live) = Live::new("timeout", 300_000) else {
+        return;
+    };
+    let opts = RunOptions {
+        optional_probe_timeout_ms: Some(1),
+        ..RunOptions::default()
+    };
+    // The tie probe runs before the program, under the 1 ms limit: comparing
+    // 300,000 rows takes longer, so the server cancels it.
+    let out = live.run_with("big | take 1 by name desc ties: break(id) | keep id", opts);
+    assert!(
+        out.observations.iter().any(|o| o.kind == "probe_skipped"
+            && o.message.contains("tie_changes_answer")
+            && o.message.contains("its limit of 1 ms")),
+        "{:#?}",
+        out.observations
+    );
+    // The limit did not reach the program that ran after it: the answer came.
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(out.failures.is_empty(), "{out:#?}");
+    assert_eq!(out.rows, [[Some("99999".to_string())]]);
+    // With the default limit the lookup completes on this table.
+    let out = live.run("big | filter name = 'name 7x' | keep id");
+    assert!(
+        out.observations
+            .iter()
+            .any(|o| o.kind == "value_elsewhere" && o.message.contains("'name 7'")),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn a_value_held_by_a_related_table_is_located_there() {
+    let Some(live) = Live::new("located", 1) else {
+        return;
+    };
+    let out = live.run("store | filter code = 'north ' | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(
+        out.observations
+            .iter()
+            .any(|o| o.kind == "value_elsewhere" && o.message.contains("is in region.name")),
+        "{:#?}",
+        out.observations
+    );
+}
