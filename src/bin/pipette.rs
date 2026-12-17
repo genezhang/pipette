@@ -213,7 +213,8 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                     println!("{sql}");
                 }
                 for b in out.fork.iter().flat_map(|f| &f.branches) {
-                    println!("-- branch {}\n{};", b.name, b.sql);
+                    // A quoted branch name may hold anything: keep it inside the comment.
+                    println!("-- branch {}\n{};", b.name.escape_debug(), b.sql);
                 }
             } else {
                 print_json(&out);

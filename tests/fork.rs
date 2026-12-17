@@ -89,6 +89,13 @@ fn a_fork_is_the_last_stage_of_the_program_only() {
         error_kinds("customer | filter has(orders | fork a = (keep id), b = (keep total))"),
         ["fork_position"]
     );
+    // Review: a pipeline inside a branch could fork, and got a syntax error instead.
+    assert_eq!(
+        error_kinds(
+            "orders | fork a = (filter has(customer | fork x = (keep id), y = (keep name))), b = (keep id)"
+        ),
+        ["fork_position"]
+    );
 }
 
 #[test]
@@ -292,8 +299,8 @@ fn readings_that_differ_keep_every_answer_and_show_the_difference() {
     let r = out.readings.as_ref().expect("readings");
     assert_eq!(r.verdict, "differ");
     assert_eq!(r.primary, "per_customer");
-    assert_eq!(r.counts[0].rows, 2);
-    assert_eq!(r.counts[1].rows, 3);
+    assert_eq!(r.counts[0].rows, Some(2));
+    assert_eq!(r.counts[1].rows, Some(3));
     let d = &r.differences[0];
     assert_eq!(
         (d.reading.as_str(), d.only_here, d.only_in_primary),
@@ -309,8 +316,8 @@ fn readings_compare_numbers_by_value_and_text_exactly() {
     let (out, _) = go(
         src,
         vec![
-            ("count(*)", Ok(vec![vec![Some("12")]])),
-            ("sum(", Ok(vec![vec![Some("12.00")]])),
+            ("COUNT(*)", Ok(vec![vec![Some("12")]])),
+            ("SUM(", Ok(vec![vec![Some("12.00")]])),
         ],
     );
     assert_eq!(
@@ -349,5 +356,68 @@ fn a_reading_withheld_by_a_check_leaves_the_comparison_incomplete() {
     assert_eq!(
         out.readings.as_ref().map(|r| r.verdict.as_str()),
         Some("incomplete")
+    );
+}
+
+#[test]
+fn readings_compare_floats_in_exponent_form_by_value() {
+    // Review: PostgreSQL prints a float8 of 1e15 or more in exponent form.
+    let src = "orders | readings a = (group : v = sum(total)), b = (group : v = avg(total))";
+    for (x, y, verdict) in [
+        ("32600000000000000000.0", "3.26e+19", "agree"),
+        ("0.000015", "1.5e-05", "agree"),
+        ("-0", "0.000", "agree"),
+        ("+12", "12.0", "agree"),
+        ("12", "12.0000001", "differ"),
+        ("1e5", "100000", "agree"),
+    ] {
+        let rules: Rules = vec![
+            ("SUM(", Ok(vec![vec![Some(x)]])),
+            ("AVG(", Ok(vec![vec![Some(y)]])),
+        ];
+        let (out, _) = go(src, rules);
+        assert_eq!(
+            out.readings.as_ref().map(|r| r.verdict.as_str()),
+            Some(verdict),
+            "{x} vs {y}"
+        );
+    }
+}
+
+#[test]
+fn a_reading_that_did_not_run_has_no_row_count() {
+    let src = "orders | readings a = (group : v = sum(total)), b = (group : v = avg(total))";
+    let (out, _) = go(
+        src,
+        vec![
+            ("SUM(", Err("bigint out of range")),
+            ("AVG(", Ok(vec![vec![Some("1")]])),
+        ],
+    );
+    let r = out.readings.as_ref().expect("readings");
+    assert_eq!(r.verdict, "incomplete");
+    assert_eq!(r.counts[0].rows, None);
+    assert_eq!(r.counts[1].rows, Some(1));
+    assert_eq!(
+        r.columns,
+        ["v"],
+        "columns come from the translation, not the failed result"
+    );
+}
+
+#[test]
+fn a_fork_where_every_branch_errs_says_why() {
+    let (out, _) = go(
+        FORK,
+        vec![
+            ("GROUP BY orders.customer_id", Err("division by zero")),
+            ("GROUP BY customer.region", Err("canceling statement")),
+        ],
+    );
+    assert_eq!(out.status, "error");
+    let e = out.error.as_deref().unwrap_or("");
+    assert!(
+        e.contains("'by_customer': division by zero") && e.contains("'by_region': canceling"),
+        "{e}"
     );
 }

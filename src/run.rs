@@ -141,7 +141,8 @@ pub struct Readings {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ReadingCount {
     pub name: String,
-    pub rows: usize,
+    /// `None` (null) for a reading that did not run.
+    pub rows: Option<usize>,
 }
 
 /// Rows (as bags: a duplicate row counts) in one answer and not the other.
@@ -268,7 +269,12 @@ fn run_fork(db: &mut dyn Database, out: crate::compile::Output, opts: &RunOption
                     if in_txn {
                         db.query("RELEASE SAVEPOINT pipette_branch")?;
                     }
-                    full.push(rows);
+                    // Only readings compare whole answers; a fork's branches keep `max_rows`.
+                    full.push(if fork.kind == "readings" {
+                        rows
+                    } else {
+                        Vec::new()
+                    });
                 }
                 Err(e) => {
                     if in_txn {
@@ -305,8 +311,25 @@ fn run_fork(db: &mut dyn Database, out: crate::compile::Output, opts: &RunOption
         "failed"
     }
     .to_string();
+    if ok == 0 {
+        let why: Vec<String> = branches
+            .iter()
+            .map(|b| {
+                let r = &b.result;
+                let reason = r.error.clone().unwrap_or_else(|| {
+                    r.failures
+                        .iter()
+                        .map(|f| f.message.clone())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                });
+                format!("'{}': {reason}", b.name)
+            })
+            .collect();
+        result.error = Some(format!("no branch produced an answer: {}", why.join(" | ")));
+    }
     if fork.kind == "readings" {
-        let readings = compare_readings(&branches, &full);
+        let readings = compare_readings(&branches, &fork.branches, &full);
         if readings.verdict == "agree" {
             let p = &branches[0].result;
             result.columns = p.columns.clone();
@@ -337,64 +360,71 @@ fn run_fork(db: &mut dyn Database, out: crate::compile::Output, opts: &RunOption
 }
 
 /// A cell as compared between readings: in a numeric column, numbers by
-/// value, so `2` and `2.0` (an integer count and a numeric sum) are the same.
+/// exact decimal value, so `2`, `2.0` and `2e0` (an integer count, a numeric
+/// sum, a float PostgreSQL prints in exponent form) are the same. Text that is
+/// not a plain number (`NaN`, `Infinity`, money) is compared as written.
 fn canon(cell: &Option<String>, numeric: bool) -> Option<String> {
     let s = cell.as_deref()?;
     if !numeric {
         return Some(s.to_string());
     }
-    let s = s.trim();
-    let num = !s.is_empty()
-        && s.trim_start_matches('-')
-            .chars()
-            .all(|c| c.is_ascii_digit() || c == '.')
-        && s.trim_start_matches('-')
-            .chars()
-            .filter(|&c| c == '.')
-            .count()
-            <= 1
-        && s.trim_start_matches('-')
-            .chars()
-            .any(|c| c.is_ascii_digit());
-    if !num {
-        return Some(s.to_string());
-    }
-    let (neg, body) = match s.strip_prefix('-') {
-        Some(b) => (true, b),
-        None => (false, s),
-    };
-    let mut body = body.trim_start_matches('0').to_string();
-    if body.contains('.') {
-        body = body.trim_end_matches('0').trim_end_matches('.').to_string();
-    }
-    if body.is_empty() || body.starts_with('.') {
-        body.insert(0, '0');
-    }
-    if body == "0" {
-        return Some(body);
-    }
-    Some(if neg { format!("-{body}") } else { body })
+    Some(decimal(s.trim()).unwrap_or_else(|| s.to_string()))
 }
 
-fn compare_readings(branches: &[BranchResult], full: &[Vec<Vec<Option<String>>>]) -> Readings {
+/// A number's canonical form `[-]digits e exponent` (digits without leading
+/// or trailing zeros; zero is `0`), or `None` when `s` is not one.
+fn decimal(s: &str) -> Option<String> {
+    let (neg, s) = match s.as_bytes().first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let (mant, exp) = match s.find(['e', 'E']) {
+        Some(i) => (&s[..i], s[i + 1..].parse::<i64>().ok()?),
+        None => (s, 0),
+    };
+    let (int, frac) = match mant.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (mant, ""),
+    };
+    if int.is_empty() && frac.is_empty()
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    // value = 0.digits * 10^point
+    let digits = format!("{int}{frac}");
+    let lead = digits.len() - digits.trim_start_matches('0').len();
+    let digits = digits.trim_matches('0');
+    if digits.is_empty() {
+        return Some("0".to_string());
+    }
+    let point = int.len() as i64 - lead as i64 + exp;
+    Some(format!("{}{digits}e{point}", if neg { "-" } else { "" }))
+}
+
+fn compare_readings(
+    branches: &[BranchResult],
+    compiled: &[crate::compile::BranchOutput],
+    full: &[Vec<Vec<Option<String>>>],
+) -> Readings {
     let primary = &branches[0];
-    let columns: Vec<String> = primary
-        .result
-        .columns
-        .iter()
-        .map(|c| c.name.clone())
-        .collect();
-    // A column is compared by value when every reading types it as a number.
+    let columns: Vec<String> = compiled[0].columns.iter().map(|c| c.name.clone()).collect();
+    // A column is compared by value when every reading types it as a number,
+    // or as unknown with at least one reading typing it as a number.
     let numeric: Vec<bool> = columns
         .iter()
         .map(|n| {
-            branches.iter().all(|b| {
-                b.result
-                    .columns
-                    .iter()
-                    .find(|c| &c.name == n)
-                    .is_some_and(|c| c.ty == "int" || c.ty == "numeric")
-            })
+            let types: Vec<&str> = compiled
+                .iter()
+                .filter_map(|b| b.columns.iter().find(|c| &c.name == n))
+                .map(|c| c.ty.as_str())
+                .collect();
+            types
+                .iter()
+                .all(|t| matches!(*t, "int" | "numeric" | "unknown"))
+                && types.iter().any(|t| matches!(*t, "int" | "numeric"))
         })
         .collect();
     let key = |r: &Vec<Option<String>>| -> Vec<Option<String>> {
@@ -405,7 +435,7 @@ fn compare_readings(branches: &[BranchResult], full: &[Vec<Vec<Option<String>>>]
         .zip(full)
         .map(|(b, rows)| ReadingCount {
             name: b.name.clone(),
-            rows: rows.len(),
+            rows: (b.result.status == "ok").then_some(rows.len()),
         })
         .collect();
     let mut readings = Readings {

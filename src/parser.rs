@@ -206,6 +206,8 @@ impl Parser {
         let body = self.pipeline()?;
         let fork = if self.at_fork() {
             self.next();
+            // Pipelines inside a branch (`has(...)`, a sub-source) may not fork.
+            self.fork_ok = false;
             Some(self.fork()?)
         } else {
             None
