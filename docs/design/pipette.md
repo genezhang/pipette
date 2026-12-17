@@ -8,15 +8,13 @@ revisions, and what is still undecided.
 "Pipette" is the name chosen on 2026-12-11 (tagline: *the Smart Query Language*); drafts 0.1–0.3
 called it "machineSQL". Only a quick web search for collisions was done, not a trademark check.
 **Scope:** the language (semantics, core operators, intent-operator catalog, surface syntax), the
-agent-facing feedback channel, translation backends, where it plugs into Zeta, and how we decide
+agent-facing feedback channel, translation backends, how it plugs into a database engine, and how we decide
 whether it is worth building.
-**Companions:**
-- `docs/design/multi_dialect_core.md` — the per-dialect front-end → binder → `LogicalPlan`
-  architecture this plugs into (§2, §4 there).
-- `docs/design/agentic_operator_interface.md` (AOI) and `docs/ai_agent_operations.md` — agents
-  *operating* Zeta. This doc is about agents *querying* it; AOI is a candidate transport (§4.3).
-- `docs/design/ai_native_optimization.md` — agents inside the optimizer; orthogonal.
-- `docs/db_branching_v2.md` — branches, used for the write story (§5.7).
+**Note on Zeta.** Pipette was designed alongside Zeta, a database engine written in Rust by the
+same author ([zeta-lite](https://github.com/genezhang/zeta-lite) is its public in-browser build).
+Zeta is Pipette's first planned native target, and drafts of this document referred to its
+internal design documents and source. Those references are rewritten here as what any engine
+needs to provide; Pipette itself depends on no engine and emits PostgreSQL SQL.
 - `docs/sql_pgq.md` — graph pattern queries; relevant to the hierarchy operators (§6.3).
 - `docs/design/pipette_survey.md` — survey of existing query languages and the LLM evidence;
   its §1 lists what changed this draft.
@@ -170,12 +168,12 @@ implementation never changes results (G1); it is kept only if it measurably beat
 
 ---
 
-## 4. Where it sits in Zeta
+## 4. Where it sits in an engine
 
 ### 4.1 Architecture
 
-`multi_dialect_core.md` §2 already splits Zeta into per-dialect parsing front-ends, a binder, and a
-dialect-neutral `LogicalPlan`. Pipette is **a fourth front-end** in that picture, with its own
+An engine that already separates per-dialect parsing front-ends from a binder and a
+dialect-neutral logical plan (Zeta does) can take Pipette as **one more front-end**, with its own
 *semantics* rather than a dialect's.
 
 ```
@@ -188,41 +186,37 @@ dialect-neutral `LogicalPlan`. Pipette is **a fourth front-end** in that picture
      │            │               │                        │ lower (§4.2)
      └────────────┴───────┬───────┴────────────────────────┘
                           ▼
-                   BINDER → LogicalPlan → optimizer → executor
+                   BINDER → logical plan → optimizer → executor
 ```
 
 ### 4.2 Lowering phases
 
 | Phase | Lowering | Why |
 |---|---|---|
-| **L0** | Pipette → **PG-dialect SQL text**, executed by the existing pipeline | Works today, engine-independent, enough to run the §11 experiment. Also the translation backend (§9). |
-| **L1** | Pipette → the parser's AST (skip text) | Removes a print/re-parse; keeps source spans for diagnostics |
+| **L0** | Pipette → **PG-dialect SQL text**, executed by any PostgreSQL-compatible engine | Works today, engine-independent, enough to run the §11 experiment. Also the translation backend (§9). |
+| **L1** | Pipette → the engine's parser AST (skip text) | Removes a print/re-parse; keeps source spans for diagnostics |
 | **L2** | Intent operators and `expect` carried as **logical nodes** into the planner | Engine can use purpose-built algorithms (skip-scan for latest-per, single-pass sessionize) instead of rediscovering intent from `ROW_NUMBER() … = 1`. A goal (G8), designed in §6.6 |
 
-### 4.3 Facts checked against the tree (2026-12-11)
+### 4.3 What a native target needs
 
-- `LogicalPlan` (`crates/zeta-planner/src/plan.rs`) already has `Scan`, `Project`, `Filter`,
-  `Sort`, `Limit` (with `ties_keys` for `WITH TIES`), `Offset`, `Distinct` (with `on_exprs`),
-  `Aggregate`, `GroupingSetsAggregate`, `Join`, `SetOp`, `Window`, `RecursiveCte`, and
-  `Materialize`/`CachedScan` for shared sub-plans. The core operators below map onto these (table
-  in §5.3); the algebra is not a stretch for the planner.
-- `JoinType` (`zeta-parser/src/ast.rs`) has `Inner`, `Left`, `Right`, `Full`, `Cross`,
-  `LeftSemi`, `LeftAnti`. Its doc comment says `LeftSemi`/`LeftAnti` are *never produced by the
-  parser*: only the columnar engine's subquery rewrite builds them, and only that engine runs
-  them. So `has(…)` / `lacks(…)` lower to `EXISTS` / `NOT EXISTS` on the row engine today.
-- The catalog already carries foreign keys (`ForeignKeyDef`, `zeta-common/src/schema.rs`), which is
-  the raw material for named relationships (§5.5).
-- Correlated subqueries and `LATERAL` are being reworked under the planner refactor
-  (#4773, R1b/R1c). `apply` and per-row nests (§5.3, §5.6) lower through that path, so their
-  lowering has a dependency on it. Check status before Ph1.
-- Zeta has branches (`docs/db_branching_v2.md`: `CREATE BRANCH`, `SHOW BRANCHES`) and
-  snapshot-isolated transactions, which §5.7 uses for previewable writes.
-- **Transport (decision D3, §13): an AOI MCP tool.** AOI-4 (`docs/design/agentic_operator_interface.md`)
-  designs the MCP server as a thin layer over the SQL surface, with capability tiers that map to SQL
-  grants and a read-only-by-default `query` tool. Pipette adds a sibling tool (or a `language`
-  argument on `query`) that returns result, diagnostic and effect-plan JSON. AOI-4 is a design (AO4),
-  not built; until then the eval harness (§11) calls the compiler in-process. No pgwire change is
-  needed, because L0 emits SQL text.
+Checked against the first planned target (2026-12-11); stated here as requirements.
+
+- **Logical plan nodes** for scan, project, filter, sort, limit with ties (`WITH TIES`), offset,
+  distinct (with `DISTINCT ON`), aggregate and grouping sets, join, set operations, window,
+  recursive CTE, and a materialize or shared-subplan node. The core operators map onto these
+  (table in §5.3); the algebra is not a stretch for a mature planner.
+- **Semi- and anti-joins.** Engines often have them as join types but produce them only from
+  internal rewrites. Until a front-end can emit them, `has(…)` / `lacks(…)` lower to
+  `EXISTS` / `NOT EXISTS`.
+- **Foreign keys in the catalog**, the raw material for named relationships (§5.5).
+- **Correlated subqueries and `LATERAL`.** `apply` and per-row nests (§5.3, §5.6) lower through
+  them, so their lowering depends on how complete the engine's support is.
+- **Branches and snapshot-isolated transactions**, which §5.7 uses for previewable writes.
+- **Transport (decision D3, §13): an MCP tool.** A thin server over the SQL surface, with
+  capability tiers that map to SQL grants and a read-only-by-default `query` tool; Pipette adds a
+  sibling tool (or a `language` argument on `query`) that returns result, diagnostic and
+  effect-plan JSON. Until it exists the eval harness (§11) calls the compiler in-process. No wire
+  protocol change is needed, because L0 emits SQL text.
 
 ---
 
@@ -256,7 +250,7 @@ operand. Models write queries bottom-up; each binding can be run and checked on 
 
 **Parameters.** A program may declare typed parameters (`$since: timestamp`) that the caller binds
 in the tool call. Values are never spliced into the text, so a parameterized program keeps one
-canonical form and reuses Zeta's parameterized plan cache.
+canonical form and reuses the engine's parameterized plan cache.
 
 ### 5.3 Core forms (16)
 
@@ -520,10 +514,10 @@ telling the agent the grain; revisit it only if rejection costs too many questio
 - **Who may commit.** If the agent that proposed can also commit, two phases protect nothing. A
   policy sets thresholds (rows, tables, cascades) below which the proposer may commit and above
   which a second principal, a person or a policy service, must.
-- The preview is cheap on Zeta: execute in a snapshot-isolated transaction and roll back, with
+- The preview is cheap on an engine with snapshot isolation: execute in a transaction and roll back, with
   exact counts when affordable and marked estimates otherwise.
 - **Branch mode:** `on branch <name> | …` applies writes to a branch immediately; a person or a
-  test diffs and merges (`docs/db_branching_v2.md`).
+  test diffs and merges, on an engine with branches (§4.3).
 - **Capabilities scope the grammar, and the engine still enforces.** A read-only credential gets
   a grammar with no write operators, which keeps the model from proposing writes. It is not the
   authorization check: the engine role is. The escape hatch (`sql'…'`) and volatile functions
@@ -593,9 +587,8 @@ pred active_customer on customer
   so it can never read more than the caller can. The risk runs the other way: a low-privilege
   author's operator runs with a high-privilege caller's access. So only reviewed definitions
   enter a catalog (authoring is a privilege), a definition cannot contain a write except through
-  an effect plan, and effect plans and audit views show the *expanded* core. Zeta has no
-  row-level security today (the parser accepts and drops `ROW LEVEL SECURITY`), so nothing here
-  may rely on it. Definer's rights are not offered (OQ6).
+  an effect plan, and effect plans and audit views show the *expanded* core. Row-level
+  security is not available on every target engine, so nothing here may rely on it. Definer's rights are not offered (OQ6).
 - **Always expandable.** The model or a human can inline any operator and edit the core. If that
   were impossible, agents would fall back to the escape hatch.
 - **A program names its catalog version.** An operator's meaning is its expansion, so the same
@@ -689,7 +682,7 @@ larger operator vocabulary costs no human learning time, so each recurring patte
 own algorithm. (The limit on vocabulary is the model's selection accuracy, R2, which the retrieval
 in §6.5 addresses.)
 
-Candidate algorithms. All are standard techniques; each still has to be fitted to Zeta's executors.
+Candidate algorithms. All are standard techniques; each still has to be fitted to the target engine's executors.
 
 | Operator | Native algorithm | What the expansion does instead |
 |---|---|---|
@@ -718,14 +711,13 @@ Candidate algorithms. All are standard techniques; each still has to be fitted t
 2. **Differential testing is the conformance gate.** Native vs. expansion on fixture and generated
    data, including null-heavy, tie-heavy, empty and skewed inputs, floats near overflow and with
    catastrophic cancellation, and nulls in every key and divisor position; a difference blocks the
-   release. This matters here specifically: Zeta already has two row-execution paths in
-   `zeta-server` (the streaming `iter_exec/operators.rs` and the materializing one) that have
-   drifted apart before (#3762, `SetOpIter`), so a native operator must not become a third
-   unverified copy of the semantics.
+   release. This matters especially in an engine with more than one execution path for the same
+   operator (streaming and materializing, row and columnar), where copies of one semantics are
+   known to drift apart; a native operator must not become another unverified copy.
 3. **The expansion is always a valid fallback**: for an engine path without a native
-   implementation, and for any operator while it is being developed. Zeta's executor is
-   materialized and has separate row and columnar paths, so each operator declares which paths
-   have a native implementation.
+   implementation, and for any operator while it is being developed. Where an engine has separate
+   execution paths (row and columnar, say), each operator declares which paths have a native
+   implementation.
 4. **The operator supplies cardinality and cost estimates** to the optimizer. A `RANK` + filter
    expansion is opaque to estimation; an operator node is not.
 5. **A native implementation earns its place by measurement (M8).** If it does not measurably
@@ -737,7 +729,7 @@ rewrite rule that applies to core still applies to the expansion.
 
 **Sequencing.** Native algorithms are in scope (D4) but come after the language has passed its
 gates (Ph5), because they do not bear on whether models write Pipette better than SQL. Each one
-multiplies across Zeta's row, streaming and columnar paths, so the list above is a menu, taken
+multiplies across an engine's execution paths, so the list above is a menu, taken
 one operator at a time by M8. The same operator node could later be produced from SQL by
 recognizing the pattern, which would give SQL users the algorithm too.
 
@@ -885,7 +877,7 @@ turns, so a rule that is right but chatty shows up in M3, M4 and M9.
 ### 8.2 Value grounding (F3)
 
 String literals are checked against the column's known values. This needs per-column value
-summaries (the full set for low-cardinality columns, top-k otherwise). Whether Zeta's optimizer
+summaries (the full set for low-cardinality columns, top-k otherwise). Whether an engine's optimizer
 statistics already hold enough of this is to be checked in Ph1. A mismatch is the second diagnostic
 above, not an empty result.
 
@@ -937,15 +929,13 @@ All backends consume the typed core AST (after expansion), so they agree by cons
 | **Natural language** | human verification and a second-model check "does this say what was asked?". Uses operators' `says` templates, so catalog operators read as one phrase |
 | **Relational algebra** | normalization, equivalence checking, and teaching |
 
-**Substrait** is a possible export for the subset it covers, and Zeta has a `zeta-substrait`
-crate. It is not the canonical IR: Substrait has no recursive relation, no as-of join and no
+**Substrait** is a possible export for the subset it covers, and engines increasingly read it. It is not the canonical IR: Substrait has no recursive relation, no as-of join and no
 null-aware anti-join flag, and none of the plan formats surveyed (Substrait, Calcite, DataFusion,
 Ibis) offers a canonical form for equivalence checking, so that stays in-house (survey §3.4).
 
 **The SQL backend is a correctness risk, not a formality.** SQLGlot defaults to best-effort
 translation, Calcite's SQL generator still emits wrong SQL, and Ibis shipped a silent Postgres
-as-of bug for several versions (survey S11). The backend therefore targets one dialect first (the
-one Zeta's own pipeline accepts), raises on any construct it cannot translate faithfully, and is
+as-of bug for several versions (survey S11). The backend therefore targets one dialect first (PostgreSQL's), raises on any construct it cannot translate faithfully, and is
 covered by per-operator differential tests against hand-written SQL on fixtures (R7).
 
 **Round-trip check.** NL → Pipette → NL' should preserve meaning; divergence is flagged to the
@@ -1178,12 +1168,12 @@ afternoon and settles the Greek-vs-keyword token question with data.
 | **Ph1b** | The rest of the core: `window`, `apply`, `distinct`, `combine`, `fixpoint`, `values`, parameters | Feature checklist (G4) covered; M5 measured |
 | **Ph2** | Skins; catalog-derived grammar for constrained decoding; value grounding | Skin results in; invalid-program rate (M6) measured with and without constraint |
 | **Ph3** | Operator catalog: definition format, expansion, versioning, tests, retrieval by `says`; first 8 operators (`latest_per`, `top_n_per`, `has_all`, `sessionize`, `period_over_period`, `fill_gaps`, `as_of`, `cohort`) | A3 vs A2 on the trap suite |
-| **Ph4** | Engine integration: L1 lowering, `expect` node, effect plans + commit tokens and commit policy, branch mode, the MCP tool (AOI-4) | Preview/commit works end-to-end on a branch through the MCP tool |
+| **Ph4** | Engine integration: L1 lowering, `expect` node, effect plans + commit tokens and commit policy, branch mode, the MCP tool | Preview/commit works end-to-end on a branch through the MCP tool |
 | **Ph5** | L2: operator nodes in the planner and native implementations for the first operators (§6.6) | Each native operator passes differential testing and beats its expansion on M8, or is dropped |
 | **Ph6** | NL and RA backends; equivalence checking; agent-proposed operators | M7 fidelity measured |
 
 **Gate G0 (after Ph0).** If strict SQL (A1s) leaves less silent-wrong headroom than the
-pre-registered margin, the language is not needed for those classes: move the linter into Zeta's
+pre-registered margin, the language is not needed for those classes: move the linter into an engine's
 binder as a strict mode for every front-end, ship the feedback channel and relationship catalog
 on the SQL side, and stop or narrow Ph1 to what the linter cannot do.
 
@@ -1205,9 +1195,9 @@ write SQL, which will remain most of them.
   every nullable operand. The owner approved the 0.3 form; this needs their review.
 - **D2. Relationships:** FK-derived by default, explicit declarations for the rest, and
   agent-proposed relationships that need human approval before they enter the grammar (OQ2; §5.5).
-- **D3. Transport: an AOI-4 MCP tool first** (OQ6, transport half). L0 emits SQL text, so no
-  wire-protocol change is needed. AOI-4 is a design, not built; until then the harness calls the
-  compiler in-process (§4.3).
+- **D3. Transport: an MCP tool first** (OQ6, transport half). L0 emits SQL text, so no
+  wire-protocol change is needed. Until the tool exists the harness calls the compiler
+  in-process (§4.3).
 - **D4. Native algorithms for operators are in scope** (G8, P10, §6.6), under the contract that
   the expansion is the reference semantics and the test oracle, and that a native implementation
   is kept only if it measurably beats the expansion (M8).
@@ -1323,7 +1313,7 @@ was run by the reviewer and re-run separately on a fresh instance.
   Whichever we pick, avoid Cozo's hybrid (sets for relations, bags for aggregation) and keep
   aggregate grain explicit.
 - **OQ6. Authorization** (transport decided, D3). Domain operators run with invoker's rights
-  (§6.2); is that always acceptable? How AOI-4's capability tiers map onto the grammar scoping
+  (§6.2); is that always acceptable? How the MCP tool's capability tiers map onto the grammar scoping
   of §5.7.
 - **OQ7. Commit-token semantics.** §5.7 proposes re-running at a fresh snapshot and failing if
   the affected key set changed. Open: the cost of comparing key sets for large effects, and the
@@ -1335,8 +1325,8 @@ was run by the reviewer and re-run separately on a fresh instance.
   choose where the question did not say. `observations` report when the choice mattered (P12).
   Should the model also be able to return "ask the person" instead of a program?
 - **OQ11. Function catalog.** Which functions the canonical table exposes and how each lowers per
-  dialect (`multi_dialect_core.md` §5).
-- **OQ12. `apply` lowering** depends on the correlated-subquery / `LATERAL` rework (#4773 R1b/R1c).
+  dialect.
+- **OQ12. `apply` lowering** depends on the target engine's correlated-subquery and `LATERAL` support.
   Does L0 (SQL text) avoid the dependency, and does L1 need it?
 - **OQ13. Catalog interchange.** Should relationship, measure and domain-pack definitions map to
   and from Apache Ossie (Open Semantic Interchange, spec 0.1.x) instead of a format of our own? It
@@ -1346,8 +1336,8 @@ was run by the reviewer and re-run separately on a fresh instance.
 
 ## 14. What was built and measured (2026-12-12)
 
-This section is a record, not a proposal. `crates/zeta-pipette/README.md` is the reference for the
-language as built; `benchmarks/pipette-eval/` holds the evaluation and its write-ups.
+This section is a record, not a proposal. `README.md` is the reference for the
+language as built; `eval/` holds the evaluation and its write-ups.
 
 ### 14.1 Built
 
@@ -1381,7 +1371,7 @@ data checks in one read-only snapshot, and catalog introspection from a live ser
 ### 14.3 What the evaluation showed
 
 Models: Fable 5.2, Sonnet 5.5, Haiku 5.5, through one-shot calls with at most three turns and one
-sample per question. Details and limits are in `benchmarks/pipette-eval/results/`.
+sample per question. Details and limits are in `eval/results/`.
 
 - **Learnability (R1).** With an 800-word reference and no training, each model writes Pipette about
   as accurately as SQL. The design's main risk did not materialise.
