@@ -297,6 +297,45 @@ orders | group customer_id : n = count() | derive share = n * 1.0 / sum(n) over 
 - A window function is refused in `filter`, `sort`, `group` and inside another window, and the
   fan-out rule covers `sum`, `avg` and `count` over a window as it does in a `group`.
 
+### Several results from one input: `fork` and `readings`
+
+A program may end in a `fork`, which continues the pipeline along several named branches, or in
+`readings`, a fork whose branches are readings of one question:
+
+```
+orders | filter status = 'shipped'
+| fork by_customer = (group customer_id : n = count()),
+       by_region   = (join customer | group customer.region : revenue = sum(total))
+
+customer | readings
+  per_customer = (filter has(orders | filter total > 100) | group : n = count()),
+  per_order    = (join orders | filter orders.total > 100 | group : n = count(orders))
+```
+
+- A branch is `name = (<stages>)`: stages without a source, whose input is the pipeline before
+  the fork. `()` is the input itself. A fork has 2 to 4 branches, is the program's last stage, and
+  cannot appear inside a `let`, a sub-pipeline or another branch. Branch names may not repeat or
+  name a table or a binding.
+- Each branch is translated and checked exactly as the program with its stages written after the
+  shared part would be, so every rule and data check applies per branch; an error in the shared
+  part is reported once. `compile` returns one query per branch (`fork.branches`), not `sql`.
+- `run` executes every branch in one read-only snapshot, each with its own checks and inside a
+  savepoint. A branch whose check fails, or which the server refuses, withholds its own rows only:
+  the status is `ok` when every branch ran, `partial` when some did, and otherwise the branches'
+  `failed` or `error`. Each branch's result is in `branches`.
+- Every reading returns the same columns (names; `int` and `numeric` compare). The first is the
+  primary reading. After running, the answers are compared as bags of rows, numbers by value:
+  - `agree`: the status is `ok`, the rows are the primary reading's, and a `readings_agree`
+    observation says the readings gave the same rows on this data (on this data only);
+  - `differ`: the status is `differ`, no rows are chosen, and `readings` gives each reading's
+    row count and, for each reading that differs from the primary, how many rows only it has and
+    only the primary has, with up to 5 of each. The caller decides: ask, state both, or apply a
+    convention it was given;
+  - `incomplete`: a reading did not run, so nothing is compared.
+- Write `readings` when a question has two reasonable meanings that may give different answers
+  (count the customers or their orders; include the rows with no value or not). It does not find
+  the ambiguity: the program names the readings.
+
 ## What the checker enforces
 
 | Rule | Example that is rejected | Why |

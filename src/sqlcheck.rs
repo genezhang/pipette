@@ -41,12 +41,14 @@ pub fn check_sql(src: &str, cat: &Catalog, opts: &Options) -> Output {
         columns: Vec::new(),
         probes: Vec::new(),
         diagnostics: vec![d],
+        fork: None,
     };
     let pass = |why: String| Output {
         sql: Some(src.to_string()),
         columns: Vec::new(),
         probes: Vec::new(),
         diagnostics: vec![Diagnostic::warning("unchecked", (0, src.len()), why)],
+        fork: None,
     };
     match statement_count(src) {
         0 => {
@@ -112,6 +114,7 @@ pub fn check_sql(src: &str, cat: &Catalog, opts: &Options) -> Output {
         columns: Vec::new(),
         probes: if failed { Vec::new() } else { ck.probes },
         diagnostics: ck.diags,
+        fork: None,
     }
 }
 

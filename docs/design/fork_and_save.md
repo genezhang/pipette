@@ -1,6 +1,8 @@
 # Forks, readings and saved results
 
-Status: proposal, 2026-12-16. Nothing here is implemented.
+Status: proposal, 2026-12-16. F1 (`fork` and `readings`) is implemented as described in §2 and
+§3, except that the sort order before a fork carries into a branch only as it would in the
+written-out pipeline, and readings are always compared as bags. The rest is not implemented.
 
 Two additions, in this order:
 
