@@ -3,6 +3,12 @@
 
     python sft.py --data train.jsonl --model ~/models/qwen35-4b --out runs/p1-4b [--epochs 2] [--full]
     python sft.py --data train.jsonl --model ... --check-only     # tokenise and report, no GPU work
+    python sft.py --data train.jsonl --model Qwen/Qwen4-35B-A3B-FP8 --out runs/p1-35b --limit 2000
+
+A mixture-of-experts model (Qwen4-35B-A3B) gets LoRA on attention and on each layer's shared expert,
+not on the routed experts; an FP8 checkpoint is loaded through transformers' fine-grained FP8
+quantizer and trains in bf16 on top of it. Its native tokenizer uses a new encoding protocol; pass
+--tokenizer <snapshot>/tokenizer-compat, whose Jinja template renders exactly as llama-server does.
 
 Each line of --data is {"id": ..., "messages": [{"role": "system"|"user"|"assistant", "content": ...}]},
 as export_sft.py writes it. Loss is on every assistant turn (its text and the end-of-turn token) and
@@ -82,13 +88,23 @@ def main():
                     help="keep activations instead of recomputing them (faster, more memory)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--check-only", action="store_true")
+    ap.add_argument("--tokenizer", default="",
+                    help="tokenizer and chat template to render with (default: --model). For Qwen4, the "
+                         "checkpoint's tokenizer-compat/ directory: its Jinja template is what llama-server serves")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="train on the first N records after a seeded shuffle (0 = all)")
+    ap.add_argument("--gpu-cap-gib", type=float, default=0,
+                    help="torch memory cap, so an over-allocation fails cleanly (0 = none)")
     a = ap.parse_args()
 
     from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(a.model)
+    tok = AutoTokenizer.from_pretrained(a.tokenizer or a.model)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     recs = [json.loads(l) for l in open(a.data) if l.strip()]
+    if a.limit:
+        random.Random(a.seed).shuffle(recs)
+        recs = recs[:a.limit]
     items, long_, bad = [], 0, 0
     for r in recs:
         it = build(tok, r, a.max_len)
@@ -114,7 +130,11 @@ def main():
 
     random.seed(a.seed)
     torch.manual_seed(a.seed)
-    model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16, device_map="cuda")
+    if a.gpu_cap_gib:
+        total = torch.cuda.get_device_properties(0).total_memory
+        torch.cuda.set_per_process_memory_fraction(min(0.99, a.gpu_cap_gib * 2**30 / total))
+    model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16, device_map="cuda",
+                                                 attn_implementation="sdpa")
     if not a.no_checkpointing:
         model.gradient_checkpointing_enable()
     model.config.use_cache = False
@@ -126,7 +146,8 @@ def main():
         model = get_peft_model(model, LoraConfig(
             r=a.lora_r, lora_alpha=2 * a.lora_r, lora_dropout=0.05, task_type="CAUSAL_LM",
             target_modules=r"model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|"
-                           r"linear_attn\.(in_proj_qkv|in_proj_z|out_proj)|mlp\.(gate_proj|up_proj|down_proj))"))
+                           r"linear_attn\.(in_proj_qkv|in_proj_z|out_proj)|"
+                           r"mlp\.(shared_expert\.)?(gate_proj|up_proj|down_proj))"))
         model.print_trainable_parameters()
         params = [p for p in model.parameters() if p.requires_grad]
     inner = model.base_model.model if not a.full else model
