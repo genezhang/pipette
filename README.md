@@ -218,8 +218,9 @@ When the catalog has the column's structure (above), a dotted path uses it:
   order do not matter, a row holding a plain string there neither matches nor fails,
   and a `json` column works too; a json `null` there is SQL's null (as `is null` reads
   it), so it equals nothing, is not unequal either, and takes a `??` default; `?? '[]'`
-  keeps it json. The same holds on a path sampled with objects or arrays among plain
-  values. An object or array used as a group key is grouped as json (by value, and a
+  keeps it json. The same holds for the comparison on a path sampled with objects or
+  arrays among plain values, where the value itself (kept, derived, grouped, `??`
+  with any default) stays text, so a string reads `red`, not `"red"`. An object or array used as a group key is grouped as json (by value, and a
   string `"[]"` apart from the array). A literal that is not json
   text, a text function (`lower(specs.tags)`), another default, and a column derived or
   grouped from the path (`derive t = specs.tags | filter t = ...`) are the error above.
@@ -377,8 +378,13 @@ These checks exist because of answers that were silently wrong in evaluation run
   equality, or with `in`, with literals none of which is its `else` value
   (`(case ... else 'hi' end) = 'lo'`, `in ('lo', 'mid')`; compared as values, so `3`
   and `3.0` are one) is not checked: its `else` rows are dropped whichever group they
-  were meant for. Under `not` or as a value it is. A later filter stage that drops the
-  null rows does not lift the rule (state it in the `case` or filter the nulls first).
+  were meant for. Under `not` or as a value it is. An `or` whose other side is `x is
+  null` for the column tested (`total is null or (case ...) = 'low'`) lets those rows
+  through whatever the `case` gives, so it lifts the rule for the `case` inside it (an
+  `or` beside it in an `and` does not). A later filter stage that drops the null rows
+  does not lift the rule (state it in the `case` or filter the nulls first). Not yet
+  checked: a `case` inside a sub-pipeline (`has (...)`, `scalar (...)`, a related-rows
+  aggregate).
 - **A `group` of one-row groups** (`regroup_one_row`, error). After `group k` with no
   aggregates (or `distinct`), the rows are one per `k`; a later `group` by the same
   keys (in any order, filters between allowed) that counts, sums or averages its rows

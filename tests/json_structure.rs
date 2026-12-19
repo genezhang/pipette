@@ -835,3 +835,31 @@ fn an_object_or_array_group_key_is_grouped_as_json() {
         );
     }
 }
+
+#[test]
+fn on_a_path_that_also_holds_plain_values_the_value_stays_text() {
+    let cat = Catalog::from_json(MIXED).expect("catalog");
+    let run = |src: &str| {
+        let out = compile(src, &cat, &Options::default());
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+        out.sql.expect("sql")
+    };
+    for src in [
+        "gadget | derive l = doc.label ?? '[]' | keep id, l",
+        "gadget | group l = doc.label ?? '[]' : n = count()",
+        "gadget | filter (doc.label ?? '[]') = 'red' | keep id",
+    ] {
+        let sql = run(src);
+        assert!(
+            sql.contains("COALESCE((gadget.doc ->> 'label'), '[]')"),
+            "{src}: {sql}"
+        );
+        assert!(!sql.contains("jsonb"), "{src}: {sql}");
+    }
+    // Beside json text it compares as json.
+    let sql = run("gadget | filter (doc.label ?? '{}') = '{\"color\":\"red\"}' | keep id");
+    assert!(
+        sql.contains("COALESCE(NULLIF(CAST((gadget.doc -> 'label') AS jsonb)"),
+        "{sql}"
+    );
+}

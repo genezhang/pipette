@@ -1106,3 +1106,37 @@ fn a_json_null_is_a_null_beside_json_text_and_in_a_group() {
     let got = rows("kit | group t = doc.tags ?? '[]' : n = count() | sort t");
     assert_eq!(got.len(), 3, "{got:?}");
 }
+
+#[test]
+fn a_mixed_json_path_reads_strings_as_text_and_objects_as_json() {
+    let Some(live) = Live::new("jsonmixed", 1) else {
+        return;
+    };
+    // Objects and plain values at `label`, sampled together.
+    live.exec(
+        "CREATE TABLE thing (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO thing SELECT g, jsonb_build_object('label', CASE WHEN g % 3 = 0 \
+           THEN jsonb_build_object('color', 'blue') ELSE jsonb_build_object('color', 'red') END) \
+         FROM generate_series(1, 9) g; \
+         INSERT INTO thing VALUES (10, '{\"label\": \"red\"}'), (11, '{\"label\": 5}'), \
+           (12, '{\"label\": null}'), (13, '{}'); ANALYZE thing",
+    );
+    let def = live.read_catalog();
+    let rows = |src: &str| {
+        let out = live.run_def_observed(src, def.clone());
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        out.rows
+    };
+    // Six red objects; the string "red" is not one.
+    assert_eq!(
+        rows("thing | filter doc.label = '{\"color\": \"red\"}' | group : n = count()")[0][0],
+        Some("6".into())
+    );
+    // The string reads as text, through `??` too.
+    let got = rows("thing | filter id = 10 | derive l = doc.label ?? '[]' | keep l");
+    assert_eq!(got[0][0], Some("red".into()));
+    assert_eq!(
+        rows("thing | filter (doc.label ?? '[]') = 'red' | group : n = count()")[0][0],
+        Some("1".into())
+    );
+}

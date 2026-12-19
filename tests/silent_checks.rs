@@ -1463,3 +1463,44 @@ fn a_null_test_under_or_in_a_filter_does_not_lift_the_case_rule() {
     ))
     .is_none());
 }
+
+// ---- review round 5 ------------------------------------------------------------
+
+#[test]
+fn an_is_null_alternative_beside_a_case_lets_its_null_rows_through() {
+    let c = "(case when manager < 'f' then 'lo' when manager < 'm' then 'mid' else 'hi' end)";
+    for src in [
+        format!("store | filter manager is null or {c} = 'hi' | keep id"),
+        format!("store | filter {c} = 'hi' or manager is null | keep id"),
+        format!("store | filter manager is null or city = 'x' or {c} = 'hi' | keep id"),
+    ] {
+        assert!(case_probe(&src).is_none(), "{src}");
+    }
+    // Beside the `case` in an `and`, or testing another column: still probed.
+    for src in [
+        format!("store | filter (manager is null or city = 'x') and {c} = 'hi' | keep id"),
+        format!("store | filter city is null or {c} = 'hi' | keep id"),
+        format!("store | filter not (manager is null) or {c} = 'hi' | keep id"),
+    ] {
+        assert!(case_probe(&src).is_some(), "{src}");
+    }
+}
+
+#[test]
+fn a_derived_value_in_a_sub_pipeline_is_not_a_filter_condition() {
+    let out =
+        observed("region | filter has (store | derive m = manager = 'Bob' | filter m) | keep id");
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+    assert!(
+        !out.probes.iter().any(|p| p.kind == "value_spelling"),
+        "{:#?}",
+        out.probes
+    );
+    // Its filter still is.
+    let out = observed("region | filter has (store | filter manager = 'Bob') | keep id");
+    assert!(
+        out.probes.iter().any(|p| p.kind == "value_spelling"),
+        "{:#?}",
+        out.probes
+    );
+}

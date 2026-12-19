@@ -4882,7 +4882,18 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn stage_inner(&mut self, mut rel: Rel, st: &Stage) -> Rel {
+    /// A stage's expressions are values (a derived column, a sort or group key, an
+    /// aggregate), not a filter's condition, wherever the pipeline is (a
+    /// sub-pipeline in a filter's `has (...)` included): the filter stage and an
+    /// aggregate's `where` say otherwise for their own conditions.
+    fn stage_inner(&mut self, rel: Rel, st: &Stage) -> Rel {
+        let positive = std::mem::replace(&mut self.positive, false);
+        let out = self.stage_at(rel, st);
+        self.positive = positive;
+        out
+    }
+
+    fn stage_at(&mut self, mut rel: Rel, st: &Stage) -> Rel {
         match &st.kind {
             StageKind::Filter(e) => {
                 let sub = has_sub(e);
@@ -7058,13 +7069,27 @@ impl<'a> Cx<'a> {
                 let positive = self.positive;
                 let cmp = matches!(op, BinOp::Eq);
                 self.positive = positive && *op == BinOp::And;
+                // `x is null or (case ... end) = 'low'`: the rows where `x` is null
+                // pass by the other side, whatever the `case` gives them.
+                let saved_handled = (*op == BinOp::Or).then(|| {
+                    let saved = self.filter_rejects.clone();
+                    is_null_disjuncts(r, rel, &mut self.filter_rejects);
+                    saved
+                });
                 let n0 = ctx.sites.len();
                 let a = self.expr(rel, l, ctx);
                 let n1 = ctx.sites.len();
+                if let Some(saved) = &saved_handled {
+                    self.filter_rejects = saved.clone();
+                    is_null_disjuncts(l, rel, &mut self.filter_rejects);
+                }
                 // A comparison leaves the flag as its own position wants it, so
                 // the right operand of an `and` is set again.
                 self.positive = positive && *op == BinOp::And;
                 let b = self.expr(rel, r, ctx);
+                if let Some(saved) = saved_handled {
+                    self.filter_rejects = saved;
+                }
                 // In a filter's `a and b`, what a `case` in one side gives matters
                 // only on rows where the other side is true: its probe counts only
                 // those. (Not under `not` or as a value: probed on every row.)
@@ -7251,10 +7276,16 @@ impl<'a> Cx<'a> {
                             b.is_str_lit.as_deref().is_some_and(json_text_lit),
                         ) {
                             c.json_value = Some(format!("COALESCE({v}, CAST({} AS jsonb))", b.sql));
-                            // It is the json value, also where it is kept or grouped
-                            // (a string "[]" is not the array `[]`).
-                            c.ty = Type::Json;
-                            c.sql = c.json_value.clone().unwrap_or_default();
+                            c.json_holds_composite = a.json_holds_composite;
+                            // An object or array (or a json value) is the json value,
+                            // also where it is kept or grouped (a string "[]" is not
+                            // the array `[]`). On a path that also holds plain values
+                            // the value stays text (`red`, not `"red"`): json only
+                            // beside json text.
+                            if a.json_composite.is_some() || a.ty == Type::Json {
+                                c.ty = Type::Json;
+                                c.sql = c.json_value.clone().unwrap_or_default();
+                            }
                         }
                         c
                     }
@@ -10112,6 +10143,30 @@ fn null_rejecting_conjuncts(e: &Expr, rel: &Rel, out: &mut BTreeSet<u32>) {
             side(b);
         }
         ExprKind::InList { expr, .. } => side(expr),
+        _ => {}
+    }
+}
+
+/// The columns `e` tests `is null` as one of its `or`ed alternatives (not
+/// inside an `and` or a `not`): where one is null, `e` is true.
+fn is_null_disjuncts(e: &Expr, rel: &Rel, out: &mut BTreeSet<u32>) {
+    match &e.kind {
+        ExprKind::Binary(BinOp::Or, a, b) => {
+            is_null_disjuncts(a, rel, out);
+            is_null_disjuncts(b, rel, out);
+        }
+        ExprKind::IsNull {
+            expr,
+            negated: false,
+        } => {
+            if let ExprKind::Path(p) = &expr.kind {
+                if let Some(id) = tested_col(rel, p) {
+                    out.insert(id);
+                }
+            } else if let Some(id) = json_field_id(rel, expr) {
+                out.insert(id);
+            }
+        }
         _ => {}
     }
 }
