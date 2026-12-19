@@ -239,8 +239,15 @@ fn the_cast_fix_is_not_offered_where_it_does_not_apply() {
 }
 
 #[test]
-fn a_number_field_compared_with_a_quoted_number_says_so() {
-    let d = one_error("gadget | filter doc.power.watts = '120' | keep id");
+fn a_number_field_compared_with_text_is_read_as_the_text_it_is_stored_as() {
+    // As the `->>` it is: a comparison with text compares text.
+    let got = sql("gadget | filter doc.power.watts = '120' | keep id");
+    assert!(
+        got.contains("WHERE ((gadget.doc -> 'power') ->> 'watts') = '120'"),
+        "{got}"
+    );
+    // A numeric column keeps its error, with the fix.
+    let d = one_error("gadget | filter id = '120' | keep id");
     assert_eq!(
         d.fixes,
         ["this is a number: compare it with one, not with the string '120'"]
@@ -286,7 +293,7 @@ fn a_path_that_skips_keys_reads_the_one_path_that_ends_with_them() {
         .contains("CAST(((gadget.doc -> 'power') ->> 'watts') AS numeric) > 100"));
     assert_eq!(
         warnings(&out),
-        ["'doc.watts' is read as 'doc.power.watts', the one json key path here that ends with it"]
+        ["'doc.watts' is read as 'doc.power.watts', the one json key path here that ends with it in a sample of 3 values"]
     );
 }
 
@@ -357,7 +364,7 @@ fn a_key_path_the_sample_does_not_hold_is_an_error_with_the_nearest_keys() {
     assert_eq!(d.candidates[0], "doc.power.watts");
     assert_eq!(
         d.fixes,
-        ["if values the catalog did not sample hold it, read it with `->>`: `doc -> 'power' ->> 'wats'`"]
+        ["if values outside the sample hold it, read it with `->>`: `doc -> 'power' ->> 'wats'`"]
     );
     // Nothing near: the keys where the path stops matching.
     let d = one_error("gadget | filter doc.power.zzzzzzzz = 'x' | keep id");

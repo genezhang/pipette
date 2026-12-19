@@ -121,6 +121,11 @@ pub struct JsonShape {
     /// Non-null values read.
     pub sampled: u64,
     pub paths: Vec<JsonPathDef>,
+    /// The sample was cut off: keys below the depth limit, more nodes than the
+    /// limit, or more distinct paths than the limit (then `paths` is empty). A path
+    /// that is not listed may still exist, so it is read as written, untyped.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]

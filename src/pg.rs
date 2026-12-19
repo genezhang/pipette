@@ -223,62 +223,153 @@ pub fn introspect(
 /// Keys deeper than this are not followed.
 const JSON_MAX_DEPTH: usize = 8;
 /// A column with more distinct key paths than this uses its keys as data (dates,
-/// ids): it gets no structure.
+/// ids): its structure lists none.
 const JSON_MAX_PATHS: usize = 2000;
+/// At most this many (path, value) nodes are read from one column's sample.
+const JSON_MAX_NODES: usize = 200_000;
+/// The server's time limit for reading one column's sample.
+pub const JSON_COLUMN_TIMEOUT_MS: u64 = 5_000;
+/// Columns not reached within this time get no structure.
+pub const JSON_TOTAL_SECONDS: u64 = 60;
 
 /// Record the key paths of each json / jsonb column of `def` (tables of `schema`)
 /// from at most `rows` of its non-null values, with the JSON types seen at each.
-/// A column whose sample cannot be read (the server refuses the query) or holds
-/// too many paths is left without structure, as is every column when `rows` is 0.
+/// The rows are spread over the table (`TABLESAMPLE SYSTEM ... REPEATABLE`, so the
+/// same data gives the same catalog), not the first ones stored, when the table
+/// is much larger than the sample. Each column's query has a time limit, and the
+/// whole sampling one too; a column whose sample cannot be read in time (or at
+/// all) is left without structure, and the returned notes say which and why.
 pub fn sample_json(
     db: &mut dyn Database,
     schema: &str,
     def: &mut CatalogDef,
     rows: usize,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
+    sample_json_limited(db, schema, def, rows, JSON_COLUMN_TIMEOUT_MS)
+}
+
+/// [`sample_json`] with another time limit for each column's query.
+pub fn sample_json_limited(
+    db: &mut dyn Database,
+    schema: &str,
+    def: &mut CatalogDef,
+    rows: usize,
+    column_timeout_ms: u64,
+) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
     if rows == 0 {
-        return Ok(());
+        return Ok(notes);
     }
+    let start = std::time::Instant::now();
+    let previous = db
+        .query("SHOW statement_timeout")
+        .ok()
+        .and_then(|r| r.rows.first().map(|row| cell(row, 0)));
+    let _ = db.query(&format!("SET statement_timeout = {column_timeout_ms}"));
     for t in &mut def.tables {
         for c in &mut t.columns {
             if Type::parse(&c.ty) != Type::Json {
                 continue;
             }
-            let col = ident(&c.name);
-            let sql = format!(
-                "WITH RECURSIVE s AS (SELECT CAST({col} AS jsonb) AS v FROM {sch}.{tab} \
-                   WHERE {col} IS NOT NULL LIMIT {rows}), \
-                 t(p, v) AS ( \
-                   SELECT ARRAY[e.key], e.value FROM s CROSS JOIN LATERAL \
-                     jsonb_each(CASE WHEN jsonb_typeof(s.v) = 'object' THEN s.v ELSE '{{}}'::jsonb END) AS e \
-                   UNION ALL \
-                   SELECT t.p || e.key, e.value FROM t CROSS JOIN LATERAL \
-                     jsonb_each(CASE WHEN jsonb_typeof(t.v) = 'object' THEN t.v ELSE '{{}}'::jsonb END) AS e \
-                   WHERE cardinality(t.p) < {JSON_MAX_DEPTH}) \
-                 SELECT 'n', count(*)::text, (count(*) FILTER (WHERE jsonb_typeof(v) = 'object'))::text, '' FROM s \
-                 UNION ALL \
-                 (SELECT 'p', array_to_json(p)::text, jsonb_typeof(v), count(*)::text FROM t \
-                   GROUP BY p, jsonb_typeof(v) LIMIT {limit})",
-                sch = ident(schema),
-                tab = ident(&t.name),
-                limit = JSON_MAX_PATHS * 6,
-            );
-            c.json = match db.query(&sql) {
-                // A cut-off list is not the column's structure.
-                Ok(r) if r.rows.len() <= JSON_MAX_PATHS * 6 => shape_of(&r.rows),
-                _ => None,
+            let name = format!("{}.{}", t.name, c.name);
+            if start.elapsed().as_secs() >= JSON_TOTAL_SECONDS {
+                notes.push(format!(
+                    "{name}: no json structure: sampling stopped after {JSON_TOTAL_SECONDS} s"
+                ));
+                c.json = None;
+                continue;
+            }
+            let table = format!("{}.{}", ident(schema), ident(&t.name));
+            // The planner's row estimate; a table not much larger than the sample is read whole.
+            let estimate: f64 = db
+                .query(&format!(
+                    "SELECT c.reltuples::text FROM pg_catalog.pg_class c \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = {} AND c.relname = {}",
+                    lit(schema),
+                    lit(&t.name)
+                ))
+                .ok()
+                .and_then(|r| r.rows.first().map(|row| cell(row, 0)))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(-1.0);
+            let spread = (estimate > (rows * 4) as f64).then(|| {
+                let pct = (300.0 * rows as f64 / estimate).min(100.0);
+                format!("{table} TABLESAMPLE SYSTEM ({pct:.6}) REPEATABLE (0)")
+            });
+            let mut result = Err(String::new());
+            for from in spread.iter().chain(std::iter::once(&table)) {
+                result = db.query(&sample_sql(&ident(&c.name), from, rows));
+                // A spread sample that the server refuses, or that came back empty
+                // from a sparse column, is read again from the start of the table.
+                match &result {
+                    Ok(r) if sampled_of(&r.rows) > 0 => break,
+                    Err(e) if e.contains("57014") => break,
+                    _ => {}
+                }
+            }
+            c.json = match result {
+                Ok(r) => shape_of(&r.rows),
+                Err(e) => {
+                    notes.push(if e.contains("57014") {
+                        format!(
+                            "{name}: no json structure: its sample took longer than {column_timeout_ms} ms"
+                        )
+                    } else {
+                        format!("{name}: no json structure: {e}")
+                    });
+                    None
+                }
             };
         }
     }
-    Ok(())
+    let _ = db.query(&match previous {
+        Some(p) => format!("SET statement_timeout = {}", lit(&p)),
+        None => "RESET statement_timeout".to_string(),
+    });
+    Ok(notes)
 }
 
-/// The shape from [`sample_json`]'s rows: `('n', sampled, objects, '')` and one
+/// The rows [`shape_of`] reads, for the json column `col` of the rows `from`.
+fn sample_sql(col: &str, from: &str, rows: usize) -> String {
+    format!(
+        "WITH RECURSIVE s AS (SELECT CAST({col} AS jsonb) AS v FROM {from} \
+           WHERE {col} IS NOT NULL LIMIT {rows}), \
+         t(p, v) AS ( \
+           SELECT ARRAY[e.key], e.value FROM s CROSS JOIN LATERAL \
+             jsonb_each(CASE WHEN jsonb_typeof(s.v) = 'object' THEN s.v ELSE '{{}}'::jsonb END) AS e \
+           UNION ALL \
+           SELECT t.p || e.key, e.value FROM t CROSS JOIN LATERAL \
+             jsonb_each(CASE WHEN jsonb_typeof(t.v) = 'object' THEN t.v ELSE '{{}}'::jsonb END) AS e \
+           WHERE cardinality(t.p) < {JSON_MAX_DEPTH}), \
+         u AS (SELECT p, v FROM t LIMIT {JSON_MAX_NODES}) \
+         SELECT 'n', count(*)::text, (count(*) FILTER (WHERE jsonb_typeof(v) = 'object'))::text, '' FROM s \
+         UNION ALL \
+         SELECT 'c', count(*)::text, (count(*) FILTER (WHERE cardinality(p) >= {JSON_MAX_DEPTH} \
+           AND jsonb_typeof(v) = 'object' AND v <> '{{}}'::jsonb))::text, '' FROM u \
+         UNION ALL \
+         (SELECT 'p', array_to_json(p)::text, jsonb_typeof(v), count(*)::text FROM u \
+           GROUP BY p, jsonb_typeof(v) LIMIT {limit})",
+        limit = JSON_MAX_PATHS * 6,
+    )
+}
+
+fn sampled_of(rows: &[Vec<Option<String>>]) -> u64 {
+    rows.iter()
+        .find(|r| cell(r, 0) == "n")
+        .and_then(|r| cell(r, 1).parse().ok())
+        .unwrap_or(0)
+}
+
+/// The shape from [`sample_sql`]'s rows: `('n', sampled, objects, '')`,
+/// `('c', nodes read, objects at the depth limit, '')` and one
 /// `('p', path as a JSON array, type, count)` per path and type.
 fn shape_of(rows: &[Vec<Option<String>>]) -> Option<JsonShape> {
     let num = |s: String| s.parse::<u64>().unwrap_or(0);
     let mut sampled = 0;
     let mut objects = 0;
+    let mut truncated = false;
+    let mut listed = 0;
     // path -> (type -> count)
     let mut seen: BTreeMap<Vec<String>, BTreeMap<String, u64>> = BTreeMap::new();
     for r in rows {
@@ -287,15 +378,24 @@ fn shape_of(rows: &[Vec<Option<String>>]) -> Option<JsonShape> {
                 sampled = num(cell(r, 1));
                 objects = num(cell(r, 2));
             }
+            "c" => {
+                truncated |= num(cell(r, 1)) >= JSON_MAX_NODES as u64 || num(cell(r, 2)) > 0;
+            }
             "p" => {
+                listed += 1;
                 let path: Vec<String> = serde_json::from_str(&cell(r, 1)).ok()?;
                 *seen.entry(path).or_default().entry(cell(r, 2)).or_default() += num(cell(r, 3));
             }
             _ => {}
         }
     }
-    if seen.len() > JSON_MAX_PATHS {
-        return None;
+    // Keys that are data: no path says anything about the next value.
+    if seen.len() > JSON_MAX_PATHS || listed >= JSON_MAX_PATHS * 6 {
+        return Some(JsonShape {
+            sampled,
+            paths: Vec::new(),
+            truncated: true,
+        });
     }
     let count = |p: &[String], ty: Option<&str>| -> u64 {
         seen.get(p).map_or(0, |m| {
@@ -322,7 +422,11 @@ fn shape_of(rows: &[Vec<Option<String>>]) -> Option<JsonShape> {
             }
         })
         .collect();
-    Some(JsonShape { sampled, paths })
+    Some(JsonShape {
+        sampled,
+        paths,
+        truncated,
+    })
 }
 
 /// One row per constraint column:
@@ -548,7 +652,44 @@ mod tests {
         assert!(b.null && b.missing);
         assert!(shape.path(&["c"]).expect("c").missing);
         assert!(shape.path(&["b"]).is_none());
+        assert!(!shape.truncated);
         // A path list that is not JSON is no structure at all.
         assert!(shape_of(&rows(&[["n", "1", "1", ""], ["p", "{a}", "string", "1"]])).is_none());
+    }
+
+    #[test]
+    fn a_json_shape_cut_off_by_depth_nodes_or_paths_says_so() {
+        // An object below the depth limit.
+        let deep = shape_of(&rows(&[
+            ["n", "1", "1", ""],
+            ["c", "8", "1", ""],
+            ["p", r#"["a"]"#, "object", "1"],
+        ]))
+        .expect("shape");
+        assert!(deep.truncated);
+        assert!(deep.path(&["a"]).is_some());
+        // As many nodes as the limit.
+        let nodes = JSON_MAX_NODES.to_string();
+        let many = shape_of(&rows(&[["n", "9", "9", ""], ["c", &nodes, "0", ""]])).expect("shape");
+        assert!(many.truncated);
+        // More distinct paths than the limit: keys that are data, so none is listed.
+        let mut r = vec![["n".to_string(), "1".into(), "1".into(), String::new()]];
+        for i in 0..=JSON_MAX_PATHS {
+            r.push([
+                "p".into(),
+                format!(r#"["k{i}"]"#),
+                "number".into(),
+                "1".into(),
+            ]);
+        }
+        let r: Vec<Vec<Option<String>>> = r
+            .into_iter()
+            .map(|x| x.into_iter().map(Some).collect())
+            .collect();
+        let keys = shape_of(&r).expect("shape");
+        assert!(keys.truncated && keys.paths.is_empty());
+        // Neither: complete.
+        let whole = shape_of(&rows(&[["n", "1", "1", ""], ["c", "1", "0", ""]])).expect("shape");
+        assert!(!whole.truncated);
     }
 }

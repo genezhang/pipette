@@ -14,7 +14,9 @@
 //! the rows with observations, or why the answer is withheld; without
 //! `--catalog` it reads the schema from the server. `catalog` prints the
 //! server's schema as a catalog file, with the key paths of each json column
-//! from a sample of its values (`--json-rows`, default 2000; 0: none);
+//! from a sample of its values spread over the table (`--json-rows`, default
+//! 2000; 0: none; each column's query is limited to 5 s, the whole to 60 s;
+//! `run` and `describe` without `--catalog` sample only with `--json-rows`);
 //! `--merge <file>` prints that file instead, with the json structure read from
 //! the server put into its json columns and everything else in it kept. The
 //! program is read from the file, or from standard input.
@@ -45,7 +47,8 @@ struct Args {
     schema: Option<String>,
     values: usize,
     /// Values of a json column sampled for its key paths (0: none).
-    json_rows: usize,
+    /// `--json-rows`: `None` samples for `catalog` only.
+    json_rows: Option<usize>,
     /// `catalog --merge <file>`: the catalog file to add json structure to.
     merge: Option<String>,
     max_rows: Option<usize>,
@@ -67,7 +70,7 @@ fn parse_args() -> Result<Args, String> {
         conn: None,
         schema: None,
         values: 12,
-        json_rows: pipette::catalog::JSON_SAMPLE_ROWS,
+        json_rows: None,
         merge: None,
         max_rows: None,
         static_nulls: false,
@@ -96,9 +99,11 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| "--values needs a number".to_string())?
             }
             "--json-rows" => {
-                a.json_rows = value("--json-rows")?
-                    .parse()
-                    .map_err(|_| "--json-rows needs a number".to_string())?
+                a.json_rows = Some(
+                    value("--json-rows")?
+                        .parse()
+                        .map_err(|_| "--json-rows needs a number".to_string())?,
+                );
             }
             "--merge" => a.merge = Some(value("--merge")?),
             "--probe-timeout-ms" => {
@@ -261,9 +266,18 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                 .ok_or("usage: --conn <conninfo> is required")?;
             let mut db = PgDatabase::connect(conn).map_err(|e| format!("connect: {e}"))?;
             let schema = a.schema.as_deref().unwrap_or("public");
+            // Json structure is sampled for `catalog`, whose file is kept; `run` and
+            // `describe` read it only when asked (`--json-rows N`).
+            let json_rows = a.json_rows.unwrap_or(if a.command == "catalog" {
+                pipette::catalog::JSON_SAMPLE_ROWS
+            } else {
+                0
+            });
             let read = |db: &mut PgDatabase| -> Result<pipette::catalog::CatalogDef, String> {
                 let mut def = introspect(db, schema, a.values)?;
-                sample_json(db, schema, &mut def, a.json_rows)?;
+                for note in sample_json(db, schema, &mut def, json_rows)? {
+                    eprintln!("pipette: {note}");
+                }
                 Ok(def)
             };
             if a.command == "catalog" {

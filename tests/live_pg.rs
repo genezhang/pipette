@@ -8,7 +8,7 @@
 #![cfg(feature = "runner")]
 
 use pipette::catalog::CatalogDef;
-use pipette::pg::{introspect, sample_json, PgDatabase};
+use pipette::pg::{introspect, sample_json, sample_json_limited, PgDatabase};
 use pipette::{run, Catalog, Database, RunOptions, RunOutput};
 
 const CATALOG: &str = r#"{
@@ -77,6 +77,16 @@ impl Live {
         ))
         .expect("create the tables");
         Some(Live { conn, schema })
+    }
+
+    /// More made-up tables in this test's schema.
+    fn exec(&self, sql: &str) {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        db.query(&format!(
+            "BEGIN READ WRITE; SET LOCAL search_path TO {}; {sql}; COMMIT",
+            self.schema
+        ))
+        .expect("exec");
     }
 
     fn run_with(&self, src: &str, opts: RunOptions) -> RunOutput {
@@ -484,4 +494,104 @@ fn sql_spellings_compute_what_sql_computes() {
     let out =
         live.run_read("gadget | filter id = 1 | derive x = (doc ->> 'label')::numeric | keep x");
     assert_eq!(out.status, "error", "{out:#?}");
+}
+
+#[test]
+fn a_typed_field_is_read_as_text_where_text_is_wanted_and_cast_from_its_text() {
+    let Some(live) = Live::new("jsonuse", 1) else {
+        return;
+    };
+    let out = live.run_read(
+        "gadget | filter id in (1, 2) \
+         | derive a = left(doc.power.watts, 2), b = doc.power.watts || '', c = length(doc.power.watts) \
+         | sort id | keep a, b, c",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let rows: Vec<Vec<Option<&str>>> = out
+        .rows
+        .iter()
+        .map(|r| r.iter().map(|c| c.as_deref()).collect())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            [Some("12"), Some("120"), Some("3")],
+            [Some("80"), Some("80.5"), Some("4")]
+        ]
+    );
+    // Compared with text: the text it is stored as.
+    let out = live.run_read("gadget | filter (doc.power.watts ?? '') = '120' | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(ids(&out), ["1"]);
+    // Cast to int from its text: whole numbers convert, 80.5 fails, as SQL's
+    // `cast(x ->> 'k' as int)` does; it is not rounded to 81.
+    let out = live.run_read("gadget | filter id in (1, 3) | derive w = cast(doc.power.watts as int) | sort id | keep id, w");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [
+            [Some("1".to_string()), Some("120".to_string())],
+            [Some("3".to_string()), Some("200".to_string())]
+        ]
+    );
+    let out = live.run_read("gadget | filter id = 2 | derive w = doc.power.watts::int | keep w");
+    assert_eq!(out.status, "error", "{out:#?}");
+    // Where a number is wanted, it is one: 80.5 < 100 numerically, not as text.
+    let out = live.run_read("gadget | filter (doc.power.watts ?? 1000) < 100 | keep id");
+    assert_eq!(ids(&out), ["2"]);
+}
+
+#[test]
+fn json_sampling_is_spread_over_the_table_bounded_in_time_and_marks_a_cut() {
+    let Some(live) = Live::new("jsonsample", 1) else {
+        return;
+    };
+    // The first half of the rows has one shape and the second half another; a
+    // column nested deeper than the sampler follows.
+    live.exec(
+        "CREATE TABLE evolve (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO evolve SELECT g, CASE WHEN g <= 20000 THEN '{\"old\": 1}' ELSE '{\"new\": 2}' END::jsonb \
+           FROM generate_series(1, 40000) g; \
+         CREATE TABLE deeper (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO deeper VALUES (1, '{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":{\"j\":5}}}}}}}}}}'); \
+         ANALYZE evolve; ANALYZE deeper",
+    );
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    let mut def = introspect(&mut db, &live.schema, 0).expect("introspect");
+    let notes = sample_json(&mut db, &live.schema, &mut def, 200).expect("sample");
+    assert!(notes.is_empty(), "{notes:?}");
+    let shape = |def: &CatalogDef, t: &str| {
+        def.tables
+            .iter()
+            .find(|x| x.name == t)
+            .and_then(|x| x.columns.iter().find(|c| c.name == "doc"))
+            .and_then(|c| c.json.clone())
+    };
+    let evolve = shape(&def, "evolve").expect("evolve shape");
+    assert_eq!(evolve.sampled, 200);
+    assert!(evolve.path(&["old"]).is_some(), "{evolve:#?}");
+    assert!(evolve.path(&["new"]).is_some(), "{evolve:#?}");
+    assert!(!evolve.truncated);
+    // Cut off below the depth limit: marked, and a path beyond it runs untyped.
+    let deeper = shape(&def, "deeper").expect("deeper shape");
+    assert!(deeper.truncated, "{deeper:#?}");
+    let out = live.run_def(
+        "deeper | derive v = doc.a.b.c.d.e.f.g.h.i.j | keep v",
+        def.clone(),
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("5".to_string())]]);
+    // A column whose sample takes too long gets no structure, and a note says so.
+    let mut def = introspect(&mut db, &live.schema, 0).expect("introspect");
+    let notes = sample_json_limited(&mut db, &live.schema, &mut def, 40000, 1).expect("sample");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("evolve.doc: no json structure: its sample took longer")),
+        "{notes:?}"
+    );
+    assert!(shape(&def, "evolve").is_none());
+    // The session's own time limit is back.
+    let r = db.query("SHOW statement_timeout").expect("show");
+    assert_eq!(r.rows[0][0].as_deref(), Some("0"));
 }

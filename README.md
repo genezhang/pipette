@@ -89,8 +89,16 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   `--json-rows N` of its non-null values (default 2000; 0: none), every key path below
   the top-level object with the JSON types seen there (`number`, `string`, `boolean`,
   `object`, `array`) and whether a JSON null or a missing key occurs. Arrays are a type
-  and are not entered. A column with more than 2000 paths (keys that are data, such as
-  dates) gets none. This too is a sample: a key only unsampled rows hold is unknown.
+  and are not entered. The rows are spread over a table much larger than the sample
+  (`TABLESAMPLE SYSTEM ... REPEATABLE`, so the same data gives the same file), not the
+  first ones stored, so a shape that changed over time shows up. This too is a sample: a
+  key only unsampled rows hold is unknown. A sample cut off (keys more than 8 levels
+  down, more than 200,000 nodes, or more than 2000 distinct paths, as when keys are data
+  such as dates) is marked `truncated`: a path it does not list is then read as written,
+  untyped, and is never completed. Each column's query may take 5 s and the whole
+  sampling 60 s; a column not read in time gets no structure, with a note on stderr.
+  Only `pipette catalog` samples; `run` and `describe` without `--catalog` do with
+  `--json-rows N`.
   `pipette catalog --conn ... --merge <file>` prints `<file>` with the structure put into
   its json columns (matched by table and column name) and everything else kept, so a
   catalog with descriptions can be enriched; what it cannot match goes to stderr. A
@@ -145,17 +153,26 @@ there too. A field is nullable even in a `not null` column, since a missing key 
 
 When the catalog has the column's structure (above), a dotted path uses it:
 
-- A field every sampled value holds as a number reads as one (`CAST(specs -> 'panel' ->>
+- A field every sampled value holds as a number reads as one where a number is used
+  (arithmetic, a comparison with a number, `sum`, `max`, ...: `CAST(specs -> 'panel' ->>
   'watts' AS numeric)`), and one of booleans as a boolean; a value of another type then
-  fails the cast when the query runs, never silently. Strings, mixed types, objects and
-  arrays stay text. Explicit `->>` stays text, as in PostgreSQL.
+  fails the cast when the query runs, never silently. Where text is wanted (a text
+  function such as `left` or `lower`, `||`, `like`, a comparison with text, `?? ''`) it
+  is the text it is stored as, as `->>` reads it. A cast casts that text, as
+  `cast(x ->> 'k' as int)` does: 2.5 into an int fails rather than rounding. (jsonb stores
+  a number normalised: `1e2` reads as `100`.) Strings, mixed types, objects and arrays
+  stay text. Explicit `->>` stays text, as in PostgreSQL.
 - A path whose keys skip levels reads the one key path that ends with them, and an
   observation names it: `specs.watts` is `specs.panel.watts`. The column may be skipped
   too: `watts`, `plants.watts` (a relation's name or alias), or `site.watts` through a
   to-one relationship, when the json columns of those rows hold exactly one such path.
   Several: an `unknown_column` error lists them. A path no sampled value holds is an
   `unknown_column` error with the nearest keys; a key the sample missed is read with
-  `->>`, which is not checked. A name that is a column or relationship keeps that meaning.
+  `->>`, which is not checked. A name that means something else is never completed: a
+  column, a relationship, the name or alias of a row in scope, a `let` binding, or a
+  column, derived name or row of an enclosing pipeline (inside `has(...)` a bare `name`
+  that is the enclosing row's column stays the error that asks to qualify it, which also
+  names the json path).
 - `keep specs.panel.watts` keeps the field as a column named `watts`.
 Strings are single-quoted; a double-quoted word is always an identifier. Dates are
 `date '2026-01-31'` and `timestamp '2026-01-31 10:00:00'` (no time zone offset; a

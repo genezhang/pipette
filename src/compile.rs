@@ -660,6 +660,9 @@ struct CExpr {
     /// is not a number): the span of what the program wrote, for the cast that
     /// reads it as a number.
     json_text: Option<Span>,
+    /// A json field typed by its sampled values (`CAST(x ->> 'k' AS numeric)`):
+    /// the field as text, which a use that wants text reads instead.
+    json_raw: Option<Box<CExpr>>,
 }
 
 impl CExpr {
@@ -679,6 +682,7 @@ impl CExpr {
             is_str_lit: None,
             is_null_lit: false,
             json_text: None,
+            json_raw: None,
         }
     }
 
@@ -703,6 +707,40 @@ impl CExpr {
             }
         }
         self
+    }
+}
+
+/// A typed json field used where text is wanted (a text function, `||`, `like`,
+/// a comparison with text, a cast) is read as the text it is stored as.
+fn read_as_text(c: &mut CExpr) {
+    if let Some(raw) = c.json_raw.take() {
+        let ncols = c.ncols.take();
+        *c = *raw;
+        c.ncols = ncols;
+    }
+}
+
+/// The two sides of a comparison: a typed json field beside text is read as text.
+fn text_beside(a: &mut CExpr, b: &mut CExpr) {
+    if b.ty == Type::Text {
+        read_as_text(a);
+    }
+    if a.ty == Type::Text {
+        read_as_text(b);
+    }
+}
+
+/// A name as a program writes it: quoted when it is not a plain word.
+fn name_text(n: &str) -> String {
+    let plain = n
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if plain {
+        n.to_string()
+    } else {
+        format!("\"{}\"", n.replace('"', "\"\""))
     }
 }
 
@@ -1189,29 +1227,6 @@ fn arrows(keys: &[&str]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// A field read as text, cast to the one type every sampled value at its path had:
-/// `CAST(x ->> 'k' AS numeric)` for numbers, `boolean` for booleans. A value of
-/// another type then fails the cast when the query runs. Strings, mixed types,
-/// objects and arrays stay text.
-fn typed_field(chain: Expr, def: &JsonPathDef) -> Expr {
-    let ty = match def.scalar() {
-        Some("number") => "num",
-        Some("boolean") => "bool",
-        _ => return chain,
-    };
-    let span = chain.span;
-    Expr {
-        kind: ExprKind::Call {
-            name: Ident {
-                name: format!("cast {ty}"),
-                span,
-            },
-            args: vec![chain],
-        },
-        span,
-    }
 }
 
 fn tested_col(rel: &Rel, p: &[Ident]) -> Option<u32> {
@@ -1701,16 +1716,24 @@ impl<'a> Cx<'a> {
 
     /// `doc.panel.watts` past a json column `doc` reads the field, as
     /// `doc -> 'panel' ->> 'watts'`: the longest prefix that names a json column is the
-    /// column, and the rest are keys, the last read as text.
-    /// `Some(Err(()))`: the path is ambiguous, and that has been reported.
-    fn json_path(&mut self, rel: &Rel, path: &[Ident]) -> Option<Result<Expr, ()>> {
-        Some(self.json_resolve(rel, path)?.map(|(full, k, def)| {
-            let chain = json_chain(&full, k);
-            match def {
-                Some(def) => typed_field(chain, def),
-                None => chain,
-            }
-        }))
+    /// column, and the rest are keys, the last read as text. A field every sampled
+    /// value holds as a number is cast to one (`CAST(... AS numeric)`), a boolean
+    /// field to boolean, so a value of another type fails the cast when the query
+    /// runs; where text is wanted, the field is read as text (see [`read_as_text`]).
+    /// `None`: not a json path. Unknown: the path is wrong, and that has been reported.
+    fn json_field(&mut self, rel: &Rel, path: &[Ident], ctx: &mut Ctx) -> Option<CExpr> {
+        let Ok((full, k, def)) = self.json_resolve(rel, path)? else {
+            return Some(CExpr::unknown());
+        };
+        let t = self.expr(rel, &json_chain(&full, k), ctx);
+        let (sql_ty, ty) = match def.and_then(|d| d.scalar()) {
+            Some("number") => ("numeric", Type::Num),
+            Some("boolean") => ("boolean", Type::Bool),
+            _ => return Some(t),
+        };
+        let mut c = CExpr::new(format!("CAST({} AS {sql_ty})", t.sql), 7, ty).with_parts(&[&t]);
+        c.json_raw = Some(Box::new(t));
+        Some(c)
     }
 
     /// The longest prefix of `path` that names a json column (`k`).
@@ -1770,6 +1793,11 @@ impl<'a> Cx<'a> {
         if let Some(def) = shape.path(&keys) {
             return Some(Ok((path.to_vec(), k, Some(def))));
         }
+        // A sample cut off (by depth or size) does not list every path: one it
+        // does not list is read as written, untyped.
+        if shape.truncated {
+            return Some(Ok((path.to_vec(), k, None)));
+        }
         // Keys that skip levels: `doc.risk_level` for `doc.risk.risk_level`, when one
         // path of the column ends with them.
         let ends: Vec<&JsonPathDef> = shape
@@ -1778,6 +1806,8 @@ impl<'a> Cx<'a> {
             .filter(|p| p.path.len() > keys.len() && ends_with(&p.path, &keys))
             .collect();
         let col_text = path_text(&path[..k]);
+        let col_written: Vec<String> = path[..k].iter().map(|i| name_text(&i.name)).collect();
+        let col_written = col_written.join(".");
         let span = path_span(path);
         match ends.as_slice() {
             [def] => {
@@ -1786,7 +1816,7 @@ impl<'a> Cx<'a> {
                     name: n.clone(),
                     span,
                 }));
-                self.json_completed(path, &full);
+                self.json_completed(path, &full, shape.sampled);
                 Some(Ok((full, k, Some(def))))
             }
             [] => {
@@ -1816,14 +1846,14 @@ impl<'a> Cx<'a> {
                         "unknown_column",
                         span,
                         format!(
-                            "'{col_text}' has no key path '{}' in the {} values the catalog sampled",
+                            "'{col_text}' has no key path '{}' in a sample of {} of its values",
                             keys.join("."),
                             shape.sampled
                         ),
                     )
                     .candidates(candidates)
                     .fix_strings(vec![format!(
-                        "if values the catalog did not sample hold it, read it with `->>`: `{col_text} {}`",
+                        "if values outside the sample hold it, read it with `->>`: `{col_written} {}`",
                         arrows(&keys)
                     )]),
                 );
@@ -1856,8 +1886,48 @@ impl<'a> Cx<'a> {
     /// `shipments.incident_record.risk.risk_level`. The rows it may skip to are this
     /// row's (each json column of it, or of the relation the first name gives) and
     /// those of to-one relationships (`store.phone`). Only sampled structure counts.
-    fn json_candidates(&self, rel: &Rel, path: &[Ident]) -> Vec<Vec<Ident>> {
-        fn add(out: &mut Vec<Vec<Ident>>, col: Vec<Ident>, shape: &JsonShape, keys: &[Ident]) {
+    fn json_candidates(&self, rel: &Rel, path: &[Ident]) -> Vec<(Vec<Ident>, u64)> {
+        if self.completion_blocked(rel, path) {
+            return Vec::new();
+        }
+        self.json_candidates_all(rel, path)
+    }
+
+    /// A name that means something in some scope is never read as a json key: a
+    /// column, derived name, row name or relation of an enclosing pipeline, a
+    /// binding, the name of a relation in scope (bare), or a relationship.
+    fn completion_blocked(&self, rel: &Rel, path: &[Ident]) -> bool {
+        let first = path[0].name.as_str();
+        let outer = self
+            .outer
+            .iter()
+            .flatten()
+            .any(|c| c.name == first || c.qual.as_deref() == Some(first))
+            || self.outer_tables.iter().flatten().any(|t| t == first);
+        if outer || self.lets.contains_key(first) {
+            return true;
+        }
+        if path.len() == 1 {
+            rel.ents.iter().any(|e| e.qual == first || e.table == first)
+                || rel.cols.iter().any(|c| c.qual.as_deref() == Some(first))
+                || !matches!(self.resolve_rel_path(rel, path), RelPath::NotRel)
+        } else {
+            matches!(
+                self.resolve_rel_path(rel, path),
+                RelPath::Found { column: None, .. }
+            )
+        }
+    }
+
+    /// [`Self::json_candidates`] without the names it must not take, each with the
+    /// number of values its column's sample held.
+    fn json_candidates_all(&self, rel: &Rel, path: &[Ident]) -> Vec<(Vec<Ident>, u64)> {
+        fn add(
+            out: &mut Vec<(Vec<Ident>, u64)>,
+            col: Vec<Ident>,
+            shape: &JsonShape,
+            keys: &[Ident],
+        ) {
             let k: Vec<&str> = keys.iter().map(|i| i.name.as_str()).collect();
             let span = path_span(keys);
             for p in shape.paths.iter().filter(|p| ends_with(&p.path, &k)) {
@@ -1866,8 +1936,8 @@ impl<'a> Cx<'a> {
                     name: n.clone(),
                     span,
                 }));
-                if !out.iter().any(|o| path_text(o) == path_text(&full)) {
-                    out.push(full);
+                if !out.iter().any(|(o, _)| path_text(o) == path_text(&full)) {
+                    out.push((full, shape.sampled));
                 }
             }
         }
@@ -1883,7 +1953,8 @@ impl<'a> Cx<'a> {
                 .column(name)?
                 .json
                 .as_ref()
-                .filter(|s| s.known())
+                // A cut-off sample cannot say that one path is the only one.
+                .filter(|s| s.known() && !s.truncated)
         };
         let mut out = Vec::new();
         // This row's json columns (a bare name, or keys from below the column).
@@ -1949,7 +2020,7 @@ impl<'a> Cx<'a> {
                 .last()
                 .map_or_else(|| rel.ents[ent].table.clone(), |h| h.to.clone());
             for c in cat.table(&table).iter().flat_map(|t| &t.columns) {
-                if let Some(shape) = c.json.as_ref().filter(|s| s.known()) {
+                if let Some(shape) = c.json.as_ref().filter(|s| s.known() && !s.truncated) {
                     let mut col = path[..n].to_vec();
                     col.push(id(&c.name));
                     add(&mut out, col, shape, &path[n..]);
@@ -1965,19 +2036,27 @@ impl<'a> Cx<'a> {
         let found = self.json_candidates(rel, path);
         match found.as_slice() {
             [] => None,
-            [full] => {
-                self.json_completed(path, full);
-                let Some(Ok(x)) = self.json_path(rel, full) else {
-                    return Some(CExpr::unknown());
-                };
-                let mut c = self.expr(rel, &x, ctx);
+            [(full, sampled)] => {
+                self.json_completed(path, full, *sampled);
+                let before = self.diags.len();
+                let mut c = self.json_field(rel, full, ctx)?;
+                // What the program wrote is what a diagnostic about the field names.
+                let (written, read) = (path_text(path), path_text(full));
+                for d in &mut self.diags[before..] {
+                    if d.kind == "not_grouped" {
+                        d.message = format!(
+                            "'{written}' (the json field {read}) is neither a group key nor inside an aggregate"
+                        );
+                    }
+                }
+
                 if c.nullable {
                     c.ncols = tested_col(rel, path).map(|id| BTreeSet::from([id]));
                 }
                 Some(c)
             }
             many => {
-                let c: Vec<String> = many.iter().map(|p| path_text(p)).collect();
+                let c: Vec<String> = many.iter().map(|(p, _)| path_text(p)).collect();
                 self.err(
                     Diagnostic::error(
                         "unknown_column",
@@ -2029,12 +2108,12 @@ impl<'a> Cx<'a> {
     }
 
     /// Say which path a path with skipped keys was read as: an observation when run.
-    fn json_completed(&mut self, written: &[Ident], full: &[Ident]) {
+    fn json_completed(&mut self, written: &[Ident], full: &[Ident], sampled: u64) {
         self.err(Diagnostic::warning(
             "json_path",
             path_span(written),
             format!(
-                "'{}' is read as '{}', the one json key path here that ends with it",
+                "'{}' is read as '{}', the one json key path here that ends with it in a sample of {sampled} values",
                 path_text(written),
                 path_text(full)
             ),
@@ -2227,10 +2306,26 @@ impl<'a> Cx<'a> {
                 candidates.push(c);
             }
         }
-        // Fields of the row's json columns spelled like it (`temp_value` for `Temp_Value`).
+        // Fields of the row's json columns spelled like it (`temp_value` for `Temp_Value`);
+        // not a one- or two-letter key that any name contains.
         for c in near(last, &self.json_fields(rel)) {
-            if !candidates.contains(&c) {
+            let tail = c.rsplit('.').next().unwrap_or(&c);
+            let close = tail.chars().count().min(last.chars().count()) >= 3
+                || tail.eq_ignore_ascii_case(last);
+            if close && !candidates.contains(&c) {
                 candidates.push(c);
+            }
+        }
+        // `keep except watts`, `sort watts` where a column is wanted: the name is a
+        // json field here, which a column-only position does not read.
+        if let [(full, _)] = self.json_candidates(rel, path).as_slice() {
+            let full = path_text(full);
+            fixes.push(format!(
+                "'{text}' is the json field `{full}` here, not a column: an expression reads it (`derive {} = {full}`), a column-only position does not",
+                path[path.len() - 1].name
+            ));
+            if !candidates.contains(&full) {
+                candidates.insert(0, full);
             }
         }
         let mut d = Diagnostic::error(
@@ -2257,9 +2352,25 @@ impl<'a> Cx<'a> {
                 .filter_map(|c| c.qual.as_ref().map(|q| format!("{q}.{}", c.name)))
                 .collect();
             if let Some(q) = outer.first() {
-                d = d.fix_strings(vec![format!(
+                let mut fixes = vec![format!(
                     "a column of the enclosing row must be qualified: `{q}`"
-                )]);
+                )];
+                // The name is also a key of this row's json: never taken silently.
+                let json: Vec<String> = self
+                    .json_candidates_all(rel, path)
+                    .iter()
+                    .map(|(p, _)| path_text(p))
+                    .collect();
+                if !json.is_empty() {
+                    fixes.push(format!(
+                        "or, for the json field of this row, write its path: {}",
+                        json.iter()
+                            .map(|p| format!("`{p}`"))
+                            .collect::<Vec<_>>()
+                            .join(" or ")
+                    ));
+                }
+                d = d.fix_strings(fixes);
             }
         }
         self.err(d);
@@ -6078,18 +6189,13 @@ impl<'a> Cx<'a> {
                     CExpr::unknown()
                 }
                 Found::None => {
-                    match self.json_path(rel, path) {
-                        Some(Ok(x)) => {
-                            let mut c = self.expr(rel, &x, ctx);
-                            // Null bookkeeping knows the field by the path as written,
-                            // which is what `x.a.b is not null` names.
-                            if c.nullable {
-                                c.ncols = tested_col(rel, path).map(|id| BTreeSet::from([id]));
-                            }
-                            return c;
+                    if let Some(mut c) = self.json_field(rel, path, ctx) {
+                        // Null bookkeeping knows the field by the path as written,
+                        // which is what `x.a.b is not null` names.
+                        if c.nullable {
+                            c.ncols = tested_col(rel, path).map(|id| BTreeSet::from([id]));
                         }
-                        Some(Err(())) => return CExpr::unknown(),
-                        None => {}
+                        return c;
                     }
                     match self.navigate(rel, path, ctx) {
                         Some(x) => x,
@@ -6142,6 +6248,19 @@ impl<'a> Cx<'a> {
                 // the comparison is silently false. The literal is read as the
                 // column is stored.
                 let (mut a, mut b) = (a, b);
+                if matches!(
+                    op,
+                    BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                        | BinOp::Same
+                        | BinOp::Default
+                ) {
+                    text_beside(&mut a, &mut b);
+                }
                 if matches!(
                     op,
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
@@ -6402,7 +6521,10 @@ impl<'a> Cx<'a> {
                 list,
                 negated,
             } => {
-                let c = self.expr(rel, expr, ctx);
+                let mut c = self.expr(rel, expr, ctx);
+                if list.iter().any(|i| matches!(i.kind, ExprKind::Str(_))) {
+                    read_as_text(&mut c);
+                }
                 self.site(ctx, &c, expr.span, &CMP_FIXES);
                 let mut parts = vec![c.clone()];
                 for item in list {
@@ -6951,7 +7073,9 @@ impl<'a> Cx<'a> {
             _ => None,
         };
         if let (Some(op), [a, b]) = (like, args) {
-            let (a, b) = (self.expr(rel, a, ctx), self.expr(rel, b, ctx));
+            let (mut a, mut b) = (self.expr(rel, a, ctx), self.expr(rel, b, ctx));
+            read_as_text(&mut a);
+            read_as_text(&mut b);
             for x in [&a, &b] {
                 if x.ty != Type::Text && x.ty != Type::Unknown {
                     self.err(Diagnostic::error(
@@ -7033,11 +7157,13 @@ impl<'a> Cx<'a> {
             }
         }
         if let ("between" | "not between", [x, lo, hi]) = (name.name.as_str(), args) {
-            let (x, lo, hi) = (
+            let (mut x, mut lo, mut hi) = (
                 self.expr(rel, x, ctx),
                 self.expr(rel, lo, ctx),
                 self.expr(rel, hi, ctx),
             );
+            text_beside(&mut x, &mut lo);
+            text_beside(&mut x, &mut hi);
             self.comparable(&x, &lo, e.span);
             self.comparable(&x, &hi, e.span);
             let fixes = [
@@ -7075,7 +7201,9 @@ impl<'a> Cx<'a> {
             return c;
         }
         if let ("||", [a, b]) = (name.name.as_str(), args) {
-            let (a, b) = (self.expr(rel, a, ctx), self.expr(rel, b, ctx));
+            let (mut a, mut b) = (self.expr(rel, a, ctx), self.expr(rel, b, ctx));
+            read_as_text(&mut a);
+            read_as_text(&mut b);
             for x in [&a, &b] {
                 if x.ty != Type::Text && x.ty != Type::Unknown {
                     self.err(
@@ -7116,7 +7244,14 @@ impl<'a> Cx<'a> {
                 "bool" | "boolean" => Some(("boolean", Type::Bool)),
                 _ => None,
             };
-            let x = self.expr(rel, x, ctx);
+            let mut x = self.expr(rel, x, ctx);
+            // A typed json field cast to another type is cast from its text, as
+            // `cast(x ->> 'k' as int)` is: 2.5 into an int fails, it is not rounded.
+            if let Some((_, to)) = target {
+                if !(x.ty == Type::Bool && to == Type::Int) {
+                    read_as_text(&mut x);
+                }
+            }
             if x.ty == Type::Json && matches!(target, Some((_, Type::Text))) {
                 self.err(
                     Diagnostic::error(
@@ -7322,7 +7457,22 @@ impl<'a> Cx<'a> {
                 ),
             ));
         }
-        let cs: Vec<CExpr> = args.iter().map(|a| self.expr(rel, a, ctx)).collect();
+        let mut cs: Vec<CExpr> = args.iter().map(|a| self.expr(rel, a, ctx)).collect();
+        // The text arguments: a typed json field there is read as text.
+        let text_args: &[usize] = match fname {
+            "substring" | "substr" | "split_part" | "left" | "right" | "trim" | "lower"
+            | "upper" | "length" | "char_length" | "initcap" | "ltrim" | "rtrim" | "btrim"
+            | "to_date" | "to_number" => &[0],
+            "strpos" => &[0, 1],
+            "lpad" | "rpad" => &[0, 2],
+            "replace" | "translate" | "regexp_replace" => &[0, 1, 2, 3],
+            _ => &[],
+        };
+        for (i, c) in cs.iter_mut().enumerate() {
+            if text_args.contains(&i) || matches!(fname, "concat" | "concat_ws") {
+                read_as_text(c);
+            }
+        }
         // Positions, lengths and parts of a date are ints in PostgreSQL:
         // left(text, numeric) does not exist. A `/` gives a fraction here.
         let int_args: &[usize] = match fname {
