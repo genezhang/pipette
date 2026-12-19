@@ -1788,12 +1788,20 @@ impl<'a> Cx<'a> {
         // A sample cut off (by depth or size) lists every key only down to some
         // level. A key below that level that it does not list is read as written,
         // untyped, and said to be unchecked; one at a fully listed level is checked.
+        // The longest prefix of the keys the sample lists, and whether a key can be
+        // below it: not when it is a level the sample walked whole and no value
+        // there was an object.
+        let have = (0..=keys.len())
+            .rev()
+            .find(|&n| n == 0 || shape.path(&keys[..n]).is_some())
+            .unwrap_or(0);
+        let scalar_prefix = have > 0
+            && shape.listed_depth.is_none_or(|d| have <= d)
+            && shape
+                .path(&keys[..have])
+                .is_some_and(|p| !p.types.iter().any(|t| t == "object"));
         if let Some(depth) = shape.listed_depth {
-            let have = (0..=keys.len())
-                .rev()
-                .find(|&n| n == 0 || shape.path(&keys[..n]).is_some())
-                .unwrap_or(0);
-            if have + 1 > depth {
+            if have + 1 > depth && !scalar_prefix {
                 self.err(Diagnostic::warning(
                     "json_unchecked",
                     path_span(path),
@@ -1865,16 +1873,22 @@ impl<'a> Cx<'a> {
                         .take(10)
                         .collect();
                 }
+                // In a cut-off sample the keys may be a path that skips levels into
+                // the part not walked.
+                let message = match shape.listed_depth {
+                    Some(d) if !scalar_prefix => format!(
+                        "'{col_text}' has no key path '{}' in the {d} level(s) its sample of {} values lists whole; the sample was cut off below that, so it may be deeper: write its full path",
+                        keys.join("."),
+                        shape.sampled
+                    ),
+                    _ => format!(
+                        "'{col_text}' has no key path '{}' in a sample of {} of its values",
+                        keys.join("."),
+                        shape.sampled
+                    ),
+                };
                 self.err(
-                    Diagnostic::error(
-                        "unknown_column",
-                        span,
-                        format!(
-                            "'{col_text}' has no key path '{}' in a sample of {} of its values",
-                            keys.join("."),
-                            shape.sampled
-                        ),
-                    )
+                    Diagnostic::error("unknown_column", span, message)
                     .candidates(candidates)
                     .fix_strings(vec![format!(
                         "if values outside the sample hold it, read it with `->>`: `{col_written} {}`",

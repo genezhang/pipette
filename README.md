@@ -96,11 +96,14 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   sample cut off (keys more than 8 levels down, more than 200,000 nodes, or more than 2000
   distinct paths, as when keys are data such as dates) records `listed_depth`, the levels
   it lists whole (keys are walked a level at a time). A key at such a level is checked as
-  usual; one below them that the sample does not list is read as written, untyped, with
-  an observation that it is unchecked. Keys that skip levels in a cut-off sample are not
+  usual (and nothing is read below a listed key whose values were never objects); one
+  below them that the sample does not list is read as written, untyped, with an
+  observation that it is unchecked. Keys that skip levels in a cut-off sample are not
   completed (the error offers what is listed). Each column's query may take 5 s and the
-  whole sampling 60 s; a column not read in time gets no structure (or one from the first
-  rows stored), with a note on stderr.
+  whole sampling 60 s (a column's queries share what is left of it); a spread sample that
+  takes too long is replaced by the first rows stored, and a column not read in time gets
+  no structure, each with a note on stderr. The sample is drawn for non-null values, using
+  the planner's null fraction.
   Only `pipette catalog` samples; `run` and `describe` without `--catalog` do with
   `--json-rows N`.
   `pipette catalog --conn ... --merge <file>` prints `<file>` with the structure put into

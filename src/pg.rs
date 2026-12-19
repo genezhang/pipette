@@ -261,11 +261,17 @@ pub fn sample_json_limited(
         return Ok(notes);
     }
     let start = std::time::Instant::now();
-    let previous = db
-        .query("SHOW statement_timeout")
-        .ok()
-        .and_then(|r| r.rows.first().map(|row| cell(row, 0)));
-    let _ = db.query(&format!("SET statement_timeout = {column_timeout_ms}"));
+    let show = |db: &mut dyn Database, name: &str| {
+        db.query(&format!("SHOW {name}"))
+            .ok()
+            .and_then(|r| r.rows.first().map(|row| cell(row, 0)))
+    };
+    let previous = show(db, "statement_timeout");
+    // The walk's cost estimate is large enough to trigger JIT compilation, which
+    // takes longer than reading a small sample does.
+    let previous_jit = show(db, "jit");
+    let _ = db.query("SET jit = off");
+    let deadline = start + std::time::Duration::from_secs(JSON_TOTAL_SECONDS);
     for t in &mut def.tables {
         for c in &mut t.columns {
             if Type::parse(&c.ty) != Type::Json {
@@ -293,35 +299,63 @@ pub fn sample_json_limited(
                 .and_then(|r| r.rows.first().map(|row| cell(row, 0)))
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(-1.0);
-            // A row-level random sample of about three times the rows wanted, then
+            // The share of rows where the column is not null, from the planner's
+            // statistics (1 without them): the sample is drawn for non-null values.
+            let nonnull: f64 = db
+                .query(&format!(
+                    "SELECT avg(1 - null_frac)::text FROM pg_catalog.pg_stats \
+                     WHERE schemaname = {} AND tablename = {} AND attname = {}",
+                    lit(schema),
+                    lit(&t.name),
+                    lit(&c.name)
+                ))
+                .ok()
+                .and_then(|r| r.rows.first().map(|row| cell(row, 0)))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1.0f64)
+                .max(0.001);
+            // A row-level random sample of about three times the values wanted, then
             // those in a fixed pseudo-random order: spread over every page and
-            // partition, and the same catalog from the same data. A table not much
-            // larger than the sample is ordered whole. The rows as stored come first
-            // only when that takes too long.
-            let mut attempts: Vec<(String, bool)> = Vec::new();
-            if estimate > rows as f64 * 1.5 {
-                let pct = (300.0 * rows as f64 / estimate).min(100.0);
-                attempts.push((
-                    format!("{table} TABLESAMPLE BERNOULLI ({pct:.6}) REPEATABLE (0)"),
-                    true,
-                ));
-            }
-            attempts.push((table.clone(), true));
-            attempts.push((table.clone(), false));
+            // partition, and the same catalog from the same data (a short sample is
+            // drawn once more, larger). A table not much larger than the sample is
+            // ordered whole. The rows as stored are read only when a spread sample
+            // takes too long.
+            let col = ident(&c.name);
+            let ask = |db: &mut dyn Database, from: &str, spread: bool| {
+                attempt(
+                    db,
+                    deadline,
+                    column_timeout_ms,
+                    &sample_sql(&col, from, rows, spread),
+                )
+            };
+            let values = estimate * nonnull;
             let mut result = Err(String::new());
+            if values > rows as f64 * 1.5 {
+                let bernoulli =
+                    |pct: f64| format!("{table} TABLESAMPLE BERNOULLI ({pct:.6}) REPEATABLE (0)");
+                let pct = (300.0 * rows as f64 / values).min(100.0);
+                result = ask(db, &bernoulli(pct), true);
+                let got = result.as_ref().map_or(0, |r| sampled_of(&r.rows));
+                if result.is_ok() && got < rows as u64 && pct < 100.0 {
+                    let more = (pct * 1.5 * rows as f64 / got.max(1) as f64).min(100.0);
+                    let again = ask(db, &bernoulli(more), true);
+                    if again.as_ref().is_ok_and(|r| sampled_of(&r.rows) > got) {
+                        result = again;
+                    }
+                }
+            }
+            let timed_out =
+                |r: &Result<QueryResult, String>| matches!(r, Err(e) if e.contains("57014"));
+            // Refused, or empty from a sparse column: the whole table, ordered.
+            if !timed_out(&result) && !result.as_ref().is_ok_and(|r| sampled_of(&r.rows) > 0) {
+                result = ask(db, &table, true);
+            }
+            // Too slow (a second ordered read would be too): the rows as stored.
             let mut first_rows = false;
-            for (from, spread) in &attempts {
-                let timed_out = matches!(&result, Err(e) if e.contains("57014"));
-                if !spread && !timed_out {
-                    break;
-                }
-                result = db.query(&sample_sql(&ident(&c.name), from, rows, *spread));
-                // A sample the server refuses, or empty from a sparse column, is
-                // read again from the whole table.
-                if matches!(&result, Ok(r) if sampled_of(&r.rows) > 0) {
-                    first_rows = !spread;
-                    break;
-                }
+            if timed_out(&result) {
+                result = ask(db, &table, false);
+                first_rows = result.is_ok();
             }
             if first_rows {
                 notes.push(format!(
@@ -343,11 +377,30 @@ pub fn sample_json_limited(
             };
         }
     }
-    let _ = db.query(&match previous {
-        Some(p) => format!("SET statement_timeout = {}", lit(&p)),
-        None => "RESET statement_timeout".to_string(),
-    });
+    for (name, value) in [("statement_timeout", previous), ("jit", previous_jit)] {
+        let _ = db.query(&match value {
+            Some(v) => format!("SET {name} = {}", lit(&v)),
+            None => format!("RESET {name}"),
+        });
+    }
     Ok(notes)
+}
+
+/// Run one sampling query, limited to `column_ms` and to what is left before
+/// `deadline`; past it, the query is not sent and the answer is a timeout.
+fn attempt(
+    db: &mut dyn Database,
+    deadline: std::time::Instant,
+    column_ms: u64,
+    sql: &str,
+) -> Result<QueryResult, String> {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let ms = column_ms.min(left.as_millis() as u64);
+    if ms == 0 {
+        return Err("the sampling time ran out (SQLSTATE 57014)".to_string());
+    }
+    let _ = db.query(&format!("SET statement_timeout = {ms}"));
+    db.query(sql)
 }
 
 /// The rows [`shape_of`] reads, for the json column `col` of the rows `from`.

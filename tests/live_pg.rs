@@ -625,4 +625,77 @@ fn json_sampling_is_spread_over_the_table_bounded_in_time_and_marks_a_cut() {
     // The session's own time limit is back.
     let r = db.query("SHOW statement_timeout").expect("show");
     assert_eq!(r.rows[0][0].as_deref(), Some("0"));
+    let r = db.query("SHOW jit").expect("show");
+    assert_eq!(r.rows[0][0].as_deref(), Some("on"));
+}
+
+#[test]
+fn json_sampling_cuts_by_nodes_level_by_level_and_falls_back_to_the_first_rows() {
+    let Some(live) = Live::new("jsoncut", 1) else {
+        return;
+    };
+    // `wide`: 2000 values of 150 keys under `a` (more nodes than the sampler reads),
+    // and a number `n`; `sparse`: a value in 5% of the rows; `huge`: two million rows.
+    live.exec(
+        "CREATE TABLE wide (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO wide SELECT g, jsonb_build_object('n', 5, 'a', \
+           (SELECT jsonb_object_agg('k' || i, i) FROM generate_series(1, 150) i)) \
+           FROM generate_series(1, 2000) g; \
+         CREATE TABLE sparse (id int PRIMARY KEY, doc jsonb); \
+         INSERT INTO sparse SELECT g, CASE WHEN g % 20 = 0 THEN '{\"s\": 1}'::jsonb END \
+           FROM generate_series(1, 40000) g; \
+         CREATE TABLE huge (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO huge SELECT g, '{\"h\": 1}' FROM generate_series(1, 2000000) g; \
+         ANALYZE wide; ANALYZE sparse; ANALYZE huge",
+    );
+    let shape = |def: &CatalogDef, t: &str| {
+        def.tables
+            .iter()
+            .find(|x| x.name == t)
+            .and_then(|x| x.columns.iter().find(|c| c.name == "doc"))
+            .and_then(|c| c.json.clone())
+    };
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    let mut def = introspect(&mut db, &live.schema, 0).expect("introspect");
+    let notes = sample_json(&mut db, &live.schema, &mut def, 2000).expect("sample");
+    assert!(notes.is_empty(), "{notes:?}");
+    // The node limit cut the second level: the first is listed whole.
+    let wide = shape(&def, "wide").expect("wide");
+    assert_eq!(wide.listed_depth, Some(1), "{:?}", wide.listed_depth);
+    // A sparse column still gets as many values as asked for.
+    assert_eq!(shape(&def, "sparse").expect("sparse").sampled, 2000);
+    // Below the listed level: unchecked, and it runs.
+    let out = live.run_def(
+        "wide | filter (doc.a.zzz ?? '') = '' | group : n = count()",
+        def.clone(),
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("2000".to_string())]]);
+    assert!(
+        out.observations.iter().any(|o| o.kind == "json_unchecked"),
+        "{:#?}",
+        out.observations
+    );
+    // At the listed level: checked. Below a number nothing can be.
+    let out = live.run_def(
+        "wide | filter doc.n.x is null | group : n = count()",
+        def.clone(),
+    );
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    let out = live.run_def(
+        "wide | filter doc.zz is null | group : n = count()",
+        def.clone(),
+    );
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    // A spread sample that takes too long: the rows as stored, with a note.
+    let mut def = introspect(&mut db, &live.schema, 0).expect("introspect");
+    def.tables.retain(|t| t.name == "huge");
+    let notes = sample_json_limited(&mut db, &live.schema, &mut def, 200, 10).expect("sample");
+    assert_eq!(
+        notes,
+        ["huge.doc: json structure from the first rows stored: a spread sample took longer than 10 ms"]
+    );
+    let huge = shape(&def, "huge").expect("huge");
+    assert_eq!(huge.sampled, 200);
+    assert!(huge.path(&["h"]).is_some());
 }

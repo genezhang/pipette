@@ -257,8 +257,23 @@ fn a_path_beyond_a_cut_off_sample_is_read_as_written_untyped() {
     assert_eq!(d.kind, "unknown_column");
     assert_eq!(d.candidates[0], "deep.a.level");
     assert_eq!(
-        error("gadget | filter deep.zz > 1 | keep id").kind,
+        error("gadget | filter deep.zz.y > 1 | keep id").kind,
         "unknown_column"
+    );
+    // A key at a listed level may still be deeper, below the cut: the error says so.
+    let d = error("gadget | filter deep.zz > 1 | keep id");
+    assert_eq!(d.kind, "unknown_column");
+    assert!(
+        d.message
+            .contains("the sample was cut off below that, so it may be deeper"),
+        "{d:#?}"
+    );
+    // Below a listed number nothing can be: an error, not an unchecked null.
+    let d = error("gadget | filter deep.a.level.x is null | keep id");
+    assert_eq!(d.kind, "unknown_column");
+    assert!(
+        d.message.contains("in a sample of 4 of its values"),
+        "{d:#?}"
     );
     // Keys that skip a level are not completed (other paths may end with them),
     // but the one listed is offered.
