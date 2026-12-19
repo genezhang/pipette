@@ -8,7 +8,7 @@
 #![cfg(feature = "runner")]
 
 use pipette::catalog::CatalogDef;
-use pipette::pg::{introspect, sample_json, sample_json_limited, PgDatabase};
+use pipette::pg::{introspect, list_json_values, sample_json, sample_json_limited, PgDatabase};
 use pipette::{run, Catalog, Database, Options, RunOptions, RunOutput};
 
 const CATALOG: &str = r#"{
@@ -106,8 +106,9 @@ impl Live {
     /// The catalog as `pipette catalog` reads it from this schema, json structure included.
     fn read_catalog(&self) -> CatalogDef {
         let mut db = PgDatabase::connect(&self.conn).expect("connect");
-        let mut def = introspect(&mut db, &self.schema, 12).expect("introspect");
+        let mut def = introspect(&mut db, &self.schema, 20).expect("introspect");
         sample_json(&mut db, &self.schema, &mut def, 2000).expect("sample json");
+        list_json_values(&mut db, &self.schema, &mut def, 20).expect("json values");
         def
     }
 
@@ -742,6 +743,82 @@ const TICKETS: &str = "CREATE TABLE ticket (id int PRIMARY KEY, w numeric, doc j
        'kind', CASE WHEN g % 3 = 0 THEN 'feature' ELSE 'bug' END, \
        'title', 'Ticket ' || g, 'owner', jsonb_build_object('name', 'Ann ' || g)) \
      FROM generate_series(1, 10) g; ANALYZE ticket";
+
+#[test]
+fn the_catalog_lists_the_values_of_a_json_string_leaf_with_few_of_them() {
+    let Some(live) = Live::new("jsonvalues", 1) else {
+        return;
+    };
+    live.exec(TICKETS);
+    let def = live.read_catalog();
+    let doc = def
+        .tables
+        .iter()
+        .find(|t| t.name == "ticket")
+        .and_then(|t| t.columns.iter().find(|c| c.name == "doc"))
+        .and_then(|c| c.json.clone())
+        .expect("ticket.doc structure");
+    let values = |path: &[&str]| {
+        doc.paths
+            .iter()
+            .find(|p| p.path == path)
+            .unwrap_or_else(|| panic!("{path:?}: {:#?}", doc.paths))
+            .values
+            .clone()
+    };
+    assert_eq!(
+        values(&["kind"]),
+        Some(vec!["bug".to_string(), "feature".to_string()])
+    );
+    // One value per row is no code list.
+    assert_eq!(values(&["title"]), None);
+    assert_eq!(values(&["owner", "name"]), None);
+    // A literal that is not one of the listed values is an error naming them,
+    // read as a dotted path or with `->>`, in a filter or an aggregate's `where`.
+    for src in [
+        "ticket | filter doc.kind = 'Bug' | keep id",
+        "ticket | filter doc ->> 'kind' in ('bug', 'features') | keep id",
+        "ticket | group : n = count() where doc.kind = 'defect'",
+    ] {
+        let out = live.run_read(src);
+        assert_eq!(out.status, "rejected", "{src}: {out:#?}");
+        let d = &out.diagnostics[0];
+        assert_eq!(d.kind, "unknown_value", "{src}: {d:#?}");
+        assert!(d.message.contains("'bug', 'feature'"), "{}", d.message);
+    }
+    let out = live.run_read("ticket | filter doc.kind = 'bug' | group : n = count()");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("7".to_string())]]);
+    // A leaf with no list is looked up in the data: another case is reported.
+    let out = live.run_read("ticket | filter doc.title = 'ticket 3' | keep id");
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "value_spelling", "{out:#?}");
+    assert!(
+        out.failures[0].message.contains("'Ticket 3'"),
+        "{:#?}",
+        out.failures
+    );
+    let out = live.run_read("ticket | filter doc -> 'owner' ->> 'name' = 'ann 3' | keep id");
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "value_spelling", "{out:#?}");
+    let out = live.run_read("ticket | filter doc.title = 'Ticket 3' | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+#[test]
+fn a_literal_in_an_aggregates_where_is_spell_checked_against_the_data() {
+    let Some(live) = Live::new("aggspell", 1) else {
+        return;
+    };
+    let out = live.run("region | group : n = count() where name = 'north'");
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "value_spelling", "{out:#?}");
+    let out = live.run("region | group : n = count() where name = 'North'");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // In a sub-pipeline under `lacks`.
+    let out = live.run("store | filter lacks(sale | filter store.region.name = 'south') | keep id");
+    assert_eq!(out.status, "failed", "{out:#?}");
+}
 
 #[test]
 fn an_operand_null_on_every_row_is_an_error_even_when_nulls_are_observed() {

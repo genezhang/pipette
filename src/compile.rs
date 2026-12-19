@@ -300,6 +300,7 @@ fn compile_program(
         bare_groups: Vec::new(),
         group_row_aggs: 0,
         json_exact: false,
+        agg_cond: false,
     };
     for l in &program.lets {
         let name = &l.name.name;
@@ -676,10 +677,37 @@ struct CExpr {
     /// A json field typed by its sampled values (`CAST(x ->> 'k' AS numeric)`):
     /// the field as text, which a use that wants text reads instead.
     json_raw: Option<Box<CExpr>>,
+    /// A json field read as text, where its column is a table's: for the checks
+    /// that look a literal up in the data.
+    json_at: Option<Box<JsonAt>>,
     /// A json field that every sampled value holds as an object or an array, as
     /// the program wrote it, and the paths of single values below it. Used as one
     /// value (compared, computed with), it is an error.
     json_composite: Option<(String, Vec<String>)>,
+}
+
+/// Where a json field read as text lives: `table.column`, and the keys.
+#[derive(Debug, Clone)]
+struct JsonAt {
+    table: String,
+    column: String,
+    keys: Vec<String>,
+}
+
+impl JsonAt {
+    /// The field as text in SQL over the table's own rows (a json or jsonb column).
+    fn sql(&self) -> String {
+        let keys: Vec<String> = self.keys.iter().map(|k| str_lit(k)).collect();
+        format!(
+            "jsonb_extract_path_text(CAST({} AS jsonb), {})",
+            qi(&self.column),
+            keys.join(", ")
+        )
+    }
+
+    fn text(&self) -> String {
+        format!("{}.{}", self.column, self.keys.join("."))
+    }
 }
 
 impl CExpr {
@@ -700,6 +728,7 @@ impl CExpr {
             is_null_lit: false,
             json_text: None,
             json_raw: None,
+            json_at: None,
             json_composite: None,
         }
     }
@@ -895,6 +924,8 @@ struct Cx<'a> {
     group_row_aggs: usize,
     /// Compiling a `->` chain whose keys were checked already.
     json_exact: bool,
+    /// Compiling an aggregate's `where`.
+    agg_cond: bool,
 }
 
 #[derive(Default, Clone)]
@@ -1636,6 +1667,15 @@ fn listed_holders(cat: &Catalog, got: &str) -> Vec<String> {
             if holds {
                 out.push(format!("{}.{}", t.name, c.name));
             }
+            for p in c.json.iter().flat_map(|j| &j.paths) {
+                let holds = p
+                    .values
+                    .as_ref()
+                    .is_some_and(|vs| vs.iter().any(|v| v.trim().to_lowercase() == lower));
+                if holds {
+                    out.push(format!("{}.{}.{}", t.name, c.name, p.path.join(".")));
+                }
+            }
         }
     }
     out
@@ -1764,8 +1804,9 @@ impl<'a> Cx<'a> {
         c
     }
 
-    /// What the sampled structure says about a field read as text (`c`): whether
-    /// every sampled value there is an object or an array. `explicit`: the
+    /// What the sampled structure says about a field read as text (`c`): where
+    /// it lives and its listed values, for the checks of a literal against it, and
+    /// whether every sampled value there is an object or an array. `explicit`: the
     /// operator the program read it with, for paths written in its own form.
     fn json_meta(
         &mut self,
@@ -1795,6 +1836,16 @@ impl<'a> Cx<'a> {
             }
             None => format!("{}.{}", path_text(col), p.join(".")),
         };
+        if let Some((table, column)) = self.json_column(rel, col) {
+            c.json_at = Some(Box::new(JsonAt {
+                table,
+                column,
+                keys: def.path.clone(),
+            }));
+        }
+        if def.scalar() == Some("string") {
+            c.values = def.values.clone();
+        }
         let composite =
             !def.types.is_empty() && def.types.iter().all(|t| t == "object" || t == "array");
         if composite {
@@ -4693,14 +4744,12 @@ impl<'a> Cx<'a> {
                 let mut ctx = Ctx::row("get an unknown comparison, so the filter drops them");
                 null_tests(e, &rel, &mut ctx.ack);
                 // At the top level a conjunct that matches nothing empties the
-                // answer. In a sub-pipeline that is so only where the enclosing
-                // expression says it is (`has` in an `and` chain, not `lacks`).
+                // answer. In a sub-pipeline it empties the sub-pipeline's rows,
+                // which changes the answer wherever the sub-pipeline is (`has`,
+                // `lacks`, `scalar`, an aggregate): a literal no row holds is as
+                // wrong there.
                 let outer = self.positive;
-                self.positive = if self.depth > 0 {
-                    outer
-                } else {
-                    rel.block.phase == Phase::Rows || rel.block.phase == Phase::Grouped
-                };
+                self.positive = rel.block.phase == Phase::Rows || rel.block.phase == Phase::Grouped;
                 let c = self.hosting(&rel, |cx| cx.expr(&rel, e, &mut ctx));
                 self.take_joins(&mut rel.block);
                 self.positive = outer;
@@ -5947,7 +5996,11 @@ impl<'a> Cx<'a> {
             return;
         }
         // Another column may list it: the literal was looked up in the wrong one.
-        let here = col.base.as_ref().map(|(t, c)| format!("{t}.{c}"));
+        let here = match (&col.base, &col.json_at) {
+            (Some((t, c)), _) => Some(format!("{t}.{c}")),
+            (None, Some(at)) => Some(format!("{}.{}", at.table, at.text())),
+            (None, None) => None,
+        };
         let elsewhere: Vec<String> = listed_holders(self.cat, got)
             .into_iter()
             .filter(|w| Some(w) != here.as_ref())
@@ -5961,10 +6014,21 @@ impl<'a> Cx<'a> {
                 elsewhere.join(", ")
             )
         };
+        // A json field's list is all it holds: say what that is.
+        let (what, listing) = match &col.json_at {
+            Some(at) if col.base.is_none() => {
+                let all: Vec<String> = values.iter().map(|v| str_lit(v)).collect();
+                (
+                    format!("'{}' of '{}'", at.text(), at.table),
+                    format!(" (it holds {})", all.join(", ")),
+                )
+            }
+            _ => ("this column".to_string(), String::new()),
+        };
         let d = Diagnostic::error(
             "unknown_value",
             span,
-            format!("'{got}' is not one of this column's known values, so the comparison would match nothing{also}"),
+            format!("'{got}' is not one of {what}'s known values{listing}, so the comparison would match nothing{also}"),
         )
         .candidates(nearest(got, values));
         self.err(d);
@@ -5983,23 +6047,33 @@ impl<'a> Cx<'a> {
             let (ent, name) = col.origin.as_ref()?;
             Some((rel.ents.get(*ent)?.table.clone(), name.clone()))
         });
-        let Some((table, column)) = base else { return };
+        // The table, the column read, how to name the value, and the value as
+        // text over the table's rows.
+        let (table, read, column, value) = match (base, &col.json_at) {
+            (Some((table, column)), _) => {
+                let value = format!("CAST({} AS text)", qi(&column));
+                (table, column.clone(), column, value)
+            }
+            // A json field read as text (`doc.kind`, `doc ->> 'kind'`).
+            (None, Some(at)) => (at.table.clone(), at.column.clone(), at.text(), at.sql()),
+            (None, None) => return,
+        };
         if self
             .cat
             .table(&table)
-            .is_none_or(|t| t.column(&column).is_none())
+            .is_none_or(|t| t.column(&read).is_none())
         {
             return;
         }
         // Where else the value is: wherever the comparison is (an aggregate's
         // condition, a `case`), since it only reports.
-        self.locate_literal(&table, &column, got, span);
+        self.locate_literal(&table, &column, &value, got, span);
         if !self.positive {
             return;
         }
-        let (t, c, v) = (qi(&table), qi(&column), str_lit(got));
+        let (t, c, v) = (qi(&table), value, str_lit(got));
         let sql = format!(
-            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {t} WHERE CAST({c} AS text) = {v}) THEN 0 ELSE COUNT(*) END AS k, NULL AS n, string_agg(quote_literal(x.v), ', ') AS hint FROM (SELECT DISTINCT CAST({c} AS text) AS v FROM {t} WHERE lower(btrim(CAST({c} AS text))) = lower(btrim({v})) LIMIT 5) x"
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {t} WHERE {c} = {v}) THEN 0 ELSE COUNT(*) END AS k, NULL AS n, string_agg(quote_literal(x.v), ', ') AS hint FROM (SELECT DISTINCT {c} AS v FROM {t} WHERE lower(btrim({c})) = lower(btrim({v})) LIMIT 5) x"
         );
         self.probe(
             "value_spelling",
@@ -6012,6 +6086,17 @@ impl<'a> Cx<'a> {
             ],
             sql,
         );
+        // Where the check was added later (a sub-pipeline, an aggregate's `where`),
+        // a lookup the server cannot finish in time is skipped, not a failure.
+        if self.depth > 0 || self.agg_cond {
+            if let Some(p) = self
+                .probes
+                .last_mut()
+                .filter(|p| p.kind == "value_spelling")
+            {
+                p.optional = true;
+            }
+        }
     }
 
     /// Where does a literal that the column may not hold occur instead? Two
@@ -6024,9 +6109,11 @@ impl<'a> Cx<'a> {
     /// are `optional`: they run under the runner's short limit.
     /// `value_absent` (`explain`: run only after an answer that is empty, zero
     /// or null) says that no row has it.
-    fn locate_literal(&mut self, table: &str, column: &str, got: &str, span: Span) {
-        let (t, c, v) = (qi(table), qi(column), str_lit(got));
-        let present = format!("EXISTS (SELECT 1 FROM {t} WHERE CAST({c} AS text) = {v})");
+    /// `value` is the column (or json field) as text in SQL over the table's rows,
+    /// `column` its name in messages.
+    fn locate_literal(&mut self, table: &str, column: &str, value: &str, got: &str, span: Span) {
+        let (t, c, v) = (qi(table), value, str_lit(got));
+        let present = format!("EXISTS (SELECT 1 FROM {t} WHERE {c} = {v})");
         self.probe(
             "value_absent",
             "explain",
@@ -6121,7 +6208,7 @@ impl<'a> Cx<'a> {
         // Values of the column that contain the literal or that it contains
         // (one scan, read once).
         let near = format!(
-            "SELECT DISTINCT s.v FROM (SELECT CAST({c} AS text) AS v FROM {t}) s \
+            "SELECT DISTINCT s.v FROM (SELECT {c} AS v FROM {t}) s \
              WHERE strpos(lower(s.v), lower({v})) > 0 \
              OR (length(btrim(s.v)) >= 4 AND strpos(lower({v}), lower(btrim(s.v))) > 0) LIMIT 3"
         );
@@ -7241,6 +7328,18 @@ impl<'a> Cx<'a> {
                 c
             }
         }
+    }
+
+    /// An aggregate's `where`: a literal there that no row holds leaves the
+    /// aggregate nothing to count, as a filter's leaves the answer no rows, so
+    /// it is checked against the data the same way (`value_spelling`).
+    fn agg_condition(&mut self, rel: &Rel, x: &Expr, ctx: &mut Ctx) -> CExpr {
+        let saved = std::mem::replace(&mut self.positive, true);
+        let in_cond = std::mem::replace(&mut self.agg_cond, true);
+        let c = self.expr(rel, x, ctx);
+        self.positive = saved;
+        self.agg_cond = in_cond;
+        c
     }
 
     fn need_bool(&mut self, c: &CExpr, span: Span) {
@@ -8870,7 +8969,7 @@ impl<'a> Cx<'a> {
                 ctx.in_agg = true;
                 let saved = ctx.effect;
                 ctx.effect = "are not counted";
-                let cond = self.expr(rel, x, ctx);
+                let cond = self.agg_condition(rel, x, ctx);
                 ctx.effect = saved;
                 ctx.in_agg = false;
                 self.need_bool(&cond, x.span);
@@ -8967,7 +9066,7 @@ impl<'a> Cx<'a> {
             if let Some(cond) = filter {
                 let mut fctx = Ctx::row("are not aggregated");
                 null_tests(cond, &sub, &mut fctx.ack);
-                let c = self.expr(&sub, cond, &mut fctx);
+                let c = self.agg_condition(&sub, cond, &mut fctx);
                 self.flush_sites(&sub.block, std::mem::take(&mut fctx.sites));
                 sub.block.wheres.push(paren(&c, 1));
             }
@@ -9185,7 +9284,7 @@ impl<'a> Cx<'a> {
         let cond = filter.map(|x| {
             let saved = ctx.effect;
             ctx.effect = "are not aggregated";
-            let c = self.expr(rel, x, ctx);
+            let c = self.agg_condition(rel, x, ctx);
             ctx.effect = saved;
             c
         });

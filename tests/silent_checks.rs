@@ -343,9 +343,25 @@ fn an_equality_literal_is_looked_up_in_the_column_and_elsewhere() {
 }
 
 #[test]
-fn a_literal_in_an_aggregates_condition_is_located_but_not_spell_checked() {
+fn a_literal_in_an_aggregates_condition_is_located_and_spell_checked() {
+    // A literal no row holds leaves the aggregate nothing to count, as a filter's
+    // leaves the answer no rows.
     let out = no_error("store | group : n = count() where city = 'Lyon'");
     assert!(probe(&out, "value_elsewhere").is_some());
+    assert!(probe(&out, "value_spelling").is_some());
+    let out = no_error("store | group manager : n = count() where city in ('Lyon', 'Rome')");
+    assert_eq!(
+        out.probes
+            .iter()
+            .filter(|p| p.kind == "value_spelling")
+            .count(),
+        2
+    );
+    // Per row over related rows, and a relation's count, too.
+    let out = no_error("region | derive n = count(store where city = 'Lyon') | keep id, n");
+    assert!(probe(&out, "value_spelling").is_some(), "{:#?}", out.probes);
+    // Under `or` it is not: either side may be the one that matches.
+    let out = no_error("store | group : n = count() where (city = 'Lyon' or city = 'lyon')");
     assert!(probe(&out, "value_spelling").is_none());
     // A comparison with a column, not a literal, looks nothing up.
     let out = no_error("store | filter city = manager | keep id");
