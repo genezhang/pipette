@@ -350,9 +350,10 @@ These sets were added to test small models trained on Pipette and on SQL
   the column names, sometimes nested one level (`figures.population.total`), a null as a missing key,
   some numbers stored as strings. The data is the same, so the gold rows of the training questions
   still hold; it checks this per table (rebuilt from the json paths, the rows equal the original's) and
-  per question (the gold query, with each repacked table replaced by that rebuild, gives the gold rows
-  on the new database), and drops a question that names a moved column and cannot be checked. Keys,
-  foreign keys, indexed and joined-on columns stay plain. Each new database gets a schema file whose
+  per question, as `pipette_reader` (the gold query, with each repacked table replaced by that rebuild,
+  gives the gold rows on the new database, also with every LIMIT keeping its ties), and drops every
+  question that fails, with the reason in `dropped.jsonl`. Keys, foreign keys, indexed, joined-on
+  and nearly empty columns stay plain. Each new database gets a schema file whose
   json columns carry their structure (`pipette catalog --merge`) and a description listing their keys
   with the original columns' descriptions; questions name the new database and schema, and list the
   paths their gold query names (`json_paths`). Output in `bird/train_json/` (ignored by git):
@@ -364,7 +365,8 @@ These sets were added to test small models trained on Pipette and on SQL
   python3 run_eval.py --sets bird/train_json/questions.jsonl ...
   ```
 
-  Databases over `--max-db-mb` (default 2000) are skipped; `--drop` removes the copies.
+  Databases over `--max-db-mb` (default 2000) are skipped. A database from the same plan is reused;
+  `--recreate` rebuilds one whose plan changed, `--rebuild` all; `--drop` removes the copies.
 - **Training and serving.** `train/sft.py` (LoRA fine-tuning, thinking off as in
   evaluation), `train/merge_lora.py` (merge for GGUF conversion). The trained arms
   (`trained_sql`, `trained_pipette`, `trained_sql_checks`) give the model only the schema

@@ -25,15 +25,19 @@ relabelled. What the repack does, deterministically from --seed and the database
 Checks, before anything is written:
   - every repacked table, rebuilt from its json paths with casts, equals the original table (a
     multiset hash of the rows, compared across the two databases);
-  - every question that reads a repacked table: its gold query (BIRD's SQLite SQL with backticks,
-    double-quoted strings and `LIMIT a, b` adapted) has each repacked table replaced by that
-    rebuild, `(SELECT ..., CAST(j #>> '{k1,k2}' AS real) AS col ... FROM t)`, and must give the gold
-    rows on the new database (SQLite's strftime, julianday, iif, instr and substr are defined for the
-    check as pg_temp functions). A question that names no moved column (and no `*`) is kept unchecked:
-    what it reads did not change. One that names a moved column is dropped when the rewrite fails or
-    differs; `report.json` counts the reasons (most are gold queries in SQLite's dialect that
-    PostgreSQL refuses or reads differently before any rewrite; of the rest, most select a column a
-    GROUP BY of the key implies, which PostgreSQL stops allowing once the table is a subquery).
+  - every question, as the read-only role on the new database: its gold query (BIRD's SQLite SQL
+    with backticks, double-quoted strings and `LIMIT a, b` adapted; SQLite's strftime, julianday,
+    iif, instr and substr defined for the check as pg_temp functions), with each repacked table
+    replaced by that rebuild, `(SELECT ..., CAST(j #>> '{k1,k2}' AS real) AS col ... FROM t)`, must
+    give the gold rows; and so must the same query with every LIMIT keeping its ties (FETCH FIRST n
+    ROWS WITH TIES, or no LIMIT where there is no ORDER BY), since otherwise the answer depends on
+    which tied row the server returns first. A question is dropped, with its reason in
+    dropped.jsonl, when the check fails or times out (`gold_not_pg` if the gold fails on the source
+    database too: SQLite's dialect; `rewrite_*` when only the rewrite fails, most often a column a
+    GROUP BY of the key implies, which PostgreSQL stops allowing once the table is a subquery), when
+    the LIMIT cuts through ties (`limit_ties`), when it reads `*` of a repacked table (`star`), or
+    when it names a key the catalog's sample does not hold (`key_unsampled`). A column the sample
+    would likely miss (under 10 non-null values in 2000 rows, by pg_stats) is never moved.
 
 The schema file of each new database is the original's (descriptions, values), with the moved
 columns replaced by the json columns, their structure added by `pipette catalog --conn ... --merge`,
@@ -48,10 +52,12 @@ rows unchanged), plus `json_paths` (the moved columns the gold query names, as P
 `table.column.key`) and, when it needed no pg_temp function, `gold_sql_j` (the checked PostgreSQL
 query on the new database, for a replay run).
 
-A new database is rebuilt only with --recreate; one made by an earlier run from the same plan is
-reused (its COMMENT holds the plan's hash). `--drop` removes the copies. The source databases must
-have no open connection when copied (checked in pg_stat_activity; the copy is retried, then the
-database skipped). By default databases over --max-db-mb are skipped, to keep the copies small.
+A new database made by an earlier run from the same plan is reused (its COMMENT holds the plan's
+hash); one from another plan is rebuilt with --recreate; --rebuild rebuilds all. `--drop` removes
+the copies (only databases this script made). A source database must have no open connection when
+it is copied: pg_stat_activity is polled for up to 60 s, then the database is skipped. Databases
+over --max-db-mb are skipped, to keep the copies small. Everything but building runs as the
+read-only --db-user (default pipette_reader): the checks, the catalog, reading the sources.
 """
 import argparse
 import concurrent.futures
@@ -150,6 +156,41 @@ def adapt(sql, known):
             b[1], c[1], d[1] = d[1], " OFFSET", " " + b[1]
             c[0] = "word"
     return toks
+
+
+def ties_variant(toks):
+    """The query with each LIMIT made to keep ties (FETCH FIRST n ROWS WITH TIES), or removed where
+    its SELECT has no ORDER BY; None if it has no LIMIT. If the variant answers differently, the
+    answer depends on which of the tied rows the server returns first. Same length as the input."""
+    sig = [i for i, t in enumerate(toks) if t[0] != "ws"]
+    out = [list(t) for t in toks]
+    low = [toks[i][1].lower() if toks[i][0] == "word" else toks[i][1] for i in sig]
+    depth, ordered, changed = 0, {0: False}, False
+    for n, w in enumerate(low):
+        if w == "(":
+            depth += 1
+            ordered[depth] = False
+        elif w == ")":
+            depth = max(0, depth - 1)
+        elif w == "select":
+            ordered[depth] = False
+        elif w == "order" and n + 1 < len(low) and low[n + 1] == "by":
+            ordered[depth] = True
+        elif w == "limit" and n + 1 < len(low) and toks[sig[n + 1]][0] == "num":
+            num = toks[sig[n + 1]][1]
+            off = None
+            if n + 3 < len(low) and low[n + 2] == "offset" and toks[sig[n + 3]][0] == "num":
+                off = toks[sig[n + 3]][1]
+                out[sig[n + 2]] = ["ws", ""]
+                out[sig[n + 3]] = ["ws", ""]
+            if ordered.get(depth):
+                out[sig[n]] = ["word", ("OFFSET %s ROWS " % off if off else "") + "FETCH FIRST"]
+                out[sig[n + 1]] = ["word", "%s ROWS WITH TIES" % num]
+            else:
+                out[sig[n]] = ["ws", ""]
+                out[sig[n + 1]] = ["ws", ""]
+            changed = True
+    return out if changed else None
 
 
 def render(toks):
@@ -361,13 +402,41 @@ def compat(toks):
     return out, used
 
 
+def sparse_columns(env, schema, min_values=10):
+    """(table, column) pairs, lower-case, that a sample of 2000 rows (what `pipette catalog` reads of a
+    json column) would likely hold fewer than min_values non-null values of, all-null ones included:
+    moved into json, such a key could be missing from the catalog. From pg_stats where it has the
+    column, else counted."""
+    stats = {}
+    for line in q1(env, "SELECT tablename || E'\\t' || attname || E'\\t' || null_frac FROM pg_stats "
+                        "WHERE schemaname = 'public'").splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3:
+            stats[(parts[0].lower(), parts[1].lower())] = float(parts[2])
+    out = set()
+    for t in schema["tables"]:
+        n = min(int(t.get("rows") or 0), 2000)
+        tl = t["name"].lower()
+        missing = [c for c in t["columns"] if (tl, c["name"].lower()) not in stats]
+        if missing:
+            counts = q1(env, "SELECT %s FROM %s" % (", ".join("count(%s)::text" % qi(c["name"]) for c in missing),
+                                                     qi(t["name"]))).split("|")
+            for c, k in zip(missing, counts):
+                stats[(tl, c["name"].lower())] = 1 - int(k) / max(1, int(t.get("rows") or 0))
+        for c in t["columns"]:
+            if (1 - stats[(tl, c["name"].lower())]) * n < min_values:
+                out.add((tl, c["name"].lower()))
+    return out
+
+
 def run_sql(env, sql, timeout_ms):
     """One SELECT, as executors/sql_psql.py runs it (read-only, rolled back, same output), with the
-    compat functions defined first."""
+    compat functions defined first. Run as the read-only role (--db-user): the transaction is read-write
+    only while it creates the session's temporary functions, which the ROLLBACK removes."""
     stmts, backslash = sql_psql.scan(sql)
     if len(stmts) != 1 or backslash:
         return {"status": "error", "diagnostic": "not exactly one statement"}
-    script = ("SET statement_timeout = %d;\nBEGIN;\n%s\nSET LOCAL transaction_read_only = on;\n%s\n;\nROLLBACK;\n"
+    script = ("SET statement_timeout = %d;\nBEGIN READ WRITE;\n%s\nSET LOCAL transaction_read_only = on;\n%s\n;\nROLLBACK;\n"
               % (timeout_ms, COMPAT_SQL, stmts[0].strip()))
     cmd = ["psql", "-X", "-q", "--csv", "-v", "ON_ERROR_STOP=1", "-P", "null=" + sql_psql.NULL, "-f", "-"]
     try:
@@ -383,6 +452,10 @@ def run_sql(env, sql, timeout_ms):
     if len(rows) > sql_psql.MAX_ROWS:
         return {"status": "error", "diagnostic": "more than %d rows" % sql_psql.MAX_ROWS}
     return {"status": "ok", "columns": rd[0], "rows": rows}
+
+
+def is_timeout(why):
+    return "statement timeout" in why or "psql timed out" in why
 
 
 def matches(q, res):
@@ -409,7 +482,7 @@ def json_key(name):
     return "f_" + k if k[0].isdigit() else k
 
 
-def plan_database(schema, uses, joins, indexed, seed, max_tables, max_leaves):
+def plan_database(schema, uses, joins, indexed, sparse, seed, max_tables, max_leaves):
     """Which columns of which tables go where. Deterministic in (seed, db_id, schema, uses)."""
     rng = random.Random("%s:%s" % (seed, schema["db_id"]))
     tables = schema["tables"]
@@ -430,7 +503,7 @@ def plan_database(schema, uses, joins, indexed, seed, max_tables, max_leaves):
         cand = []
         for c in t["columns"]:
             cl = c["name"].lower()
-            if (cl in fixed or (tl, cl) in referenced or (tl, cl) in indexed or (tl, cl) in joins
+            if (cl in fixed or (tl, cl) in referenced or (tl, cl) in indexed or (tl, cl) in joins or (tl, cl) in sparse
                     or cl in join_names or re.search(r"id$", cl) or (cl in pk_names and cl not in own_pk)):
                 continue
             cand.append(c)
@@ -580,14 +653,16 @@ def wait_idle(admin, src, tries=30):
     return False
 
 
-def build_database(admin, base_env, src, dst, schema, plan, seed, phash, recreate):
+def build_database(admin, base_env, src, dst, plan, seed, phash, recreate, rebuild):
     """Create dst from src with the plan applied. Returns 'built', 'reused', or raises."""
+    if dst == src:
+        raise RuntimeError("the new database would be the source")
     exists = q1(admin, "SELECT 1 FROM pg_database WHERE datname = %s" % ql(dst)) == "1"
     if exists:
         comment = q1(admin, "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = %s" % ql(dst))
-        if comment == "json_repack plan " + phash and not recreate:
+        if comment == "json_repack plan " + phash and not rebuild:
             return "reused"
-        if not recreate:
+        if not (recreate or rebuild):
             raise RuntimeError("database %s exists from another plan or an unfinished run; pass --recreate" % dst)
         q1(admin, "DROP DATABASE %s" % qi(dst))
     if not wait_idle(admin, src):
@@ -650,6 +725,8 @@ def json_description(j, orig, shape):
     parts = []
     for lf in j["leaves"]:
         p = seen.get(tuple(lf["path"]))
+        if shape is not None and p is None:
+            continue                     # no sampled value holds it: not offered
         bits = []
         if p:
             bits.append("|".join(p["types"]) or "null")
@@ -701,16 +778,23 @@ def main():
     ap.add_argument("--max-leaves", type=int, default=12, help="most columns moved per table")
     ap.add_argument("--suffix", default="_j")
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--jobs", type=int, default=8)
-    ap.add_argument("--timeout-ms", type=int, default=30000, help="per gold query")
+    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--timeout-ms", type=int, default=60000, help="per gold query; a timeout drops the question")
     ap.add_argument("--pipette-bin", default=os.environ.get("PIPETTE_BIN", "pipette"))
-    ap.add_argument("--recreate", action="store_true", help="rebuild a new database that already exists")
+    ap.add_argument("--recreate", action="store_true",
+                    help="rebuild a new database that exists from another plan (one from the same plan is reused)")
+    ap.add_argument("--rebuild", action="store_true", help="rebuild every new database, even one from the same plan")
+    ap.add_argument("--db-user", default="pipette_reader",
+                    help="the read-only role every check and catalog read runs as (setup_bird.py reader); '' = the connection's")
     ap.add_argument("--plan-only", action="store_true", help="print the plan; build nothing")
     ap.add_argument("--drop", action="store_true", help="drop the new databases of --dbs (or all) and exit")
     pg_scratch.add_conn_args(ap)
     a = ap.parse_args()
     base = pg_scratch.conn_env(a)
     admin = env_for(base, "postgres")
+    reader = dict(base, PGUSER=a.db_user) if a.db_user else base
+    if not a.suffix or not re.match(r"^[a-z0-9_]+$", a.suffix):
+        raise SystemExit("--suffix must be a non-empty run of [a-z0-9_]")
     qpath = a.questions if os.path.isabs(a.questions) else os.path.join(HARNESS, a.questions)
     out = a.out if os.path.isabs(a.out) else os.path.join(HARNESS, a.out)
     src_root = a.schema_root or os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(qpath))))
@@ -728,7 +812,12 @@ def main():
 
     if a.drop:
         for d in wanted:
-            dst = by_db[d][0]["dbname"] + a.suffix
+            src = by_db[d][0]["dbname"]
+            dst = src + a.suffix
+            if dst == src or not q1(admin, "SELECT shobj_description(oid, 'pg_database') FROM pg_database "
+                                           "WHERE datname = %s" % ql(dst)).startswith("json_repack plan "):
+                print("not dropped (not made by this script):", dst)
+                continue
             q1(admin, "DROP DATABASE IF EXISTS %s" % qi(dst))
             print("dropped", dst)
         return
@@ -759,7 +848,7 @@ def main():
             known.update(t["cols"])
         for t in tables.values():
             known[t["name"].lower()] = t["name"]
-        src_env = env_for(base, src)
+        src_env = env_for(reader, src)
 
         # 1. what the gold queries read and join on
         adapted = {q["id"]: adapt(q["gold_sql_sqlite"], known) for q in qs}
@@ -769,7 +858,8 @@ def main():
             uses.update(infos[q["id"]]["uses"])
             joins |= infos[q["id"]]["joins"]
         indexed = indexed_columns(src_env)
-        plan = plan_database(schema, uses, joins, indexed, a.seed, a.max_tables, a.max_leaves)
+        sparse = sparse_columns(src_env, schema)
+        plan = plan_database(schema, uses, joins, indexed, sparse, a.seed, a.max_tables, a.max_leaves)
         if not plan:
             report["skipped"][d] = "no table has two columns that may move"
             print("%s: skipped, nothing to move" % d, flush=True)
@@ -781,12 +871,12 @@ def main():
 
         # 2. the copy, and the table check
         try:
-            how = build_database(admin, base, src, dst, schema, plan, a.seed, phash, a.recreate)
+            how = build_database(admin, base, src, dst, plan, a.seed, phash, a.recreate, a.rebuild)
         except RuntimeError as e:
             report["skipped"][d] = str(e)[:500]
             print("%s: skipped, %s" % (d, str(e)[:300]), flush=True)
             continue
-        dst_env = env_for(base, dst)
+        dst_env = env_for(reader, dst)
         bad = check_tables(src_env, dst_env, schema, plan)
         if bad:
             q1(admin, "DROP DATABASE %s" % qi(dst))
@@ -805,10 +895,18 @@ def main():
                 if c.get("json"):
                     shapes[(t["name"], c["name"])] = c["json"]
         final = new_schema(schema, plan, shapes)
-        for t, mt in zip(final["tables"], merged["tables"]):
-            for c, mc in zip(t["columns"], mt["columns"]):
-                if mc.get("json"):
-                    c["json"] = mc["json"]
+        for t in final["tables"]:
+            for c in t["columns"]:
+                if (t["name"], c["name"]) in shapes:
+                    c["json"] = shapes[(t["name"], c["name"])]
+        # a moved column the catalog's sample holds no value of: its questions are dropped
+        unsampled = set()
+        for tp in plan:
+            for j in tp["jsons"]:
+                held = {tuple(p["path"]) for p in shapes.get((tp["table"], j["name"]), {}).get("paths", [])}
+                for lf in j["leaves"]:
+                    if tuple(lf["path"]) not in held:
+                        unsampled.add(".".join([tp["table"], j["name"]] + lf["path"]))
         with open(spath, "w") as f:
             json.dump(final, f, indent=1, ensure_ascii=False)
             f.write("\n")
@@ -821,22 +919,38 @@ def main():
                    for tp in plan for j in tp["jsons"] for lf in j["leaves"]}
 
         def check(q):
+            """(status, checked SQL or diagnostic, json paths named). Every question is run on the new
+            database and kept only if it gives the gold rows there, and the same with ties kept."""
             info = infos[q["id"]]
-            if not (info["read"] & set(rebuild)):
-                return "unaffected", None, []
+            touches = bool(info["read"] & set(rebuild))
             named = sorted({".".join([leaf_of[u][0], leaf_of[u][1]] + leaf_of[u][2]["path"])
                             for u in info["uses"] if u in leaf_of})
-            starred = bool(info["star"] & set(rebuild))
+            if info["star"] & set(rebuild):
+                return "star", "reads * of a repacked table", named
+            if any(p in unsampled for p in named):
+                return "key_unsampled", "names a key the catalog sample does not list", named
             ctoks, shimmed = compat(adapted[q["id"]])
-            sql = rewrite(ctoks, info, rebuild)
-            ok, why = matches(q, run_sql(dst_env, sql, a.timeout_ms))
-            if ok:
-                return "verified", None if shimmed else sql, named
-            if not named and not starred:
-                return "unaffected", None, []
-            if not matches(q, run_sql(src_env, render(ctoks), a.timeout_ms))[0]:
-                return "gold_not_pg", why, named
-            return ("rewrite_error" if why.startswith("ERROR") or "timeout" in why else "rewrite_differs"), why, named
+            sql = rewrite(ctoks, info, rebuild) if touches else render(ctoks)
+            res = run_sql(dst_env, sql, a.timeout_ms)
+            ok, why = matches(q, res)
+            if not ok:
+                src_ok, src_why = matches(q, run_sql(src_env, render(ctoks), a.timeout_ms))
+                if is_timeout(why) or is_timeout(src_why):
+                    return "timeout", why, named
+                if not src_ok:
+                    return "gold_not_pg", why, named
+                if not touches:
+                    return "differs_on_copy", why, named
+                return ("rewrite_error" if why.startswith("ERROR") else "rewrite_differs"), why, named
+            vt = ties_variant(ctoks)
+            if vt is not None:
+                vres = run_sql(dst_env, rewrite(vt, info, rebuild) if touches else render(vt), a.timeout_ms)
+                if vres["status"] != "ok":
+                    return ("timeout" if is_timeout(vres["diagnostic"]) else "limit_ties"), vres["diagnostic"][:300], named
+                same, _ = scoring.compare(res["rows"], vres["rows"], False, as_set=q.get("compare") == "set")
+                if not same:
+                    return "limit_ties", "LIMIT cuts through tied rows: %d rows with ties kept" % len(vres["rows"]), named
+            return "verified", None if shimmed else sql, named
 
         results = list(pool.map(check, qs))
         counts = Counter()
@@ -847,8 +961,8 @@ def main():
             rec["schema"] = os.path.join(rel_out, "schemas", d + ".json")
             rec["dbname"] = dst
             rec["json_paths"] = named
-            if status in ("verified", "unaffected"):
-                if status == "verified" and extra:
+            if status == "verified":
+                if extra:
                     rec["gold_sql_j"] = extra
                 kept_all.append(rec)
             else:
@@ -861,8 +975,8 @@ def main():
             tables=[OrderedDict(table=tp["table"], json=OrderedDict(
                 (j["name"], [OrderedDict(column=lf["column"], path=".".join(lf["path"]), enc=lf["enc"])
                              for lf in j["leaves"]]) for j in tp["jsons"])) for tp in plan],
-            columns_moved=moved, questions=dict(counts),
-            questions_with_json=sum(1 for s, _, n in results if s == "verified" and n))
+            columns_moved=moved, keys_unsampled=sorted(unsampled), questions=dict(counts),
+            questions_with_json=sum(1 for s_, _, n in results if s_ == "verified" and n))
         print("%s: %s, %d tables, %d columns moved, %.0f MB; questions %s (%.0f s)"
               % (d, how, len(plan), moved, dsize / 1048576, dict(counts), time.time() - t_start), flush=True)
 
