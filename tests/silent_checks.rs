@@ -1417,15 +1417,49 @@ fn an_outer_joins_keyless_side_is_still_probed_on_matched_rows() {
     )
     .expect("probe");
     assert!(p.sql.contains("WHEN side.a_id IS NULL THEN 0"), "{}", p.sql);
-    // No such column: that side's tests are left out, the rest still probed.
+    // Neither: the column the relationship joins on, never null on a matched row.
     let p = probe(
-        "a | join keep_left loose | derive k = case when loose.w > 10 then 1 when loose.w > 0 then 2 when x > 5 then 3 when x > 1 then 4 else 0 end | keep a.id, k",
+        "a | join keep_left loose | derive k = case when loose.w > 10 then 1 when loose.w > 0 then 2 else 0 end | keep a.id, k",
     )
     .expect("probe");
-    assert!(p.sql.contains("(loose.w > 10) IS NULL OR"), "{}", p.sql);
     assert!(
-        p.sql.contains("THEN 1 WHEN (loose.w > 10) IS NULL"),
+        p.sql.contains("WHEN loose.a_id IS NULL THEN 0"),
         "{}",
         p.sql
     );
+    // Also after a `keep` that dropped the key and the `not null` columns.
+    let p = probe(
+        "a | join keep_left (loose | keep a_id, w) via loose | derive k = case when loose.w > 10 then 1 when loose.w > 0 then 2 else 0 end | keep a.id, k",
+    )
+    .expect("probe");
+    assert!(p.sql.contains(".a_id IS NULL THEN 0"), "{}", p.sql);
+}
+
+// ---- review round 4 ------------------------------------------------------------
+
+#[test]
+fn a_comparison_inside_a_case_or_an_in_operand_is_a_value_not_a_filter_condition() {
+    let c = "(case when manager < 'f' then 'lo' when manager < 'm' then 'mid' else 'hi' end)";
+    for src in [
+        format!("store | filter (case when {c} = 'lo' then 'small' else 'big' end) in ('big') | keep id"),
+        format!("store | filter case when {c} = 'lo' then false else true end | keep id"),
+        format!("store | filter coalesce({c} = 'lo', false) | keep id"),
+        format!("store | filter ({c} = 'lo') in (false) | keep id"),
+    ] {
+        assert!(case_probe(&src).is_some(), "{src}");
+    }
+}
+
+#[test]
+fn a_null_test_under_or_in_a_filter_does_not_lift_the_case_rule() {
+    let c = "(case when manager < 'f' then 'lo' when manager < 'm' then 'mid' else 'hi' end)";
+    assert!(case_probe(&format!(
+        "store | filter {c} = 'hi' and (city = 'x' or manager is not null) | keep id"
+    ))
+    .is_some());
+    // At the top level it does.
+    assert!(case_probe(&format!(
+        "store | filter {c} = 'hi' and manager is not null | keep id"
+    ))
+    .is_none());
 }

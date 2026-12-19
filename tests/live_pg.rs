@@ -141,6 +141,21 @@ impl Live {
         run(&mut db, src, &catalog, &opts)
     }
 
+    /// As [`Live::run_def`], with nulls observed.
+    fn run_def_observed(&self, src: &str, def: CatalogDef) -> RunOutput {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        let catalog = Catalog::from_def(def).expect("catalog");
+        let opts = RunOptions {
+            schema: Some(self.schema.clone()),
+            compile: Options {
+                observe_nulls: true,
+                ..Options::default()
+            },
+            ..RunOptions::default()
+        };
+        run(&mut db, src, &catalog, &opts)
+    }
+
     fn run_read(&self, src: &str) -> RunOutput {
         self.run_def(src, self.read_catalog())
     }
@@ -1048,4 +1063,46 @@ fn a_json_text_comparison_reads_a_field_that_some_rows_hold_as_a_string() {
         count("box | filter kind = 'a' and doc.label = '{\"c\": 3}' | group : n = count()"),
         Some("1".to_string())
     );
+}
+
+#[test]
+fn a_json_null_is_a_null_beside_json_text_and_in_a_group() {
+    let Some(live) = Live::new("jsonnull", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE kit (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO kit SELECT g, jsonb_build_object('tags', CASE WHEN g % 2 = 0 THEN '[]'::jsonb \
+           ELSE '[\"x\"]'::jsonb END, 'label', CASE WHEN g % 3 = 0 THEN jsonb_build_object('c', 'blue') \
+           ELSE jsonb_build_object('c', 'red') END) FROM generate_series(1, 10) g; ANALYZE kit",
+    );
+    // Read before the rows that hold json null, no key, or a plain value come.
+    let def = live.read_catalog();
+    live.exec(
+        "INSERT INTO kit VALUES (11, '{\"tags\": null, \"label\": null}'), (12, '{}'), \
+         (13, '{\"tags\": \"[]\", \"label\": \"plain\"}')",
+    );
+    let rows = |src: &str| {
+        let out = live.run_def_observed(src, def.clone());
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        out.rows
+    };
+    let one = |src: &str| rows(src)[0][0].clone();
+    // 5 arrays, and the json null and missing key take the default.
+    assert_eq!(
+        one("kit | filter (doc.tags ?? '[]') = '[]' | group : n = count()"),
+        Some("7".into())
+    );
+    // A json null is not unequal: it is unknown, as a missing key is.
+    assert_eq!(
+        one("kit | filter doc.tags != '[]' | group : n = count()"),
+        Some("6".into())
+    );
+    assert_eq!(
+        one("kit | filter doc.label != '{\"c\": \"red\"}' | group : n = count()"),
+        Some("4".into())
+    );
+    // The string "[]" is a group of its own.
+    let got = rows("kit | group t = doc.tags ?? '[]' : n = count() | sort t");
+    assert_eq!(got.len(), 3, "{got:?}");
 }

@@ -621,7 +621,7 @@ fn an_object_or_array_compared_with_json_text_compares_as_json() {
         assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
         let got = out.sql.expect("sql");
         assert!(got.contains(lit), "{src}: {got}");
-        assert!(got.contains("AS jsonb) "), "{src}: {got}");
+        assert!(got.contains("NULLIF(CAST((orders.doc -> "), "{src}: {got}");
     }
     // Not json text, or an order: still an error.
     for src in [
@@ -715,25 +715,25 @@ fn json_text_comparison_reads_the_field_as_json_not_its_text_cast_back() {
     };
     let got = sql("orders | filter doc.tags = '[]' | keep id");
     assert!(
-        got.contains("CAST((orders.doc -> 'tags') AS jsonb) = CAST('[]' AS jsonb)"),
+        got.contains("NULLIF(CAST((orders.doc -> 'tags') AS jsonb), CAST('null' AS jsonb)) = CAST('[]' AS jsonb)"),
         "{got}"
     );
     assert!(!got.contains("->>"), "{got}");
     let got = sql("orders | filter doc ->> 'meta' in ('{}', '{\"a\":1}') | keep id");
     assert!(
-        got.contains("CAST((orders.doc -> 'meta') AS jsonb) IN"),
+        got.contains("NULLIF(CAST((orders.doc -> 'meta') AS jsonb), CAST('null' AS jsonb)) IN"),
         "{got}"
     );
     // `->` is json already.
     let got = sql("orders | filter doc -> 'tags' = '[]' | keep id");
     assert!(
-        got.contains("CAST((orders.doc -> 'tags') AS jsonb) = CAST('[]' AS jsonb)"),
+        got.contains("NULLIF(CAST((orders.doc -> 'tags') AS jsonb), CAST('null' AS jsonb)) = CAST('[]' AS jsonb)"),
         "{got}"
     );
     // A json default keeps it json; any other default, or a text function, does not.
     let got = sql("orders | filter (doc.tags ?? '[]') = '[]' | keep id");
     assert!(
-        got.contains("COALESCE(CAST((orders.doc -> 'tags') AS jsonb), CAST('[]' AS jsonb))"),
+        got.contains("COALESCE(NULLIF(CAST((orders.doc -> 'tags') AS jsonb), CAST('null' AS jsonb)), CAST('[]' AS jsonb))"),
         "{got}"
     );
     for src in [
@@ -777,4 +777,61 @@ fn the_escape_from_a_listed_value_keeps_the_operator_written() {
         d.fixes,
         ["if rows added after the catalog was read hold it, compare without the list: `cast(region as text) not in ('Est', 'West')`"]
     );
+}
+
+/// `label` is sampled as objects and strings.
+const MIXED: &str = r#"{"tables": [
+  {"name": "gadget", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int"},
+    {"name": "doc", "type": "jsonb", "nullable": false, "json": {"sampled": 3, "paths": [
+      {"path": ["label"], "types": ["object", "string"]},
+      {"path": ["label", "color"], "types": ["string"]},
+      {"path": ["note"], "types": ["string", "number"]},
+      {"path": ["tags"], "types": ["array"]}]}}]}
+]}"#;
+
+#[test]
+fn json_text_beside_a_path_that_holds_objects_among_scalars_compares_as_json() {
+    let cat = Catalog::from_json(MIXED).expect("catalog");
+    let run = |src: &str| compile(src, &cat, &Options::default());
+    for src in [
+        "gadget | filter doc.label = '{\"color\":\"red\"}' | keep id",
+        "gadget | filter doc.label != '{\"color\":\"red\"}' | keep id",
+    ] {
+        let out = run(src);
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+        let sql = out.sql.expect("sql");
+        assert!(
+            sql.contains("NULLIF(CAST((gadget.doc -> 'label') AS jsonb)"),
+            "{src}: {sql}"
+        );
+    }
+    // A plain value beside it, and json text beside a path that never held an
+    // object or array, stay text.
+    let sql = run("gadget | filter doc.label = 'plain' | keep id")
+        .sql
+        .expect("sql");
+    assert!(sql.contains("(gadget.doc ->> 'label') = 'plain'"), "{sql}");
+    let sql = run("gadget | filter doc.note = '{}' | keep id")
+        .sql
+        .unwrap_or_default();
+    assert!(!sql.contains("jsonb"), "{sql}");
+}
+
+#[test]
+fn an_object_or_array_group_key_is_grouped_as_json() {
+    let cat = Catalog::from_json(MIXED).expect("catalog");
+    for src in [
+        "gadget | group t = doc.tags : n = count()",
+        "gadget | group t = doc.tags ?? '[]' : n = count()",
+    ] {
+        let out = compile(src, &cat, &Options::default());
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+        let sql = out.sql.expect("sql");
+        assert!(
+            sql.contains("GROUP BY NULLIF(CAST((gadget.doc -> 'tags') AS jsonb)")
+                || sql.contains("GROUP BY COALESCE(NULLIF("),
+            "{src}: {sql}"
+        );
+    }
 }

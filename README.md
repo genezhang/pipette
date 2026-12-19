@@ -216,7 +216,11 @@ When the catalog has the column's structure (above), a dotted path uses it:
   `specs.panel != '{}'`, `specs -> 'tags' = '[]'`) the field itself is compared as
   jsonb (`specs -> 'tags'`, not its text read back), so the literal's spacing and key
   order do not matter, a row holding a plain string there neither matches nor fails,
-  and a `json` column works too; `?? '[]'` keeps it json. A literal that is not json
+  and a `json` column works too; a json `null` there is SQL's null (as `is null` reads
+  it), so it equals nothing, is not unequal either, and takes a `??` default; `?? '[]'`
+  keeps it json. The same holds on a path sampled with objects or arrays among plain
+  values. An object or array used as a group key is grouped as json (by value, and a
+  string `"[]"` apart from the array). A literal that is not json
   text, a text function (`lower(specs.tags)`), another default, and a column derived or
   grouped from the path (`derive t = specs.tags | filter t = ...`) are the error above.
 - A literal compared with a path that lists its values (above) and is not one of
@@ -356,7 +360,8 @@ These checks exist because of answers that were silently wrong in evaluation run
   first; any of them, a `when` that tests the column for null, or a top-level conjunct
   that compares the column or tests it `is not null` (`and`, not `or` or `not`) of the
   same filter or of the aggregate's `where` the `case` is in (it drops those rows
-  anyway) lifts the rule.
+  anyway) lifts the rule. A filter's `x is null or ...` does not (the null rows may
+  still reach the `case`).
   Only a column that two or more `when`s test counts: tested by one, the `else` means
   "not that", which a null usually is meant to be (`case when x > 5 then 1 else 0 end`,
   `case when status = 'open' then ... when total > 300 then ... else ... end` for
@@ -365,8 +370,10 @@ These checks exist because of answers that were silently wrong in evaluation run
   row), where the aggregate's `where` holds, and, for a column of the optional side of
   an outer join, where the join found a row (a row with no match is "no match", the
   `else` as written; a column `not null` in its table is not checked there; matched
-  rows are told by the side's key or a `not null` column, and a side with neither has
-  its tests left out). In a filter's or `where`'s `and` chain, a `case` compared for
+  rows are told by the side's key, a `not null` column or the column its relationship
+  joins on, and a side with none of them has its tests left out). In a filter's or
+  `where`'s `and` chain (not inside a `case`, a function's arguments or the value
+  tested by `in`), a `case` compared for
   equality, or with `in`, with literals none of which is its `else` value
   (`(case ... else 'hi' end) = 'lo'`, `in ('lo', 'mid')`; compared as values, so `3`
   and `3.0` are one) is not checked: its `else` rows are dropped whichever group they
