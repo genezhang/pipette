@@ -8,7 +8,10 @@
 #![cfg(feature = "runner")]
 
 use pipette::catalog::CatalogDef;
-use pipette::pg::{introspect, list_json_values, sample_json, sample_json_limited, PgDatabase};
+use pipette::pg::{
+    introspect, list_json_values, list_json_values_limited, sample_json, sample_json_limited,
+    PgDatabase,
+};
 use pipette::{run, Catalog, Database, Options, RunOptions, RunOutput};
 
 const CATALOG: &str = r#"{
@@ -693,9 +696,10 @@ fn json_sampling_cuts_by_nodes_level_by_level_and_falls_back_to_the_first_rows()
     );
     assert_eq!(out.status, "ok", "{out:#?}");
     assert_eq!(out.rows, [[Some("2000".to_string())]]);
-    // Defaulted, a key that no row holds is null on every row: an error.
+    // Compared with no policy stated, a key that no row holds is null on every
+    // row: an error.
     let out = live.run_def(
-        "wide | filter (doc.a.zzz ?? '') = '' | group : n = count()",
+        "wide | filter doc.a.zzz = '' | group : n = count()",
         def.clone(),
     );
     assert_eq!(out.status, "failed", "{out:#?}");
@@ -830,9 +834,8 @@ fn an_operand_null_on_every_row_is_an_error_even_when_nulls_are_observed() {
     let out = live.run_observed("ticket | filter (doc.extra ?? 'x') = 'x' | keep id");
     // (`doc.extra` is not in the sample: written unchecked.)
     assert_eq!(out.status, "rejected", "{out:#?}");
-    let out = live.run_observed(
-        "ticket | filter (jsonb_extract_path_text(doc, 'extra') ?? 'x') = 'x' | keep id",
-    );
+    let out =
+        live.run_observed("ticket | filter jsonb_extract_path_text(doc, 'extra') = 'x' | keep id");
     assert_eq!(out.status, "failed", "{out:#?}");
     assert_eq!(out.failures[0].kind, "all_null", "{out:#?}");
     assert!(
@@ -857,6 +860,18 @@ fn an_operand_null_on_every_row_is_an_error_even_when_nulls_are_observed() {
     // An answer that is null itself is no error.
     let out = live.run_observed("ticket | filter id <= 6 | keep id, w");
     assert_eq!(out.status, "ok", "{out:#?}");
+    // A stated policy is the program's answer for the nulls, and a null the
+    // program makes itself is not the data's.
+    for src in [
+        "ticket | filter id <= 6 | derive x = (w ?? 0) + 1 | keep id, x",
+        "ticket | filter (jsonb_extract_path_text(doc, 'extra') ?? 'x') = 'x' | keep id",
+        "ticket | derive big = (case when id > 50 then 1 end) ?? 0 | group : n = sum(big)",
+        "ticket | derive y = case when id > 50 then 1 end | filter y = 1 | group : n = count()",
+        "ticket | filter id <= 6 | group : m = max(w) nulls: skip",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
 }
 
 #[test]
@@ -896,8 +911,58 @@ fn rows_that_reach_a_cases_else_only_because_a_tested_value_is_null_are_an_error
         "ticket | filter w is not null | derive b = case when w > 8 then 'high' when w > 7 then 'mid' else 'low' end | keep id, b",
         // Every row matches a `when`: the null ones never reach the `else`.
         "ticket | derive b = case when id > 0 then 'all' when w > 8 then 'high' else 'low' end | keep id, b",
+        // The `when`s cover every value, so only the null rows reach the `else`:
+        // it was written for them.
+        "ticket | derive b = case when w > 8 then 'big' when w <= 8 then 'small' else 'none' end | keep id, b",
+        "ticket | derive b = case when w > 8 then 'big' when w <= 8 then 'small' end | keep id, b",
+        // The filter drops the null rows anyway.
+        "ticket | filter w > 0 and (case when w > 8 then 'high' when w > 7 then 'mid' else 'low' end) = 'low' | keep id",
     ] {
         let out = live.run_observed(src);
         assert_eq!(out.status, "ok", "{src}: {out:#?}");
     }
+}
+
+#[test]
+fn a_json_value_listing_that_runs_out_of_time_keeps_no_partial_list() {
+    let Some(live) = Live::new("jsonvaltime", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE many (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO many SELECT g, jsonb_build_object('kind', 'k' || (g % 3)) \
+           FROM generate_series(1, 300000) g; ANALYZE many",
+    );
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    let mut def = introspect(&mut db, &live.schema, 0).expect("introspect");
+    sample_json(&mut db, &live.schema, &mut def, 200).expect("sample");
+    let paths = |def: &CatalogDef| {
+        def.tables
+            .iter()
+            .find(|t| t.name == "many")
+            .and_then(|t| t.columns.iter().find(|c| c.name == "doc"))
+            .and_then(|c| c.json.clone())
+            .expect("many.doc structure")
+            .paths
+    };
+    assert_eq!(paths(&def)[0].path, ["kind"]);
+    // 1 ms is not enough to read 300,000 documents: no list, and a note.
+    let mut short = def.clone();
+    let notes = list_json_values_limited(&mut db, &live.schema, &mut short, 20, 1).expect("values");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("many.doc: no json values: reading them took longer")),
+        "{notes:?}"
+    );
+    assert!(paths(&short).iter().all(|p| p.values.is_none()));
+    // The session's own time limit is back.
+    let r = db.query("SHOW statement_timeout").expect("show");
+    assert_eq!(r.rows[0][0].as_deref(), Some("0"));
+    // With time, the whole list.
+    list_json_values(&mut db, &live.schema, &mut def, 20).expect("values");
+    assert_eq!(
+        paths(&def)[0].values,
+        Some(vec!["k0".to_string(), "k1".to_string(), "k2".to_string()])
+    );
 }

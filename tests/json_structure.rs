@@ -450,7 +450,15 @@ fn an_explicit_chain_that_skips_a_level_is_offered_the_full_path_not_completed()
     assert_eq!(d.candidates, ["doc -> 'power' ->> 'watts'"]);
     assert_eq!(
         d.fixes,
-        ["write the full path: `doc -> 'power' ->> 'watts'`"]
+        [
+            "write the full path: `doc -> 'power' ->> 'watts'`",
+            "if values outside the sample hold it at that level, read it unchecked: `jsonb_extract_path_text(doc, 'watts')`"
+        ]
+    );
+    assert!(
+        d.message.contains("holds 'watts' at that level"),
+        "{}",
+        d.message
     );
     // Several paths end with it: all are offered.
     let d = one_error("gadget | filter doc ->> 'color' = 'red' | keep id");
@@ -504,4 +512,49 @@ fn an_object_compared_or_computed_as_one_value_is_an_error_listing_the_values_be
     sql("gadget | filter doc ->> 'tags' like '%a%' | keep id");
     // A path with a scalar type in some sampled value may be one.
     sql("gadget | filter doc.rating.score = '5' | keep id");
+}
+
+#[test]
+fn an_object_or_array_compared_with_json_text_is_not_an_error() {
+    // jsonb prints canonically, so these compare what they say.
+    sql("gadget | filter doc ->> 'tags' = '[]' | keep id");
+    sql("gadget | filter doc.label != '{}' | keep id");
+    sql("gadget | filter doc ->> 'tags' in ('[]', '[\"a\"]') | keep id");
+    // Text that is not json is still an error.
+    assert_eq!(
+        one_error("gadget | filter doc ->> 'tags' = '[a' | keep id").kind,
+        "json_not_a_value"
+    );
+}
+
+/// `doc.kind` lists its values, as `pipette catalog` reads them.
+const LISTED: &str = r#"{"tables": [{"name": "gadget", "primary_key": ["id"], "columns": [
+  {"name": "id", "type": "int"},
+  {"name": "doc", "type": "jsonb", "nullable": false, "json": {"sampled": 3, "paths": [
+    {"path": ["kind"], "types": ["string"], "values": ["new", "old"]},
+    {"path": ["name"], "types": ["string"]}]}}]}]}"#;
+
+#[test]
+fn a_literal_a_json_path_does_not_list_is_an_error_with_an_escape() {
+    let cat = Catalog::from_json(LISTED).expect("catalog");
+    let run = |src: &str| compile(src, &cat, &Options::default());
+    let out = run("gadget | filter doc.kind = 'gone' | keep id");
+    let d = out.errors()[0].clone();
+    assert_eq!(d.kind, "unknown_value", "{d:#?}");
+    assert!(d.message.contains("'new', 'old'"), "{}", d.message);
+    assert_eq!(
+        d.fixes,
+        ["if rows added after the catalog was read hold it, compare without the list: `cast(doc.kind as text) = 'gone'`"]
+    );
+    // The escape compiles, unchecked.
+    let out = run("gadget | filter cast(doc.kind as text) = 'gone' | keep id");
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+    // A json path's spelling lookup reads every document: skipped if slow.
+    let out = run("gadget | filter doc.name = 'x' | keep id");
+    let p = out
+        .probes
+        .iter()
+        .find(|p| p.kind == "value_spelling")
+        .expect("value_spelling");
+    assert!(p.optional, "{p:#?}");
 }

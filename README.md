@@ -83,8 +83,10 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   parent, which its children's rows do not obey.
 - A text column with few distinct values over many rows gets its values listed
   (`--values N`, default 20), so a mistyped literal is caught. `char(n)`, `uuid` and
-  `citext` columns get none. In a saved catalog file the list is a snapshot: a value
-  inserted later is rejected as unknown until the file is refreshed.
+  `citext` columns get none. The list is every distinct value at the time it is read,
+  whatever N is; in a saved catalog file it is a snapshot, and a value inserted later is
+  rejected as unknown until the file is refreshed. The error's fix compares without the
+  list: `cast(status as text) = 'returned'` is not checked against it.
 - A json or jsonb column gets its structure (`json` on the column): from at most
   `--json-rows N` of its non-null values (default 2000; 0: none), every key path below
   the top-level object with the JSON types seen there (`number`, `string`, `boolean`,
@@ -195,18 +197,22 @@ When the catalog has the column's structure (above), a dotted path uses it:
   `specs['panel'] ->> 'watts'`) are checked the same way, with the same levels
   (`listed_depth`): an unknown key is an `unknown_column` error with the nearest keys,
   in the operators the program used. They are read exactly as written, so keys that
-  skip a level are not completed: `specs ->> 'watts'` is an error whose fix is the one
-  full path, `specs -> 'panel' ->> 'watts'`. An element (`-> 0`) of a path no sampled
+  skip a level are not completed: `specs ->> 'watts'` is an error whose fixes are the
+  one full path, `specs -> 'panel' ->> 'watts'`, and the unchecked
+  `jsonb_extract_path_text(specs, 'watts')` for a value outside the sample. An element (`-> 0`) of a path no sampled
   value holds as an array is an error (`json_not_an_array`).
 - A path that every sampled value holds as an object or an array, used as one value
   (compared, in `in`, `between`, arithmetic or a cast to a non-text type, also through
   `??`, `lower` and the like), is an error (`json_not_a_value`): read as text it is
   the object's json text, which equals no plain value. The error lists the single
   values below it (`specs.panel.watts`). Testing it with `is [not] null`, keeping it,
-  passing it to a json function or matching it with `like` is not an error.
+  passing it to a json function, matching it with `like` or comparing it with json text
+  (`specs ->> 'tags' = '[]'`, `specs.panel != '{}'`, which jsonb prints canonically) is
+  not an error.
 - A literal compared with a path that lists its values (above) and is not one of
   them is an `unknown_value` error that lists them; a string path with no list gets
-  the `value_spelling` probe, as a text column does.
+  the `value_spelling` probe, as a text column does (optional there, since it reads
+  every document).
 Strings are single-quoted; a double-quoted word is always an identifier. Dates are
 `date '2026-01-31'` and `timestamp '2026-01-31 10:00:00'` (no time zone offset; a
 quoted string compared with a date column is also read as a date). A time of day is
@@ -313,24 +319,34 @@ These checks exist because of answers that were silently wrong in evaluation run
   filter's `and` chain, in an aggregate's `where` (`count() where status = 'open'`),
   and in a sub-pipeline's filter wherever the sub-pipeline is (`lacks(...)`, under
   `or`, `not in (...)`), since emptying its rows changes the answer there too; not
-  under `or` or `not` inside the same condition. In an aggregate's `where` and a
-  sub-pipeline the lookup is optional (skipped if it runs too long).
+  under `or` or `not` inside the same condition. In an aggregate's `where`, a
+  sub-pipeline and on a json path the lookup is optional (skipped if it runs too long).
 - **An operand null on every row** (`all_null`, fails, also with `--observe-nulls`).
-  A null site (a nullable operand of a comparison, `??`, aggregate, group or sort key,
-  but not a join's link) whose value is null on all the rows that reach it, at least 5
-  of them, has nothing to work with: usually a json key no value holds or the wrong
-  column. With `--observe-nulls` other null counts stay observations; an answer column
-  that is all null is not checked by this rule.
+  A null site that states no policy (a nullable operand of a comparison, an aggregate,
+  a group or sort key) whose nulls are the data's (a nullable table column read
+  directly or through to-one relationships, a json field, `jsonb_extract_path_text`)
+  and that is null on all the rows that reach it, at least 5 of them, has nothing to
+  work with: usually a json key no value holds or the wrong column. A stated policy
+  (`??`, `nulls: skip`, `is null`) is the program's answer for those rows and is not
+  checked, nor are nulls the program makes (`nullif`, a `case` without `else`, an
+  aggregate) or that come from the optional side of an outer join. With
+  `--observe-nulls` other null counts stay observations; an answer column that is all
+  null is not checked by this rule.
 - **Rows sent to a `case`'s `else` by a null** (`case_null_else`, fails, also with
   `--observe-nulls`). In a `case` with two or more `when`s (it sorts rows into groups), a
   row on which no `when` is true and some `when` is unknown because a value it tests is
-  null gets the `else` (or the null a `case` without `else` gives), which was written
-  for other values: `case when delay < 2 then 'on time' when delay < 24 then 'late' else
-  'very late' end` puts every row with no `delay` into 'very late'. The fixes are
-  `when delay is null then ...`, `delay ?? <default>`, or filtering the nulls out first;
-  any of them, or a `when` that tests the column for null, lifts the rule. A `case`
-  with one `when` is not checked: there the `else` means "not that", which a null
-  usually is meant to be (`case when x > 5 then 1 else 0 end`).
+  null gets the `else` (or the null a `case` without `else` gives). It fails only when
+  rows whose tested values are all there reach the `else` too, so the null rows are
+  mixed into a group of real values: `case when delay < 2 then 'on time' when delay <
+  24 then 'late' else 'very late' end` puts every row with no `delay` into 'very late'.
+  When the `when`s cover every value (`when d > 30 ... when d <= 30 ...`), only the
+  null rows reach the `else`, which was then written for them, and it passes. The fixes
+  are `when delay is null then ...`, `delay ?? <default>`, or filtering the nulls out
+  first; any of them, a `when` that tests the column for null, a top-level conjunct of
+  the same filter that compares the column (it drops those rows anyway), or a column of
+  the optional side of an outer join (where the `else` means "no match") lifts the rule.
+  A `case` with one `when` is not checked: there the `else` means "not that", which a
+  null usually is meant to be (`case when x > 5 then 1 else 0 end`).
 - **A `group` of one-row groups** (`regroup_one_row`, error). After `group k` with no
   aggregates (or `distinct`), the rows are one per `k`; a later `group` by the same
   keys (in any order, filters between allowed) that counts, sums or averages its rows

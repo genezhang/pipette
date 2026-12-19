@@ -1127,3 +1127,82 @@ fn a_null_site_carries_the_all_null_check_and_a_case_gets_its_else_probe() {
         );
     }
 }
+
+// ---- review round 1: what the new rules must leave alone ----------------------
+
+#[test]
+fn a_group_of_one_row_groups_is_fine_for_min_and_max() {
+    for src in [
+        "sale | group store_id | group store_id : m = max(store.city)",
+        "sale | group store_id | join store | group store_id : r = max(store.city)",
+        "sale | group store_id, lap | group store_id, lap : m = min(lap)",
+    ] {
+        let out = compiled(src);
+        assert!(
+            out.errors().iter().all(|d| d.kind != "regroup_one_row"),
+            "{src}: {:#?}",
+            out.diagnostics
+        );
+    }
+}
+
+fn all_null_on(out: &Output) -> Vec<String> {
+    out.probes
+        .iter()
+        .filter(|p| p.all_null.is_some())
+        .map(|p| p.sql.clone())
+        .collect()
+}
+
+#[test]
+fn the_all_null_check_is_only_on_data_nulls_with_no_policy_stated() {
+    // The data's nulls, no policy: checked.
+    let out = observed("store | filter manager > 'm' | keep id");
+    assert_eq!(all_null_on(&out).len(), 1, "{:#?}", out.probes);
+    // A stated policy (`??`, `nulls: skip`) is the program's answer for them.
+    for src in [
+        "store | derive m = manager ?? 'none' | keep id, m",
+        "store | derive big = (case when size > 5000 then 1 end) ?? 0 | group : n = sum(big)",
+        "store | group : m = max(manager) nulls: skip",
+        "region | join keep_left store | group region.id : s = sum(store.size ?? 0)",
+        // Nulls the program makes itself, and the optional side of an outer join.
+        "store | derive y = case when size > 5000 then 1 end | filter y = 1 | keep id",
+        "store | derive y = nullif(city, 'x') | filter y > 'a' | keep id",
+        "region | join keep_left store | filter store.size > 5 | keep region.id",
+    ] {
+        let out = observed(src);
+        assert!(all_null_on(&out).is_empty(), "{src}: {:#?}", out.probes);
+    }
+}
+
+#[test]
+fn a_case_null_probe_counts_only_where_the_else_is_also_a_group_of_values() {
+    let out = observed(
+        "store | derive b = case when manager > 'm' then 1 when manager > 'f' then 2 else 0 end | keep id, b",
+    );
+    let p = out
+        .probes
+        .iter()
+        .find(|p| p.kind == "case_null_else")
+        .expect("case_null_else");
+    // Null rows count only when rows with every tested value also reach the `else`.
+    assert!(
+        p.sql
+            .contains("CASE WHEN COUNT(*) FILTER (WHERE p = 2) > 0"),
+        "{}",
+        p.sql
+    );
+    // A filter that drops the null rows anyway, and the optional side of an outer
+    // join (its `else` is "no match"): no probe.
+    for src in [
+        "store | filter manager > 'a' and (case when manager > 'm' then 1 when manager > 'f' then 2 else 0 end) = 0 | keep id",
+        "region | join keep_left store | derive b = case when store.size > 10 then 1 when store.size > 5 then 2 else 0 end | keep region.id, b",
+    ] {
+        let out = observed(src);
+        assert!(
+            out.probes.iter().all(|p| p.kind != "case_null_else"),
+            "{src}: {:#?}",
+            out.probes
+        );
+    }
+}
