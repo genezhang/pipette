@@ -807,7 +807,26 @@ fn json_text_beside_a_path_that_holds_objects_among_scalars_is_refused_with_the_
     let d = refused("gadget | filter doc.label = '{\"color\":\"red\"}' | keep id");
     assert_eq!(
         d.fixes,
-        ["compare it as json where it is read: `doc -> 'label' = '{\"color\":\"red\"}'`"]
+        [
+            "to compare the json value: `doc -> 'label' = '{\"color\":\"red\"}'`",
+            "to compare the stored text (which also reaches a string such as '[1]'): `doc ->> 'label' = '{\"color\":\"red\"}'`",
+        ]
+    );
+    assert!(!d.message.contains("match nothing"), "{}", d.message);
+    // The comparison and an `in` list are kept as written.
+    let d = refused("gadget | filter doc.label not in ('[1]', 'red') | keep id");
+    assert_eq!(
+        d.fixes,
+        [
+            "to compare the json value: `doc -> 'label' not in ('[1]', 'red')`",
+            "to compare the stored text (which also reaches a string such as '[1]'): `doc ->> 'label' not in ('[1]', 'red')`",
+        ]
+    );
+    let d = refused("gadget | filter doc.label != '[]' | keep id");
+    assert!(
+        d.fixes[1].ends_with("`doc ->> 'label' != '[]'`"),
+        "{:?}",
+        d.fixes
     );
     // Whatever it went through on the way.
     for src in [
@@ -896,26 +915,56 @@ fn on_a_path_that_also_holds_plain_values_the_value_stays_text() {
     }
 }
 
-/// A `json` (not `jsonb`) column stores each value as written.
-const AS_WRITTEN: &str = r#"{"tables": [
-  {"name": "thing", "primary_key": ["id"], "columns": [
-    {"name": "id", "type": "int"},
-    {"name": "doc", "type": "json", "nullable": false, "json": {"sampled": 3, "paths": [
-      {"path": ["label"], "types": ["object"]},
-      {"path": ["label", "color"], "types": ["string"]}]}}]}
-]}"#;
+#[test]
+fn a_mixed_paths_text_is_mixed_through_text_functions_case_and_scalar_and_explicit_text_is_not() {
+    let cat = Catalog::from_json(MIXED).expect("catalog");
+    let run = |src: &str| compile(src, &cat, &Options::default());
+    for src in [
+        "gadget | filter concat(doc.label, '') = '[1]' | keep id",
+        "gadget | filter coalesce(doc.label, 'x') = '[1]' | keep id",
+        "gadget | filter nullif(doc.label, 'x') = '[1]' | keep id",
+        "gadget | filter replace(doc.label, 'a', 'b') = '[1]' | keep id",
+        "gadget | filter left(doc.label, 9) = '[1]' | keep id",
+        "gadget | filter doc.label || '' = '[1]' | keep id",
+        "gadget | filter (case when id > 1 then doc.label else 'x' end) = '[1]' | keep id",
+        "gadget | filter scalar(gadget as g | filter g.id = 1 | keep g.doc.label) = '[1]' | keep id",
+    ] {
+        let out = run(src);
+        assert_eq!(
+            out.errors().first().map(|d| d.kind.as_str()),
+            Some("json_mixed_path"),
+            "{src}: {:#?}",
+            out.diagnostics
+        );
+    }
+    // `->>` says the stored text is meant: compared as text, also with json-looking text.
+    for src in [
+        "gadget | filter doc ->> 'label' = '[1]' | keep id",
+        "gadget | filter doc ->> 'label' in ('[1]', '{}') | keep id",
+        "gadget | filter (doc ->> 'label' ?? '') = '{}' | keep id",
+    ] {
+        let out = run(src);
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+        assert!(!out.sql.unwrap_or_default().contains("jsonb"), "{src}");
+    }
+    // Text functions of the text, with plain literals, are text as before.
+    let out = run("gadget | filter lower(doc.label) = 'red' | keep id");
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+}
 
 #[test]
-fn a_json_column_is_read_as_jsonb_so_its_text_does_not_keep_the_stored_spacing() {
-    let cat = Catalog::from_json(AS_WRITTEN).expect("catalog");
-    for src in [
-        "thing | derive t = doc.label | group t : n = count()",
-        "thing | group t = doc.label : n = count()",
-        "thing | filter doc.label.color = 'red' | keep id",
-    ] {
+fn a_derived_json_column_reads_a_path_as_the_column_does() {
+    let cat = Catalog::from_json(MIXED).expect("catalog");
+    let sql = |src: &str| {
         let out = compile(src, &cat, &Options::default());
         assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
-        let sql = out.sql.expect("sql");
-        assert!(sql.contains("CAST(thing.doc AS jsonb) ->"), "{src}: {sql}");
-    }
+        out.sql.expect("sql")
+    };
+    let a = sql("gadget | keep id, doc.tags");
+    let b = sql("gadget | derive d = doc | keep id, d.tags");
+    assert!(
+        a.contains("->> 'tags'") && b.contains("->> 'tags'"),
+        "{a}\n{b}"
+    );
+    assert!(!a.contains("CAST") && !b.contains("CAST"), "{a}\n{b}");
 }

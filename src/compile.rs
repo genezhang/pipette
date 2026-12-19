@@ -620,7 +620,7 @@ struct Col {
     json_composite: Option<Box<(String, Vec<String>)>>,
     /// A derived or grouped value read from a json path of objects and plain
     /// values (see [`CExpr::json_mixed`]).
-    json_mixed: Option<Box<(String, String)>>,
+    json_mixed: Option<Box<(String, String, String)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -706,7 +706,7 @@ struct CExpr {
     /// plain values in others, read as text: the path as written and the same
     /// field as json (`doc -> 'label'`), for the error when it is compared with
     /// json text, whose spelling its text need not share.
-    json_mixed: Option<(String, String)>,
+    json_mixed: Option<(String, String, String)>,
 }
 
 /// Where a json field read as text lives: `table.column`, and the keys.
@@ -769,6 +769,11 @@ impl CExpr {
 
     /// Carry nullability, ranges and aggregate-ness from operands.
     fn with_parts(mut self, parts: &[&CExpr]) -> CExpr {
+        // Text made from a mixed json path's text (`lower`, `||`, `coalesce`, a
+        // `case` branch, ...) is that text still.
+        if self.ty == Type::Text && self.json_mixed.is_none() {
+            self.json_mixed = parts.iter().find_map(|p| p.json_mixed.clone());
+        }
         for p in parts {
             self.ranges.extend(p.ranges.iter().copied());
             self.has_agg |= p.has_agg;
@@ -1979,12 +1984,16 @@ impl<'a> Cx<'a> {
         let some_composite = def.types.iter().any(|t| t == "object" || t == "array");
         let all_composite =
             !def.types.is_empty() && def.types.iter().all(|t| t == "object" || t == "array");
-        if some_composite && !all_composite {
+        // A dotted path only: `doc ->> 'label'` says the text is meant.
+        if some_composite && !all_composite && explicit.is_none() {
             let mut json = col_written.clone();
-            for k in &def.path {
+            let mut text = col_written.clone();
+            for (i, k) in def.path.iter().enumerate() {
                 json.push_str(&format!(" -> {}", str_lit(k)));
+                let op = if i + 1 == def.path.len() { "->>" } else { "->" };
+                text.push_str(&format!(" {op} {}", str_lit(k)));
             }
-            c.json_mixed = Some((written(&def.path), json));
+            c.json_mixed = Some((written(&def.path), json, text));
         }
         let composite =
             !def.types.is_empty() && def.types.iter().all(|t| t == "object" || t == "array");
@@ -2012,22 +2021,19 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// `x` is a table column declared `json` (not `jsonb`).
-    fn json_as_written(&self, rel: &Rel, x: &CExpr) -> bool {
-        let at = x.base.clone().or_else(|| {
-            let (ent, name) = x.origin.as_ref()?;
-            Some((rel.ents.get(*ent)?.table.clone(), name.clone()))
-        });
-        at.and_then(|(t, c)| self.cat.table(&t)?.column(&c).map(|c| c.json_as_written))
-            .unwrap_or(false)
-    }
-
     /// `doc.label = '{"color":"red"}'` where `label` is an object in some rows and
     /// a plain value in others: its text is the object as PostgreSQL prints it,
     /// which json text written otherwise does not equal. Refused, with the
     /// comparison as json (`doc -> 'label' = ...`), which does not depend on it.
-    fn json_mixed_cmp(&mut self, x: &CExpr, others: &[&CExpr], span: Span) {
-        let Some((text, json)) = &x.json_mixed else {
+    fn json_mixed_cmp(
+        &mut self,
+        x: &CExpr,
+        others: &[&CExpr],
+        op: &str,
+        list: Option<&str>,
+        span: Span,
+    ) {
+        let Some((text, json, stored)) = &x.json_mixed else {
             return;
         };
         let Some(lit) = others
@@ -2037,16 +2043,23 @@ impl<'a> Cx<'a> {
         else {
             return;
         };
+        let rhs = match list {
+            Some(items) => format!("({items})"),
+            None => str_lit(lit),
+        };
         self.err(
             Diagnostic::error(
                 "json_mixed_path",
                 span,
                 format!(
-                    "`{text}` holds an object or an array in some sampled values and a plain value in others: compared with json text, its text would have to be spelled as PostgreSQL prints the object (spacing, key order), so this can match nothing"
+                    "`{text}` holds an object or an array in some sampled values and a plain value in others, so a literal that looks like json is ambiguous here: it can mean the json value, or the text stored there"
                 ),
             )
             .fix_strings(vec![
-                format!("compare it as json where it is read: `{json} = {}`", str_lit(lit)),
+                format!("to compare the json value: `{json} {op} {rhs}`"),
+                format!(
+                    "to compare the stored text (which also reaches a string such as '[1]'): `{stored} {op} {rhs}`"
+                ),
             ]),
         );
     }
@@ -7187,8 +7200,13 @@ impl<'a> Cx<'a> {
                 let json_pair = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Same)
                     && (as_json_pair(&mut a, &mut b) || as_json_pair(&mut b, &mut a));
                 if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Same) && !json_pair {
-                    self.json_mixed_cmp(&a, &[&b], e.span);
-                    self.json_mixed_cmp(&b, &[&a], e.span);
+                    let o = match op {
+                        BinOp::Eq => "=",
+                        BinOp::Ne => "!=",
+                        _ => "same",
+                    };
+                    self.json_mixed_cmp(&a, &[&b], o, None, e.span);
+                    self.json_mixed_cmp(&b, &[&a], o, None, e.span);
                 }
                 // `filter (case ... else 'hi' end) = 'lo'`: a row the `case` sends
                 // to its `else` (or to null) is dropped, whichever group it was
@@ -7521,7 +7539,13 @@ impl<'a> Cx<'a> {
                         })
                         .collect();
                     let refs: Vec<&CExpr> = items.iter().collect();
-                    self.json_mixed_cmp(&c, &refs, e.span);
+                    let written = list
+                        .first()
+                        .zip(list.last())
+                        .and_then(|(f, l)| self.src.get(f.span.0..l.span.1))
+                        .map(str::to_string);
+                    let o = if *negated { "not in" } else { "in" };
+                    self.json_mixed_cmp(&c, &refs, o, written.as_deref(), e.span);
                 }
                 self.site(ctx, &c, expr.span, &CMP_FIXES);
                 let mut parts = vec![c.clone()];
@@ -7691,6 +7715,7 @@ impl<'a> Cx<'a> {
                 );
                 c.nullable = true;
                 c.ncols = None;
+                c.json_mixed = sub.cols[0].json_mixed.as_deref().cloned();
                 c
             }
             ExprKind::Case { arms, otherwise } => {
@@ -8566,14 +8591,7 @@ impl<'a> Cx<'a> {
             } else {
                 paren(&k, 7)
             };
-            // A `json` column is read as jsonb, so a field's text is the canonical
-            // one whatever spacing, key order or repeated keys the row was stored
-            // with (as jsonb columns read): grouping and comparing it agree.
-            let from = if self.json_as_written(rel, &a) {
-                format!("CAST({} AS jsonb)", a.sql)
-            } else {
-                paren(&a, 7)
-            };
+            let from = paren(&a, 7);
             // Parenthesized: SQL's `+` binds tighter than `->>`.
             let mut c = CExpr::new(format!("({from} {op} {key})"), 7, ty).with_parts(&[&a, &k]);
             // A missing key gives null even when the column is not null; a field with

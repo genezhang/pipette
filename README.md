@@ -220,14 +220,20 @@ When the catalog has the column's structure (above), a dotted path uses it:
   it), so it equals nothing, is not unequal either, and takes a `??` default; `?? '[]'`
   keeps it json. A path sampled with objects or arrays in some rows and plain values
   in others is read as text everywhere (kept, derived, grouped, sorted, `??` with any
-  default), so a string reads `red`, not `"red"`; comparing it, or anything made from
-  it, with json text (`doc.label = '{"color":"red"}'`, in an `in` list too) is an error
-  (`json_mixed_path`): its text is the object as PostgreSQL prints it, which json text
-  spelled otherwise does not equal. The fix compares as json where it is read, `doc ->
-  'label' = '{"color":"red"}'` (`doc -> 'a' -> 'b'` deeper), which is accepted.
-  Compared with a plain value (`doc.label = 'red'`) it is text, as before. A `json`
-  (not `jsonb`) column is read through `CAST(... AS jsonb)`, so a field's text is the
-  canonical one, not the spacing, key order or repeated keys a row was stored with. An object or array used as a group key is grouped as json (by value, and a
+  default), so a string reads `red`, not `"red"`. Comparing the dotted path, or text
+  made from it (a text function, `||`, `??`, a `case` branch, a derived, kept, grouped
+  or `scalar(...)` column), with a literal that looks like a json object or array
+  (`doc.label = '{"color":"red"}'`, in an `in` list too) is an error
+  (`json_mixed_path`): the literal is ambiguous. The fixes, written with the program's
+  path and comparison, are `doc -> 'label' = '...'` for the json value (`doc -> 'a' ->
+  'b'` deeper) and `doc ->> 'label' = '...'` for the stored text, which also reaches a
+  string such as `"[1]"`. An explicit `->>` is never refused: it says the text is
+  meant. Compared with a plain value (`doc.label = 'red'`) it is text, as before. Known
+  limitation: a `json` (not `jsonb`) column keeps each value as it was written, so an
+  object read from it as text (kept, derived, grouped by a derived column) keeps the
+  row's spacing, key order and repeated keys, and two rows holding the same object
+  can group apart; a comparison with json text, and a group key that is the path
+  itself, compare as jsonb and do not depend on it. An object or array used as a group key is grouped as json (by value, and a
   string `"[]"` apart from the array). A literal that is not json
   text, a text function (`lower(specs.tags)`), another default, and a column derived or
   grouped from the path (`derive t = specs.tags | filter t = ...`) are the error above.

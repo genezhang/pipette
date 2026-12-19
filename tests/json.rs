@@ -309,9 +309,7 @@ fn trunc_and_sign_are_numeric() {
 fn a_default_can_be_a_json_field() {
     let got = sql("plants | derive w = notes ->> 'w' ?? specs ->> 'w' | keep w");
     assert!(
-        got.contains(
-            "COALESCE((CAST(plants.notes AS jsonb) ->> 'w'), (plants.specs ->> 'w')) AS w"
-        ),
+        got.contains("COALESCE((plants.notes ->> 'w'), (plants.specs ->> 'w')) AS w"),
         "{got}"
     );
 }

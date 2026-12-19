@@ -1148,9 +1148,48 @@ fn a_mixed_json_path_reads_strings_as_text_and_objects_as_json() {
         rows("thing | filter (doc.label ?? '[]') = 'red' | group : n = count()")[0][0],
         Some("1".into())
     );
-    // A json column's objects group by value, not by the spacing they were stored with.
-    let got = rows("thing | filter id < 10 | group t = raw.label : n = count()");
-    assert_eq!(got.len(), 1, "{got:?}");
-    let got = rows("thing | filter id < 10 | derive t = raw.label | group t : n = count()");
-    assert_eq!(got.len(), 1, "{got:?}");
+}
+
+#[test]
+fn a_json_column_reads_its_stored_text_and_the_text_fix_reaches_json_looking_strings() {
+    let Some(live) = Live::new("jsontext", 1) else {
+        return;
+    };
+    // A json (not jsonb) column keeps numbers as written; `label` holds objects
+    // and strings, one of which looks like an array.
+    live.exec(
+        "CREATE TABLE doc (id int PRIMARY KEY, j json NOT NULL); \
+         INSERT INTO doc VALUES \
+           (1, '{\"code\": 1e3, \"v\": 1E-2, \"label\": {\"color\": \"red\"}}'), \
+           (2, '{\"code\": \"A7\", \"v\": 2, \"label\": \"red\"}'), \
+           (3, '{\"code\": 12, \"v\": 3, \"label\": \"[1]\"}'), \
+           (4, '{\"code\": 5, \"v\": 4, \"label\": {\"color\": \"blue\"}}'); ANALYZE doc",
+    );
+    let def = live.read_catalog();
+    let one = |src: &str| {
+        let out = live.run_def_observed(src, def.clone());
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        out.rows[0][0].clone()
+    };
+    let n1 = Some("1".to_string());
+    assert_eq!(one("doc | filter j.code = '1e3' | group : n = count()"), n1);
+    assert_eq!(
+        one("doc | filter j.v || '' like '1E%' | group : n = count()"),
+        n1
+    );
+    // The dotted path beside json-looking text is ambiguous; `->>` is the text,
+    // and reaches the string "[1]"; `->` is the json value.
+    let out = live.run_def_observed(
+        "doc | filter j.label = '[1]' | group : n = count()",
+        def.clone(),
+    );
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    assert_eq!(
+        one("doc | filter j ->> 'label' = '[1]' | group : n = count()"),
+        n1
+    );
+    assert_eq!(
+        one("doc | filter j -> 'label' = '{\"color\":\"red\"}' | group : n = count()"),
+        n1
+    );
 }
