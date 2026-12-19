@@ -97,10 +97,69 @@ pub struct ColumnDef {
     /// The column's known values (low-cardinality columns), for literal grounding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub values: Option<Vec<String>>,
+    /// A json / jsonb column's key paths, as a sample of its values showed them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<JsonShape>,
 }
 
 fn yes() -> bool {
     true
+}
+
+/// The most values of a json column `pipette catalog` samples by default.
+pub const JSON_SAMPLE_ROWS: usize = 2000;
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// What a sample of a json column's values holds: every key path below the
+/// top-level object (into objects only, not into arrays), with the JSON types
+/// seen there. A sample: a key that only unsampled rows hold is not listed.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct JsonShape {
+    /// Non-null values read.
+    pub sampled: u64,
+    pub paths: Vec<JsonPathDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct JsonPathDef {
+    /// Keys from the column down: `["panel", "watts"]`.
+    pub path: Vec<String>,
+    /// JSON types seen at the path other than null: `number`, `string`, `boolean`,
+    /// `object`, `array`.
+    pub types: Vec<String>,
+    /// A JSON null was seen there.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub null: bool,
+    /// Some sampled value whose parent object exists lacks the key.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub missing: bool,
+}
+
+impl JsonShape {
+    pub fn path(&self, keys: &[&str]) -> Option<&JsonPathDef> {
+        self.paths
+            .iter()
+            .find(|p| p.path.len() == keys.len() && p.path.iter().zip(keys).all(|(a, b)| a == b))
+    }
+
+    /// Whether the shape says anything: a sample of no rows (an empty or all-null
+    /// column) lists no path, and that is not evidence that a key is absent.
+    pub fn known(&self) -> bool {
+        self.sampled > 0
+    }
+}
+
+impl JsonPathDef {
+    /// The one scalar type every non-null value at the path has, if any.
+    pub fn scalar(&self) -> Option<&str> {
+        match self.types.as_slice() {
+            [t] if t == "number" || t == "string" || t == "boolean" => Some(t.as_str()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -144,6 +203,58 @@ pub struct CatalogDef {
     pub relationships: Vec<RelationshipDef>,
 }
 
+/// Put the json structure `live` has (a catalog read from a server, with
+/// [`crate::pg::sample_json`]) into a catalog file's JSON, matching tables and
+/// columns by name, and leave everything else in the file as it was: descriptions
+/// and any other fields of its own. A column the server gave no structure keeps
+/// what the file has. Returns what could not be matched, for the caller to report.
+pub fn merge_json_shapes(file: &mut serde_json::Value, live: &CatalogDef) -> Vec<String> {
+    let mut notes = Vec::new();
+    let Some(tables) = file.get_mut("tables").and_then(|t| t.as_array_mut()) else {
+        notes.push("the file has no \"tables\" list".to_string());
+        return notes;
+    };
+    for t in tables {
+        let name = t
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_string();
+        let Some(lt) = live.tables.iter().find(|x| x.name == name) else {
+            notes.push(format!("table '{name}' is not on the server"));
+            continue;
+        };
+        let Some(cols) = t.get_mut("columns").and_then(|c| c.as_array_mut()) else {
+            continue;
+        };
+        for c in cols {
+            let cname = c
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string();
+            let Some(lc) = lt.columns.iter().find(|x| x.name == cname) else {
+                notes.push(format!("column '{name}.{cname}' is not on the server"));
+                continue;
+            };
+            if Type::parse(&lc.ty) != Type::Json {
+                continue;
+            }
+            match (&lc.json, c.as_object_mut()) {
+                (Some(shape), Some(obj)) => {
+                    if let Ok(v) = serde_json::to_value(shape) {
+                        obj.insert("json".to_string(), v);
+                    }
+                }
+                _ => notes.push(format!(
+                    "json column '{name}.{cname}': no structure read (no rows, or too many key paths)"
+                )),
+            }
+        }
+    }
+    notes
+}
+
 #[derive(Debug, Clone)]
 pub struct Column {
     pub name: String,
@@ -153,6 +264,8 @@ pub struct Column {
     /// Declared `real`: a single-precision value, which a decimal literal
     /// equals only when the literal is read at the same precision.
     pub single: bool,
+    /// A json column's sampled key paths; `None` when the catalog has none.
+    pub json: Option<JsonShape>,
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +341,8 @@ impl Catalog {
                         c.ty.to_lowercase().split('(').next().unwrap_or("").trim(),
                         "real" | "float4"
                     ),
+                    // Structure only means something on a json column.
+                    json: c.json.clone().filter(|_| Type::parse(&c.ty) == Type::Json),
                 })
                 .collect();
             let all = t.primary_key.iter().chain(t.unique.iter().flatten());

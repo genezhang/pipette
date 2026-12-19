@@ -7,7 +7,8 @@
 
 #![cfg(feature = "runner")]
 
-use pipette::pg::PgDatabase;
+use pipette::catalog::CatalogDef;
+use pipette::pg::{introspect, sample_json, PgDatabase};
 use pipette::{run, Catalog, Database, RunOptions, RunOutput};
 
 const CATALOG: &str = r#"{
@@ -43,10 +44,16 @@ CREATE TABLE store (id int PRIMARY KEY, region_id int NOT NULL REFERENCES region
 CREATE TABLE sale (id int PRIMARY KEY, store_id int NOT NULL REFERENCES store, amount numeric NOT NULL);
 CREATE TABLE lap (id int PRIMARY KEY, heat int NOT NULL, t text NOT NULL);
 CREATE TABLE big (id int PRIMARY KEY, name text NOT NULL);
+CREATE TABLE gadget (id int PRIMARY KEY, store_id int NOT NULL REFERENCES store, doc jsonb, meta json NOT NULL);
 INSERT INTO region VALUES (1, 'North'), (2, 'South');
 INSERT INTO store VALUES (1, 1, 10, '9', 'a'), (2, 1, 20, '8', 'b'), (3, 2, 30, '100', 'c'), (4, 2, 30, '050', NULL);
 INSERT INTO lap VALUES (1, 1, '007'), (2, 1, '10'), (3, 2, '59.123'), (4, 2, '1:20.411'), (5, 3, '1:02:03'), (6, 3, '59:59.9'), (7, 3, 'DNF');
 INSERT INTO sale VALUES (1, 1, 90), (2, 1, 80), (3, 2, 80), (4, 2, 70), (5, 3, 60);
+INSERT INTO gadget VALUES
+  (1, 1, '{\"power\": {\"watts\": 120, \"eco\": true}, \"label\": {\"color\": \"red\"}, \"rating\": {\"score\": \"7\"}, \"tags\": [\"a\", \"b\"]}', '{\"origin\": {\"plant\": {\"city\": \"Oslo\"}}}'),
+  (2, 1, '{\"power\": {\"watts\": 80.5, \"eco\": false}, \"label\": {\"color\": null}, \"rating\": {\"score\": \"9\"}, \"tags\": []}', '{\"origin\": {\"plant\": {\"city\": \"Rome\"}}}'),
+  (3, 2, '{\"power\": {\"watts\": 200}, \"rating\": {\"score\": 5}}', '{\"origin\": {}}'),
+  (4, 3, NULL, '{\"origin\": {\"plant\": {\"city\": \"Oslo\"}}}');
 ";
 
 /// A schema of the made-up tables, dropped when the test ends.
@@ -84,6 +91,14 @@ impl Live {
 
     fn run(&self, src: &str) -> RunOutput {
         self.run_with(src, RunOptions::default())
+    }
+
+    /// The catalog as `pipette catalog` reads it from this schema, json structure included.
+    fn read_catalog(&self) -> CatalogDef {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        let mut def = introspect(&mut db, &self.schema, 12).expect("introspect");
+        sample_json(&mut db, &self.schema, &mut def, 2000).expect("sample json");
+        def
     }
 }
 
@@ -274,4 +289,51 @@ fn a_value_held_by_a_related_table_is_located_there() {
         "{:#?}",
         out.observations
     );
+}
+
+#[test]
+fn json_columns_are_sampled_for_their_key_paths_and_types() {
+    let Some(live) = Live::new("jsonshape", 1) else {
+        return;
+    };
+    let def = live.read_catalog();
+    let gadget = def
+        .tables
+        .iter()
+        .find(|t| t.name == "gadget")
+        .expect("gadget");
+    let col = |n: &str| gadget.columns.iter().find(|c| c.name == n).expect("column");
+    // Not a json column: nothing sampled.
+    assert!(col("id").json.is_none());
+    let doc = col("doc").json.clone().expect("doc structure");
+    // Row 4's doc is null: three values were read.
+    assert_eq!(doc.sampled, 3);
+    let at = |p: &[&str]| {
+        doc.path(p)
+            .unwrap_or_else(|| panic!("{p:?} in {doc:#?}"))
+            .clone()
+    };
+    assert_eq!(at(&["power", "watts"]).types, ["number"]);
+    assert!(!at(&["power", "watts"]).missing && !at(&["power", "watts"]).null);
+    // Row 3 has no `eco`: missing, though no value is null.
+    let eco = at(&["power", "eco"]);
+    assert_eq!(eco.types, ["boolean"]);
+    assert!(eco.missing && !eco.null);
+    // A JSON null in row 2, and no `label` at all in row 3 (its parent is missing,
+    // so `color` is not counted missing where `label` is absent).
+    let color = at(&["label", "color"]);
+    assert_eq!(color.types, ["string"]);
+    assert!(color.null && !color.missing);
+    assert!(at(&["label"]).missing);
+    // Two types at one path.
+    assert_eq!(at(&["rating", "score"]).types, ["number", "string"]);
+    // Arrays are a type, and are not entered.
+    assert_eq!(at(&["tags"]).types, ["array"]);
+    assert_eq!(doc.paths.len(), 8, "{doc:#?}");
+    // A `json` (not jsonb) column is read the same way.
+    let meta = col("meta").json.clone().expect("meta structure");
+    assert_eq!(meta.sampled, 4);
+    let city = meta.path(&["origin", "plant", "city"]).expect("city");
+    assert_eq!(city.types, ["string"]);
+    assert!(meta.path(&["origin", "plant"]).expect("plant").missing);
 }

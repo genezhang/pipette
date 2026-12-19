@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use tokio_postgres::{NoTls, SimpleQueryMessage};
 
-use crate::catalog::{CatalogDef, ColumnDef, ForeignKeyDef, TableDef, Type};
+use crate::catalog::{
+    CatalogDef, ColumnDef, ForeignKeyDef, JsonPathDef, JsonShape, TableDef, Type,
+};
 use crate::run::{Database, QueryResult};
 
 pub struct PgDatabase {
@@ -130,6 +132,7 @@ pub fn introspect(
                 ty: cell(r, 2),
                 nullable: !cell(r, 3).eq_ignore_ascii_case("NO"),
                 values: None,
+                json: None,
             });
         }
     }
@@ -215,6 +218,111 @@ pub fn introspect(
         tables,
         relationships: Vec::new(),
     })
+}
+
+/// Keys deeper than this are not followed.
+const JSON_MAX_DEPTH: usize = 8;
+/// A column with more distinct key paths than this uses its keys as data (dates,
+/// ids): it gets no structure.
+const JSON_MAX_PATHS: usize = 2000;
+
+/// Record the key paths of each json / jsonb column of `def` (tables of `schema`)
+/// from at most `rows` of its non-null values, with the JSON types seen at each.
+/// A column whose sample cannot be read (the server refuses the query) or holds
+/// too many paths is left without structure, as is every column when `rows` is 0.
+pub fn sample_json(
+    db: &mut dyn Database,
+    schema: &str,
+    def: &mut CatalogDef,
+    rows: usize,
+) -> Result<(), String> {
+    if rows == 0 {
+        return Ok(());
+    }
+    for t in &mut def.tables {
+        for c in &mut t.columns {
+            if Type::parse(&c.ty) != Type::Json {
+                continue;
+            }
+            let col = ident(&c.name);
+            let sql = format!(
+                "WITH RECURSIVE s AS (SELECT CAST({col} AS jsonb) AS v FROM {sch}.{tab} \
+                   WHERE {col} IS NOT NULL LIMIT {rows}), \
+                 t(p, v) AS ( \
+                   SELECT ARRAY[e.key], e.value FROM s CROSS JOIN LATERAL \
+                     jsonb_each(CASE WHEN jsonb_typeof(s.v) = 'object' THEN s.v ELSE '{{}}'::jsonb END) AS e \
+                   UNION ALL \
+                   SELECT t.p || e.key, e.value FROM t CROSS JOIN LATERAL \
+                     jsonb_each(CASE WHEN jsonb_typeof(t.v) = 'object' THEN t.v ELSE '{{}}'::jsonb END) AS e \
+                   WHERE cardinality(t.p) < {JSON_MAX_DEPTH}) \
+                 SELECT 'n', count(*)::text, (count(*) FILTER (WHERE jsonb_typeof(v) = 'object'))::text, '' FROM s \
+                 UNION ALL \
+                 (SELECT 'p', array_to_json(p)::text, jsonb_typeof(v), count(*)::text FROM t \
+                   GROUP BY p, jsonb_typeof(v) LIMIT {limit})",
+                sch = ident(schema),
+                tab = ident(&t.name),
+                limit = JSON_MAX_PATHS * 6,
+            );
+            c.json = match db.query(&sql) {
+                // A cut-off list is not the column's structure.
+                Ok(r) if r.rows.len() <= JSON_MAX_PATHS * 6 => shape_of(&r.rows),
+                _ => None,
+            };
+        }
+    }
+    Ok(())
+}
+
+/// The shape from [`sample_json`]'s rows: `('n', sampled, objects, '')` and one
+/// `('p', path as a JSON array, type, count)` per path and type.
+fn shape_of(rows: &[Vec<Option<String>>]) -> Option<JsonShape> {
+    let num = |s: String| s.parse::<u64>().unwrap_or(0);
+    let mut sampled = 0;
+    let mut objects = 0;
+    // path -> (type -> count)
+    let mut seen: BTreeMap<Vec<String>, BTreeMap<String, u64>> = BTreeMap::new();
+    for r in rows {
+        match cell(r, 0).as_str() {
+            "n" => {
+                sampled = num(cell(r, 1));
+                objects = num(cell(r, 2));
+            }
+            "p" => {
+                let path: Vec<String> = serde_json::from_str(&cell(r, 1)).ok()?;
+                *seen.entry(path).or_default().entry(cell(r, 2)).or_default() += num(cell(r, 3));
+            }
+            _ => {}
+        }
+    }
+    if seen.len() > JSON_MAX_PATHS {
+        return None;
+    }
+    let count = |p: &[String], ty: Option<&str>| -> u64 {
+        seen.get(p).map_or(0, |m| {
+            m.iter()
+                .filter(|(t, _)| ty.is_none_or(|x| x == t.as_str()))
+                .map(|(_, n)| n)
+                .sum()
+        })
+    };
+    let paths = seen
+        .iter()
+        .map(|(path, types)| {
+            // Each value holds a path at most once (arrays are not entered), so
+            // fewer values hold it than hold its parent object exactly when some lack it.
+            let parents = match path.len() {
+                1 => objects,
+                n => count(&path[..n - 1], Some("object")),
+            };
+            JsonPathDef {
+                path: path.clone(),
+                types: types.keys().filter(|t| *t != "null").cloned().collect(),
+                null: types.contains_key("null"),
+                missing: count(path, None) < parents,
+            }
+        })
+        .collect();
+    Some(JsonShape { sampled, paths })
 }
 
 /// One row per constraint column:
@@ -412,5 +520,35 @@ mod tests {
         assert_eq!(tables[1].foreign_keys[0].references, "customers");
         assert_eq!(tables[3].foreign_keys[0].references, "products");
         assert_eq!(tables[3].foreign_keys[0].columns, ["product_id"]);
+    }
+
+    fn rows(v: &[[&str; 4]]) -> Vec<Vec<Option<String>>> {
+        v.iter()
+            .map(|r| r.iter().map(|c| Some(c.to_string())).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_json_shape_counts_missing_keys_against_their_parent_objects() {
+        // Four values, three of them objects; `a` is in all three, `a.b` in two of
+        // the `a` objects (once null), `c` in one.
+        let shape = shape_of(&rows(&[
+            ["n", "4", "3", ""],
+            ["p", r#"["a"]"#, "object", "3"],
+            ["p", r#"["a","b"]"#, "number", "1"],
+            ["p", r#"["a","b"]"#, "null", "1"],
+            ["p", r#"["c"]"#, "string", "1"],
+        ]))
+        .expect("shape");
+        assert_eq!(shape.sampled, 4);
+        let a = shape.path(&["a"]).expect("a");
+        assert!(!a.missing && !a.null);
+        let b = shape.path(&["a", "b"]).expect("a.b");
+        assert_eq!(b.types, ["number"]);
+        assert!(b.null && b.missing);
+        assert!(shape.path(&["c"]).expect("c").missing);
+        assert!(shape.path(&["b"]).is_none());
+        // A path list that is not JSON is no structure at all.
+        assert!(shape_of(&rows(&[["n", "1", "1", ""], ["p", "{a}", "string", "1"]])).is_none());
     }
 }
