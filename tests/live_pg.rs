@@ -9,7 +9,7 @@
 
 use pipette::catalog::CatalogDef;
 use pipette::pg::{introspect, sample_json, sample_json_limited, PgDatabase};
-use pipette::{run, Catalog, Database, RunOptions, RunOutput};
+use pipette::{run, Catalog, Database, Options, RunOptions, RunOutput};
 
 const CATALOG: &str = r#"{
   "tables": [
@@ -109,6 +109,21 @@ impl Live {
         let mut def = introspect(&mut db, &self.schema, 12).expect("introspect");
         sample_json(&mut db, &self.schema, &mut def, 2000).expect("sample json");
         def
+    }
+
+    /// [`Self::run_read`] with nulls observed (`--observe-nulls`), as the evaluation runs.
+    fn run_observed(&self, src: &str) -> RunOutput {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        let catalog = Catalog::from_def(self.read_catalog()).expect("catalog");
+        let opts = RunOptions {
+            schema: Some(self.schema.clone()),
+            compile: Options {
+                observe_nulls: true,
+                ..Options::default()
+            },
+            ..RunOptions::default()
+        };
+        run(&mut db, src, &catalog, &opts)
     }
 
     /// Run with a catalog read from the server (json structure included).
@@ -491,8 +506,9 @@ fn sql_spellings_compute_what_sql_computes() {
     assert_eq!(out.status, "ok", "{out:#?}");
     assert_eq!(out.rows, [[Some("4".to_string())]]);
     // `::` on a value that does not fit fails on the server, as a cast does.
-    let out =
-        live.run_read("gadget | filter id = 1 | derive x = (doc ->> 'label')::numeric | keep x");
+    let out = live.run_read(
+        "gadget | filter id = 1 | derive x = (doc -> 'label' ->> 'color')::numeric | keep x",
+    );
     assert_eq!(out.status, "error", "{out:#?}");
 }
 
@@ -666,11 +682,23 @@ fn json_sampling_cuts_by_nodes_level_by_level_and_falls_back_to_the_first_rows()
     assert_eq!(shape(&def, "sparse").expect("sparse").sampled, 2000);
     // Below the listed level: unchecked, and it runs.
     let out = live.run_def(
-        "wide | filter (doc.a.zzz ?? '') = '' | group : n = count()",
+        "wide | filter doc.a.zzz is null | group : n = count()",
         def.clone(),
     );
     assert_eq!(out.status, "ok", "{out:#?}");
     assert_eq!(out.rows, [[Some("2000".to_string())]]);
+    // Defaulted, a key that no row holds is null on every row: an error.
+    let out = live.run_def(
+        "wide | filter (doc.a.zzz ?? '') = '' | group : n = count()",
+        def.clone(),
+    );
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "all_null", "{out:#?}");
+    assert!(
+        out.failures[0].message.contains("all 2000 rows"),
+        "{:#?}",
+        out.failures
+    );
     assert!(
         out.observations.iter().any(|o| o.kind == "json_unchecked"),
         "{:#?}",
@@ -698,4 +726,96 @@ fn json_sampling_cuts_by_nodes_level_by_level_and_falls_back_to_the_first_rows()
     let huge = shape(&def, "huge").expect("huge");
     assert_eq!(huge.sampled, 200);
     assert!(huge.path(&["h"]).is_some());
+}
+
+// ---- checks from an analysis of silently wrong answers on json-heavy schemas ----
+
+/// Made-up tickets: `doc.kind` holds two strings over ten rows (a code list),
+/// `doc.title` one per row, `doc.owner.name` a nested string, `doc.extra` nothing.
+const TICKETS: &str = "CREATE TABLE ticket (id int PRIMARY KEY, w numeric, doc jsonb NOT NULL); \
+     INSERT INTO ticket SELECT g, CASE WHEN g > 6 THEN g END, jsonb_build_object( \
+       'kind', CASE WHEN g % 3 = 0 THEN 'feature' ELSE 'bug' END, \
+       'title', 'Ticket ' || g, 'owner', jsonb_build_object('name', 'Ann ' || g)) \
+     FROM generate_series(1, 10) g; ANALYZE ticket";
+
+#[test]
+fn an_operand_null_on_every_row_is_an_error_even_when_nulls_are_observed() {
+    let Some(live) = Live::new("allnull", 1) else {
+        return;
+    };
+    live.exec(TICKETS);
+    // A key no value holds: null on all 10 rows.
+    let out = live.run_observed("ticket | filter (doc.extra ?? 'x') = 'x' | keep id");
+    // (`doc.extra` is not in the sample: written unchecked.)
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    let out = live.run_observed(
+        "ticket | filter (jsonb_extract_path_text(doc, 'extra') ?? 'x') = 'x' | keep id",
+    );
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "all_null", "{out:#?}");
+    assert!(
+        out.failures[0].message.contains("all 10 rows"),
+        "{:#?}",
+        out.failures
+    );
+    // Null on some rows only: observed, as before.
+    let out = live.run_observed("ticket | filter w > 7 | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(
+        out.observations.iter().any(|o| o.kind == "null_policy"),
+        "{out:#?}"
+    );
+    // On every row that reaches it, but fewer than 5 of them: observed.
+    let out = live.run_observed("ticket | filter id <= 4 | filter w > 7 | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // On the 6 rows that reach it.
+    let out = live.run_observed("ticket | filter id <= 6 | filter w > 7 | keep id");
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "all_null", "{out:#?}");
+    // An answer that is null itself is no error.
+    let out = live.run_observed("ticket | filter id <= 6 | keep id, w");
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+#[test]
+fn rows_that_reach_a_cases_else_only_because_a_tested_value_is_null_are_an_error() {
+    let Some(live) = Live::new("casenull", 1) else {
+        return;
+    };
+    live.exec(TICKETS);
+    // `w` is null on rows 1-6: they get 'low', written for w <= 7.
+    let out = live.run_observed(
+        "ticket | derive b = case when w > 8 then 'high' when w > 7 then 'mid' else 'low' end | keep id, b",
+    );
+    assert_eq!(out.status, "failed", "{out:#?}");
+    let f = &out.failures[0];
+    assert_eq!(f.kind, "case_null_else", "{f:#?}");
+    assert_eq!(f.rows, 6, "{f:#?}");
+    assert!(f.message.contains("`'low'`"), "{}", f.message);
+    assert!(
+        f.fixes.iter().any(|x| x.contains("when w is null then")),
+        "{:?}",
+        f.fixes
+    );
+    // No `else`: the null a case gives.
+    let out = live.run_observed(
+        "ticket | derive b = case when w > 8 then 'high' when w > 7 then 'mid' end | keep id, b",
+    );
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "case_null_else", "{out:#?}");
+    // One `when`: the `else` is "not that", which a null usually is meant to be.
+    let out =
+        live.run_observed("ticket | derive b = case when w > 8 then 1 else 0 end | keep id, b");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // Said where those rows go, defaulted, or left out before: no error.
+    for src in [
+        "ticket | derive b = case when w is null then 'none' when w > 8 then 'high' else 'low' end | keep id, b",
+        "ticket | derive b = case when (w ?? 0) > 8 then 'high' when (w ?? 0) > 7 then 'mid' else 'low' end | keep id, b",
+        "ticket | filter w is not null | derive b = case when w > 8 then 'high' when w > 7 then 'mid' else 'low' end | keep id, b",
+        // Every row matches a `when`: the null ones never reach the `else`.
+        "ticket | derive b = case when id > 0 then 'all' when w > 8 then 'high' else 'low' end | keep id, b",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
 }

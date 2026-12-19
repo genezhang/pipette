@@ -54,7 +54,16 @@ pub struct Probe {
     /// program in another form, which costs as much as the program itself.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub optional: bool,
+    /// A null probe (`k` nulls of `n` rows): when every one of at least
+    /// [`ALL_NULL_ROWS`] rows is null, the answer is withheld with this message,
+    /// whatever `on_hit` says. A value null on every row it reaches is a wrong
+    /// path or column far more often than a stated choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_null: Option<String>,
 }
+
+/// The fewest rows on which a value null everywhere fails the answer (`all_null`).
+pub const ALL_NULL_ROWS: u64 = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Output {
@@ -288,6 +297,8 @@ fn compile_program(
         fraction_cols: HashSet::new(),
         chasm_lets: HashMap::new(),
         last_chasm: None,
+        bare_groups: Vec::new(),
+        group_row_aggs: 0,
     };
     for l in &program.lets {
         let name = &l.name.name;
@@ -512,6 +523,7 @@ fn tie_variant_probe(
         fixes,
         sql: probe_sql,
         optional: true,
+        all_null: None,
     })
 }
 
@@ -752,6 +764,10 @@ struct Site {
     fixes: Vec<String>,
     /// `Some(policy)`: the program stated a policy; report how often it applied.
     observe: Option<String>,
+    /// A `case` whose tests a null makes unknown, so that the row matches no
+    /// `when` and gets the `else` value (written here) or null. `sql` is null
+    /// exactly on such rows. Withheld even when nulls are only observed.
+    case_else: Option<String>,
 }
 
 struct Ctx {
@@ -866,6 +882,11 @@ struct Cx<'a> {
     chasm_lets: HashMap<String, String>,
     /// The unreduced `many_to_many` join at the end of the last pipeline.
     last_chasm: Option<String>,
+    /// Key sets of `group`s with no aggregates (or `distinct`s): the rows are one
+    /// per key there, and the keys as written.
+    bare_groups: Vec<(BTreeSet<u32>, String)>,
+    /// Aggregates compiled over a group's own rows (not over related rows).
+    group_row_aggs: usize,
 }
 
 #[derive(Default, Clone)]
@@ -1524,6 +1545,14 @@ fn sub_exprs(e: &Expr) -> Vec<&Expr> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// The first column path `e` reads, outside sub-pipelines (for a fix's text).
+fn first_path(e: &Expr) -> Option<&Expr> {
+    if matches!(e.kind, ExprKind::Path(_)) {
+        return Some(e);
+    }
+    sub_exprs(e).into_iter().find_map(first_path)
 }
 
 /// Does `e`, or any expression inside it (outside sub-pipelines), satisfy `f`?
@@ -3574,6 +3603,7 @@ impl<'a> Cx<'a> {
                     // An inner join says that rows without a match go; the
                     // count is reported, and `keep_left` is how to keep them.
                     observe: Some("join: rows with no match are left out".into()),
+                    case_else: None,
                 };
                 self.flush_sites(&left.block, vec![site]);
             }
@@ -3941,6 +3971,7 @@ impl<'a> Cx<'a> {
                 kind,
                 "value_elsewhere" | "value_absent" | "value_range" | "parent_over_children"
             ),
+            all_null: None,
         });
     }
 
@@ -3966,10 +3997,22 @@ impl<'a> Cx<'a> {
             }
             seen.push(key);
             if self.depth > 0 {
+                // Its tests' own operands are reported as sites already.
+                if s.case_else.is_some() {
+                    continue;
+                }
                 self.null_site_unprobed(&s);
                 continue;
             }
             let mut s = s;
+            if let Some(otherwise) = s.case_else.clone() {
+                // Not a policy that observing nulls can state: the rows were put
+                // into a branch that was written for other values.
+                if !self.opts.static_nulls {
+                    self.case_else_probe(block, &s, &otherwise);
+                }
+                continue;
+            }
             if self.opts.observe_nulls && s.observe.is_none() {
                 s.observe = Some(format!("no policy stated: those rows {}", s.effect));
             }
@@ -3990,6 +4033,15 @@ impl<'a> Cx<'a> {
                 "SELECT COUNT(*) - COUNT(p) AS k, COUNT(*) AS n FROM ({}) q",
                 block.render(&format!("{} AS p", s.sql), " ")
             );
+            // A join's own nulls are its stated meaning, not a value read wrong.
+            let all_null = (!s.observe.as_deref().is_some_and(|o| o.starts_with("join:")))
+                .then(|| {
+                    let text = self.src.get(s.span.0..s.span.1).unwrap_or("this").trim();
+                    format!(
+                        "`{text}` is null on all n rows that reach it here, so what it is used for has no value to work with; check the column or json path (a key that no value holds reads as null on every row)"
+                    )
+                });
+            let before = self.probes.len();
             match &s.observe {
                 Some(policy) => self.probe(
                     "null_policy",
@@ -4011,7 +4063,38 @@ impl<'a> Cx<'a> {
                     sql,
                 ),
             }
+            if self.probes.len() > before {
+                if let Some(p) = self.probes.last_mut() {
+                    p.all_null = all_null;
+                }
+            }
         }
+    }
+
+    /// `case when x > 5 then 'high' else 'low' end` over rows where `x` is null:
+    /// no `when` is true, so they get the `else` value (or null), which was
+    /// written for other values. The probe counts those rows; `s.sql` is null
+    /// exactly on them.
+    fn case_else_probe(&mut self, block: &Block, s: &Site, otherwise: &str) {
+        let sql = format!(
+            "SELECT COUNT(*) - COUNT(p) AS k, COUNT(*) AS n FROM ({}) q",
+            block.render(&format!("{} AS p", s.sql), " ")
+        );
+        let goes = if otherwise.is_empty() {
+            "the null a `case` without `else` gives".to_string()
+        } else {
+            format!("the `else` value {otherwise}")
+        };
+        self.probe(
+            "case_null_else",
+            "fail",
+            s.span,
+            format!(
+                "k of n rows match no `when` of this `case` only because a value it tests is null, so they get {goes}, which was written for other values"
+            ),
+            s.fixes.clone(),
+            sql,
+        );
     }
 
     // ---- pipelines and stages ---------------------------------------------
@@ -4814,6 +4897,7 @@ impl<'a> Cx<'a> {
                         }
                         .into(),
                     ),
+                    case_else: None,
                 });
             }
             if c.nullable && k.nulls.is_none() {
@@ -4831,6 +4915,7 @@ impl<'a> Cx<'a> {
                         },
                         fixes: vec!["add `nulls: first` or `nulls: last` to the sort key".into()],
                         observe: None,
+                        case_else: None,
                     });
                 }
             }
@@ -5173,6 +5258,7 @@ impl<'a> Cx<'a> {
                             "`nulls: drop` leaves those rows out".into(),
                         ],
                         observe: None,
+                        case_else: None,
                     }),
                     Some(GroupNulls::Group) => sites.push(Site {
                         span: k.expr.span,
@@ -5181,6 +5267,7 @@ impl<'a> Cx<'a> {
                         effect: String::new(),
                         fixes: vec![],
                         observe: Some("nulls: group".into()),
+                        case_else: None,
                     }),
                     Some(GroupNulls::Same) => {}
                     Some(GroupNulls::Drop) => {
@@ -5191,6 +5278,7 @@ impl<'a> Cx<'a> {
                             effect: String::new(),
                             fixes: vec![],
                             observe: Some("nulls: drop".into()),
+                            case_else: None,
                         });
                         drops.push(format!("{} IS NOT NULL", paren(&c, 4)));
                         nullable = false;
@@ -5261,6 +5349,19 @@ impl<'a> Cx<'a> {
             keys_sql: group_by.clone(),
             one_row,
         };
+        // `group k | group k : n = count()`: the first group left one row per `k`,
+        // so every group here is one row and every count is 1.
+        let regrouped = rel
+            .keys
+            .iter()
+            .filter(|k| !k.is_empty() && k.iter().all(|id| group_ids.contains(id)))
+            .find_map(|k| {
+                self.bare_groups
+                    .iter()
+                    .find(|(s, _)| s == k)
+                    .map(|(_, t)| t.clone())
+            });
+        let aggs_before = self.group_row_aggs;
         let saved_scope = std::mem::replace(&mut self.group, scope);
         let mut ctx = Ctx::row("make the comparison unknown");
         ctx.group_cols = Some(group_ids);
@@ -5301,7 +5402,35 @@ impl<'a> Cx<'a> {
             });
         }
         self.flush_sites(&rel.block, std::mem::take(&mut ctx.sites));
+        if let (Some(first), true) = (&regrouped, self.group_row_aggs > aggs_before) {
+            let what = if written { "group" } else { "distinct" };
+            let keys_text = self.group.keys_text.join(", ");
+            let fix = if first.is_empty() {
+                format!("aggregate in the first group: `group {keys_text} : n = count()`")
+            } else {
+                format!("aggregate in the first group: `group {first} : n = count()`")
+            };
+            self.err(
+                Diagnostic::error(
+                    "regroup_one_row",
+                    span,
+                    format!(
+                        "an earlier `group` with no aggregates (or `distinct`) left one row per {}, and this {what} is by the same keys, so each of its groups is one row: every count is 1 and every sum or average is the row's own value",
+                        if first.is_empty() { "key" } else { first.as_str() }
+                    ),
+                )
+                .fix_strings(vec![
+                    fix,
+                    "or, to count the distinct values, group by fewer keys than the first group".to_string(),
+                ]),
+            );
+        }
         self.group = saved_scope;
+        if aggs.is_empty() && !keys.is_empty() {
+            let text = self.src.get(span.0..span.1).unwrap_or("").trim();
+            let text = text.strip_prefix("group").map_or("", str::trim).to_string();
+            self.bare_groups.push((key_ids.clone(), text));
+        }
         rel.block.group_by = Some(group_by);
         rel.block.phase = Phase::Grouped;
         rel.cols = new_cols;
@@ -5545,6 +5674,7 @@ impl<'a> Cx<'a> {
             effect: ctx.effect.to_string(),
             fixes: fixes.iter().map(|s| s.to_string()).collect(),
             observe: None,
+            case_else: None,
         });
     }
 
@@ -6447,6 +6577,7 @@ impl<'a> Cx<'a> {
                                 effect: String::new(),
                                 fixes: vec![],
                                 observe: Some(text),
+                                case_else: None,
                             });
                         }
                         let ty = if a.ty == Type::Unknown { b.ty } else { a.ty };
@@ -6749,9 +6880,27 @@ impl<'a> Cx<'a> {
                 let mut sql = String::from("CASE");
                 let mut parts = Vec::new();
                 let mut ty = Type::Unknown;
+                // Tests that a null in the data can make unknown: (SQL, the test).
+                let mut unknown: Vec<(String, &Expr)> = Vec::new();
+                let mut tests: Vec<String> = Vec::new();
+                let mut agg_test = false;
+                // A column a `when` tests for null: its null rows are said where to go.
+                let mut tested = ctx.ack.clone();
+                for (cond, _) in arms {
+                    null_tests(cond, rel, &mut tested);
+                }
                 for (cond, val) in arms {
                     let c = self.expr(rel, cond, ctx);
                     self.need_bool(&c, cond.span);
+                    tests.push(c.sql.clone());
+                    agg_test |= c.has_agg;
+                    if c.nullable
+                        && c.ncols
+                            .as_ref()
+                            .is_some_and(|s| !s.is_empty() && !s.is_subset(&tested))
+                    {
+                        unknown.push((c.sql.clone(), cond));
+                    }
                     let v = self.expr(rel, val, ctx);
                     if ty == Type::Unknown {
                         ty = v.ty;
@@ -6777,6 +6926,43 @@ impl<'a> Cx<'a> {
                     None => no_else = true,
                 }
                 sql.push_str(" END");
+                // Rows on which no test is true and one is unknown get the `else`
+                // value only because a value they test is null.
+                // Only a `case` that sorts rows into several groups (two or more
+                // `when`s): with one `when`, the `else` is "not that", which a
+                // null usually is meant to be (`case when x > 5 then 1 else 0 end`).
+                if !unknown.is_empty() && !agg_test && arms.len() >= 2 {
+                    let whens: String = tests.iter().map(|t| format!(" WHEN {t} THEN 1")).collect();
+                    let nulls: Vec<String> = unknown
+                        .iter()
+                        .map(|(t, _)| format!("({t}) IS NULL"))
+                        .collect();
+                    let x = first_path(unknown[0].1)
+                        .and_then(|p| self.src.get(p.span.0..p.span.1))
+                        .unwrap_or("x")
+                        .to_string();
+                    let otherwise_text = otherwise
+                        .as_ref()
+                        .and_then(|o| self.src.get(o.span.0..o.span.1))
+                        .map(|t| format!("`{}`", t.trim()))
+                        .unwrap_or_default();
+                    ctx.sites.push(Site {
+                        span: e.span,
+                        sql: format!(
+                            "CASE{whens} WHEN {} THEN NULL ELSE 1 END",
+                            nulls.join(" OR ")
+                        ),
+                        col: None,
+                        effect: String::new(),
+                        fixes: vec![
+                            format!("say where those rows go: `case when {x} is null then ... when ...`"),
+                            format!("or give them a value to test: `({x} ?? <default>)`"),
+                            format!("or leave them out before: `filter {x} is not null`"),
+                        ],
+                        observe: None,
+                        case_else: Some(otherwise_text),
+                    });
+                }
                 let refs: Vec<&CExpr> = parts.iter().collect();
                 let mut c = CExpr::new(sql, 7, ty).with_parts(&refs);
                 if no_else {
@@ -7855,6 +8041,7 @@ impl<'a> Cx<'a> {
                                 effect: String::new(),
                                 fixes: vec![],
                                 observe: Some("nulls: skip".into()),
+                                case_else: None,
                             });
                         } else if !acked {
                             ctx.sites.push(Site {
@@ -7867,6 +8054,7 @@ impl<'a> Cx<'a> {
                                     format!("`{fname}(x ?? <default>)` counts them with a value"),
                                 ],
                                 observe: None,
+                                case_else: None,
                             });
                         }
                     }
@@ -7938,6 +8126,7 @@ impl<'a> Cx<'a> {
                     effect: String::new(),
                     fixes: vec![],
                     observe: Some("rows with no partition key form one partition".into()),
+                    case_else: None,
                 });
             }
             tie_items.push(c.sql.clone());
@@ -7974,6 +8163,7 @@ impl<'a> Cx<'a> {
                         vec!["add `nulls: first` or `nulls: last` to the window's order key".into()]
                     },
                     observe: stated.map(str::to_string),
+                    case_else: None,
                 });
             }
             let mut s = paren(&c, 4);
@@ -8398,6 +8588,7 @@ impl<'a> Cx<'a> {
                 }
             }
             c.has_agg = true;
+            self.group_row_aggs += 1;
             return c;
         }
 
@@ -8544,6 +8735,7 @@ impl<'a> Cx<'a> {
                                 "`{f}(...) nulls: skip` says skipping is intended"
                             )],
                             observe: None,
+                            case_else: None,
                         });
                     }
                     if dup_sensitive
@@ -8696,6 +8888,7 @@ impl<'a> Cx<'a> {
             self.err(d);
             return CExpr::unknown();
         }
+        self.group_row_aggs += 1;
         ctx.in_agg = true;
         let a = plain.map(|x| self.expr(rel, x, ctx));
         let cond = filter.map(|x| {
@@ -8784,6 +8977,7 @@ impl<'a> Cx<'a> {
                     effect: String::new(),
                     fixes: vec![],
                     observe: Some("nulls: skip".into()),
+                    case_else: None,
                 });
             }
             if a.nullable && !nulls_skip && !a.is_null_lit {
@@ -8803,6 +8997,7 @@ impl<'a> Cx<'a> {
                             format!("`{f}(x ?? <default>)` counts them with a value"),
                         ],
                         observe: None,
+                        case_else: None,
                     });
                 }
             }

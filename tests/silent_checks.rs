@@ -1020,3 +1020,94 @@ fn a_reduction_that_keeps_both_sides_rows_apart_still_reads_pairs() {
         "{J} | keep store.city, s.amount | distinct | take 1 by amount desc ties: break(city)"
     ));
 }
+
+// ---- a group of one-row groups ----------------------------------------------
+
+#[test]
+fn counting_by_the_keys_of_a_group_without_aggregates_is_an_error() {
+    for src in [
+        "sale | group store_id | group store_id : n = count()",
+        "sale | group store_id, sold_on | group store_id, sold_on : n = count()",
+        "sale | keep store_id | distinct | group store_id : n = count()",
+        "sale | group store_id | filter store_id > 1 | group store_id : n = count()",
+        "sale | group store_id, lap | group lap, store_id : n = count(), m = min(lap)",
+    ] {
+        let d = error(src);
+        assert_eq!(d.kind, "regroup_one_row", "{src}: {d:#?}");
+    }
+    let d = error("sale | group store_id | group store_id : n = count()");
+    assert!(
+        d.fixes[0].contains("`group store_id : n = count()`"),
+        "{:?}",
+        d.fixes
+    );
+    // Fewer keys count something; aggregates in the first group, a group
+    // with nothing aggregated, and counts over related rows are fine.
+    for src in [
+        "sale | group store_id, sold_on | group store_id : n = count()",
+        "sale | group store_id : n = count() | group store_id : m = max(n)",
+        "sale | group store_id | group store_id",
+        "store | group id | derive n = count(sale) | keep id, n",
+    ] {
+        let out = compiled(src);
+        assert!(
+            out.errors().iter().all(|d| d.kind != "regroup_one_row"),
+            "{src}: {:#?}",
+            out.diagnostics
+        );
+    }
+}
+
+// ---- null rules that hold even when nulls are observed -----------------------
+
+fn observed(src: &str) -> Output {
+    compile(
+        src,
+        &catalog(),
+        &Options {
+            observe_nulls: true,
+            ..Options::default()
+        },
+    )
+}
+
+#[test]
+fn a_null_site_carries_the_all_null_check_and_a_case_gets_its_else_probe() {
+    let out = observed("store | filter manager > 'm' | keep id");
+    let p = out
+        .probes
+        .iter()
+        .find(|p| p.kind == "null_policy")
+        .expect("null_policy");
+    assert_eq!(p.on_hit, "observe");
+    assert!(
+        p.all_null
+            .as_deref()
+            .is_some_and(|m| m.contains("`manager`")),
+        "{p:#?}"
+    );
+    let out = observed(
+        "store | derive b = case when manager > 'm' then 1 when manager > 'f' then 2 else 0 end | keep id, b",
+    );
+    let p = out
+        .probes
+        .iter()
+        .find(|p| p.kind == "case_null_else")
+        .expect("case_null_else");
+    assert_eq!(p.on_hit, "fail");
+    assert!(p.message.contains("`0`"), "{}", p.message);
+    // A test of a column that cannot be null, or that is tested for null, or a
+    // single `when`: none.
+    for src in [
+        "store | derive b = case when size > 1 then 1 when size > 0 then 2 else 0 end | keep id, b",
+        "store | derive b = case when manager > 'm' then 1 else 0 end | keep id, b",
+        "store | derive b = case when manager is null then 2 when manager > 'm' then 1 else 0 end | keep id, b",
+    ] {
+        let out = observed(src);
+        assert!(
+            out.probes.iter().all(|p| p.kind != "case_null_else"),
+            "{src}: {:#?}",
+            out.probes
+        );
+    }
+}
