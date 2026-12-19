@@ -192,10 +192,28 @@ fn fill(message: &str, k: u64, n: Option<u64>) -> String {
 
 pub fn run(db: &mut dyn Database, src: &str, catalog: &Catalog, opts: &RunOptions) -> RunOutput {
     let out = compile(src, catalog, &opts.compile);
-    if out.fork.is_some() {
-        return run_fork(db, out, opts);
+    // A path read with skipped json keys filled in: said beside the answer.
+    let read_as: Vec<Observation> = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == "json_path")
+        .map(|d| Observation {
+            kind: d.kind.clone(),
+            span: d.span,
+            message: d.message.clone(),
+            rows: 0,
+            of: None,
+        })
+        .collect();
+    let mut result = if out.fork.is_some() {
+        run_fork(db, out, opts)
+    } else {
+        run_output(db, out, opts, false)
+    };
+    if !matches!(result.status.as_str(), "rejected" | "error") {
+        result.observations.extend(read_as);
     }
-    run_output(db, out, opts, false)
+    result
 }
 
 fn empty(status: &str, out: &crate::compile::Output) -> RunOutput {

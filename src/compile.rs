@@ -1167,6 +1167,30 @@ fn json_path_of(rel: &Rel, p: &[Ident]) -> Option<Expr> {
         .map(|k| json_chain(p, k))
 }
 
+fn ends_with(path: &[String], keys: &[&str]) -> bool {
+    path.len() >= keys.len()
+        && path[path.len() - keys.len()..]
+            .iter()
+            .zip(keys)
+            .all(|(a, b)| a == b)
+}
+
+fn starts_with(path: &[String], keys: &[&str]) -> bool {
+    path.len() >= keys.len() && path.iter().zip(keys).all(|(a, b)| a == b)
+}
+
+/// `-> 'a' ->> 'b'`: the operators that read `keys` as text.
+fn arrows(keys: &[&str]) -> String {
+    keys.iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let op = if i + 1 == keys.len() { "->>" } else { "->" };
+            format!("{op} {}", str_lit(k))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// A field read as text, cast to the one type every sampled value at its path had:
 /// `CAST(x ->> 'k' AS numeric)` for numbers, `boolean` for booleans. A value of
 /// another type then fails the cast when the query runs. Strings, mixed types,
@@ -1198,7 +1222,8 @@ fn tested_col(rel: &Rel, p: &[Ident]) -> Option<u32> {
     }
     match find(&rel.cols, p).as_slice() {
         [c] => Some(c.id),
-        [] if p.len() >= 2 => Some(nav_id(p)),
+        // A navigated path, or one a json key path completes (`risk_level`).
+        [] => Some(nav_id(p)),
         _ => None,
     }
 }
@@ -1679,7 +1704,18 @@ impl<'a> Cx<'a> {
     /// column, and the rest are keys, the last read as text.
     /// `Some(Err(()))`: the path is ambiguous, and that has been reported.
     fn json_path(&mut self, rel: &Rel, path: &[Ident]) -> Option<Result<Expr, ()>> {
-        let k = (1..path.len())
+        Some(self.json_resolve(rel, path)?.map(|(full, k, def)| {
+            let chain = json_chain(&full, k);
+            match def {
+                Some(def) => typed_field(chain, def),
+                None => chain,
+            }
+        }))
+    }
+
+    /// The longest prefix of `path` that names a json column (`k`).
+    fn json_prefix(&self, rel: &Rel, path: &[Ident]) -> Option<usize> {
+        (1..path.len())
             .rev()
             .find(|&k| match self.lookup(rel, &path[..k]) {
                 // Only a column of this row: a derived json column of an enclosing row
@@ -1688,7 +1724,19 @@ impl<'a> Cx<'a> {
                 // Through to-one relationships: `shipment.monitoring.metrics.temp`.
                 Found::None => self.navigates_to_json(rel, &path[..k]),
                 _ => false,
-            })?;
+            })
+    }
+
+    /// A dotted path into a json column: the path to read (`path` itself, or with
+    /// skipped keys filled in from the column's structure), where its keys start,
+    /// and the structure's entry for the field. `Some(Err(()))`: the path is wrong,
+    /// and that has been reported.
+    fn json_resolve(
+        &mut self,
+        rel: &Rel,
+        path: &[Ident],
+    ) -> Option<Result<(Vec<Ident>, usize, Option<&'a JsonPathDef>), ()>> {
+        let k = self.json_prefix(rel, path)?;
         // A json column named like a relation in scope or a relationship: `customer.region`
         // could read the json or the related row. Say so rather than pick one.
         let as_col = matches!(self.lookup(rel, &path[..k]), Found::Col(..));
@@ -1714,17 +1762,283 @@ impl<'a> Cx<'a> {
             );
             return Some(Err(()));
         }
-        // With the column's sampled structure, a path every sampled value holds as
-        // one scalar type reads as that type.
-        let typed = self.json_shape(rel, &path[..k]).and_then(|shape| {
-            let keys: Vec<&str> = path[k..].iter().map(|i| i.name.as_str()).collect();
-            shape.path(&keys)
-        });
-        let chain = json_chain(path, k);
-        Some(Ok(match typed {
-            Some(def) => typed_field(chain, def),
-            None => chain,
-        }))
+        // Without structure, the keys are read as written.
+        let Some(shape) = self.json_shape(rel, &path[..k]) else {
+            return Some(Ok((path.to_vec(), k, None)));
+        };
+        let keys: Vec<&str> = path[k..].iter().map(|i| i.name.as_str()).collect();
+        if let Some(def) = shape.path(&keys) {
+            return Some(Ok((path.to_vec(), k, Some(def))));
+        }
+        // Keys that skip levels: `doc.risk_level` for `doc.risk.risk_level`, when one
+        // path of the column ends with them.
+        let ends: Vec<&JsonPathDef> = shape
+            .paths
+            .iter()
+            .filter(|p| p.path.len() > keys.len() && ends_with(&p.path, &keys))
+            .collect();
+        let col_text = path_text(&path[..k]);
+        let span = path_span(path);
+        match ends.as_slice() {
+            [def] => {
+                let mut full = path[..k].to_vec();
+                full.extend(def.path.iter().map(|n| Ident {
+                    name: n.clone(),
+                    span,
+                }));
+                self.json_completed(path, &full);
+                Some(Ok((full, k, Some(def))))
+            }
+            [] => {
+                let all: Vec<String> = shape
+                    .paths
+                    .iter()
+                    .map(|p| format!("{col_text}.{}", p.path.join(".")))
+                    .collect();
+                let last = keys[keys.len() - 1];
+                let mut candidates = near(last, &all);
+                if candidates.is_empty() {
+                    // The keys under the deepest part of the path that exists.
+                    let have = (0..keys.len())
+                        .rev()
+                        .find(|&n| n == 0 || shape.path(&keys[..n]).is_some())
+                        .unwrap_or(0);
+                    candidates = shape
+                        .paths
+                        .iter()
+                        .filter(|p| p.path.len() == have + 1 && starts_with(&p.path, &keys[..have]))
+                        .map(|p| format!("{col_text}.{}", p.path.join(".")))
+                        .take(10)
+                        .collect();
+                }
+                self.err(
+                    Diagnostic::error(
+                        "unknown_column",
+                        span,
+                        format!(
+                            "'{col_text}' has no key path '{}' in the {} values the catalog sampled",
+                            keys.join("."),
+                            shape.sampled
+                        ),
+                    )
+                    .candidates(candidates)
+                    .fix_strings(vec![format!(
+                        "if values the catalog did not sample hold it, read it with `->>`: `{col_text} {}`",
+                        arrows(&keys)
+                    )]),
+                );
+                Some(Err(()))
+            }
+            many => {
+                let c: Vec<String> = many
+                    .iter()
+                    .map(|p| format!("{col_text}.{}", p.path.join(".")))
+                    .collect();
+                self.err(
+                    Diagnostic::error(
+                        "unknown_column",
+                        span,
+                        format!(
+                            "'{}' is not a key path of '{col_text}', and {} of its paths end with it: write the one meant",
+                            keys.join("."),
+                            c.len()
+                        ),
+                    )
+                    .candidates(c),
+                );
+                Some(Err(()))
+            }
+        }
+    }
+
+    /// Paths into json columns, with the column (and keys) a path skipped filled in,
+    /// for a path that names nothing: `risk_level` or `shipments.risk_level` for
+    /// `shipments.incident_record.risk.risk_level`. The rows it may skip to are this
+    /// row's (each json column of it, or of the relation the first name gives) and
+    /// those of to-one relationships (`store.phone`). Only sampled structure counts.
+    fn json_candidates(&self, rel: &Rel, path: &[Ident]) -> Vec<Vec<Ident>> {
+        fn add(out: &mut Vec<Vec<Ident>>, col: Vec<Ident>, shape: &JsonShape, keys: &[Ident]) {
+            let k: Vec<&str> = keys.iter().map(|i| i.name.as_str()).collect();
+            let span = path_span(keys);
+            for p in shape.paths.iter().filter(|p| ends_with(&p.path, &k)) {
+                let mut full = col.clone();
+                full.extend(p.path.iter().map(|n| Ident {
+                    name: n.clone(),
+                    span,
+                }));
+                if !out.iter().any(|o| path_text(o) == path_text(&full)) {
+                    out.push(full);
+                }
+            }
+        }
+        let cat: &'a Catalog = self.cat;
+        let span = path_span(path);
+        let id = |n: &str| Ident {
+            name: n.to_string(),
+            span,
+        };
+        let shape_of = |c: &Col| -> Option<&'a JsonShape> {
+            let (e, name) = c.origin.as_ref()?;
+            cat.table(&rel.ents.get(*e)?.table)?
+                .column(name)?
+                .json
+                .as_ref()
+                .filter(|s| s.known())
+        };
+        let mut out = Vec::new();
+        // This row's json columns (a bare name, or keys from below the column).
+        for c in rel.cols.iter().filter(|c| c.ty == Type::Json) {
+            let Some(shape) = shape_of(c) else { continue };
+            let col = if rel.cols.iter().filter(|o| o.name == c.name).count() > 1 {
+                match &c.qual {
+                    Some(q) => vec![id(q), id(&c.name)],
+                    None => continue,
+                }
+            } else {
+                vec![id(&c.name)]
+            };
+            add(&mut out, col, shape, path);
+        }
+        if path.len() < 2 {
+            return out;
+        }
+        // The json columns of a relation in scope, by its name or (when one relation
+        // reads it) its table's.
+        let first = &path[0].name;
+        let mut ents: Vec<usize> = (0..rel.ents.len())
+            .filter(|&i| &rel.ents[i].qual == first)
+            .collect();
+        if ents.is_empty() {
+            let by_table: Vec<usize> = (0..rel.ents.len())
+                .filter(|&i| &rel.ents[i].table == first)
+                .collect();
+            if by_table.len() == 1 {
+                ents = by_table;
+            }
+        }
+        for e in ents {
+            for c in rel
+                .cols
+                .iter()
+                .filter(|c| c.ty == Type::Json && c.origin.as_ref().is_some_and(|(x, _)| *x == e))
+            {
+                if let Some(shape) = shape_of(c) {
+                    add(
+                        &mut out,
+                        vec![path[0].clone(), id(&c.name)],
+                        shape,
+                        &path[1..],
+                    );
+                }
+            }
+        }
+        // The json columns of a row reached through to-one relationships.
+        for n in 1..path.len() {
+            let RelPath::Found {
+                ent,
+                hops,
+                column: None,
+            } = self.resolve_rel_path(rel, &path[..n])
+            else {
+                continue;
+            };
+            if !hops.iter().all(|h| h.to_one) {
+                continue;
+            }
+            let table = hops
+                .last()
+                .map_or_else(|| rel.ents[ent].table.clone(), |h| h.to.clone());
+            for c in cat.table(&table).iter().flat_map(|t| &t.columns) {
+                if let Some(shape) = c.json.as_ref().filter(|s| s.known()) {
+                    let mut col = path[..n].to_vec();
+                    col.push(id(&c.name));
+                    add(&mut out, col, shape, &path[n..]);
+                }
+            }
+        }
+        out
+    }
+
+    /// A path that names nothing, read as the one json key path that ends with it
+    /// (see [`Self::json_candidates`]). `None` when none does; an error when several do.
+    fn json_complete(&mut self, rel: &Rel, path: &[Ident], ctx: &mut Ctx) -> Option<CExpr> {
+        let found = self.json_candidates(rel, path);
+        match found.as_slice() {
+            [] => None,
+            [full] => {
+                self.json_completed(path, full);
+                let Some(Ok(x)) = self.json_path(rel, full) else {
+                    return Some(CExpr::unknown());
+                };
+                let mut c = self.expr(rel, &x, ctx);
+                if c.nullable {
+                    c.ncols = tested_col(rel, path).map(|id| BTreeSet::from([id]));
+                }
+                Some(c)
+            }
+            many => {
+                let c: Vec<String> = many.iter().map(|p| path_text(p)).collect();
+                self.err(
+                    Diagnostic::error(
+                        "unknown_column",
+                        path_span(path),
+                        format!(
+                            "no column '{}' at this stage, and {} json key paths end with it: write the one meant",
+                            path_text(path),
+                            c.len()
+                        ),
+                    )
+                    .candidates(c),
+                );
+                Some(CExpr::unknown())
+            }
+        }
+    }
+
+    /// Every sampled key path of this row's json columns, as `col.a.b`.
+    fn json_fields(&self, rel: &Rel) -> Vec<String> {
+        let cat: &'a Catalog = self.cat;
+        rel.cols
+            .iter()
+            .filter(|c| c.ty == Type::Json)
+            .filter_map(|c| {
+                let (e, name) = c.origin.as_ref()?;
+                let shape = cat
+                    .table(&rel.ents.get(*e)?.table)?
+                    .column(name)?
+                    .json
+                    .as_ref()?;
+                Some(
+                    shape
+                        .paths
+                        .iter()
+                        .map(|p| format!("{}.{}", c.name, p.path.join(".")))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// `keep doc.power.watts`: a path that is no column but reads a json field, as
+    /// written or with skipped keys filled in. It is kept as a computed column.
+    fn json_readable(&self, rel: &Rel, path: &[Ident]) -> bool {
+        matches!(self.lookup(rel, path), Found::None)
+            && (self.json_prefix(rel, path).is_some()
+                || !self.json_candidates(rel, path).is_empty())
+    }
+
+    /// Say which path a path with skipped keys was read as: an observation when run.
+    fn json_completed(&mut self, written: &[Ident], full: &[Ident]) {
+        self.err(Diagnostic::warning(
+            "json_path",
+            path_span(written),
+            format!(
+                "'{}' is read as '{}', the one json key path here that ends with it",
+                path_text(written),
+                path_text(full)
+            ),
+        ));
     }
 
     /// The sampled structure of the json column `col` names: a column of this row,
@@ -1909,6 +2223,12 @@ impl<'a> Cx<'a> {
             candidates.extend(near(&first, &quals));
         }
         for c in nearest(last, &pool) {
+            if !candidates.contains(&c) {
+                candidates.push(c);
+            }
+        }
+        // Fields of the row's json columns spelled like it (`temp_value` for `Temp_Value`).
+        for c in near(last, &self.json_fields(rel)) {
             if !candidates.contains(&c) {
                 candidates.push(c);
             }
@@ -4010,13 +4330,13 @@ impl<'a> Cx<'a> {
                     && items.iter().any(|it| {
                         it.expr.is_some()
                             || find(&rel.cols, &it.path).is_empty()
-                                && matches!(
+                                && (matches!(
                                     self.resolve_rel_path(&rel, &it.path),
                                     RelPath::Found {
                                         column: Some(_),
                                         ..
                                     }
-                                )
+                                ) || self.json_readable(&rel, &it.path))
                     }) =>
             {
                 // `keep id, customer.region`: a navigated column is derived
@@ -4052,7 +4372,7 @@ impl<'a> Cx<'a> {
                                 column: Some(_),
                                 ..
                             }
-                        )
+                        ) && !self.json_readable(&rel, &it.path)
                     {
                         kept.push(it.clone());
                         continue;
@@ -5767,10 +6087,13 @@ impl<'a> Cx<'a> {
                     }
                     match self.navigate(rel, path, ctx) {
                         Some(x) => x,
-                        None => {
-                            self.unknown_column(rel, path);
-                            CExpr::unknown()
-                        }
+                        None => match self.json_complete(rel, path, ctx) {
+                            Some(x) => x,
+                            None => {
+                                self.unknown_column(rel, path);
+                                CExpr::unknown()
+                            }
+                        },
                     }
                 }
             },

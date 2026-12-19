@@ -15,7 +15,8 @@ const SHAPED: &str = r#"{
       {"name": "profile", "type": "jsonb", "json": {"sampled": 3, "paths": [
         {"path": ["contact"], "types": ["object"]},
         {"path": ["contact", "phone"], "types": ["string"]},
-        {"path": ["rank"], "types": ["number"], "null": true}]}}]},
+        {"path": ["rank"], "types": ["number"], "null": true},
+        {"path": ["name"], "types": ["string"]}]}}]},
     {"name": "gadget", "primary_key": ["id"], "columns": [
       {"name": "id", "type": "int"},
       {"name": "store_id", "type": "int", "nullable": false},
@@ -27,8 +28,12 @@ const SHAPED: &str = r#"{
         {"path": ["label", "color"], "types": ["string"], "null": true},
         {"path": ["rating"], "types": ["object"]},
         {"path": ["rating", "score"], "types": ["number", "string"]},
-        {"path": ["tags"], "types": ["array"]}]}},
-      {"name": "plain", "type": "jsonb"}],
+        {"path": ["tags"], "types": ["array"]},
+        {"path": ["trim"], "types": ["object"], "missing": true},
+        {"path": ["trim", "color"], "types": ["string"]},
+        {"path": ["id"], "types": ["string"]}]}},
+      {"name": "plain", "type": "jsonb"},
+      {"name": "empty", "type": "jsonb", "json": {"sampled": 0, "paths": []}}],
      "foreign_keys": [{"columns": ["store_id"], "references": "store", "ref_columns": ["id"]}]}
   ]
 }"#;
@@ -251,6 +256,151 @@ fn a_typed_path_is_guarded_by_a_null_test_on_the_same_path() {
     let out = run("gadget | filter doc.power.watts > 3 | keep id");
     assert!(
         out.probes.iter().any(|p| p.kind == "null_effect"),
+        "{:#?}",
+        out.probes
+    );
+}
+
+// ---- paths that skip levels ------------------------------------------------------
+
+fn warnings(out: &Output) -> Vec<String> {
+    out.diagnostics
+        .iter()
+        .filter(|d| d.kind == "json_path")
+        .map(|d| d.message.clone())
+        .collect()
+}
+
+#[test]
+fn a_path_that_skips_keys_reads_the_one_path_that_ends_with_them() {
+    let out = run("gadget | filter doc.watts > 100 | keep id");
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+    assert!(out
+        .sql
+        .as_deref()
+        .unwrap_or("")
+        .contains("CAST(((gadget.doc -> 'power') ->> 'watts') AS numeric) > 100"));
+    assert_eq!(
+        warnings(&out),
+        ["'doc.watts' is read as 'doc.power.watts', the one json key path here that ends with it"]
+    );
+}
+
+#[test]
+fn a_bare_or_qualified_name_can_skip_the_json_column_too() {
+    for (src, full) in [
+        ("gadget | filter watts > 100 | keep id", "doc.power.watts"),
+        (
+            "gadget | filter gadget.watts > 100 | keep id",
+            "gadget.doc.power.watts",
+        ),
+        (
+            "gadget as g | filter g.watts > 100 | keep id",
+            "g.doc.power.watts",
+        ),
+        (
+            "gadget | filter power.watts > 100 | keep id",
+            "doc.power.watts",
+        ),
+    ] {
+        let out = run(src);
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+        assert!(
+            out.sql
+                .as_deref()
+                .unwrap_or("")
+                .contains("(gadget.doc -> 'power') ->> 'watts'")
+                || src.contains(" as g"),
+            "{src}"
+        );
+        assert!(
+            warnings(&out)[0].contains(&format!("is read as '{full}'")),
+            "{src}"
+        );
+    }
+    // Through a to-one relationship, skipping its json column.
+    let out = run("gadget | filter store.phone = '555' | keep id");
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+    assert!(warnings(&out)[0].contains("is read as 'store.profile.contact.phone'"));
+    // Kept: the column is named after the field.
+    let got = sql("gadget | keep id, watts");
+    assert!(
+        got.contains("CAST(((gadget.doc -> 'power') ->> 'watts') AS numeric) AS watts"),
+        "{got}"
+    );
+    // A dotted path to a field is a column of `keep` too.
+    let got = sql("gadget | keep doc.label.color");
+    assert!(
+        got.contains("((gadget.doc -> 'label') ->> 'color') AS color"),
+        "{got}"
+    );
+}
+
+#[test]
+fn several_paths_that_end_with_the_keys_are_listed() {
+    let d = one_error("gadget | filter doc.color = 'red' | keep id");
+    assert_eq!(d.kind, "unknown_column");
+    assert_eq!(d.candidates, ["doc.label.color", "doc.trim.color"]);
+    let d = one_error("gadget | filter color = 'red' | keep id");
+    assert_eq!(d.kind, "unknown_column");
+    assert_eq!(d.candidates, ["doc.label.color", "doc.trim.color"]);
+}
+
+#[test]
+fn a_key_path_the_sample_does_not_hold_is_an_error_with_the_nearest_keys() {
+    let d = one_error("gadget | filter doc.power.wats > 1 | keep id");
+    assert_eq!(d.kind, "unknown_column");
+    assert_eq!(d.candidates[0], "doc.power.watts");
+    assert_eq!(
+        d.fixes,
+        ["if values the catalog did not sample hold it, read it with `->>`: `doc -> 'power' ->> 'wats'`"]
+    );
+    // Nothing near: the keys where the path stops matching.
+    let d = one_error("gadget | filter doc.power.zzzzzzzz = 'x' | keep id");
+    assert_eq!(d.candidates, ["doc.power.watts", "doc.power.eco"]);
+    // That escape compiles, unchecked.
+    sql("gadget | filter doc -> 'power' ->> 'wats' = '1' | keep id");
+    // A misspelt bare name is offered the field it is near.
+    let d = one_error("gadget | filter wats > 1 | keep id");
+    assert!(
+        d.candidates.contains(&"doc.power.watts".to_string()),
+        "{d:#?}"
+    );
+}
+
+#[test]
+fn completion_does_not_take_names_that_mean_something_else() {
+    // A column of the row, though the json has a key of that name.
+    let got = sql("gadget | filter id = 1 | keep id");
+    assert!(got.contains("WHERE gadget.id = 1"), "{got}");
+    assert!(warnings(&run("gadget | filter id = 1 | keep id")).is_empty());
+    // A column of a related row, though its json has a key of that name.
+    let out = run("gadget | filter store.name = 'x' | keep id");
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+    assert!(warnings(&out).is_empty());
+    // A json column of the enclosing row is not this row's.
+    let d = one_error("store | filter has(gadget | filter phone = 'x')");
+    assert_eq!(d.kind, "unknown_column");
+    // No structure, or a sample of no values: paths read as written.
+    sql("gadget | filter plain.watts = '1' | keep id");
+    sql("gadget | filter empty.a.b = '1' | keep id");
+    let d = one_error("gadget | filter nothing_like_it = 1 | keep id");
+    assert_eq!(d.kind, "unknown_column");
+    assert!(warnings(&run("gadget | filter plain.watts = '1' | keep id")).is_empty());
+}
+
+#[test]
+fn a_null_test_on_the_path_as_written_guards_the_completed_path() {
+    let out = run("gadget | filter watts is not null and watts > 3 | keep id");
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+    assert!(
+        out.probes.iter().all(|p| p.kind != "null_effect"),
+        "{:#?}",
+        out.probes
+    );
+    let out = run("gadget | filter doc.watts is not null and doc.watts > 3 | keep id");
+    assert!(
+        out.probes.iter().all(|p| p.kind != "null_effect"),
         "{:#?}",
         out.probes
     );

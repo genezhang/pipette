@@ -415,3 +415,34 @@ fn a_typed_path_fails_loudly_on_a_value_of_another_type() {
         "{out:#?}"
     );
 }
+
+#[test]
+fn a_path_that_skips_json_keys_runs_as_the_full_path_and_says_so() {
+    let Some(live) = Live::new("jsonskip", 1) else {
+        return;
+    };
+    let out = live.run_read("gadget | filter (watts ?? 0) > 100 | sort id | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(ids(&out), ["1", "3"]);
+    assert!(
+        out.observations
+            .iter()
+            .any(|o| o.kind == "json_path"
+                && o.message.contains("'watts' is read as 'doc.power.watts'")),
+        "{:#?}",
+        out.observations
+    );
+    // Two levels skipped, in a json (not jsonb) column, and kept.
+    let out = live.run_read("gadget | filter (meta.city ?? '') = 'Oslo' | sort id | keep id, city");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [
+            [Some("1".to_string()), Some("Oslo".to_string())],
+            [Some("4".to_string()), Some("Oslo".to_string())]
+        ]
+    );
+    // A key no sampled value holds is refused before anything runs.
+    let out = live.run_read("gadget | filter (doc.power.volts ?? 0) > 1 | keep id");
+    assert_eq!(out.status, "rejected", "{out:#?}");
+}
