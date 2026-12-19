@@ -6,6 +6,7 @@ bird/excluded.jsonl
 bird/gold_check.jsonl
 bird/report.json
 bird/train/
+bird/train_json/
 bird/devx/
 bird/coverage/
 livesql/data/
