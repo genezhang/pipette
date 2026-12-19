@@ -366,13 +366,13 @@ fn a_key_path_the_sample_does_not_hold_is_an_error_with_the_nearest_keys() {
     assert_eq!(d.candidates[0], "doc.power.watts");
     assert_eq!(
         d.fixes,
-        ["if values outside the sample hold it, read it with `->>`: `doc -> 'power' ->> 'wats'`"]
+        ["if values outside the sample hold it, read it unchecked: `jsonb_extract_path_text(doc, 'power', 'wats')`"]
     );
     // Nothing near: the keys where the path stops matching.
     let d = one_error("gadget | filter doc.power.zzzzzzzz = 'x' | keep id");
     assert_eq!(d.candidates, ["doc.power.watts", "doc.power.eco"]);
     // That escape compiles, unchecked.
-    sql("gadget | filter doc -> 'power' ->> 'wats' = '1' | keep id");
+    sql("gadget | filter jsonb_extract_path_text(doc, 'power', 'wats') = '1' | keep id");
     // A misspelt bare name is offered the field it is near.
     let d = one_error("gadget | filter wats > 1 | keep id");
     assert!(
@@ -417,4 +417,91 @@ fn a_null_test_on_the_path_as_written_guards_the_completed_path() {
         "{:#?}",
         out.probes
     );
+}
+
+// ---- explicit `->` / `->>` / `['k']` access, checked like a dotted path ----------
+
+#[test]
+fn an_explicit_chain_is_checked_against_the_sampled_keys() {
+    let d = one_error("gadget | filter doc -> 'power' ->> 'wats' = '1' | keep id");
+    assert_eq!(d.kind, "unknown_column", "{d:#?}");
+    // Offered in the program's own form.
+    assert_eq!(d.candidates[0], "doc -> 'power' ->> 'watts'", "{d:#?}");
+    assert_eq!(
+        d.fixes,
+        ["if values outside the sample hold it, read it unchecked: `jsonb_extract_path_text(doc, 'power', 'wats')`"]
+    );
+    // A subscript that is not a dotted path is checked too.
+    let d = one_error("gadget | filter doc['power'] ->> 'wats' = '1' | keep id");
+    assert_eq!(d.kind, "unknown_column", "{d:#?}");
+    // Through a relationship, and on a json column named as `table.column`.
+    let d = one_error("gadget | filter store.profile ->> 'nam' = 'a' | keep id");
+    assert_eq!(d.candidates[0], "store.profile ->> 'name'", "{d:#?}");
+    // A chain the sample holds compiles as written.
+    sql("gadget | filter doc -> 'power' ->> 'watts' = '1' | keep id");
+    sql("gadget | filter doc -> 'tags' ->> 0 = 'a' | keep id");
+    sql("gadget | filter store.profile -> 'contact' ->> 'phone' = 'a' | keep id");
+}
+
+#[test]
+fn an_explicit_chain_that_skips_a_level_is_offered_the_full_path_not_completed() {
+    let d = one_error("gadget | filter doc ->> 'watts' = '1' | keep id");
+    assert_eq!(d.kind, "unknown_column", "{d:#?}");
+    assert_eq!(d.candidates, ["doc -> 'power' ->> 'watts'"]);
+    assert_eq!(
+        d.fixes,
+        ["write the full path: `doc -> 'power' ->> 'watts'`"]
+    );
+    // Several paths end with it: all are offered.
+    let d = one_error("gadget | filter doc ->> 'color' = 'red' | keep id");
+    assert_eq!(
+        d.candidates,
+        ["doc -> 'label' ->> 'color'", "doc -> 'trim' ->> 'color'"],
+        "{d:#?}"
+    );
+}
+
+#[test]
+fn an_element_of_what_the_sample_never_holds_as_an_array_is_an_error() {
+    let d = one_error("gadget | filter doc -> 'power' ->> 0 = 'a' | keep id");
+    assert_eq!(d.kind, "json_not_an_array", "{d:#?}");
+    // An array's element, and a key after it, are not.
+    sql("gadget | filter doc -> 'tags' -> 0 ->> 'x' = 'a' | keep id");
+}
+
+#[test]
+fn an_object_compared_or_computed_as_one_value_is_an_error_listing_the_values_below() {
+    for src in [
+        "gadget | filter doc.label = 'red' | keep id",
+        "gadget | filter doc ->> 'label' = 'red' | keep id",
+        "gadget | filter doc['label'] = 'red' | keep id",
+        "gadget | filter doc.label in ('red', 'blue') | keep id",
+        "gadget | filter lower(doc.label) = 'red' | keep id",
+        "gadget | filter (doc.label ?? '') = 'red' | keep id",
+        "gadget | derive w = cast(doc.power as num) * 2 | keep id, w",
+    ] {
+        let d = one_error(src);
+        assert_eq!(d.kind, "json_not_a_value", "{src}: {d:#?}");
+    }
+    let d = one_error("gadget | filter doc.label = 'red' | keep id");
+    assert_eq!(d.candidates, ["doc.label.color"]);
+    assert!(d.message.contains("doc.label.color"), "{}", d.message);
+    let d = one_error("gadget | filter doc ->> 'power' = '1' | keep id");
+    assert_eq!(
+        d.candidates,
+        ["doc -> 'power' ->> 'watts'", "doc -> 'power' ->> 'eco'"],
+        "{d:#?}"
+    );
+    // An array the same.
+    assert_eq!(
+        one_error("gadget | filter doc.tags = 'a' | keep id").kind,
+        "json_not_a_value"
+    );
+    // Tested for presence, kept, matched as text or read as json: not an error.
+    sql("gadget | filter doc.label is not null | keep id");
+    sql("gadget | derive l = doc -> 'label' | keep id, l");
+    sql("gadget | derive l = doc ->> 'label' | keep id, l");
+    sql("gadget | filter doc ->> 'tags' like '%a%' | keep id");
+    // A path with a scalar type in some sampled value may be one.
+    sql("gadget | filter doc.rating.score = '5' | keep id");
 }

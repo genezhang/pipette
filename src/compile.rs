@@ -299,6 +299,7 @@ fn compile_program(
         last_chasm: None,
         bare_groups: Vec::new(),
         group_row_aggs: 0,
+        json_exact: false,
     };
     for l in &program.lets {
         let name = &l.name.name;
@@ -675,6 +676,10 @@ struct CExpr {
     /// A json field typed by its sampled values (`CAST(x ->> 'k' AS numeric)`):
     /// the field as text, which a use that wants text reads instead.
     json_raw: Option<Box<CExpr>>,
+    /// A json field that every sampled value holds as an object or an array, as
+    /// the program wrote it, and the paths of single values below it. Used as one
+    /// value (compared, computed with), it is an error.
+    json_composite: Option<(String, Vec<String>)>,
 }
 
 impl CExpr {
@@ -695,6 +700,7 @@ impl CExpr {
             is_null_lit: false,
             json_text: None,
             json_raw: None,
+            json_composite: None,
         }
     }
 
@@ -887,6 +893,8 @@ struct Cx<'a> {
     bare_groups: Vec<(BTreeSet<u32>, String)>,
     /// Aggregates compiled over a group's own rows (not over related rows).
     group_row_aggs: usize,
+    /// Compiling a `->` chain whose keys were checked already.
+    json_exact: bool,
 }
 
 #[derive(Default, Clone)]
@@ -1228,18 +1236,6 @@ fn ends_with(path: &[String], keys: &[&str]) -> bool {
 
 fn starts_with(path: &[String], keys: &[&str]) -> bool {
     path.len() >= keys.len() && path.iter().zip(keys).all(|(a, b)| a == b)
-}
-
-/// `-> 'a' ->> 'b'`: the operators that read `keys` as text.
-fn arrows(keys: &[&str]) -> String {
-    keys.iter()
-        .enumerate()
-        .map(|(i, k)| {
-            let op = if i + 1 == keys.len() { "->>" } else { "->" };
-            format!("{op} {}", str_lit(k))
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn tested_col(rel: &Rel, p: &[Ident]) -> Option<u32> {
@@ -1746,7 +1742,10 @@ impl<'a> Cx<'a> {
         let Ok((full, k, def)) = self.json_resolve(rel, path)? else {
             return Some(CExpr::unknown());
         };
-        let t = self.expr(rel, &json_chain(&full, k), ctx);
+        let mut t = self.expr_exact(rel, &json_chain(&full, k), ctx);
+        if let Some(def) = def {
+            self.json_meta(rel, &full[..k], def, None, &mut t);
+        }
         let (sql_ty, ty) = match def.and_then(|d| d.scalar()) {
             Some("number") => ("numeric", Type::Num),
             Some("boolean") => ("boolean", Type::Bool),
@@ -1754,6 +1753,207 @@ impl<'a> Cx<'a> {
         };
         let mut c = CExpr::new(format!("CAST({} AS {sql_ty})", t.sql), 7, ty).with_parts(&[&t]);
         c.json_raw = Some(Box::new(t));
+        Some(c)
+    }
+
+    /// Compile `e` with the keys of its `->` chains taken as already checked.
+    fn expr_exact(&mut self, rel: &Rel, e: &Expr, ctx: &mut Ctx) -> CExpr {
+        let saved = std::mem::replace(&mut self.json_exact, true);
+        let c = self.expr(rel, e, ctx);
+        self.json_exact = saved;
+        c
+    }
+
+    /// What the sampled structure says about a field read as text (`c`): whether
+    /// every sampled value there is an object or an array. `explicit`: the
+    /// operator the program read it with, for paths written in its own form.
+    fn json_meta(
+        &mut self,
+        rel: &Rel,
+        col: &[Ident],
+        def: &JsonPathDef,
+        explicit: Option<&str>,
+        c: &mut CExpr,
+    ) {
+        if c.ty != Type::Text {
+            return;
+        }
+        let col_written: Vec<String> = col.iter().map(|i| name_text(&i.name)).collect();
+        let col_written = col_written.join(".");
+        let written = |p: &[String]| match explicit {
+            Some(op) => {
+                let n = p.len();
+                let steps: Vec<String> = p
+                    .iter()
+                    .enumerate()
+                    .map(|(i, key)| {
+                        let o = if i + 1 == n { op } else { "->" };
+                        format!("{o} {}", str_lit(key))
+                    })
+                    .collect();
+                format!("{col_written} {}", steps.join(" "))
+            }
+            None => format!("{}.{}", path_text(col), p.join(".")),
+        };
+        let composite =
+            !def.types.is_empty() && def.types.iter().all(|t| t == "object" || t == "array");
+        if composite {
+            let leaves: Vec<String> = self
+                .json_shape(rel, col)
+                .map(|shape| {
+                    shape
+                        .paths
+                        .iter()
+                        .filter(|p| {
+                            p.path.len() > def.path.len()
+                                && starts_with(
+                                    &p.path,
+                                    &def.path.iter().map(String::as_str).collect::<Vec<_>>(),
+                                )
+                                && p.scalar().is_some()
+                        })
+                        .map(|p| written(&p.path))
+                        .take(12)
+                        .collect()
+                })
+                .unwrap_or_default();
+            c.json_composite = Some((written(&def.path), leaves));
+        }
+    }
+
+    /// A json object or array used as one value: compared, computed with, cast.
+    fn scalar_use(&mut self, c: &CExpr, span: Span) {
+        let Some((text, leaves)) = &c.json_composite else {
+            return;
+        };
+        let below = if leaves.is_empty() {
+            String::new()
+        } else {
+            format!("; the single values are below it: {}", leaves.join(", "))
+        };
+        let mut fixes = Vec::new();
+        if let Some(first) = leaves.first() {
+            fixes.push(format!(
+                "compare or compute with one of the values inside it, such as `{first}`"
+            ));
+        }
+        fixes.push("to test that it is there, write `is not null`".to_string());
+        self.err(
+            Diagnostic::error(
+                "json_not_a_value",
+                span,
+                format!(
+                    "`{text}` is an object or an array in every sampled value, not one value: read as text it is that object's json text ('{{\"key\": ...}}'), which equals no plain value{below}"
+                ),
+            )
+            .candidates(leaves.clone())
+            .fix_strings(fixes),
+        );
+    }
+
+    /// `doc -> 'a' ->> 'b'`, `doc['a'][0]`: the keys of an explicit chain into a
+    /// json column are checked against its sampled structure as a dotted path's
+    /// are, but read exactly as written (no level is filled in). `None`: not such a
+    /// chain, or the column has no structure; compiled as before.
+    fn json_explicit(&mut self, rel: &Rel, e: &Expr, ctx: &mut Ctx) -> Option<CExpr> {
+        // The chain, innermost step first.
+        let mut steps: Vec<(&str, &Expr)> = Vec::new();
+        let mut cur = e;
+        while let ExprKind::Call { name, args } = &cur.kind {
+            match (name.name.as_str(), args.as_slice()) {
+                (op @ ("->" | "->>"), [a, k]) => {
+                    steps.push((op, k));
+                    cur = a;
+                }
+                _ => break,
+            }
+        }
+        steps.reverse();
+        let ExprKind::Path(p) = &cur.kind else {
+            return None;
+        };
+        // The column, and keys a dotted part of the base already names.
+        let (base, k): (Vec<Ident>, usize) = match self.lookup(rel, p) {
+            Found::Col(c, false) if c.ty == Type::Json => (p.clone(), p.len()),
+            Found::None if self.json_prefix(rel, p).is_some() => match self.json_resolve(rel, p)? {
+                Ok((full, k, _)) => (full, k),
+                Err(()) => return Some(CExpr::unknown()),
+            },
+            Found::None if self.navigates_to_json(rel, p) => (p.clone(), p.len()),
+            _ => return None,
+        };
+        // The string keys read before the first `->>` (after it the value is text).
+        let mut keys: Vec<Ident> = Vec::new();
+        let mut last_op = "->";
+        for (op, key) in &steps {
+            let ExprKind::Str(name) = &key.kind else {
+                break;
+            };
+            keys.push(Ident {
+                name: name.clone(),
+                span: key.span,
+            });
+            last_op = op;
+            if *op == "->>" {
+                break;
+            }
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        let shape = self.json_shape(rel, &base[..k])?;
+        let mut full: Vec<Ident> = base.clone();
+        full.extend(keys.iter().cloned());
+        let (checked, k, def) = match self.json_keys(&full, k, shape, Some(last_op)) {
+            Ok(x) => x,
+            Err(()) => return Some(CExpr::unknown()),
+        };
+        // `-> 0` on a field that no sampled value holds as an array reads nothing.
+        if let (Some(def), Some((_, idx))) = (def, steps.get(keys.len())) {
+            let indexed = matches!(idx.kind, ExprKind::Int(_)) && last_op == "->";
+            if indexed && !def.types.is_empty() && !def.types.iter().any(|t| t == "array") {
+                let text = self
+                    .src
+                    .get(cur.span.0..idx.span.1)
+                    .unwrap_or("this")
+                    .to_string();
+                self.err(
+                    Diagnostic::error(
+                        "json_not_an_array",
+                        idx.span,
+                        format!(
+                            "`{text}` takes an array element, but every sampled value of '{}.{}' is {}, so it reads null",
+                            path_text(&checked[..k]),
+                            def.path.join("."),
+                            def.types.join(" or ")
+                        ),
+                    )
+                    .fixes(&["name a key of the object instead (`-> 'key'`)"]),
+                );
+                return Some(CExpr::unknown());
+            }
+        }
+        // The checked chain, with the steps after it as written.
+        let mut chain = json_chain_ops(&checked, k, last_op == "->>");
+        for (op, key) in &steps[keys.len()..] {
+            chain = Expr {
+                span: (chain.span.0, key.span.1),
+                kind: ExprKind::Call {
+                    name: Ident {
+                        name: op.to_string(),
+                        span: key.span,
+                    },
+                    args: vec![chain, (*key).clone()],
+                },
+            };
+        }
+        let mut c = self.expr_exact(rel, &chain, ctx);
+        if c.nullable {
+            c.ncols = json_field_id(rel, e).map(|id| BTreeSet::from([id]));
+        }
+        if let (Some(def), true) = (def, steps.len() == keys.len()) {
+            self.json_meta(rel, &checked[..k], def, Some(last_op), &mut c);
+        }
         Some(c)
     }
 
@@ -1810,10 +2010,43 @@ impl<'a> Cx<'a> {
         let Some(shape) = self.json_shape(rel, &path[..k]) else {
             return Some(Ok((path.to_vec(), k, None)));
         };
+        Some(self.json_keys(path, k, shape, None))
+    }
+
+    /// The keys `path[k..]` of the json column `path[..k]`, checked against the
+    /// column's sampled structure (see [`Self::json_resolve`]). `explicit`: the
+    /// keys were written with `->` / `->>` (the operator of the last one), so
+    /// they are read exactly as written: a path that skips levels is an error
+    /// that offers the full path, not a completion.
+    fn json_keys(
+        &mut self,
+        path: &[Ident],
+        k: usize,
+        shape: &'a JsonShape,
+        explicit: Option<&str>,
+    ) -> Result<(Vec<Ident>, usize, Option<&'a JsonPathDef>), ()> {
         let keys: Vec<&str> = path[k..].iter().map(|i| i.name.as_str()).collect();
         if let Some(def) = shape.path(&keys) {
-            return Some(Ok((path.to_vec(), k, Some(def))));
+            return Ok((path.to_vec(), k, Some(def)));
         }
+        let col_written: Vec<String> = path[..k].iter().map(|i| name_text(&i.name)).collect();
+        let col_written = col_written.join(".");
+        // A path as the program writes it: dotted, or in the operators it used.
+        let written = |p: &[String]| match explicit {
+            Some(op) => {
+                let n = p.len();
+                let steps: Vec<String> = p
+                    .iter()
+                    .enumerate()
+                    .map(|(i, key)| {
+                        let o = if i + 1 == n { op } else { "->" };
+                        format!("{o} {}", str_lit(key))
+                    })
+                    .collect();
+                format!("{col_written} {}", steps.join(" "))
+            }
+            None => format!("{}.{}", path_text(&path[..k]), p.join(".")),
+        };
         // A sample cut off (by depth or size) lists every key only down to some
         // level. A key below that level that it does not list is read as written,
         // untyped, and said to be unchecked; one at a fully listed level is checked.
@@ -1840,7 +2073,7 @@ impl<'a> Cx<'a> {
                         path_text(&path[..k])
                     ),
                 ));
-                return Some(Ok((path.to_vec(), k, None)));
+                return Ok((path.to_vec(), k, None));
             }
         }
         // Keys that skip levels: `doc.risk_level` for `doc.risk.risk_level`, when one
@@ -1851,8 +2084,6 @@ impl<'a> Cx<'a> {
             .filter(|p| p.path.len() > keys.len() && ends_with(&p.path, &keys))
             .collect();
         let col_text = path_text(&path[..k]);
-        let col_written: Vec<String> = path[..k].iter().map(|i| name_text(&i.name)).collect();
-        let col_written = col_written.join(".");
         let span = path_span(path);
         match ends.as_slice() {
             // A cut-off sample may hold other paths that end with the keys.
@@ -1867,9 +2098,28 @@ impl<'a> Cx<'a> {
                             def.path.join(".")
                         ),
                     )
-                    .candidates(vec![format!("{col_text}.{}", def.path.join("."))]),
+                    .candidates(vec![written(&def.path)]),
                 );
-                Some(Err(()))
+                Err(())
+            }
+            // Written with `->`: the keys are what was meant, so a level they skip is
+            // not filled in; the one path that ends with them is offered.
+            [def] if explicit.is_some() => {
+                self.err(
+                    Diagnostic::error(
+                        "unknown_column",
+                        span,
+                        format!(
+                            "'{col_text}' has no key path '{}' in a sample of {} of its values; the one path that ends with it is '{col_text}.{}'",
+                            keys.join("."),
+                            shape.sampled,
+                            def.path.join(".")
+                        ),
+                    )
+                    .candidates(vec![written(&def.path)])
+                    .fix_strings(vec![format!("write the full path: `{}`", written(&def.path))]),
+                );
+                Err(())
             }
             [def] => {
                 let mut full = path[..k].to_vec();
@@ -1878,16 +2128,22 @@ impl<'a> Cx<'a> {
                     span,
                 }));
                 self.json_completed(path, &full, shape.sampled);
-                Some(Ok((full, k, Some(def))))
+                Ok((full, k, Some(def)))
             }
             [] => {
-                let all: Vec<String> = shape
-                    .paths
-                    .iter()
-                    .map(|p| format!("{col_text}.{}", p.path.join(".")))
-                    .collect();
+                let all: Vec<String> = shape.paths.iter().map(|p| written(&p.path)).collect();
                 let last = keys[keys.len() - 1];
-                let mut candidates = near(last, &all);
+                let mut candidates: Vec<String> = {
+                    let dotted: Vec<String> = shape
+                        .paths
+                        .iter()
+                        .map(|p| format!("{col_text}.{}", p.path.join(".")))
+                        .collect();
+                    near(last, &dotted)
+                        .into_iter()
+                        .filter_map(|c| dotted.iter().position(|d| *d == c).map(|i| all[i].clone()))
+                        .collect()
+                };
                 if candidates.is_empty() {
                     // The keys under the deepest part of the path that exists.
                     let have = (0..keys.len())
@@ -1898,7 +2154,7 @@ impl<'a> Cx<'a> {
                         .paths
                         .iter()
                         .filter(|p| p.path.len() == have + 1 && starts_with(&p.path, &keys[..have]))
-                        .map(|p| format!("{col_text}.{}", p.path.join(".")))
+                        .map(|p| written(&p.path))
                         .take(10)
                         .collect();
                 }
@@ -1916,21 +2172,21 @@ impl<'a> Cx<'a> {
                         shape.sampled
                     ),
                 };
+                let quoted: Vec<String> = keys.iter().map(|k| str_lit(k)).collect();
+                // `->>` is checked as a dotted path is; this function is not.
+                let escape = format!(
+                    "if values outside the sample hold it, read it unchecked: `jsonb_extract_path_text({col_written}, {})`",
+                    quoted.join(", ")
+                );
                 self.err(
                     Diagnostic::error("unknown_column", span, message)
-                    .candidates(candidates)
-                    .fix_strings(vec![format!(
-                        "if values outside the sample hold it, read it with `->>`: `{col_written} {}`",
-                        arrows(&keys)
-                    )]),
+                        .candidates(candidates)
+                        .fix_strings(vec![escape]),
                 );
-                Some(Err(()))
+                Err(())
             }
             many => {
-                let c: Vec<String> = many
-                    .iter()
-                    .map(|p| format!("{col_text}.{}", p.path.join(".")))
-                    .collect();
+                let c: Vec<String> = many.iter().map(|p| written(&p.path)).collect();
                 self.err(
                     Diagnostic::error(
                         "unknown_column",
@@ -1943,7 +2199,7 @@ impl<'a> Cx<'a> {
                     )
                     .candidates(c),
                 );
-                Some(Err(()))
+                Err(())
             }
         }
     }
@@ -2211,7 +2467,17 @@ impl<'a> Cx<'a> {
     /// none, or its sample held no value.
     fn json_shape(&self, rel: &Rel, col: &[Ident]) -> Option<&'a JsonShape> {
         let cat: &'a Catalog = self.cat;
-        let (table, column) = match self.lookup(rel, col) {
+        let (table, column) = self.json_column(rel, col)?;
+        cat.table(&table)?
+            .column(&column)?
+            .json
+            .as_ref()
+            .filter(|s| s.known())
+    }
+
+    /// The table and column of the json column `col` names (see [`Self::json_shape`]).
+    fn json_column(&self, rel: &Rel, col: &[Ident]) -> Option<(String, String)> {
+        Some(match self.lookup(rel, col) {
             Found::Col(c, false) => {
                 let (e, name) = c.origin.clone()?;
                 (rel.ents.get(e)?.table.clone(), name)
@@ -2229,12 +2495,7 @@ impl<'a> Cx<'a> {
                 _ => return None,
             },
             _ => return None,
-        };
-        cat.table(&table)?
-            .column(&column)?
-            .json
-            .as_ref()
-            .filter(|s| s.known())
+        })
     }
 
     /// The path follows relationships to a json column (navigation then reports a
@@ -6493,6 +6754,8 @@ impl<'a> Cx<'a> {
                     )
                     .with_parts(&[&a, &b]),
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        self.scalar_use(&a, l.span);
+                        self.scalar_use(&b, r.span);
                         if a.is_null_lit || b.is_null_lit {
                             self.err(
                                 Diagnostic::error(
@@ -6552,6 +6815,8 @@ impl<'a> Cx<'a> {
                         .with_parts(&[&a, &b])
                     }
                     BinOp::Same => {
+                        self.scalar_use(&a, l.span);
+                        self.scalar_use(&b, r.span);
                         self.comparable(&a, &b, e.span);
                         let mut c = CExpr::new(
                             format!("{} IS NOT DISTINCT FROM {}", paren(&a, 4), paren(&b, 4)),
@@ -6590,9 +6855,12 @@ impl<'a> Cx<'a> {
                         } else {
                             Some(BTreeSet::new())
                         };
+                        c.json_composite = a.json_composite.clone();
                         c
                     }
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        self.scalar_use(&a, l.span);
+                        self.scalar_use(&b, r.span);
                         let additive = matches!(op, BinOp::Add | BinOp::Sub);
                         let ty = match (a.ty, b.ty) {
                             (Type::Unknown, _) | (_, Type::Unknown) => Type::Unknown,
@@ -6720,6 +6988,7 @@ impl<'a> Cx<'a> {
                 negated,
             } => {
                 let c = self.expr(rel, expr, ctx);
+                self.scalar_use(&c, expr.span);
                 self.site(ctx, &c, expr.span, &CMP_FIXES);
                 let mut parts = vec![c.clone()];
                 for item in list {
@@ -7355,6 +7624,7 @@ impl<'a> Cx<'a> {
             if let ExprKind::Scalar(p) = &sub.kind {
                 self.no_test_in_group(ctx, e.span);
                 let x = self.expr(rel, x, ctx);
+                self.scalar_use(&x, e.span);
                 let positive = self.positive;
                 self.positive = positive && name.name == "in";
                 let sub = self.sub_query(rel, p);
@@ -7412,6 +7682,7 @@ impl<'a> Cx<'a> {
                 self.expr(rel, lo, ctx),
                 self.expr(rel, hi, ctx),
             );
+            self.scalar_use(&x, args[0].span);
             self.comparable(&x, &lo, e.span);
             self.comparable(&x, &hi, e.span);
             let fixes = [
@@ -7493,6 +7764,9 @@ impl<'a> Cx<'a> {
                 _ => None,
             };
             let mut x = self.expr(rel, x, ctx);
+            if !matches!(target, Some((_, Type::Text))) {
+                self.scalar_use(&x, args[0].span);
+            }
             // A number field cast to int: a whole number (3, 3.0, 1e2) converts, and
             // a fraction fails loudly, as `cast(x ->> 'k' as int)` would; it is not
             // rounded as a numeric cast to int is.
@@ -7549,16 +7823,25 @@ impl<'a> Cx<'a> {
             } else {
                 sql_ty
             };
-            return CExpr::new(format!("CAST({} AS {sql_ty})", x.sql), 7, ty).with_parts(&[&x]);
+            let mut c = CExpr::new(format!("CAST({} AS {sql_ty})", x.sql), 7, ty).with_parts(&[&x]);
+            if ty == Type::Text {
+                c.json_composite = x.json_composite.clone();
+            }
+            return c;
         }
         if let (op @ ("->" | "->>"), [a, k]) = (name.name.as_str(), args) {
+            if !self.json_exact {
+                if let Some(c) = self.json_explicit(rel, e, ctx) {
+                    return c;
+                }
+            }
             // `doc.tags -> 0`, `doc['tags'][0]`: a dotted path into a json column is
             // read as json here (every step `->`), as the operator needs.
             let a = match &a.kind {
                 ExprKind::Path(p) if matches!(self.lookup(rel, p), Found::None) => {
                     match self.json_resolve(rel, p) {
                         Some(Ok((full, k, _))) if full.len() > k => {
-                            self.expr(rel, &json_chain_ops(&full, k, false), ctx)
+                            self.expr_exact(rel, &json_chain_ops(&full, k, false), ctx)
                         }
                         Some(Err(())) => CExpr::unknown(),
                         _ => self.expr(rel, a, ctx),
@@ -7761,6 +8044,13 @@ impl<'a> Cx<'a> {
                 );
             }
         }
+        // `lower(doc.name)` of an object is still the whole document.
+        let composite = match fname {
+            "lower" | "upper" | "trim" | "btrim" | "ltrim" | "rtrim" | "initcap" => {
+                cs.first().and_then(|c| c.json_composite.clone())
+            }
+            _ => None,
+        };
         let is_json_fn = fname.starts_with("json_") || fname.starts_with("jsonb_");
         if is_json_fn {
             if let Some(j) = cs.first() {
@@ -7847,6 +8137,7 @@ impl<'a> Cx<'a> {
                 _ => {}
             }
         }
+        out.json_composite = composite;
         out
     }
 

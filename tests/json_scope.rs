@@ -314,10 +314,10 @@ fn the_unchecked_fix_quotes_a_column_name_that_needs_it() {
     assert_eq!(d.kind, "unknown_column", "{d:#?}");
     assert_eq!(
         d.fixes,
-        ["if values outside the sample hold it, read it with `->>`: `\"D\"\"oc\" ->> 'zz'`"]
+        ["if values outside the sample hold it, read it unchecked: `jsonb_extract_path_text(\"D\"\"oc\", 'zz')`"]
     );
     // The fix compiles.
-    sql("gadget | filter \"D\"\"oc\" ->> 'zz' = 'a' | keep id");
+    sql("gadget | filter jsonb_extract_path_text(\"D\"\"oc\", 'zz') = 'a' | keep id");
 }
 
 #[test]
@@ -351,4 +351,20 @@ fn a_completed_name_is_reported_as_written() {
     );
     // Kept, it is a column, and can be dropped.
     sql("gadget | keep id, watts | keep except watts");
+}
+
+#[test]
+fn an_explicit_chain_below_the_listed_levels_is_read_unchecked() {
+    // `deep` lists two levels: a key below them is not checked, and says so.
+    let out = run("gadget | filter deep -> 'a' -> 'sub' ->> 'zzz' = 'x' | keep id");
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+    assert!(
+        out.diagnostics.iter().any(|d| d.kind == "json_unchecked"),
+        "{:#?}",
+        out.diagnostics
+    );
+    // At a listed level it is.
+    let e = error("gadget | filter deep -> 'a' ->> 'levle' = '1' | keep id");
+    assert_eq!(e.kind, "unknown_column", "{e:#?}");
+    assert_eq!(e.candidates[0], "deep -> 'a' ->> 'level'", "{e:#?}");
 }

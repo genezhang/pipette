@@ -510,6 +510,11 @@ fn sql_spellings_compute_what_sql_computes() {
         "gadget | filter id = 1 | derive x = (doc -> 'label' ->> 'color')::numeric | keep x",
     );
     assert_eq!(out.status, "error", "{out:#?}");
+    // An object read as one value is refused before it runs.
+    let out =
+        live.run_read("gadget | filter id = 1 | derive x = (doc ->> 'label')::numeric | keep x");
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    assert_eq!(out.diagnostics[0].kind, "json_not_a_value", "{out:#?}");
 }
 
 #[test]
