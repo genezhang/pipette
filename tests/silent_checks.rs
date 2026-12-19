@@ -1323,3 +1323,109 @@ fn a_cast_to_text_still_escapes_the_text_order_check() {
         "sale | group store_id : best = min(cast(lap as text))"
     ));
 }
+
+// ---- review round 3 ------------------------------------------------------------
+
+#[test]
+fn a_case_compared_under_not_or_as_a_value_is_still_probed() {
+    let c = "(case when manager < 'f' then 'lo' when manager < 'm' then 'mid' else 'hi' end)";
+    for src in [
+        format!("store | filter not ({c} = 'lo') | keep id"),
+        format!("store | derive b = {c} = 'lo' | keep id, b"),
+        format!("store | group region_id : n = count() where not ({c} = 'lo')"),
+        format!("store | filter {c} in ('lo', 'hi') | keep id"),
+        format!("store | filter {c} not in ('lo', 'mid') | keep id"),
+    ] {
+        assert!(case_probe(&src).is_some(), "{src}");
+    }
+    // In a filter's `and` chain, with a list that leaves the `else` value out.
+    for src in [
+        format!("store | filter {c} in ('lo', 'mid') | keep id"),
+        format!("store | group region_id : n = count() where {c} = 'lo'"),
+    ] {
+        assert!(case_probe(&src).is_none(), "{src}");
+    }
+}
+
+#[test]
+fn the_else_value_and_the_literal_are_compared_as_values() {
+    let c = "(case when manager < 'f' then 1 when manager < 'm' then 2 else 3 end)";
+    assert!(case_probe(&format!("store | filter {c} = 3.0 | keep id")).is_some());
+    assert!(case_probe(&format!("store | filter {c} = 1.0 | keep id")).is_none());
+    // A literal of another kind than the `else`'s: kept checked.
+    let t = "(case when manager < 'f' then '1' when manager < 'm' then '2' else 'x' end)";
+    assert!(case_probe(&format!("store | filter {t} = 'y' | keep id")).is_none());
+    assert!(
+        case_probe(&format!("store | filter {c} = true | keep id")).is_some()
+            || !observed(&format!("store | filter {c} = true | keep id"))
+                .errors()
+                .is_empty()
+    );
+}
+
+#[test]
+fn an_aggregates_where_lifts_the_rule_only_by_a_top_level_conjunct() {
+    let p = case_probe(
+        "store | group region_id : s = sum(case when manager < 'f' then 1 when manager < 'm' then 2 else 3 end) where manager is null or city = 'x'",
+    );
+    assert!(p.is_some());
+}
+
+#[test]
+fn under_not_an_and_does_not_narrow_the_rows_probed() {
+    let p = case_probe(
+        "store | filter not (city = 'x' and (case when manager < 'f' then 'lo' when manager < 'm' then 'mid' else 'hi' end) = 'hi') | keep id",
+    )
+    .expect("probe");
+    assert!(
+        !p.sql.contains("CASE WHEN store.city = 'x' THEN"),
+        "{}",
+        p.sql
+    );
+}
+
+/// `side` has no key and a `not null` column; `loose` has neither.
+const KEYLESS: &str = r#"{"tables": [
+  {"name": "a", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int"}, {"name": "x", "type": "int"}]},
+  {"name": "side", "columns": [
+    {"name": "a_id", "type": "int", "nullable": false}, {"name": "w", "type": "int"}],
+   "foreign_keys": [{"columns": ["a_id"], "references": "a", "ref_columns": ["id"]}]},
+  {"name": "loose", "columns": [
+    {"name": "a_id", "type": "int"}, {"name": "w", "type": "int"}],
+   "foreign_keys": [{"columns": ["a_id"], "references": "a", "ref_columns": ["id"]}]}
+]}"#;
+
+#[test]
+fn an_outer_joins_keyless_side_is_still_probed_on_matched_rows() {
+    let cat = Catalog::from_json(KEYLESS).expect("catalog");
+    let probe = |src: &str| {
+        let out = compile(
+            src,
+            &cat,
+            &Options {
+                observe_nulls: true,
+                ..Options::default()
+            },
+        );
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+        out.probes.into_iter().find(|p| p.kind == "case_null_else")
+    };
+    // A `not null` column tells matched rows apart.
+    let p = probe(
+        "a | join keep_left side | derive k = case when side.w > 10 then 1 when side.w > 0 then 2 else 0 end | keep a.id, k",
+    )
+    .expect("probe");
+    assert!(p.sql.contains("WHEN side.a_id IS NULL THEN 0"), "{}", p.sql);
+    // No such column: that side's tests are left out, the rest still probed.
+    let p = probe(
+        "a | join keep_left loose | derive k = case when loose.w > 10 then 1 when loose.w > 0 then 2 when x > 5 then 3 when x > 1 then 4 else 0 end | keep a.id, k",
+    )
+    .expect("probe");
+    assert!(p.sql.contains("(loose.w > 10) IS NULL OR"), "{}", p.sql);
+    assert!(
+        p.sql.contains("THEN 1 WHEN (loose.w > 10) IS NULL"),
+        "{}",
+        p.sql
+    );
+}

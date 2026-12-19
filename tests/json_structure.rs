@@ -705,3 +705,76 @@ fn a_json_field_of_an_outer_joins_optional_side_is_not_checked_for_all_nulls() {
         out.probes
     );
 }
+
+#[test]
+fn json_text_comparison_reads_the_field_as_json_not_its_text_cast_back() {
+    let sql = |src: &str| {
+        let out = related(src);
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+        out.sql.expect("sql")
+    };
+    let got = sql("orders | filter doc.tags = '[]' | keep id");
+    assert!(
+        got.contains("CAST((orders.doc -> 'tags') AS jsonb) = CAST('[]' AS jsonb)"),
+        "{got}"
+    );
+    assert!(!got.contains("->>"), "{got}");
+    let got = sql("orders | filter doc ->> 'meta' in ('{}', '{\"a\":1}') | keep id");
+    assert!(
+        got.contains("CAST((orders.doc -> 'meta') AS jsonb) IN"),
+        "{got}"
+    );
+    // `->` is json already.
+    let got = sql("orders | filter doc -> 'tags' = '[]' | keep id");
+    assert!(
+        got.contains("CAST((orders.doc -> 'tags') AS jsonb) = CAST('[]' AS jsonb)"),
+        "{got}"
+    );
+    // A json default keeps it json; any other default, or a text function, does not.
+    let got = sql("orders | filter (doc.tags ?? '[]') = '[]' | keep id");
+    assert!(
+        got.contains("COALESCE(CAST((orders.doc -> 'tags') AS jsonb), CAST('[]' AS jsonb))"),
+        "{got}"
+    );
+    for src in [
+        "orders | filter (doc.tags ?? 'x') = '[]' | keep id",
+        "orders | filter lower(doc.tags) = '[]' | keep id",
+        "orders | filter upper(doc ->> 'meta') = '{}' | keep id",
+    ] {
+        assert_eq!(related_error(src).kind, "json_not_a_value", "{src}");
+    }
+}
+
+#[test]
+fn an_object_or_array_stays_one_through_derive_keep_and_group() {
+    for src in [
+        "orders | derive t = doc.tags | filter t = '[\"a\",\"b\"]' | keep id",
+        "orders | derive t = doc.tags | filter t = 'x' | keep id",
+        "orders | derive t = doc.tags | keep id, t | filter t = 'x' | keep id",
+        "orders | group t = doc.meta : n = count() | filter t = 'x'",
+    ] {
+        assert_eq!(related_error(src).kind, "json_not_a_value", "{src}");
+    }
+    let out = related("orders | derive t = doc.tags | filter t is not null | keep id, t");
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+}
+
+#[test]
+fn the_escape_from_a_listed_value_keeps_the_operator_written() {
+    let d = related_error("orders | filter region != 'Est' | keep id");
+    assert!(
+        d.message.contains("true on every row that has a value"),
+        "{}",
+        d.message
+    );
+    assert_eq!(
+        d.fixes,
+        ["if rows added after the catalog was read hold it, compare without the list: `cast(region as text) != 'Est'`"]
+    );
+    let d = related_error("orders | filter region not in ('Est', 'West') | keep id");
+    assert!(d.message.contains("leaves out no row"), "{}", d.message);
+    assert_eq!(
+        d.fixes,
+        ["if rows added after the catalog was read hold it, compare without the list: `cast(region as text) not in ('Est', 'West')`"]
+    );
+}

@@ -615,6 +615,9 @@ struct Col {
     /// Entities whose rows this value ranges over.
     ranges: BTreeSet<usize>,
     values: Option<Vec<String>>,
+    /// A derived or grouped value that is a json object or array (see
+    /// [`CExpr::json_composite`]): still not one value where it is read.
+    json_composite: Option<(String, Vec<String>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -692,6 +695,9 @@ struct CExpr {
     /// `cast(x as text)` of a text value `x`: the value read, for the lookup of
     /// a compared literal in the data (`value_spelling`) only.
     cast_of: Option<Box<CExpr>>,
+    /// A json field read as text (`x ->> 'k'`): the same field as json
+    /// (`x -> 'k'`), which a comparison with json text compares.
+    json_value: Option<String>,
 }
 
 /// Where a json field read as text lives: `table.column`, and the keys.
@@ -743,6 +749,7 @@ impl CExpr {
             json_composite: None,
             null_src: false,
             cast_of: None,
+            json_value: None,
         }
     }
 
@@ -1597,10 +1604,13 @@ fn sub_exprs(e: &Expr) -> Vec<&Expr> {
 /// json text compares as json (`CAST(x AS jsonb) = CAST('...' AS jsonb)`), so the
 /// literal's spacing and key order do not decide it. True when it did.
 fn as_json_pair(x: &mut CExpr, lit: &mut CExpr) -> bool {
-    if x.json_composite.is_none() || !lit.is_str_lit.as_deref().is_some_and(json_text_lit) {
+    let Some(value) = json_value_of(x) else {
+        return false;
+    };
+    if !lit.is_str_lit.as_deref().is_some_and(json_text_lit) {
         return false;
     }
-    x.sql = format!("CAST({} AS jsonb)", x.sql);
+    x.sql = format!("CAST({value} AS jsonb)");
     lit.sql = format!("CAST({} AS jsonb)", lit.sql);
     for c in [&mut *x, &mut *lit] {
         c.prec = 7;
@@ -1611,6 +1621,63 @@ fn as_json_pair(x: &mut CExpr, lit: &mut CExpr) -> bool {
         c.json_at = None;
     }
     true
+}
+
+/// `(case ... else e end) = v` or `in (v, ...)`, every `v` a literal that is not
+/// the `else` literal `e` (or there is no `else`): rows that reach the `else` do
+/// not match. A literal is compared as a value (`3` and `3.0` are the same); one
+/// that cannot be compared with it leaves the `case` checked.
+fn case_else_misses(side: &Expr, items: &[Expr]) -> bool {
+    let ExprKind::Case { otherwise, .. } = &side.kind else {
+        return false;
+    };
+    let same = |a: &Expr, b: &Expr| -> Option<bool> {
+        let num = |e: &Expr| match &e.kind {
+            ExprKind::Int(i) => Some(*i as f64),
+            ExprKind::Num(n) => n.parse::<f64>().ok(),
+            _ => None,
+        };
+        match (&a.kind, &b.kind) {
+            (ExprKind::Str(x), ExprKind::Str(y)) => Some(x == y),
+            (ExprKind::Bool(x), ExprKind::Bool(y)) => Some(x == y),
+            _ => Some(num(a)? == num(b)?),
+        }
+    };
+    !items.is_empty()
+        && items.iter().all(|v| {
+            is_literal(v)
+                && !matches!(v.kind, ExprKind::Null)
+                && otherwise.as_ref().is_none_or(|o| same(o, v) == Some(false))
+        })
+}
+
+/// Removes the `case_null_else` site of the `case` at `span` from `range`.
+fn drop_case_site(sites: &mut Vec<Site>, range: std::ops::Range<usize>, span: Span) {
+    let mut i = range.start;
+    let mut end = range.end;
+    while i < end {
+        if sites[i].case_else.is_some() && sites[i].span == span {
+            sites.remove(i);
+            end -= 1;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// The json value compared when `x` meets json text: a field read as text
+/// compares the field itself (`doc -> 'tags'`), never its text cast back to json
+/// (which fails on a row whose field is a plain string). A json value (`doc ->
+/// 'tags'`) is itself. `None` for an object or array that has been through
+/// something else (a text function, `??` with no json default, a derived column).
+fn json_value_of(x: &CExpr) -> Option<String> {
+    if x.json_composite.is_some() {
+        x.json_value.clone()
+    } else if x.ty == Type::Json {
+        Some(x.sql.clone())
+    } else {
+        None
+    }
 }
 
 /// A string that is a json object or array as written (`'{}'`, `'["a"]'`).
@@ -1943,6 +2010,9 @@ impl<'a> Cx<'a> {
             ));
         }
         fixes.push("to test that it is there, write `is not null`".to_string());
+        fixes.push(format!(
+            "to compare it with an object or array, compare the field where it is read with json text: `{text} = '[...]'`"
+        ));
         self.err(
             Diagnostic::error(
                 "json_not_a_value",
@@ -2897,6 +2967,7 @@ impl<'a> Cx<'a> {
                 origin: Some((0, c.name.clone())),
                 ranges: BTreeSet::from([0]),
                 values: c.values.clone(),
+                json_composite: None,
             });
         }
         let keys = t
@@ -3027,6 +3098,7 @@ impl<'a> Cx<'a> {
                 origin: None,
                 ranges: BTreeSet::from([0]),
                 values: None,
+                json_composite: None,
             });
         }
         let keys = if key {
@@ -4943,6 +5015,7 @@ impl<'a> Cx<'a> {
                         origin: None,
                         ranges: c.ranges.clone(),
                         values: None,
+                        json_composite: c.json_composite.clone(),
                     });
                     if std::mem::take(&mut self.saw_window) {
                         fresh.push(name.name.clone());
@@ -5685,6 +5758,7 @@ impl<'a> Cx<'a> {
                 origin: c.origin.clone(),
                 ranges: c.ranges.clone(),
                 values: c.values.clone(),
+                json_composite: c.json_composite.clone(),
             });
         }
         // `group h = qty / 2`: `/` keeps the fraction, so this makes a group per
@@ -5784,6 +5858,7 @@ impl<'a> Cx<'a> {
                 origin: None,
                 ranges: BTreeSet::new(),
                 values: None,
+                json_composite: None,
             });
         }
         self.flush_sites(&rel.block, std::mem::take(&mut ctx.sites));
@@ -6066,7 +6141,16 @@ impl<'a> Cx<'a> {
 
     /// `col_span`: the compared value as the program wrote it; `list`: the
     /// literals of an `in (...)` it belongs to, as written.
-    fn ground(&mut self, col: &CExpr, lit: &CExpr, span: Span, col_span: Span, list: Option<&str>) {
+    /// `op`: the comparison as written (`=`, `!=`, `in`, `not in`).
+    fn ground(
+        &mut self,
+        col: &CExpr,
+        lit: &CExpr,
+        span: Span,
+        col_span: Span,
+        op: &str,
+        list: Option<&str>,
+    ) {
         let (Some(values), Some(got)) = (&col.values, &lit.is_str_lit) else {
             return;
         };
@@ -6118,18 +6202,24 @@ impl<'a> Cx<'a> {
             // is compared without it (a cast is not checked against the list).
             None => match list {
                 Some(items) => format!(
-                    "if rows added after the catalog was read hold it, compare without the list: `cast({name} as text) in ({items})`"
+                    "if rows added after the catalog was read hold it, compare without the list: `cast({name} as text) {op} ({items})`"
                 ),
                 None => format!(
-                    "if rows added after the catalog was read hold it, compare without the list: `cast({name} as text) = {}`",
+                    "if rows added after the catalog was read hold it, compare without the list: `cast({name} as text) {op} {}`",
                     str_lit(got)
                 ),
             },
         };
+        let effect = match op {
+            "=" => "so the comparison would match nothing",
+            "in" => "so it matches no row",
+            "not in" => "so it leaves out no row",
+            _ => "so the comparison would be true on every row that has a value",
+        };
         let d = Diagnostic::error(
             "unknown_value",
             span,
-            format!("'{got}' is not one of {what}{listing}, so the comparison would match nothing{also}"),
+            format!("'{got}' is not one of {what}{listing}, {effect}{also}"),
         )
         .candidates(nearest(got, values))
         .fix_strings(vec![fix]);
@@ -6812,6 +6902,7 @@ impl<'a> Cx<'a> {
                     let mut x = CExpr::new(c.sql.clone(), 7, c.ty);
                     x.nullable = c.nullable;
                     x.values = c.values.clone();
+                    x.json_composite = c.json_composite.clone();
                     if outer {
                         self.outer_hits.push(c.id);
                         x.ncols = None;
@@ -6915,9 +7006,10 @@ impl<'a> Cx<'a> {
                 // the right operand of an `and` is set again.
                 self.positive = positive && *op == BinOp::And;
                 let b = self.expr(rel, r, ctx);
-                // In `a and b`, what a `case` in one side gives matters only on rows
-                // where the other side is true: its probe counts only those.
-                if *op == BinOp::And {
+                // In a filter's `a and b`, what a `case` in one side gives matters
+                // only on rows where the other side is true: its probe counts only
+                // those. (Not under `not` or as a value: probed on every row.)
+                if *op == BinOp::And && positive {
                     let n2 = ctx.sites.len();
                     for (range, other) in [(n0..n1, &b), (n1..n2, &a)] {
                         if other.has_agg {
@@ -6951,33 +7043,17 @@ impl<'a> Cx<'a> {
                 }
                 let json_pair = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Same)
                     && (as_json_pair(&mut a, &mut b) || as_json_pair(&mut b, &mut a));
-                // `(case ... else 'hi' end) = 'lo'`: a row the `case` sends to its
-                // `else` (or to null) fails the comparison, whichever group it was
-                // meant for, so how a null sorted it changes nothing.
-                if *op == BinOp::Eq {
+                // `filter (case ... else 'hi' end) = 'lo'`: a row the `case` sends
+                // to its `else` (or to null) is dropped, whichever group it was
+                // meant for, so how a null sorted it changes nothing. Only where a
+                // row that fails is dropped (a filter's or `where`'s `and` chain),
+                // not under `not` or as a value.
+                if *op == BinOp::Eq && positive {
                     let n2 = ctx.sites.len();
                     // The right side first: removing from it leaves the left's indices.
                     for (side, other, range) in [(&**r, &**l, n1..n2), (&**l, &**r, n0..n1)] {
-                        if let ExprKind::Case { otherwise, .. } = &side.kind {
-                            let text = |x: &Expr| self.src.get(x.span.0..x.span.1).map(str::trim);
-                            let differs = is_literal(other)
-                                && otherwise
-                                    .as_ref()
-                                    .is_none_or(|o| is_literal(o) && text(o) != text(other));
-                            if differs {
-                                let span = side.span;
-                                let mut i = range.start;
-                                let mut end = range.end;
-                                while i < end {
-                                    if ctx.sites[i].case_else.is_some() && ctx.sites[i].span == span
-                                    {
-                                        ctx.sites.remove(i);
-                                        end -= 1;
-                                    } else {
-                                        i += 1;
-                                    }
-                                }
-                            }
+                        if case_else_misses(side, std::slice::from_ref(other)) {
+                            drop_case_site(&mut ctx.sites, range, side.span);
                         }
                     }
                 }
@@ -7032,8 +7108,9 @@ impl<'a> Cx<'a> {
                             );
                         }
                         if matches!(op, BinOp::Eq | BinOp::Ne) {
-                            self.ground(&a, &b, r.span, l.span, None);
-                            self.ground(&b, &a, l.span, r.span, None);
+                            let o = if *op == BinOp::Eq { "=" } else { "!=" };
+                            self.ground(&a, &b, r.span, l.span, o, None);
+                            self.ground(&b, &a, l.span, r.span, o, None);
                             if *op == BinOp::Eq {
                                 self.ground_on_data(rel, &a, &b, r.span);
                                 self.ground_on_data(rel, &b, &a, l.span);
@@ -7109,6 +7186,20 @@ impl<'a> Cx<'a> {
                             Some(BTreeSet::new())
                         };
                         c.json_composite = a.json_composite.clone();
+                        // `doc.tags ?? '[]'`: a json default keeps it json.
+                        if let (Some(v), true) = (
+                            json_value_of(&a),
+                            b.is_str_lit.as_deref().is_some_and(json_text_lit),
+                        ) {
+                            c.json_value = Some(format!(
+                                "COALESCE(CAST({v} AS jsonb), CAST({} AS jsonb))",
+                                b.sql
+                            ));
+                            if c.json_composite.is_none() {
+                                c.ty = Type::Json;
+                                c.sql = c.json_value.clone().unwrap_or_default();
+                            }
+                        }
                         c
                     }
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
@@ -7240,13 +7331,25 @@ impl<'a> Cx<'a> {
                 list,
                 negated,
             } => {
+                let positive = self.positive;
+                let n0 = ctx.sites.len();
                 let mut c = self.expr(rel, expr, ctx);
-                let json_items = c.json_composite.is_some()
-                    && list
-                        .iter()
-                        .all(|i| matches!(&i.kind, ExprKind::Str(t) if json_text_lit(t)));
+                // `filter (case ... else 'hi' end) in ('lo', 'mid')`: as for `=`.
+                if positive && !*negated && case_else_misses(expr, list) {
+                    let n1 = ctx.sites.len();
+                    drop_case_site(&mut ctx.sites, n0..n1, expr.span);
+                }
+                let json_items = json_value_of(&c).filter(|_| {
+                    list.iter()
+                        .all(|i| matches!(&i.kind, ExprKind::Str(t) if json_text_lit(t)))
+                });
+                let json_items = if let Some(value) = json_items {
+                    c.sql = format!("CAST({value} AS jsonb)");
+                    true
+                } else {
+                    false
+                };
                 if json_items {
-                    c.sql = format!("CAST({} AS jsonb)", c.sql);
                     c.prec = 7;
                     c.ty = Type::Json;
                     c.json_composite = None;
@@ -7277,7 +7380,8 @@ impl<'a> Cx<'a> {
                         .zip(list.last())
                         .and_then(|(f, l)| self.src.get(f.span.0..l.span.1))
                         .map(str::to_string);
-                    self.ground(&c, &v, item.span, expr.span, items.as_deref());
+                    let o = if *negated { "not in" } else { "in" };
+                    self.ground(&c, &v, item.span, expr.span, o, items.as_deref());
                     if !*negated {
                         self.ground_on_data(rel, &c, &v, item.span);
                     }
@@ -7512,27 +7616,46 @@ impl<'a> Cx<'a> {
                         *uses.entry(*id).or_default() += 1;
                     }
                 }
-                let (counted, other): (Vec<_>, Vec<_>) = unknown
+                let (counted, mut other): (Vec<_>, Vec<_>) = unknown
                     .iter()
                     .partition(|(_, _, open, _)| open.iter().any(|id| uses[id] >= 2));
                 // A row an outer join found no match for is "no match", the `else`
-                // as written: only matched rows are counted.
+                // as written: only matched rows are counted, told apart by a column
+                // that is never null on a matched row (the side's key, or a `not
+                // null` column). A side with none: its tests are not counted.
                 let mut unmatched: Vec<String> = Vec::new();
-                let mut keyless = false;
-                for (_, _, _, outer) in &counted {
-                    for e in outer {
-                        let key = rel.ents.get(*e).and_then(|ent| {
-                            let pk = self.cat.table(&ent.table)?.primary_key.first()?.clone();
-                            ent_col(rel, *e, &pk).map(|c| format!("{} IS NULL", c.sql))
+                let mut counted_ok = Vec::new();
+                for entry in counted {
+                    let mut ok = true;
+                    for e in &entry.3 {
+                        let marker = rel.ents.get(*e).and_then(|ent| {
+                            let t = self.cat.table(&ent.table)?;
+                            let name = t.primary_key.first().cloned().or_else(|| {
+                                t.columns
+                                    .iter()
+                                    .find(|c| !c.nullable)
+                                    .map(|c| c.name.clone())
+                            })?;
+                            ent_col(rel, *e, &name).map(|c| format!("{} IS NULL", c.sql))
                         });
-                        match key {
-                            Some(k) if !unmatched.contains(&k) => unmatched.push(k),
-                            Some(_) => {}
-                            None => keyless = true,
+                        match marker {
+                            Some(k) => {
+                                if !unmatched.contains(&k) {
+                                    unmatched.push(k);
+                                }
+                            }
+                            None => ok = false,
                         }
                     }
+                    if ok {
+                        counted_ok.push(entry);
+                    } else {
+                        // Its nulls are neither group.
+                        other.push(entry);
+                    }
                 }
-                if !counted.is_empty() && !agg_test && !keyless {
+                let counted = counted_ok;
+                if !counted.is_empty() && !agg_test {
                     // 0: a `when` matched (or the row is left out); 1: none did,
                     // because of a null; 2: none did, every value tested being
                     // there. The `else` is a group of its own values only when 2
@@ -8273,6 +8396,7 @@ impl<'a> Cx<'a> {
             };
             if op == "->>" {
                 c.json_text = Some(e.span);
+                c.json_value = Some(format!("({} -> {key})", paren(&a, 7)));
             }
             return c;
         }
@@ -9385,6 +9509,7 @@ impl<'a> Cx<'a> {
                         origin: None,
                         ranges: v.ranges.clone(),
                         values: None,
+                        json_composite: None,
                     })
                 }
             };
@@ -9583,11 +9708,11 @@ impl<'a> Cx<'a> {
             self.group_row_aggs += 1;
         }
         ctx.in_agg = true;
-        // The rows the `where` leaves out are not aggregated: a value it tests for
-        // null, or compares, is never null in the argument.
+        // The rows the `where` leaves out are not aggregated: a value one of its
+        // top-level `and` conjuncts tests `is not null`, or compares, is never null
+        // in the argument (under `or` or `not` it may be).
         let saved_ack = ctx.ack.clone();
         if let Some(x) = filter {
-            null_tests(x, rel, &mut ctx.ack);
             not_null_conjuncts_b(x, rel, &mut ctx.ack);
             null_rejecting_conjuncts(x, rel, &mut ctx.ack);
         }

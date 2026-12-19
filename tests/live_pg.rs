@@ -1013,3 +1013,39 @@ fn an_array_or_object_compared_with_json_text_matches_however_the_text_is_spaced
     let out = live.run_read("bag | filter doc.tags = '[a' | group : n = count()");
     assert_eq!(out.status, "rejected", "{out:#?}");
 }
+
+#[test]
+fn a_json_text_comparison_reads_a_field_that_some_rows_hold_as_a_string() {
+    let Some(live) = Live::new("jsonmix", 1) else {
+        return;
+    };
+    // Sampled as arrays and objects; one row, excluded by the other conjunct,
+    // holds plain strings there (`"[]"` is a string, not an empty array).
+    live.exec(
+        "CREATE TABLE box (id int PRIMARY KEY, kind text NOT NULL, doc jsonb NOT NULL); \
+         INSERT INTO box SELECT g, 'a', jsonb_build_object('tags', CASE WHEN g % 2 = 0 THEN '[]'::jsonb \
+           ELSE '[\"x\"]'::jsonb END, 'label', jsonb_build_object('c', g)) FROM generate_series(1, 10) g; \
+         ANALYZE box",
+    );
+    // The catalog is read before the row comes.
+    let def = live.read_catalog();
+    live.exec("INSERT INTO box VALUES (11, 'b', '{\"tags\": \"[]\", \"label\": \"plain\"}')");
+    let count = |src: &str| {
+        let out = live.run_def(src, def.clone());
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        out.rows[0][0].clone()
+    };
+    let five = Some("5".to_string());
+    assert_eq!(
+        count("box | filter doc.tags = '[]' | group : n = count()"),
+        five
+    );
+    assert_eq!(
+        count("box | filter doc ->> 'tags' = '[]' | group : n = count()"),
+        five
+    );
+    assert_eq!(
+        count("box | filter kind = 'a' and doc.label = '{\"c\": 3}' | group : n = count()"),
+        Some("1".to_string())
+    );
+}

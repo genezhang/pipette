@@ -86,8 +86,9 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   `citext` columns get none. The list is every distinct value at the time it is read,
   whatever N is; in a saved catalog file it is a snapshot, and a value inserted later is
   rejected as unknown until the file is refreshed. The error's fix compares without the
-  list, naming the value as the program wrote it (`cast(customer.status as text) =
-  'returned'`, or the whole list of an `in`): a cast is not checked against the list,
+  list, naming the value and the comparison as the program wrote them
+  (`cast(customer.status as text) = 'returned'`, `!=`, the whole list of an `in` or
+  `not in`): a cast is not checked against the list,
   though the data is still asked whether the literal is a misspelling of a stored value
   (`value_spelling`). A literal that is a listed value in another letter case or with
   spaces around it is offered that value instead (`'east'` → `'East'`).
@@ -212,9 +213,12 @@ When the catalog has the column's structure (above), a dotted path uses it:
   values below it (`specs.panel.watts`). Testing it with `is [not] null`, keeping it,
   passing it to a json function or matching it with `like` is not an error. Compared
   (`=`, `!=`, `in`) with a literal that is json text (`specs.tags = '["a","b"]'`,
-  `specs.panel != '{}'`) both sides are compared as jsonb, so the literal's spacing and
-  key order do not matter, on a `json` column too; a literal that is not json text is
-  the error above.
+  `specs.panel != '{}'`, `specs -> 'tags' = '[]'`) the field itself is compared as
+  jsonb (`specs -> 'tags'`, not its text read back), so the literal's spacing and key
+  order do not matter, a row holding a plain string there neither matches nor fails,
+  and a `json` column works too; `?? '[]'` keeps it json. A literal that is not json
+  text, a text function (`lower(specs.tags)`), another default, and a column derived or
+  grouped from the path (`derive t = specs.tags | filter t = ...`) are the error above.
 - A literal compared with a path that lists its values (above) and is not one of
   them is an `unknown_value` error that lists them; a string path with no list gets
   the `value_spelling` probe, as a text column does (optional there, since it reads
@@ -350,18 +354,23 @@ These checks exist because of answers that were silently wrong in evaluation run
   null rows reach the `else`, which was then written for them, and it passes. The fixes
   are `when delay is null then ...`, `delay ?? <default>`, or filtering the nulls out
   first; any of them, a `when` that tests the column for null, or a top-level conjunct
-  that compares the column (`and`, not `or` or `not`) of the same filter or of the
-  aggregate's `where` the `case` is in (it drops those rows anyway) lifts the rule.
+  that compares the column or tests it `is not null` (`and`, not `or` or `not`) of the
+  same filter or of the aggregate's `where` the `case` is in (it drops those rows
+  anyway) lifts the rule.
   Only a column that two or more `when`s test counts: tested by one, the `else` means
   "not that", which a null usually is meant to be (`case when x > 5 then 1 else 0 end`,
   `case when status = 'open' then ... when total > 300 then ... else ... end` for
-  `total`). The rows counted are those the `case` decides: where the other side of an
-  enclosing `and` holds, the aggregate's `where` holds, and, for a column of the
-  optional side of an outer join, the join found a row (a row with no match is "no
-  match", the `else` as written; a column `not null` in its table is not checked
-  there). A `case` compared for equality with a literal other than its `else` value
-  (`(case ... else 'hi' end) = 'lo'`) is not checked: its `else` rows fail the
-  comparison whichever group they were meant for. A later filter stage that drops the
+  `total`). The rows counted are those the `case` decides: in a filter or `where`,
+  where the other side of an enclosing `and` holds (under `not`, or as a value, every
+  row), where the aggregate's `where` holds, and, for a column of the optional side of
+  an outer join, where the join found a row (a row with no match is "no match", the
+  `else` as written; a column `not null` in its table is not checked there; matched
+  rows are told by the side's key or a `not null` column, and a side with neither has
+  its tests left out). In a filter's or `where`'s `and` chain, a `case` compared for
+  equality, or with `in`, with literals none of which is its `else` value
+  (`(case ... else 'hi' end) = 'lo'`, `in ('lo', 'mid')`; compared as values, so `3`
+  and `3.0` are one) is not checked: its `else` rows are dropped whichever group they
+  were meant for. Under `not` or as a value it is. A later filter stage that drops the
   null rows does not lift the rule (state it in the `case` or filter the nulls first).
 - **A `group` of one-row groups** (`regroup_one_row`, error). After `group k` with no
   aggregates (or `distinct`), the rows are one per `k`; a later `group` by the same
