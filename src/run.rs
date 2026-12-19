@@ -701,6 +701,7 @@ fn execute(
                     fixes: vec![
                         "read the value from the column or json path that holds it (the catalog lists a json column's key paths)".to_string(),
                         "if no row has a value here and that is the answer, test it with `is null` instead".to_string(),
+                        "or give the null rows the value meant for them: `(x ?? 0) > 5`".to_string(),
                     ],
                 });
                 continue;

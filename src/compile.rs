@@ -689,6 +689,9 @@ struct CExpr {
     /// the optional side of an outer join), or a json field. Not a null the
     /// program made (`nullif`, a `case` without `else`, an aggregate).
     null_src: bool,
+    /// `cast(x as text)` of a text value `x`: the value read, for the lookup of
+    /// a compared literal in the data (`value_spelling`) only.
+    cast_of: Option<Box<CExpr>>,
 }
 
 /// Where a json field read as text lives: `table.column`, and the keys.
@@ -710,8 +713,11 @@ impl JsonAt {
         )
     }
 
+    /// `column.key.key`, each name quoted where a dotted path needs it.
     fn text(&self) -> String {
-        format!("{}.{}", self.column, self.keys.join("."))
+        let mut parts = vec![name_text(&self.column)];
+        parts.extend(self.keys.iter().map(|k| name_text(k)));
+        parts.join(".")
     }
 }
 
@@ -736,6 +742,7 @@ impl CExpr {
             json_at: None,
             json_composite: None,
             null_src: false,
+            cast_of: None,
         }
     }
 
@@ -1586,6 +1593,26 @@ fn sub_exprs(e: &Expr) -> Vec<&Expr> {
     }
 }
 
+/// `doc.tags = '["a","b"]'`: an object or array compared with a literal that is
+/// json text compares as json (`CAST(x AS jsonb) = CAST('...' AS jsonb)`), so the
+/// literal's spacing and key order do not decide it. True when it did.
+fn as_json_pair(x: &mut CExpr, lit: &mut CExpr) -> bool {
+    if x.json_composite.is_none() || !lit.is_str_lit.as_deref().is_some_and(json_text_lit) {
+        return false;
+    }
+    x.sql = format!("CAST({} AS jsonb)", x.sql);
+    lit.sql = format!("CAST({} AS jsonb)", lit.sql);
+    for c in [&mut *x, &mut *lit] {
+        c.prec = 7;
+        c.ty = Type::Json;
+        c.json_composite = None;
+        c.is_str_lit = None;
+        c.values = None;
+        c.json_at = None;
+    }
+    true
+}
+
 /// A string that is a json object or array as written (`'{}'`, `'["a"]'`).
 fn json_text_lit(s: &str) -> bool {
     let t = s.trim_start();
@@ -1892,17 +1919,11 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// `a` compared with `b`: an object or array is one value only beside a
-    /// literal that is json text itself (`doc ->> 'tags' = '[]'`, which PostgreSQL
-    /// prints canonically).
+    /// `a` compared with `b`, either one an object or array used as one value.
+    /// (Beside a literal that is json text, [`as_json_pair`] has made both json.)
     fn scalar_cmp(&mut self, a: &CExpr, b: &CExpr, a_span: Span, b_span: Span) {
-        let json_lit = |c: &CExpr| c.is_str_lit.as_deref().is_some_and(json_text_lit);
-        if !json_lit(b) {
-            self.scalar_use(a, a_span);
-        }
-        if !json_lit(a) {
-            self.scalar_use(b, b_span);
-        }
+        self.scalar_use(a, a_span);
+        self.scalar_use(b, b_span);
     }
 
     /// A json object or array used as one value: compared, computed with, cast.
@@ -6043,7 +6064,9 @@ impl<'a> Cx<'a> {
         });
     }
 
-    fn ground(&mut self, col: &CExpr, lit: &CExpr, span: Span) {
+    /// `col_span`: the compared value as the program wrote it; `list`: the
+    /// literals of an `in (...)` it belongs to, as written.
+    fn ground(&mut self, col: &CExpr, lit: &CExpr, span: Span, col_span: Span, list: Option<&str>) {
         let (Some(values), Some(got)) = (&col.values, &lit.is_str_lit) else {
             return;
         };
@@ -6080,12 +6103,28 @@ impl<'a> Cx<'a> {
             }
             _ => ("this column's known values".to_string(), String::new()),
         };
-        // The list is the catalog's reading of the table: a value added since is
-        // compared without it (a cast is not checked against the list).
-        let name = match (&col.json_at, &col.base, &col.origin) {
-            (Some(at), None, _) => at.text(),
-            (_, Some((_, c)), _) | (_, None, Some((_, c))) => name_text(c),
-            _ => "<column>".to_string(),
+        let name = self
+            .src
+            .get(col_span.0..col_span.1)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("<column>")
+            .to_string();
+        let folded = |v: &str| v.trim().to_lowercase();
+        let fix = match values.iter().find(|v| folded(v) == folded(got)) {
+            // Written in another letter case or with spaces: the stored value.
+            Some(stored) => format!("use the value as it is stored: {}", str_lit(stored)),
+            // The list is the catalog's reading of the table: a value added since
+            // is compared without it (a cast is not checked against the list).
+            None => match list {
+                Some(items) => format!(
+                    "if rows added after the catalog was read hold it, compare without the list: `cast({name} as text) in ({items})`"
+                ),
+                None => format!(
+                    "if rows added after the catalog was read hold it, compare without the list: `cast({name} as text) = {}`",
+                    str_lit(got)
+                ),
+            },
         };
         let d = Diagnostic::error(
             "unknown_value",
@@ -6093,10 +6132,7 @@ impl<'a> Cx<'a> {
             format!("'{got}' is not one of {what}{listing}, so the comparison would match nothing{also}"),
         )
         .candidates(nearest(got, values))
-        .fix_strings(vec![format!(
-            "if rows added after the catalog was read hold it, compare without the list: `cast({name} as text) = {}`",
-            str_lit(got)
-        )]);
+        .fix_strings(vec![fix]);
         self.err(d);
     }
 
@@ -6106,7 +6142,12 @@ impl<'a> Cx<'a> {
     /// around it; a value that is simply absent is not reported.
     fn ground_on_data(&mut self, rel: &Rel, col: &CExpr, lit: &CExpr, span: Span) {
         let Some(got) = &lit.is_str_lit else { return };
-        if col.values.is_some() || col.ty != Type::Text {
+        // Under a cast to text the list no longer decides (`ground`): the data does.
+        let (col, cast) = match col.cast_of.as_deref() {
+            Some(x) => (x, true),
+            None => (col, false),
+        };
+        if (col.values.is_some() && !cast) || col.ty != Type::Text {
             return;
         }
         let base = col.base.clone().or_else(|| {
@@ -6867,11 +6908,29 @@ impl<'a> Cx<'a> {
                 let positive = self.positive;
                 let cmp = matches!(op, BinOp::Eq);
                 self.positive = positive && *op == BinOp::And;
+                let n0 = ctx.sites.len();
                 let a = self.expr(rel, l, ctx);
+                let n1 = ctx.sites.len();
                 // A comparison leaves the flag as its own position wants it, so
                 // the right operand of an `and` is set again.
                 self.positive = positive && *op == BinOp::And;
                 let b = self.expr(rel, r, ctx);
+                // In `a and b`, what a `case` in one side gives matters only on rows
+                // where the other side is true: its probe counts only those.
+                if *op == BinOp::And {
+                    let n2 = ctx.sites.len();
+                    for (range, other) in [(n0..n1, &b), (n1..n2, &a)] {
+                        if other.has_agg {
+                            continue;
+                        }
+                        for s in &mut ctx.sites[range] {
+                            if s.case_else.is_some() {
+                                s.sql =
+                                    format!("CASE WHEN {} THEN {} ELSE 0 END", other.sql, s.sql);
+                            }
+                        }
+                    }
+                }
                 self.positive = positive && (cmp || *op == BinOp::And);
                 // `price = 548.4` on a `real` column: SQL widens the column to
                 // double precision, where the stored value is 548.4000244, and
@@ -6888,6 +6947,38 @@ impl<'a> Cx<'a> {
                     } else if self.single(rel, &b) && real_lit(l) {
                         a.sql = format!("CAST({} AS real)", a.sql);
                         a.prec = 7;
+                    }
+                }
+                let json_pair = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Same)
+                    && (as_json_pair(&mut a, &mut b) || as_json_pair(&mut b, &mut a));
+                // `(case ... else 'hi' end) = 'lo'`: a row the `case` sends to its
+                // `else` (or to null) fails the comparison, whichever group it was
+                // meant for, so how a null sorted it changes nothing.
+                if *op == BinOp::Eq {
+                    let n2 = ctx.sites.len();
+                    // The right side first: removing from it leaves the left's indices.
+                    for (side, other, range) in [(&**r, &**l, n1..n2), (&**l, &**r, n0..n1)] {
+                        if let ExprKind::Case { otherwise, .. } = &side.kind {
+                            let text = |x: &Expr| self.src.get(x.span.0..x.span.1).map(str::trim);
+                            let differs = is_literal(other)
+                                && otherwise
+                                    .as_ref()
+                                    .is_none_or(|o| is_literal(o) && text(o) != text(other));
+                            if differs {
+                                let span = side.span;
+                                let mut i = range.start;
+                                let mut end = range.end;
+                                while i < end {
+                                    if ctx.sites[i].case_else.is_some() && ctx.sites[i].span == span
+                                    {
+                                        ctx.sites.remove(i);
+                                        end -= 1;
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if *op == BinOp::Or {
@@ -6924,7 +7015,9 @@ impl<'a> Cx<'a> {
                                 .fixes(&["write `x is null` or `x is not null`"]),
                             );
                         }
-                        self.comparable(&a, &b, e.span);
+                        if !json_pair {
+                            self.comparable(&a, &b, e.span);
+                        }
                         // `orders as o | filter o.placed_at < placed_at`: inside a
                         // sub-pipeline a bare name is the inner row, so this compares
                         // a column with itself.
@@ -6939,8 +7032,8 @@ impl<'a> Cx<'a> {
                             );
                         }
                         if matches!(op, BinOp::Eq | BinOp::Ne) {
-                            self.ground(&a, &b, r.span);
-                            self.ground(&b, &a, l.span);
+                            self.ground(&a, &b, r.span, l.span, None);
+                            self.ground(&b, &a, l.span, r.span, None);
                             if *op == BinOp::Eq {
                                 self.ground_on_data(rel, &a, &b, r.span);
                                 self.ground_on_data(rel, &b, &a, l.span);
@@ -6974,7 +7067,9 @@ impl<'a> Cx<'a> {
                     }
                     BinOp::Same => {
                         self.scalar_cmp(&a, &b, l.span, r.span);
-                        self.comparable(&a, &b, e.span);
+                        if !json_pair {
+                            self.comparable(&a, &b, e.span);
+                        }
                         let mut c = CExpr::new(
                             format!("{} IS NOT DISTINCT FROM {}", paren(&a, 4), paren(&b, 4)),
                             3,
@@ -7145,23 +7240,44 @@ impl<'a> Cx<'a> {
                 list,
                 negated,
             } => {
-                let c = self.expr(rel, expr, ctx);
-                let json_items = list
-                    .iter()
-                    .all(|i| matches!(&i.kind, ExprKind::Str(t) if json_text_lit(t)));
-                if !json_items {
+                let mut c = self.expr(rel, expr, ctx);
+                let json_items = c.json_composite.is_some()
+                    && list
+                        .iter()
+                        .all(|i| matches!(&i.kind, ExprKind::Str(t) if json_text_lit(t)));
+                if json_items {
+                    c.sql = format!("CAST({} AS jsonb)", c.sql);
+                    c.prec = 7;
+                    c.ty = Type::Json;
+                    c.json_composite = None;
+                    c.values = None;
+                    c.json_at = None;
+                } else {
                     self.scalar_use(&c, expr.span);
                 }
                 self.site(ctx, &c, expr.span, &CMP_FIXES);
                 let mut parts = vec![c.clone()];
                 for item in list {
                     let mut v = self.expr(rel, item, ctx);
+                    if json_items {
+                        v.sql = format!("CAST({} AS jsonb)", v.sql);
+                        v.prec = 7;
+                        v.ty = Type::Json;
+                        v.is_str_lit = None;
+                    }
                     if self.single(rel, &c) && real_lit(item) {
                         v.sql = format!("CAST({} AS real)", v.sql);
                         v.prec = 7;
                     }
-                    self.comparable(&c, &v, item.span);
-                    self.ground(&c, &v, item.span);
+                    if !json_items {
+                        self.comparable(&c, &v, item.span);
+                    }
+                    let items = list
+                        .first()
+                        .zip(list.last())
+                        .and_then(|(f, l)| self.src.get(f.span.0..l.span.1))
+                        .map(str::to_string);
+                    self.ground(&c, &v, item.span, expr.span, items.as_deref());
                     if !*negated {
                         self.ground_on_data(rel, &c, &v, item.span);
                     }
@@ -7312,8 +7428,9 @@ impl<'a> Cx<'a> {
                 let mut sql = String::from("CASE");
                 let mut parts = Vec::new();
                 let mut ty = Type::Unknown;
-                // Tests that a null in the data can make unknown: (SQL, the test).
-                let mut unknown: Vec<(String, &Expr)> = Vec::new();
+                // Tests that a null in the data can make unknown: (SQL, the test, the
+                // columns whose nulls do it, the outer-joined rows it reads).
+                let mut unknown: Vec<(String, &Expr, BTreeSet<u32>, BTreeSet<usize>)> = Vec::new();
                 let mut tests: Vec<String> = Vec::new();
                 let mut agg_test = false;
                 // A column a `when` tests for null: its null rows are said where to go.
@@ -7322,14 +7439,20 @@ impl<'a> Cx<'a> {
                     null_tests(cond, rel, &mut tested);
                 }
                 // Dropped by the filter this is in, or null only because an outer
-                // join found no row, where the `else` is "no match" as written.
+                // join found no row (a column `not null` in its table), where the
+                // `else` is "no match" as written.
                 tested.extend(self.filter_rejects.iter().copied());
                 for c in &rel.cols {
-                    let outer = c
-                        .origin
-                        .as_ref()
-                        .is_some_and(|(e, _)| rel.ents.get(*e).is_some_and(|e| e.null_ext));
-                    if outer {
+                    let Some((e, name)) = &c.origin else { continue };
+                    let Some(ent) = rel.ents.get(*e).filter(|e| e.null_ext) else {
+                        continue;
+                    };
+                    let own_null = self
+                        .cat
+                        .table(&ent.table)
+                        .and_then(|t| t.column(name))
+                        .is_none_or(|d| d.nullable);
+                    if !own_null {
                         tested.insert(c.id);
                     }
                 }
@@ -7338,12 +7461,20 @@ impl<'a> Cx<'a> {
                     self.need_bool(&c, cond.span);
                     tests.push(c.sql.clone());
                     agg_test |= c.has_agg;
-                    if c.nullable
-                        && c.ncols
-                            .as_ref()
-                            .is_some_and(|s| !s.is_empty() && !s.is_subset(&tested))
+                    if let Some(open) = c
+                        .ncols
+                        .as_ref()
+                        .filter(|_| c.nullable)
+                        .map(|s| s.difference(&tested).copied().collect::<BTreeSet<u32>>())
+                        .filter(|s| !s.is_empty())
                     {
-                        unknown.push((c.sql.clone(), cond));
+                        let outer: BTreeSet<usize> = c
+                            .ranges
+                            .iter()
+                            .copied()
+                            .filter(|e| rel.ents.get(*e).is_some_and(|e| e.null_ext))
+                            .collect();
+                        unknown.push((c.sql.clone(), cond, open, outer));
                     }
                     let v = self.expr(rel, val, ctx);
                     if ty == Type::Unknown {
@@ -7371,20 +7502,62 @@ impl<'a> Cx<'a> {
                 }
                 sql.push_str(" END");
                 // Rows on which no test is true and one is unknown get the `else`
-                // value only because a value they test is null.
-                // Only a `case` that sorts rows into several groups (two or more
-                // `when`s): with one `when`, the `else` is "not that", which a
-                // null usually is meant to be (`case when x > 5 then 1 else 0 end`).
-                if !unknown.is_empty() && !agg_test && arms.len() >= 2 {
-                    // 0: a `when` matched; 1: none did, because of a null; 2: none
-                    // did, every value tested being there. The `else` is a group of
-                    // its own values only when 2 occurs.
-                    let whens: String = tests.iter().map(|t| format!(" WHEN {t} THEN 0")).collect();
-                    let nulls: Vec<String> = unknown
+                // value only because a value they test is null. Only for a column
+                // that two or more `when`s test, sorting rows into several groups by
+                // it: tested by one `when`, the `else` is "not that", which a null
+                // usually is meant to be (`case when x > 5 then 1 else 0 end`).
+                let mut uses: std::collections::BTreeMap<u32, usize> = Default::default();
+                for (_, _, open, _) in &unknown {
+                    for id in open {
+                        *uses.entry(*id).or_default() += 1;
+                    }
+                }
+                let (counted, other): (Vec<_>, Vec<_>) = unknown
+                    .iter()
+                    .partition(|(_, _, open, _)| open.iter().any(|id| uses[id] >= 2));
+                // A row an outer join found no match for is "no match", the `else`
+                // as written: only matched rows are counted.
+                let mut unmatched: Vec<String> = Vec::new();
+                let mut keyless = false;
+                for (_, _, _, outer) in &counted {
+                    for e in outer {
+                        let key = rel.ents.get(*e).and_then(|ent| {
+                            let pk = self.cat.table(&ent.table)?.primary_key.first()?.clone();
+                            ent_col(rel, *e, &pk).map(|c| format!("{} IS NULL", c.sql))
+                        });
+                        match key {
+                            Some(k) if !unmatched.contains(&k) => unmatched.push(k),
+                            Some(_) => {}
+                            None => keyless = true,
+                        }
+                    }
+                }
+                if !counted.is_empty() && !agg_test && !keyless {
+                    // 0: a `when` matched (or the row is left out); 1: none did,
+                    // because of a null; 2: none did, every value tested being
+                    // there. The `else` is a group of its own values only when 2
+                    // occurs.
+                    let mut whens: String =
+                        tests.iter().map(|t| format!(" WHEN {t} THEN 0")).collect();
+                    for u in &unmatched {
+                        whens.push_str(&format!(" WHEN {u} THEN 0"));
+                    }
+                    let nulls: Vec<String> = counted
                         .iter()
-                        .map(|(t, _)| format!("({t}) IS NULL"))
+                        .map(|(t, ..)| format!("({t}) IS NULL"))
                         .collect();
-                    let x = first_path(unknown[0].1)
+                    // A null in a column one `when` tests: neither.
+                    if !other.is_empty() {
+                        let o: Vec<String> = other
+                            .iter()
+                            .map(|(t, ..)| format!("({t}) IS NULL"))
+                            .collect();
+                        whens.push_str(&format!(" WHEN {} THEN 1", nulls.join(" OR ")));
+                        whens.push_str(&format!(" WHEN {} THEN 0", o.join(" OR ")));
+                    } else {
+                        whens.push_str(&format!(" WHEN {} THEN 1", nulls.join(" OR ")));
+                    }
+                    let x = first_path(counted[0].1)
                         .and_then(|p| self.src.get(p.span.0..p.span.1))
                         .unwrap_or("x")
                         .to_string();
@@ -7395,7 +7568,7 @@ impl<'a> Cx<'a> {
                         .unwrap_or_default();
                     ctx.sites.push(Site {
                         span: e.span,
-                        sql: format!("CASE{whens} WHEN {} THEN 1 ELSE 2 END", nulls.join(" OR ")),
+                        sql: format!("CASE{whens} ELSE 2 END"),
                         col: None,
                         effect: String::new(),
                         fixes: vec![
@@ -8021,6 +8194,15 @@ impl<'a> Cx<'a> {
             c.null_src = x.null_src;
             if ty == Type::Text {
                 c.json_composite = x.json_composite.clone();
+                // Text cast to text is the same value: it escapes the catalog's
+                // closed list of values (`values` is gone), not the lookup of
+                // the literal in the data. The other checks of the column (its
+                // text order, ranges) it still escapes, as before.
+                if x.ty == Type::Text {
+                    let mut inner = x.clone();
+                    inner.cast_of = None;
+                    c.cast_of = Some(Box::new(inner));
+                }
             }
             return c;
         }
@@ -8080,7 +8262,15 @@ impl<'a> Cx<'a> {
             c.nullable = true;
             c.ncols = json_field_id(rel, e).map(|id| BTreeSet::from([id]));
             c.values = None;
-            c.null_src = true;
+            // The data's nulls, unless the document is on the optional side of an
+            // outer join (a row with no match has no document).
+            c.null_src = match &a.origin {
+                Some((ent, _)) => rel.ents.get(*ent).is_some_and(|e| !e.null_ext),
+                None => a
+                    .ranges
+                    .iter()
+                    .all(|e| rel.ents.get(*e).is_none_or(|e| !e.null_ext)),
+            };
             if op == "->>" {
                 c.json_text = Some(e.span);
             }
@@ -8321,7 +8511,12 @@ impl<'a> Cx<'a> {
                     out.nullable = true;
                     out.ncols = None;
                     // A key path read from the data: null where no value holds it.
-                    out.null_src = fname != "nullif";
+                    out.null_src = fname != "nullif"
+                        && cs.first().is_some_and(|a| {
+                            a.ranges
+                                .iter()
+                                .all(|e| rel.ents.get(*e).is_none_or(|e| !e.null_ext))
+                        });
                 }
                 // null only when the separator is
                 "concat_ws" => {
@@ -9388,7 +9583,18 @@ impl<'a> Cx<'a> {
             self.group_row_aggs += 1;
         }
         ctx.in_agg = true;
+        // The rows the `where` leaves out are not aggregated: a value it tests for
+        // null, or compares, is never null in the argument.
+        let saved_ack = ctx.ack.clone();
+        if let Some(x) = filter {
+            null_tests(x, rel, &mut ctx.ack);
+            not_null_conjuncts_b(x, rel, &mut ctx.ack);
+            null_rejecting_conjuncts(x, rel, &mut ctx.ack);
+        }
+        let n0 = ctx.sites.len();
         let a = plain.map(|x| self.expr(rel, x, ctx));
+        let n1 = ctx.sites.len();
+        ctx.ack = saved_ack;
         let cond = filter.map(|x| {
             let saved = ctx.effect;
             ctx.effect = "are not aggregated";
@@ -9396,6 +9602,14 @@ impl<'a> Cx<'a> {
             ctx.effect = saved;
             c
         });
+        // A `case` in the argument is probed on the rows the `where` keeps.
+        if let Some(c) = cond.as_ref().filter(|c| !c.has_agg) {
+            for s in &mut ctx.sites[n0..n1] {
+                if s.case_else.is_some() {
+                    s.sql = format!("CASE WHEN {} THEN {} ELSE 0 END", c.sql, s.sql);
+                }
+            }
+        }
         ctx.in_agg = false;
         if a.is_none() && f != "count" {
             self.err(Diagnostic::error(

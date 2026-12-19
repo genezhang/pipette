@@ -843,6 +843,11 @@ fn an_operand_null_on_every_row_is_an_error_even_when_nulls_are_observed() {
         "{:#?}",
         out.failures
     );
+    assert!(
+        out.failures[0].fixes.iter().any(|f| f.contains("??")),
+        "{:#?}",
+        out.failures
+    );
     // Null on some rows only: observed, as before.
     let out = live.run_observed("ticket | filter w > 7 | keep id");
     assert_eq!(out.status, "ok", "{out:#?}");
@@ -965,4 +970,46 @@ fn a_json_value_listing_that_runs_out_of_time_keeps_no_partial_list() {
         paths(&def)[0].values,
         Some(vec!["k0".to_string(), "k1".to_string(), "k2".to_string()])
     );
+}
+
+#[test]
+fn an_array_or_object_compared_with_json_text_matches_however_the_text_is_spaced() {
+    let Some(live) = Live::new("jsoneq", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE bag (id int PRIMARY KEY, doc jsonb NOT NULL, raw json NOT NULL); \
+         INSERT INTO bag SELECT g, jsonb_build_object('tags', CASE WHEN g % 2 = 0 THEN '[]'::jsonb \
+           ELSE '[\"a\", \"b\"]'::jsonb END, 'meta', jsonb_build_object('a', g, 'b', 'x')), \
+           json_build_object('tags', CASE WHEN g % 2 = 0 THEN '[]'::json ELSE '[\"a\",\"b\"]'::json END) \
+         FROM generate_series(1, 10) g; ANALYZE bag",
+    );
+    let count = |src: &str| {
+        let out = live.run_read(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        out.rows[0][0].clone()
+    };
+    let five = Some("5".to_string());
+    assert_eq!(
+        count("bag | filter doc.tags = '[\"a\",\"b\"]' | group : n = count()"),
+        five
+    );
+    assert_eq!(
+        count("bag | filter doc.tags = '[ ]' | group : n = count()"),
+        five
+    );
+    assert_eq!(
+        count("bag | filter raw.tags = '[\"a\", \"b\"]' | group : n = count()"),
+        five
+    );
+    assert_eq!(
+        count("bag | filter doc.tags in ('[]', '[\"a\",\"b\"]') | group : n = count()"),
+        Some("10".to_string())
+    );
+    assert_eq!(
+        count("bag | filter doc.meta = '{\"b\": \"x\", \"a\": 3}' | group : n = count()"),
+        Some("1".to_string())
+    );
+    let out = live.run_read("bag | filter doc.tags = '[a' | group : n = count()");
+    assert_eq!(out.status, "rejected", "{out:#?}");
 }

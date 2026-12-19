@@ -558,3 +558,150 @@ fn a_literal_a_json_path_does_not_list_is_an_error_with_an_escape() {
         .expect("value_spelling");
     assert!(p.optional, "{p:#?}");
 }
+
+/// `orders.customer` is a to-one relationship; `customer.doc` has a key with a
+/// space.
+const RELATED: &str = r#"{"tables": [
+  {"name": "customer", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int"},
+    {"name": "region", "type": "text", "values": ["North", "South"]},
+    {"name": "tier", "type": "text"},
+    {"name": "doc", "type": "jsonb", "json": {"sampled": 3, "paths": [
+      {"path": ["home city"], "types": ["string"], "values": ["Oslo", "Rome"]},
+      {"path": ["kind"], "types": ["string"]}]}}]},
+  {"name": "orders", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int"},
+    {"name": "customer_id", "type": "int"},
+    {"name": "region", "type": "text", "values": ["East", "West"]},
+    {"name": "doc", "type": "jsonb", "json": {"sampled": 3, "paths": [
+      {"path": ["tags"], "types": ["array"]},
+      {"path": ["meta"], "types": ["object"]},
+      {"path": ["meta", "a"], "types": ["number"]}]}}],
+   "foreign_keys": [{"columns": ["customer_id"], "references": "customer", "ref_columns": ["id"]}]}
+]}"#;
+
+fn related(src: &str) -> Output {
+    let opts = Options {
+        observe_nulls: true,
+        ..Options::default()
+    };
+    compile(src, &Catalog::from_json(RELATED).expect("catalog"), &opts)
+}
+
+fn related_error(src: &str) -> Diagnostic {
+    let out = related(src);
+    out.errors()
+        .first()
+        .map(|d| (*d).clone())
+        .unwrap_or_else(|| panic!("{src}: no error: {:#?}", out.diagnostics))
+}
+
+#[test]
+fn an_object_or_array_compared_with_json_text_compares_as_json() {
+    // Spacing and key order do not decide it: jsonb compares the values.
+    for (src, lit) in [
+        (
+            "orders | filter doc.tags = '[\"a\",\"b\"]' | keep id",
+            "CAST('[\"a\",\"b\"]' AS jsonb)",
+        ),
+        (
+            "orders | filter doc.tags = '[ ]' | keep id",
+            "CAST('[ ]' AS jsonb)",
+        ),
+        (
+            "orders | filter doc.meta != '{\"a\":1}' | keep id",
+            "CAST('{\"a\":1}' AS jsonb)",
+        ),
+        (
+            "orders | filter doc ->> 'tags' in ('[]', '[\"a\"]') | keep id",
+            "CAST('[\"a\"]' AS jsonb)",
+        ),
+    ] {
+        let out = related(src);
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+        let got = out.sql.expect("sql");
+        assert!(got.contains(lit), "{src}: {got}");
+        assert!(got.contains("AS jsonb) "), "{src}: {got}");
+    }
+    // Not json text, or an order: still an error.
+    for src in [
+        "orders | filter doc.tags = '[a' | keep id",
+        "orders | filter doc.tags < '[]' | keep id",
+    ] {
+        assert_eq!(related_error(src).kind, "json_not_a_value", "{src}");
+    }
+}
+
+#[test]
+fn the_escape_from_a_listed_value_names_the_value_as_the_program_wrote_it() {
+    // Through a relationship: `region` alone would be orders.region.
+    let d = related_error("orders | filter customer.region = 'Nroth' | keep id");
+    assert_eq!(d.kind, "unknown_value");
+    assert_eq!(
+        d.fixes,
+        ["if rows added after the catalog was read hold it, compare without the list: `cast(customer.region as text) = 'Nroth'`"]
+    );
+    // A json key with a space, as written and in messages.
+    let d = related_error("customer | filter doc ->> 'home city' = 'Paris' | keep id");
+    assert_eq!(
+        d.fixes,
+        ["if rows added after the catalog was read hold it, compare without the list: `cast(doc ->> 'home city' as text) = 'Paris'`"]
+    );
+    assert!(
+        d.message.contains("'doc.\"home city\"' in 'customer'"),
+        "{}",
+        d.message
+    );
+    // In a list, the whole list.
+    let d = related_error("orders | filter region in ('Est', 'West') | keep id");
+    assert_eq!(
+        d.fixes,
+        ["if rows added after the catalog was read hold it, compare without the list: `cast(region as text) in ('Est', 'West')`"]
+    );
+}
+
+#[test]
+fn a_literal_in_another_letter_case_is_offered_the_stored_value_not_the_escape() {
+    let d = related_error("orders | filter region = 'east' | keep id");
+    assert_eq!(d.fixes, ["use the value as it is stored: 'East'"]);
+    let d = related_error("orders | filter region in ('east', 'West') | keep id");
+    assert_eq!(d.fixes, ["use the value as it is stored: 'East'"]);
+    // Cast to text, the closed list no longer applies, but the lookup in the
+    // data still does.
+    for src in [
+        "orders | filter cast(region as text) = 'east' | keep id",
+        "orders | filter cast(customer.tier as text) = 'Gold' | keep id",
+    ] {
+        let out = related(src);
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+        assert!(
+            out.probes.iter().any(|p| p.kind == "value_spelling"),
+            "{src}: {:#?}",
+            out.probes
+        );
+    }
+}
+
+#[test]
+fn a_json_field_of_an_outer_joins_optional_side_is_not_checked_for_all_nulls() {
+    for src in [
+        "orders | join keep_left customer | filter customer.doc.kind = 'x' | keep orders.id",
+        "orders | join keep_left customer | filter customer.doc ->> 'kind' = 'x' | keep orders.id",
+        "orders | join keep_left customer | filter jsonb_extract_path_text(customer.doc, 'kind') = 'x' | keep orders.id",
+    ] {
+        let out = related(src);
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+        assert!(
+            out.probes.iter().all(|p| p.all_null.is_none()),
+            "{src}: {:#?}",
+            out.probes
+        );
+    }
+    // Its own row's field is.
+    let out = related("customer | filter doc.kind = 'x' | keep id");
+    assert!(
+        out.probes.iter().any(|p| p.all_null.is_some()),
+        "{:#?}",
+        out.probes
+    );
+}
