@@ -475,6 +475,11 @@ fn sql_spellings_compute_what_sql_computes() {
     );
     let out = live.run_read("gadget | group : n = count(*), m = count(*) where doc.power.eco");
     assert_eq!(out.rows, [[Some("4".to_string()), Some("1".to_string())]]);
+    // A condition cast to int counts.
+    let out = live
+        .run_read("gadget | group : n = sum((id > 1)::int + cast(doc.power.eco ?? false as int))");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("4".to_string())]]);
     // `::` on a value that does not fit fails on the server, as a cast does.
     let out =
         live.run_read("gadget | filter id = 1 | derive x = (doc ->> 'label')::numeric | keep x");

@@ -7147,6 +7147,12 @@ impl<'a> Cx<'a> {
                     return CExpr::unknown();
                 }
             };
+            // PostgreSQL casts a boolean to integer (1 or 0), but not to bigint.
+            let sql_ty = if x.ty == Type::Bool && sql_ty == "bigint" {
+                "integer".to_string()
+            } else {
+                sql_ty
+            };
             return CExpr::new(format!("CAST({} AS {sql_ty})", x.sql), 7, ty).with_parts(&[&x]);
         }
         if let (op @ ("->" | "->>"), [a, k]) = (name.name.as_str(), args) {

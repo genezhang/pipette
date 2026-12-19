@@ -98,6 +98,23 @@ fn a_double_colon_cast_binds_as_tightly_as_in_sql() {
 }
 
 #[test]
+fn a_boolean_cast_to_int_is_cast_to_integer() {
+    // PostgreSQL has no cast from boolean to bigint.
+    let got = sql("part | derive x = (label = 'a')::int, y = cast(weight > 1 as int) | keep x, y");
+    assert!(
+        got.contains("CAST(part.label = 'a' AS integer) AS x"),
+        "{got}"
+    );
+    assert!(
+        got.contains("CAST(part.weight > 1 AS integer) AS y"),
+        "{got}"
+    );
+    // Anything else cast to int is still bigint.
+    let got = sql("part | derive x = label::int | keep x");
+    assert!(got.contains("CAST(part.label AS bigint) AS x"), "{got}");
+}
+
+#[test]
 fn a_cast_of_the_key_after_a_json_operator_is_refused_with_the_parenthesized_form() {
     let d = error("part | derive x = spec ->> 'mass'::numeric | keep x");
     assert_eq!(d.kind, "syntax");
