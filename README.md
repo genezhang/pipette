@@ -220,21 +220,29 @@ When the catalog has the column's structure (above), a dotted path uses it:
   it), so it equals nothing, is not unequal either, and takes a `??` default; `?? '[]'`
   keeps it json. A path sampled with objects or arrays in some rows and plain values
   in others is read as text everywhere (kept, derived, grouped, sorted, `??` with any
-  default), so a string reads `red`, not `"red"`. Comparing the dotted path, or text
-  made from it (a text function, `||`, `??`, a `case` branch, a derived, kept, grouped
-  or `scalar(...)` column), with a literal that looks like a json object or array
-  (`doc.label = '{"color":"red"}'`, in an `in` list too) is an error
-  (`json_mixed_path`): the literal is ambiguous. The fixes, written with the program's
-  path and comparison, are `doc -> 'label' = '...'` for the json value (`doc -> 'a' ->
-  'b'` deeper) and `doc ->> 'label' = '...'` for the stored text, which also reaches a
-  string such as `"[1]"`. An explicit `->>` is never refused: it says the text is
-  meant. Compared with a plain value (`doc.label = 'red'`) it is text, as before. Known
+  default), so a string reads `red`, not `"red"`. Comparing the dotted path, or
+  something that returns its text as it is (`??`, `coalesce`, `greatest`, `least`,
+  `nullif`'s first argument, a `case` branch, `lower`/`upper`/`trim`/`initcap`, a
+  derived, kept, grouped or `scalar(...)` column), with a literal that looks like a
+  json object or array (`doc.label = '{"color":"red"}'`, in an `in` list too) is an
+  error (`json_mixed_path`): the literal is ambiguous. New text made from it (`left`,
+  `substring`, `split_part`, `replace`, `||`, `concat`) is compared as the text it is.
+  The fixes are the program's own comparison with only the path rewritten (so a path
+  inside a `scalar(...)` is still read there): `doc -> 'label' = '...'` for the json
+  value (`doc -> 'a' -> 'b'` deeper; a list of json and plain items becomes `(doc ->
+  'label' in ('[1]') or doc ->> 'label' in ('red'))`, under `not (...)` for `not
+  in`), and `doc ->> 'label' = '...'` for the stored text, which also reaches a string
+  such as `"[1]"`. Where the path is inside a function, the json fix says to compare
+  `doc -> 'label'` itself; where it was derived or grouped, both fixes are where it is
+  read. An explicit `->>` is never refused: it says the text is meant. Compared with a plain value (`doc.label = 'red'`) it is text, as before. Known
   limitation: a `json` (not `jsonb`) column keeps each value as it was written, so an
   object read from it as text (kept, derived, grouped by a derived column) keeps the
   row's spacing, key order and repeated keys, and two rows holding the same object
   can group apart; a comparison with json text, and a group key that is the path
-  itself, compare as jsonb and do not depend on it. An object or array used as a group key is grouped as json (by value, and a
-  string `"[]"` apart from the array). A literal that is not json
+  itself, compare as jsonb and do not depend on it. An object or array used as a group
+  key is grouped as json (by value, and a string `"[]"` apart from the array), and the
+  key then compares with json text as jsonb (`group o = doc.o : n = count() | filter o
+  = '{"a":1}'`). A literal that is not json
   text, a text function (`lower(specs.tags)`), another default, and a column derived or
   grouped from the path (`derive t = specs.tags | filter t = ...`) are the error above.
 - A literal compared with a path that lists its values (above) and is not one of

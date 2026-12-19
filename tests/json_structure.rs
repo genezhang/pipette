@@ -813,15 +813,38 @@ fn json_text_beside_a_path_that_holds_objects_among_scalars_is_refused_with_the_
         ]
     );
     assert!(!d.message.contains("match nothing"), "{}", d.message);
-    // The comparison and an `in` list are kept as written.
+    // The comparison and an `in` list are kept as written; a list of json and
+    // plain items compares each as it is meant.
     let d = refused("gadget | filter doc.label not in ('[1]', 'red') | keep id");
     assert_eq!(
         d.fixes,
         [
-            "to compare the json value: `doc -> 'label' not in ('[1]', 'red')`",
+            "to compare the json value (the json items as json, the others as text): `not (doc -> 'label' in ('[1]') or doc ->> 'label' in ('red'))`",
             "to compare the stored text (which also reaches a string such as '[1]'): `doc ->> 'label' not in ('[1]', 'red')`",
         ]
     );
+    let d = refused("gadget | filter id > 0 and doc.label in ('red', '{}', '[1]') | keep id");
+    assert_eq!(
+        d.fixes[0],
+        "to compare the json value (the json items as json, the others as text): `(doc -> 'label' in ('{}', '[1]') or doc ->> 'label' in ('red'))`"
+    );
+    let d = refused("gadget | filter doc.label in ('{}', '[1]') | keep id");
+    assert_eq!(
+        d.fixes[0],
+        "to compare the json value: `doc -> 'label' in ('{}', '[1]')`"
+    );
+    // Both fixes compile, and the json one compares as jsonb.
+    for f in [
+        "(doc -> 'label' in ('[1]') or doc ->> 'label' in ('red'))",
+        "doc -> 'label' in ('{}', '[1]')",
+    ] {
+        let out = run(&format!("gadget | filter {f} | keep id"));
+        assert!(out.errors().is_empty(), "{f}: {:#?}", out.diagnostics);
+        assert!(
+            out.sql.expect("sql").contains("CAST('[1]' AS jsonb)"),
+            "{f}"
+        );
+    }
     let d = refused("gadget | filter doc.label != '[]' | keep id");
     assert!(
         d.fixes[1].ends_with("`doc ->> 'label' != '[]'`"),
@@ -877,6 +900,22 @@ fn an_object_or_array_group_key_is_grouped_as_json() {
             "{src}: {sql}"
         );
     }
+    // The key is the json value: json text compares with it as jsonb.
+    for src in [
+        "gadget | group t = doc.tags : n = count() | filter t = '[]'",
+        "gadget | group t = doc.tags : n = count() | filter t != '[\"a\"]'",
+        "gadget | group t = doc.tags : n = count() | filter t in ('[]', '[1]')",
+        "gadget | group t = doc.tags : n = count() | filter t not in ('[]')",
+    ] {
+        let out = compile(src, &cat, &Options::default());
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+        let sql = out.sql.expect("sql");
+        assert!(
+            sql.contains("CAST('[]' AS jsonb)") || sql.contains("CAST('[\"a\"]' AS jsonb)"),
+            "{src}: {sql}"
+        );
+        assert!(!sql.contains("NULLIF(CAST(NULLIF("), "{src}: {sql}");
+    }
 }
 
 #[test]
@@ -916,17 +955,22 @@ fn on_a_path_that_also_holds_plain_values_the_value_stays_text() {
 }
 
 #[test]
-fn a_mixed_paths_text_is_mixed_through_text_functions_case_and_scalar_and_explicit_text_is_not() {
+fn a_mixed_paths_text_stays_mixed_through_what_returns_it_and_not_through_new_text() {
     let cat = Catalog::from_json(MIXED).expect("catalog");
     let run = |src: &str| compile(src, &cat, &Options::default());
+    // What returns the text itself (or only its case or spacing changed): still
+    // the field's text, ambiguous beside json text.
     for src in [
-        "gadget | filter concat(doc.label, '') = '[1]' | keep id",
         "gadget | filter coalesce(doc.label, 'x') = '[1]' | keep id",
+        "gadget | filter coalesce(doc.note, doc.label) = '[1]' | keep id",
         "gadget | filter nullif(doc.label, 'x') = '[1]' | keep id",
-        "gadget | filter replace(doc.label, 'a', 'b') = '[1]' | keep id",
-        "gadget | filter left(doc.label, 9) = '[1]' | keep id",
-        "gadget | filter doc.label || '' = '[1]' | keep id",
+        "gadget | filter greatest(doc.label, 'a') = '[1]' | keep id",
+        "gadget | filter least('z', doc.label) = '[1]' | keep id",
+        "gadget | filter lower(doc.label) = '[1]' | keep id",
+        "gadget | filter trim(doc.label) = '{}' | keep id",
+        "gadget | filter ('x' ?? doc.label) = '[1]' | keep id",
         "gadget | filter (case when id > 1 then doc.label else 'x' end) = '[1]' | keep id",
+        "gadget | filter (case when id > 1 then 'x' else doc.label end) = '[1]' | keep id",
         "gadget | filter scalar(gadget as g | filter g.id = 1 | keep g.doc.label) = '[1]' | keep id",
     ] {
         let out = run(src);
@@ -936,6 +980,22 @@ fn a_mixed_paths_text_is_mixed_through_text_functions_case_and_scalar_and_explic
             "{src}: {:#?}",
             out.diagnostics
         );
+    }
+    // New text made from it is compared as the text it is: no json value of
+    // the field is meant there. `nullif`'s second argument is never the result.
+    for src in [
+        "gadget | filter concat(doc.label, '') = '[1]' | keep id",
+        "gadget | filter replace(doc.label, 'a', 'b') = '[1]' | keep id",
+        "gadget | filter left(doc.label, 9) = '[1]' | keep id",
+        "gadget | filter substring(doc.label, 1, 3) = '[1]' | keep id",
+        "gadget | filter split_part(doc.label, ',', 1) = '[1]' | keep id",
+        "gadget | filter doc.label || '' = '[1]' | keep id",
+        "gadget | filter doc.note || doc.label = '[1]' | keep id",
+        "gadget | filter nullif(doc.note, doc.label) = '[1]' | keep id",
+    ] {
+        let out = run(src);
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+        assert!(!out.sql.unwrap_or_default().contains("jsonb"), "{src}");
     }
     // `->>` says the stored text is meant: compared as text, also with json-looking text.
     for src in [
@@ -950,6 +1010,70 @@ fn a_mixed_paths_text_is_mixed_through_text_functions_case_and_scalar_and_explic
     // Text functions of the text, with plain literals, are text as before.
     let out = run("gadget | filter lower(doc.label) = 'red' | keep id");
     assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+}
+
+#[test]
+fn a_mixed_path_fix_rewrites_only_the_path_where_it_is_written() {
+    let cat = Catalog::from_json(MIXED).expect("catalog");
+    let refused = |src: &str| {
+        let out = compile(src, &cat, &Options::default());
+        let d = out
+            .errors()
+            .first()
+            .map(|d| (*d).clone())
+            .unwrap_or_else(|| panic!("{src}: no error: {:#?}", out.diagnostics));
+        assert_eq!(d.kind, "json_mixed_path", "{src}: {d:#?}");
+        d
+    };
+    // Inside a sub-pipeline the field is the sub-pipeline's row's: the fix reads
+    // it there, not on the outer row.
+    let d = refused(
+        "gadget | filter scalar(gadget as g | filter g.id = 3 | keep g.doc.label) = '[1]' | group : n = count()",
+    );
+    assert!(
+        d.fixes[1]
+            .ends_with("`scalar(gadget as g | filter g.id = 3 | keep g.doc ->> 'label') = '[1]'`"),
+        "{:?}",
+        d.fixes
+    );
+    assert!(!d.fixes[0].contains("= '[1]'`"), "{:?}", d.fixes);
+    // Through a function, the same; json there is not text, so the json fix
+    // is said, not written into the call.
+    let d = refused("gadget | filter '[1]' = coalesce(doc.label, 'x') | keep id");
+    assert!(
+        d.fixes[1].ends_with("`'[1]' = coalesce(doc ->> 'label', 'x')`"),
+        "{:?}",
+        d.fixes
+    );
+    assert!(d.fixes[0].contains("`doc -> 'label'`"), "{:?}", d.fixes);
+    // A literal on the left, the path on the right.
+    let d = refused("gadget | filter '[1]' = doc.label | keep id");
+    assert_eq!(
+        d.fixes,
+        [
+            "to compare the json value: `'[1]' = doc -> 'label'`",
+            "to compare the stored text (which also reaches a string such as '[1]'): `'[1]' = doc ->> 'label'`",
+        ]
+    );
+    // Read in a derive: the fix is where it is read.
+    let d = refused("gadget | derive t = doc.label | filter t = '{}' | keep id");
+    assert!(
+        d.fixes[0].contains("where `doc.label` is read: `doc -> 'label'`")
+            && d.fixes[1].contains("where `doc.label` is read: `doc ->> 'label'`"),
+        "{:?}",
+        d.fixes
+    );
+    // Each fix, applied, compiles.
+    for src in [
+        "gadget | filter scalar(gadget as g | filter g.id = 3 | keep g.doc ->> 'label') = '[1]' | group : n = count()",
+        "gadget | filter '[1]' = coalesce(doc ->> 'label', 'x') | keep id",
+        "gadget | filter '[1]' = doc -> 'label' | keep id",
+        "gadget | derive t = doc -> 'label' | filter t = '{}' | keep id",
+        "gadget | derive t = doc ->> 'label' | filter t = '{}' | keep id",
+    ] {
+        let out = compile(src, &cat, &Options::default());
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+    }
 }
 
 #[test]

@@ -1193,3 +1193,57 @@ fn a_json_column_reads_its_stored_text_and_the_text_fix_reaches_json_looking_str
         n1
     );
 }
+
+#[test]
+fn json_column_probes_fixes_and_grouped_objects_read_the_rows_the_program_does() {
+    let Some(live) = Live::new("jsonprobe", 1) else {
+        return;
+    };
+    // A json (not jsonb) column: 30 names, too many to list; `label` holds
+    // objects and strings, one of which looks like an array; `o` is always an
+    // object. A row added after the catalog was read holds a number jsonb cannot.
+    live.exec(
+        "CREATE TABLE item (id int PRIMARY KEY, doc json NOT NULL); \
+         INSERT INTO item SELECT g, json_build_object('name', 'Part ' || g, \
+           'label', CASE WHEN g = 3 THEN '[1]' ELSE 'red' END, 'o', json_build_object('a', g % 2)) \
+           FROM generate_series(1, 30) g; \
+         INSERT INTO item VALUES (31, '{\"name\": \"Part 31\", \
+           \"label\": {\"color\": \"red\"}, \"o\": {\"a\": 0}}'); ANALYZE item",
+    );
+    let def = live.read_catalog();
+    live.exec(
+        "INSERT INTO item VALUES (32, '{\"name\": \"Part 32\", \"big\": 1e200000, \
+           \"label\": \"red\", \"o\": {\"a\": 0}}')",
+    );
+    // The value probe reads the json column as json: the huge number elsewhere in
+    // a row does not stop it.
+    let out = live.run_def_observed("item | filter doc.name = 'part 7' | keep id", def.clone());
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "value_spelling", "{out:#?}");
+    assert!(
+        out.failures[0].message.contains("'Part 7'"),
+        "{:#?}",
+        out.failures
+    );
+    // The fix for a mixed path inside a sub-pipeline reads the sub-pipeline's
+    // row: applied, it gives every row (the label of item 3 is the text '[1]').
+    let src = "item | filter scalar(item as i | filter i.id = 3 | keep i.doc.label) = '[1]' | group : n = count()";
+    let out = live.run_def_observed(src, def.clone());
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    let fix = &out.diagnostics[0].fixes[1];
+    let expr = fix.split('`').nth(1).expect("fix text");
+    let fixed = format!("item | filter {expr} | group : n = count()");
+    let out = live.run_def_observed(&fixed, def.clone());
+    assert_eq!(out.status, "ok", "{fixed}: {out:#?}");
+    assert_eq!(out.rows, [[Some("32".to_string())]], "{fixed}");
+    // A key grouped by an object's json value compares with json text as json.
+    let out = live.run_def_observed(
+        "item | group o = doc.o : n = count() | filter o = '{\"a\":1}'",
+        def,
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [[Some("{\"a\": 1}".to_string()), Some("15".to_string())]]
+    );
+}
