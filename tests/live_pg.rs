@@ -7,7 +7,8 @@
 
 #![cfg(feature = "runner")]
 
-use pipette::pg::PgDatabase;
+use pipette::catalog::CatalogDef;
+use pipette::pg::{introspect, sample_json, sample_json_limited, PgDatabase};
 use pipette::{run, Catalog, Database, RunOptions, RunOutput};
 
 const CATALOG: &str = r#"{
@@ -43,10 +44,16 @@ CREATE TABLE store (id int PRIMARY KEY, region_id int NOT NULL REFERENCES region
 CREATE TABLE sale (id int PRIMARY KEY, store_id int NOT NULL REFERENCES store, amount numeric NOT NULL);
 CREATE TABLE lap (id int PRIMARY KEY, heat int NOT NULL, t text NOT NULL);
 CREATE TABLE big (id int PRIMARY KEY, name text NOT NULL);
+CREATE TABLE gadget (id int PRIMARY KEY, store_id int NOT NULL REFERENCES store, doc jsonb, meta json NOT NULL);
 INSERT INTO region VALUES (1, 'North'), (2, 'South');
 INSERT INTO store VALUES (1, 1, 10, '9', 'a'), (2, 1, 20, '8', 'b'), (3, 2, 30, '100', 'c'), (4, 2, 30, '050', NULL);
 INSERT INTO lap VALUES (1, 1, '007'), (2, 1, '10'), (3, 2, '59.123'), (4, 2, '1:20.411'), (5, 3, '1:02:03'), (6, 3, '59:59.9'), (7, 3, 'DNF');
 INSERT INTO sale VALUES (1, 1, 90), (2, 1, 80), (3, 2, 80), (4, 2, 70), (5, 3, 60);
+INSERT INTO gadget VALUES
+  (1, 1, '{\"power\": {\"watts\": 120, \"eco\": true}, \"label\": {\"color\": \"red\"}, \"rating\": {\"score\": \"7\"}, \"tags\": [\"a\", \"b\"]}', '{\"origin\": {\"plant\": {\"city\": \"Oslo\"}}}'),
+  (2, 1, '{\"power\": {\"watts\": 80.5, \"eco\": false}, \"label\": {\"color\": null}, \"rating\": {\"score\": \"9\"}, \"tags\": []}', '{\"origin\": {\"plant\": {\"city\": \"Rome\"}}}'),
+  (3, 2, '{\"power\": {\"watts\": 200}, \"rating\": {\"score\": 5}}', '{\"origin\": {}}'),
+  (4, 3, NULL, '{\"origin\": {\"plant\": {\"city\": \"Oslo\"}}}');
 ";
 
 /// A schema of the made-up tables, dropped when the test ends.
@@ -72,6 +79,16 @@ impl Live {
         Some(Live { conn, schema })
     }
 
+    /// More made-up tables in this test's schema.
+    fn exec(&self, sql: &str) {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        db.query(&format!(
+            "BEGIN READ WRITE; SET LOCAL search_path TO {}; {sql}; COMMIT",
+            self.schema
+        ))
+        .expect("exec");
+    }
+
     fn run_with(&self, src: &str, opts: RunOptions) -> RunOutput {
         let mut db = PgDatabase::connect(&self.conn).expect("connect");
         let catalog = Catalog::from_json(CATALOG).expect("catalog");
@@ -84,6 +101,29 @@ impl Live {
 
     fn run(&self, src: &str) -> RunOutput {
         self.run_with(src, RunOptions::default())
+    }
+
+    /// The catalog as `pipette catalog` reads it from this schema, json structure included.
+    fn read_catalog(&self) -> CatalogDef {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        let mut def = introspect(&mut db, &self.schema, 12).expect("introspect");
+        sample_json(&mut db, &self.schema, &mut def, 2000).expect("sample json");
+        def
+    }
+
+    /// Run with a catalog read from the server (json structure included).
+    fn run_def(&self, src: &str, def: CatalogDef) -> RunOutput {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        let catalog = Catalog::from_def(def).expect("catalog");
+        let opts = RunOptions {
+            schema: Some(self.schema.clone()),
+            ..RunOptions::default()
+        };
+        run(&mut db, src, &catalog, &opts)
+    }
+
+    fn run_read(&self, src: &str) -> RunOutput {
+        self.run_def(src, self.read_catalog())
     }
 }
 
@@ -274,4 +314,388 @@ fn a_value_held_by_a_related_table_is_located_there() {
         "{:#?}",
         out.observations
     );
+}
+
+#[test]
+fn json_columns_are_sampled_for_their_key_paths_and_types() {
+    let Some(live) = Live::new("jsonshape", 1) else {
+        return;
+    };
+    let def = live.read_catalog();
+    let gadget = def
+        .tables
+        .iter()
+        .find(|t| t.name == "gadget")
+        .expect("gadget");
+    let col = |n: &str| gadget.columns.iter().find(|c| c.name == n).expect("column");
+    // Not a json column: nothing sampled.
+    assert!(col("id").json.is_none());
+    let doc = col("doc").json.clone().expect("doc structure");
+    // Row 4's doc is null: three values were read.
+    assert_eq!(doc.sampled, 3);
+    let at = |p: &[&str]| {
+        doc.path(p)
+            .unwrap_or_else(|| panic!("{p:?} in {doc:#?}"))
+            .clone()
+    };
+    assert_eq!(at(&["power", "watts"]).types, ["number"]);
+    assert!(!at(&["power", "watts"]).missing && !at(&["power", "watts"]).null);
+    // Row 3 has no `eco`: missing, though no value is null.
+    let eco = at(&["power", "eco"]);
+    assert_eq!(eco.types, ["boolean"]);
+    assert!(eco.missing && !eco.null);
+    // A JSON null in row 2, and no `label` at all in row 3 (its parent is missing,
+    // so `color` is not counted missing where `label` is absent).
+    let color = at(&["label", "color"]);
+    assert_eq!(color.types, ["string"]);
+    assert!(color.null && !color.missing);
+    assert!(at(&["label"]).missing);
+    // Two types at one path.
+    assert_eq!(at(&["rating", "score"]).types, ["number", "string"]);
+    // Arrays are a type, and are not entered.
+    assert_eq!(at(&["tags"]).types, ["array"]);
+    assert_eq!(doc.paths.len(), 8, "{doc:#?}");
+    // A `json` (not jsonb) column is read the same way.
+    let meta = col("meta").json.clone().expect("meta structure");
+    assert_eq!(meta.sampled, 4);
+    let city = meta.path(&["origin", "plant", "city"]).expect("city");
+    assert_eq!(city.types, ["string"]);
+    assert!(meta.path(&["origin", "plant"]).expect("plant").missing);
+}
+
+fn ids(out: &RunOutput) -> Vec<String> {
+    out.rows
+        .iter()
+        .map(|r| r[0].clone().unwrap_or_default())
+        .collect()
+}
+
+#[test]
+fn a_path_of_numbers_or_booleans_reads_as_one_on_the_server() {
+    let Some(live) = Live::new("jsontyped", 1) else {
+        return;
+    };
+    let out = live.run_read("gadget | filter (doc.power.watts ?? 0) > 100 | sort id | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(ids(&out), ["1", "3"]);
+    let out = live.run_read("gadget | filter doc.power.eco ?? false | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(ids(&out), ["1"]);
+    let out = live.run_read(
+        "gadget | group : s = sum(doc.power.watts) nulls: skip, n = count() where doc.power.eco",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [[Some("400.5".to_string()), Some("1".to_string())]]
+    );
+    // The fix offered for `->>` beside a number gives the same rows.
+    let out = live.run_read(
+        "gadget | filter (cast(doc -> 'power' ->> 'watts' as num) ?? 0) > 100 | sort id | keep id",
+    );
+    assert_eq!(ids(&out), ["1", "3"], "{out:#?}");
+    // A path of mixed types is text: compared as text, it matches as text does.
+    let out = live.run_read("gadget | filter (doc.rating.score ?? '') = '5' | keep id");
+    assert_eq!(ids(&out), ["3"], "{out:#?}");
+}
+
+#[test]
+fn a_typed_path_fails_loudly_on_a_value_of_another_type() {
+    let Some(live) = Live::new("jsonloud", 1) else {
+        return;
+    };
+    // A catalog whose sample said `label.color` holds numbers, on data where it
+    // holds a string: the server refuses the cast; no row is silently dropped.
+    let mut def = live.read_catalog();
+    for t in &mut def.tables {
+        for c in &mut t.columns {
+            if let Some(shape) = c.json.as_mut() {
+                for p in &mut shape.paths {
+                    if p.path == ["label", "color"] {
+                        p.types = vec!["number".to_string()];
+                    }
+                }
+            }
+        }
+    }
+    let out = live.run_def("gadget | filter (doc.label.color ?? 0) > 1 | keep id", def);
+    assert_eq!(out.status, "error", "{out:#?}");
+    assert!(
+        out.error.as_deref().unwrap_or("").contains("numeric"),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn a_path_that_skips_json_keys_runs_as_the_full_path_and_says_so() {
+    let Some(live) = Live::new("jsonskip", 1) else {
+        return;
+    };
+    let out = live.run_read("gadget | filter (watts ?? 0) > 100 | sort id | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(ids(&out), ["1", "3"]);
+    assert!(
+        out.observations
+            .iter()
+            .any(|o| o.kind == "json_path"
+                && o.message.contains("'watts' is read as 'doc.power.watts'")),
+        "{:#?}",
+        out.observations
+    );
+    // Two levels skipped, in a json (not jsonb) column, and kept.
+    let out = live.run_read("gadget | filter (meta.city ?? '') = 'Oslo' | sort id | keep id, city");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [
+            [Some("1".to_string()), Some("Oslo".to_string())],
+            [Some("4".to_string()), Some("Oslo".to_string())]
+        ]
+    );
+    // A key no sampled value holds is refused before anything runs.
+    let out = live.run_read("gadget | filter (doc.power.volts ?? 0) > 1 | keep id");
+    assert_eq!(out.status, "rejected", "{out:#?}");
+}
+
+#[test]
+fn sql_spellings_compute_what_sql_computes() {
+    let Some(live) = Live::new("sqlforms", 1) else {
+        return;
+    };
+    let out = live.run_read(
+        "gadget | filter id = 1 \
+         | derive t = doc['tags'][0], u = doc.tags ->> 1, w = doc['power']['watts'] ^ 2, \
+                  r = (doc.power.watts ** 0.5)::numeric(6,2), s = (doc ->> 'rating')::text, \
+                  p = pow(2, 10), m = (-2) ^ 2 \
+         | keep t, u, w, r, p, m",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let row: Vec<Option<&str>> = out.rows[0].iter().map(|c| c.as_deref()).collect();
+    // `doc['tags'][0]` is the json element; `doc.tags ->> 1` the element as text.
+    assert_eq!(
+        row,
+        [
+            Some("\"a\""),
+            Some("b"),
+            Some("14400.000000000000"),
+            Some("10.95"),
+            Some("1024"),
+            Some("4")
+        ]
+    );
+    let out = live.run_read("gadget | group : n = count(*), m = count(*) where doc.power.eco");
+    assert_eq!(out.rows, [[Some("4".to_string()), Some("1".to_string())]]);
+    // A condition cast to int counts.
+    let out = live
+        .run_read("gadget | group : n = sum((id > 1)::int + cast(doc.power.eco ?? false as int))");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("4".to_string())]]);
+    // `::` on a value that does not fit fails on the server, as a cast does.
+    let out =
+        live.run_read("gadget | filter id = 1 | derive x = (doc ->> 'label')::numeric | keep x");
+    assert_eq!(out.status, "error", "{out:#?}");
+}
+
+#[test]
+fn a_typed_field_is_text_only_where_text_is_unambiguous_and_casts_whole_numbers() {
+    let Some(live) = Live::new("jsonuse", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE gauge (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO gauge VALUES (1, '{\"v\": 3.0}'), (2, '{\"v\": 2.5}'), (3, '{\"v\": 3}'), \
+           (4, '{\"v\": 10}'), (5, '{\"v\": 9}')",
+    );
+    let out = live.run_read(
+        "gadget | filter id in (1, 2) \
+         | derive a = left(doc.power.watts, 2), b = doc.power.watts || '', c = length(doc.power.watts) \
+         | sort id | keep a, b, c",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let rows: Vec<Vec<Option<&str>>> = out
+        .rows
+        .iter()
+        .map(|r| r.iter().map(|c| c.as_deref()).collect())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            [Some("12"), Some("120"), Some("3")],
+            [Some("80"), Some("80.5"), Some("4")]
+        ]
+    );
+    // Compared as numbers: 10 > 9, and 3.0 = 3, which as text they are not.
+    let out = live.run_read("gauge | filter doc.v > 9 | keep id");
+    assert_eq!(ids(&out), ["4"]);
+    let out = live.run_read("gauge | filter doc.v = 3 | sort id | keep id");
+    assert_eq!(ids(&out), ["1", "3"]);
+    let out = live.run_read("gauge | filter doc.v between 1 and 9 | sort id | keep id");
+    assert_eq!(ids(&out), ["1", "2", "3", "5"]);
+    let out = live.run_read("gauge | take 2 by doc.v desc ties: keep | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(ids(&out), ["4", "5"]);
+    let out = live.run_read("gauge | group : m = max(doc.v)");
+    assert_eq!(out.rows, [[Some("10".to_string())]]);
+    // Beside text it is refused before anything runs, as a numeric column is.
+    let out = live.run_read("gauge | filter doc.v > '9' | keep id");
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    // Cast to int: a whole number (3.0, 3) converts; 2.5 fails, it is not rounded.
+    let out = live.run_read(
+        "gauge | filter id in (1, 3) | derive w = cast(doc.v as int) | sort id | keep id, w",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [
+            [Some("1".to_string()), Some("3".to_string())],
+            [Some("3".to_string()), Some("3".to_string())]
+        ]
+    );
+    let out = live.run_read("gauge | filter id = 2 | derive w = doc.v::int | keep w");
+    assert_eq!(out.status, "error", "{out:#?}");
+}
+
+#[test]
+fn json_sampling_is_spread_over_the_table_bounded_in_time_and_marks_a_cut() {
+    let Some(live) = Live::new("jsonsample", 1) else {
+        return;
+    };
+    // A key only the last 20% of the rows hold (as a shape that changed over time),
+    // a key only a partitioned table's last partition holds, and a column nested
+    // deeper than the sampler follows.
+    live.exec(
+        "CREATE TABLE evolve (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO evolve SELECT g, CASE WHEN g <= 32000 THEN '{\"old\": 1}' ELSE '{\"new\": 2}' END::jsonb \
+           FROM generate_series(1, 40000) g; \
+         CREATE TABLE parted (id int NOT NULL, doc jsonb NOT NULL) PARTITION BY RANGE (id); \
+         CREATE TABLE parted_1 PARTITION OF parted FOR VALUES FROM (0) TO (30000); \
+         CREATE TABLE parted_2 PARTITION OF parted FOR VALUES FROM (30000) TO (40001); \
+         INSERT INTO parted SELECT g, CASE WHEN g < 30000 THEN '{\"first\": 1}' ELSE '{\"second\": 2}' END::jsonb \
+           FROM generate_series(1, 40000) g; ANALYZE parted; \
+         CREATE TABLE deeper (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO deeper VALUES (1, '{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":{\"j\":5}}}}}}}}}}'); \
+         ANALYZE evolve; ANALYZE deeper",
+    );
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    let mut def = introspect(&mut db, &live.schema, 0).expect("introspect");
+    let notes = sample_json(&mut db, &live.schema, &mut def, 200).expect("sample");
+    assert!(notes.is_empty(), "{notes:?}");
+    let shape = |def: &CatalogDef, t: &str| {
+        def.tables
+            .iter()
+            .find(|x| x.name == t)
+            .and_then(|x| x.columns.iter().find(|c| c.name == "doc"))
+            .and_then(|c| c.json.clone())
+    };
+    let evolve = shape(&def, "evolve").expect("evolve shape");
+    assert_eq!(evolve.sampled, 200);
+    assert!(evolve.path(&["old"]).is_some(), "{evolve:#?}");
+    assert!(evolve.path(&["new"]).is_some(), "{evolve:#?}");
+    assert!(!evolve.truncated());
+    let parted = shape(&def, "parted").expect("parted shape");
+    assert!(parted.path(&["first"]).is_some(), "{parted:#?}");
+    assert!(parted.path(&["second"]).is_some(), "{parted:#?}");
+    // Cut off below the depth limit: marked, and a path beyond it runs untyped.
+    let deeper = shape(&def, "deeper").expect("deeper shape");
+    assert_eq!(deeper.listed_depth, Some(8), "{deeper:#?}");
+    let out = live.run_def(
+        "deeper | derive v = doc.a.b.c.d.e.f.g.h.i.j | keep v",
+        def.clone(),
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("5".to_string())]]);
+    assert!(
+        out.observations.iter().any(|o| o.kind == "json_unchecked"),
+        "{:#?}",
+        out.observations
+    );
+    // A key at a level the sample walked whole is checked: a typo is refused.
+    let out = live.run_def("deeper | derive v = doc.a.bb | keep v", def.clone());
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    // A column whose sample takes too long gets no structure, and a note says so.
+    let mut def = introspect(&mut db, &live.schema, 0).expect("introspect");
+    let notes = sample_json_limited(&mut db, &live.schema, &mut def, 40000, 1).expect("sample");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("evolve.doc: no json structure: its sample took longer")),
+        "{notes:?}"
+    );
+    assert!(shape(&def, "evolve").is_none());
+    // The session's own time limit is back.
+    let r = db.query("SHOW statement_timeout").expect("show");
+    assert_eq!(r.rows[0][0].as_deref(), Some("0"));
+    let r = db.query("SHOW jit").expect("show");
+    assert_eq!(r.rows[0][0].as_deref(), Some("on"));
+}
+
+#[test]
+fn json_sampling_cuts_by_nodes_level_by_level_and_falls_back_to_the_first_rows() {
+    let Some(live) = Live::new("jsoncut", 1) else {
+        return;
+    };
+    // `wide`: 2000 values of 150 keys under `a` (more nodes than the sampler reads),
+    // and a number `n`; `sparse`: a value in 5% of the rows; `huge`: two million rows.
+    live.exec(
+        "CREATE TABLE wide (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO wide SELECT g, jsonb_build_object('n', 5, 'a', \
+           (SELECT jsonb_object_agg('k' || i, i) FROM generate_series(1, 150) i)) \
+           FROM generate_series(1, 2000) g; \
+         CREATE TABLE sparse (id int PRIMARY KEY, doc jsonb); \
+         INSERT INTO sparse SELECT g, CASE WHEN g % 20 = 0 THEN '{\"s\": 1}'::jsonb END \
+           FROM generate_series(1, 40000) g; \
+         CREATE TABLE huge (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO huge SELECT g, '{\"h\": 1}' FROM generate_series(1, 2000000) g; \
+         ANALYZE wide; ANALYZE sparse; ANALYZE huge",
+    );
+    let shape = |def: &CatalogDef, t: &str| {
+        def.tables
+            .iter()
+            .find(|x| x.name == t)
+            .and_then(|x| x.columns.iter().find(|c| c.name == "doc"))
+            .and_then(|c| c.json.clone())
+    };
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    let mut def = introspect(&mut db, &live.schema, 0).expect("introspect");
+    let notes = sample_json(&mut db, &live.schema, &mut def, 2000).expect("sample");
+    assert!(notes.is_empty(), "{notes:?}");
+    // The node limit cut the second level: the first is listed whole.
+    let wide = shape(&def, "wide").expect("wide");
+    assert_eq!(wide.listed_depth, Some(1), "{:?}", wide.listed_depth);
+    // A sparse column still gets as many values as asked for.
+    assert_eq!(shape(&def, "sparse").expect("sparse").sampled, 2000);
+    // Below the listed level: unchecked, and it runs.
+    let out = live.run_def(
+        "wide | filter (doc.a.zzz ?? '') = '' | group : n = count()",
+        def.clone(),
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("2000".to_string())]]);
+    assert!(
+        out.observations.iter().any(|o| o.kind == "json_unchecked"),
+        "{:#?}",
+        out.observations
+    );
+    // At the listed level: checked. Below a number nothing can be.
+    let out = live.run_def(
+        "wide | filter doc.n.x is null | group : n = count()",
+        def.clone(),
+    );
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    let out = live.run_def(
+        "wide | filter doc.zz is null | group : n = count()",
+        def.clone(),
+    );
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    // A spread sample that takes too long: the rows as stored, with a note.
+    let mut def = introspect(&mut db, &live.schema, 0).expect("introspect");
+    def.tables.retain(|t| t.name == "huge");
+    let notes = sample_json_limited(&mut db, &live.schema, &mut def, 200, 10).expect("sample");
+    assert_eq!(
+        notes,
+        ["huge.doc: json structure from the first rows stored: a spread sample took longer than 10 ms"]
+    );
+    let huge = shape(&def, "huge").expect("huge");
+    assert_eq!(huge.sampled, 200);
+    assert!(huge.path(&["h"]).is_some());
 }

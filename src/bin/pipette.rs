@@ -1,7 +1,7 @@
 //! ```text
 //! pipette [compile] --catalog <catalog.json> [--lang pipette|sql] [--static-nulls] [--sql] [<program>]
 //! pipette run       --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [<program>]
-//! pipette catalog   --conn <conninfo> [--schema public] [--values N]
+//! pipette catalog   --conn <conninfo> [--schema public] [--values N] [--json-rows N] [--merge <catalog.json>]
 //! pipette describe  (--catalog <catalog.json> | --conn <conninfo>)
 //! ```
 //!
@@ -13,8 +13,13 @@
 //! prints only the SQL). `run` also executes the probes and the SQL and prints
 //! the rows with observations, or why the answer is withheld; without
 //! `--catalog` it reads the schema from the server. `catalog` prints the
-//! server's schema as a catalog file. The program is read from the file, or
-//! from standard input.
+//! server's schema as a catalog file, with the key paths of each json column
+//! from a sample of its values spread over the table (`--json-rows`, default
+//! 2000; 0: none; each column's query is limited to 5 s, the whole to 60 s;
+//! `run` and `describe` without `--catalog` sample only with `--json-rows`);
+//! `--merge <file>` prints that file instead, with the json structure read from
+//! the server put into its json columns and everything else in it kept. The
+//! program is read from the file, or from standard input.
 //!
 //! `--lang sql` reads a PostgreSQL query instead of a Pipette program and
 //! applies the same checks to it (`pipette::check_sql`): the output has
@@ -32,7 +37,7 @@ use pipette::{check_sql, compile, Catalog, Options};
 const USAGE: &str = "usage:
   pipette [compile] --catalog <catalog.json> [--lang pipette|sql] [--static-nulls] [--sql] [<program file>]
   pipette run --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [<program file>]
-  pipette catalog --conn <conninfo> [--schema public] [--values N]
+  pipette catalog --conn <conninfo> [--schema public] [--values N] [--json-rows N] [--merge <catalog.json>]
   pipette describe (--catalog <catalog.json> | --conn <conninfo>)";
 
 struct Args {
@@ -41,6 +46,11 @@ struct Args {
     conn: Option<String>,
     schema: Option<String>,
     values: usize,
+    /// Values of a json column sampled for its key paths (0: none).
+    /// `--json-rows`: `None` samples for `catalog` only.
+    json_rows: Option<usize>,
+    /// `catalog --merge <file>`: the catalog file to add json structure to.
+    merge: Option<String>,
     max_rows: Option<usize>,
     static_nulls: bool,
     observe_nulls: bool,
@@ -60,6 +70,8 @@ fn parse_args() -> Result<Args, String> {
         conn: None,
         schema: None,
         values: 12,
+        json_rows: None,
+        merge: None,
         max_rows: None,
         static_nulls: false,
         observe_nulls: false,
@@ -86,6 +98,14 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "--values needs a number".to_string())?
             }
+            "--json-rows" => {
+                a.json_rows = Some(
+                    value("--json-rows")?
+                        .parse()
+                        .map_err(|_| "--json-rows needs a number".to_string())?,
+                );
+            }
+            "--merge" => a.merge = Some(value("--merge")?),
             "--probe-timeout-ms" => {
                 a.probe_timeout_ms = Some(
                     value("--probe-timeout-ms")?
@@ -239,20 +259,47 @@ fn dispatch(a: &Args) -> Result<bool, String> {
         }
         #[cfg(feature = "runner")]
         "run" | "catalog" | "describe" => {
-            use pipette::pg::{introspect, PgDatabase};
+            use pipette::pg::{introspect, sample_json, PgDatabase};
             let conn = a
                 .conn
                 .as_ref()
                 .ok_or("usage: --conn <conninfo> is required")?;
             let mut db = PgDatabase::connect(conn).map_err(|e| format!("connect: {e}"))?;
             let schema = a.schema.as_deref().unwrap_or("public");
+            // Json structure is sampled for `catalog`, whose file is kept; `run` and
+            // `describe` read it only when asked (`--json-rows N`).
+            let json_rows = a.json_rows.unwrap_or(if a.command == "catalog" {
+                pipette::catalog::JSON_SAMPLE_ROWS
+            } else {
+                0
+            });
+            let read = |db: &mut PgDatabase| -> Result<pipette::catalog::CatalogDef, String> {
+                let mut def = introspect(db, schema, a.values)?;
+                for note in sample_json(db, schema, &mut def, json_rows)? {
+                    eprintln!("pipette: {note}");
+                }
+                Ok(def)
+            };
             if a.command == "catalog" {
-                print_json(&introspect(&mut db, schema, a.values)?);
+                let live = read(&mut db)?;
+                match &a.merge {
+                    Some(path) => {
+                        let text =
+                            std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                        let mut file: serde_json::Value =
+                            serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+                        for note in pipette::catalog::merge_json_shapes(&mut file, &live) {
+                            eprintln!("pipette: {path}: {note}");
+                        }
+                        print_json(&file);
+                    }
+                    None => print_json(&live),
+                }
                 return Ok(true);
             }
             let catalog = match &a.catalog {
                 Some(path) => load_catalog(path)?,
-                None => Catalog::from_def(introspect(&mut db, schema, a.values)?)?,
+                None => Catalog::from_def(read(&mut db)?)?,
             };
             if a.command == "describe" {
                 print!("{}", describe(&catalog));

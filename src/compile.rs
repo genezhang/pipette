@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use serde::Serialize;
 
 use crate::ast::*;
-use crate::catalog::{Catalog, Relationship, Type};
+use crate::catalog::{Catalog, JsonPathDef, JsonShape, Relationship, Type};
 use crate::diag::{near, nearest, Diagnostic, Severity, Span};
 use crate::parser::{parse, AGGS};
 
@@ -656,6 +656,13 @@ struct CExpr {
     has_agg: bool,
     is_str_lit: Option<String>,
     is_null_lit: bool,
+    /// A json field read as text (`x ->> 'k'`, or a dotted path to a field that
+    /// is not a number): the span of what the program wrote, for the cast that
+    /// reads it as a number.
+    json_text: Option<Span>,
+    /// A json field typed by its sampled values (`CAST(x ->> 'k' AS numeric)`):
+    /// the field as text, which a use that wants text reads instead.
+    json_raw: Option<Box<CExpr>>,
 }
 
 impl CExpr {
@@ -674,6 +681,8 @@ impl CExpr {
             has_agg: false,
             is_str_lit: None,
             is_null_lit: false,
+            json_text: None,
+            json_raw: None,
         }
     }
 
@@ -698,6 +707,32 @@ impl CExpr {
             }
         }
         self
+    }
+}
+
+/// A typed json field used where text is unambiguously wanted (a text function's
+/// text argument, `||`, `like`) is read as the text it is stored as. Everywhere
+/// else (comparisons, `??`, sorting, aggregates) it is the number or boolean it
+/// was typed as, and text beside it is the same error as beside such a column.
+fn read_as_text(c: &mut CExpr) {
+    if let Some(raw) = c.json_raw.take() {
+        let ncols = c.ncols.take();
+        *c = *raw;
+        c.ncols = ncols;
+    }
+}
+
+/// A name as a program writes it: quoted when it is not a plain word.
+fn name_text(n: &str) -> String {
+    let plain = n
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if plain {
+        n.to_string()
+    } else {
+        format!("\"{}\"", n.replace('"', "\"\""))
     }
 }
 
@@ -1118,12 +1153,21 @@ fn nav_id(p: &[Ident]) -> u32 {
 /// The column a null test names: one of the relation's, or a navigated path.
 /// `path[..k]` is a json column and the rest of `path` are keys into it.
 fn json_chain(path: &[Ident], k: usize) -> Expr {
+    json_chain_ops(path, k, true)
+}
+
+/// As [`json_chain`]; with `text_last` false every step is `->` (the field as json).
+fn json_chain_ops(path: &[Ident], k: usize, text_last: bool) -> Expr {
     let mut cur = Expr {
         kind: ExprKind::Path(path[..k].to_vec()),
         span: (path[0].span.0, path[k - 1].span.1),
     };
     for (i, key) in path[k..].iter().enumerate() {
-        let op = if k + i + 1 == path.len() { "->>" } else { "->" };
+        let op = if k + i + 1 == path.len() && text_last {
+            "->>"
+        } else {
+            "->"
+        };
         let span = (path[0].span.0, key.span.1);
         cur = Expr {
             kind: ExprKind::Call {
@@ -1153,6 +1197,30 @@ fn json_path_of(rel: &Rel, p: &[Ident]) -> Option<Expr> {
         .map(|k| json_chain(p, k))
 }
 
+fn ends_with(path: &[String], keys: &[&str]) -> bool {
+    path.len() >= keys.len()
+        && path[path.len() - keys.len()..]
+            .iter()
+            .zip(keys)
+            .all(|(a, b)| a == b)
+}
+
+fn starts_with(path: &[String], keys: &[&str]) -> bool {
+    path.len() >= keys.len() && path.iter().zip(keys).all(|(a, b)| a == b)
+}
+
+/// `-> 'a' ->> 'b'`: the operators that read `keys` as text.
+fn arrows(keys: &[&str]) -> String {
+    keys.iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let op = if i + 1 == keys.len() { "->>" } else { "->" };
+            format!("{op} {}", str_lit(k))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn tested_col(rel: &Rel, p: &[Ident]) -> Option<u32> {
     if find(&rel.cols, p).is_empty() {
         if let Some(x) = json_path_of(rel, p) {
@@ -1161,7 +1229,8 @@ fn tested_col(rel: &Rel, p: &[Ident]) -> Option<u32> {
     }
     match find(&rel.cols, p).as_slice() {
         [c] => Some(c.id),
-        [] if p.len() >= 2 => Some(nav_id(p)),
+        // A navigated path, or one a json key path completes (`risk_level`).
+        [] => Some(nav_id(p)),
         _ => None,
     }
 }
@@ -1639,10 +1708,29 @@ impl<'a> Cx<'a> {
 
     /// `doc.panel.watts` past a json column `doc` reads the field, as
     /// `doc -> 'panel' ->> 'watts'`: the longest prefix that names a json column is the
-    /// column, and the rest are keys, the last read as text.
-    /// `Some(Err(()))`: the path is ambiguous, and that has been reported.
-    fn json_path(&mut self, rel: &Rel, path: &[Ident]) -> Option<Result<Expr, ()>> {
-        let k = (1..path.len())
+    /// column, and the rest are keys, the last read as text. A field every sampled
+    /// value holds as a number is cast to one (`CAST(... AS numeric)`), a boolean
+    /// field to boolean, so a value of another type fails the cast when the query
+    /// runs; where text is wanted, the field is read as text (see [`read_as_text`]).
+    /// `None`: not a json path. Unknown: the path is wrong, and that has been reported.
+    fn json_field(&mut self, rel: &Rel, path: &[Ident], ctx: &mut Ctx) -> Option<CExpr> {
+        let Ok((full, k, def)) = self.json_resolve(rel, path)? else {
+            return Some(CExpr::unknown());
+        };
+        let t = self.expr(rel, &json_chain(&full, k), ctx);
+        let (sql_ty, ty) = match def.and_then(|d| d.scalar()) {
+            Some("number") => ("numeric", Type::Num),
+            Some("boolean") => ("boolean", Type::Bool),
+            _ => return Some(t),
+        };
+        let mut c = CExpr::new(format!("CAST({} AS {sql_ty})", t.sql), 7, ty).with_parts(&[&t]);
+        c.json_raw = Some(Box::new(t));
+        Some(c)
+    }
+
+    /// The longest prefix of `path` that names a json column (`k`).
+    fn json_prefix(&self, rel: &Rel, path: &[Ident]) -> Option<usize> {
+        (1..path.len())
             .rev()
             .find(|&k| match self.lookup(rel, &path[..k]) {
                 // Only a column of this row: a derived json column of an enclosing row
@@ -1651,7 +1739,19 @@ impl<'a> Cx<'a> {
                 // Through to-one relationships: `shipment.monitoring.metrics.temp`.
                 Found::None => self.navigates_to_json(rel, &path[..k]),
                 _ => false,
-            })?;
+            })
+    }
+
+    /// A dotted path into a json column: the path to read (`path` itself, or with
+    /// skipped keys filled in from the column's structure), where its keys start,
+    /// and the structure's entry for the field. `Some(Err(()))`: the path is wrong,
+    /// and that has been reported.
+    fn json_resolve(
+        &mut self,
+        rel: &Rel,
+        path: &[Ident],
+    ) -> Option<Result<(Vec<Ident>, usize, Option<&'a JsonPathDef>), ()>> {
+        let k = self.json_prefix(rel, path)?;
         // A json column named like a relation in scope or a relationship: `customer.region`
         // could read the json or the related row. Say so rather than pick one.
         let as_col = matches!(self.lookup(rel, &path[..k]), Found::Col(..));
@@ -1677,7 +1777,435 @@ impl<'a> Cx<'a> {
             );
             return Some(Err(()));
         }
-        Some(Ok(json_chain(path, k)))
+        // Without structure, the keys are read as written.
+        let Some(shape) = self.json_shape(rel, &path[..k]) else {
+            return Some(Ok((path.to_vec(), k, None)));
+        };
+        let keys: Vec<&str> = path[k..].iter().map(|i| i.name.as_str()).collect();
+        if let Some(def) = shape.path(&keys) {
+            return Some(Ok((path.to_vec(), k, Some(def))));
+        }
+        // A sample cut off (by depth or size) lists every key only down to some
+        // level. A key below that level that it does not list is read as written,
+        // untyped, and said to be unchecked; one at a fully listed level is checked.
+        // The longest prefix of the keys the sample lists, and whether a key can be
+        // below it: not when it is a level the sample walked whole and no value
+        // there was an object.
+        let have = (0..=keys.len())
+            .rev()
+            .find(|&n| n == 0 || shape.path(&keys[..n]).is_some())
+            .unwrap_or(0);
+        let scalar_prefix = have > 0
+            && shape.listed_depth.is_none_or(|d| have <= d)
+            && shape
+                .path(&keys[..have])
+                .is_some_and(|p| !p.types.iter().any(|t| t == "object"));
+        if let Some(depth) = shape.listed_depth {
+            if have + 1 > depth && !scalar_prefix {
+                self.err(Diagnostic::warning(
+                    "json_unchecked",
+                    path_span(path),
+                    format!(
+                        "'{}' is read as written and not checked: the catalog's sample of '{}' lists keys only {depth} level(s) down",
+                        path_text(path),
+                        path_text(&path[..k])
+                    ),
+                ));
+                return Some(Ok((path.to_vec(), k, None)));
+            }
+        }
+        // Keys that skip levels: `doc.risk_level` for `doc.risk.risk_level`, when one
+        // path of the column ends with them.
+        let ends: Vec<&JsonPathDef> = shape
+            .paths
+            .iter()
+            .filter(|p| p.path.len() > keys.len() && ends_with(&p.path, &keys))
+            .collect();
+        let col_text = path_text(&path[..k]);
+        let col_written: Vec<String> = path[..k].iter().map(|i| name_text(&i.name)).collect();
+        let col_written = col_written.join(".");
+        let span = path_span(path);
+        match ends.as_slice() {
+            // A cut-off sample may hold other paths that end with the keys.
+            [def] if shape.truncated() => {
+                self.err(
+                    Diagnostic::error(
+                        "unknown_column",
+                        span,
+                        format!(
+                            "'{}' is not a key path of '{col_text}'; the sample was cut off, so more than '{col_text}.{}' may end with it: write the one meant",
+                            keys.join("."),
+                            def.path.join(".")
+                        ),
+                    )
+                    .candidates(vec![format!("{col_text}.{}", def.path.join("."))]),
+                );
+                Some(Err(()))
+            }
+            [def] => {
+                let mut full = path[..k].to_vec();
+                full.extend(def.path.iter().map(|n| Ident {
+                    name: n.clone(),
+                    span,
+                }));
+                self.json_completed(path, &full, shape.sampled);
+                Some(Ok((full, k, Some(def))))
+            }
+            [] => {
+                let all: Vec<String> = shape
+                    .paths
+                    .iter()
+                    .map(|p| format!("{col_text}.{}", p.path.join(".")))
+                    .collect();
+                let last = keys[keys.len() - 1];
+                let mut candidates = near(last, &all);
+                if candidates.is_empty() {
+                    // The keys under the deepest part of the path that exists.
+                    let have = (0..keys.len())
+                        .rev()
+                        .find(|&n| n == 0 || shape.path(&keys[..n]).is_some())
+                        .unwrap_or(0);
+                    candidates = shape
+                        .paths
+                        .iter()
+                        .filter(|p| p.path.len() == have + 1 && starts_with(&p.path, &keys[..have]))
+                        .map(|p| format!("{col_text}.{}", p.path.join(".")))
+                        .take(10)
+                        .collect();
+                }
+                // In a cut-off sample the keys may be a path that skips levels into
+                // the part not walked.
+                let message = match shape.listed_depth {
+                    Some(d) if !scalar_prefix => format!(
+                        "'{col_text}' has no key path '{}' in the {d} level(s) its sample of {} values lists whole; the sample was cut off below that, so it may be deeper: write its full path",
+                        keys.join("."),
+                        shape.sampled
+                    ),
+                    _ => format!(
+                        "'{col_text}' has no key path '{}' in a sample of {} of its values",
+                        keys.join("."),
+                        shape.sampled
+                    ),
+                };
+                self.err(
+                    Diagnostic::error("unknown_column", span, message)
+                    .candidates(candidates)
+                    .fix_strings(vec![format!(
+                        "if values outside the sample hold it, read it with `->>`: `{col_written} {}`",
+                        arrows(&keys)
+                    )]),
+                );
+                Some(Err(()))
+            }
+            many => {
+                let c: Vec<String> = many
+                    .iter()
+                    .map(|p| format!("{col_text}.{}", p.path.join(".")))
+                    .collect();
+                self.err(
+                    Diagnostic::error(
+                        "unknown_column",
+                        span,
+                        format!(
+                            "'{}' is not a key path of '{col_text}', and {} of its paths end with it: write the one meant",
+                            keys.join("."),
+                            c.len()
+                        ),
+                    )
+                    .candidates(c),
+                );
+                Some(Err(()))
+            }
+        }
+    }
+
+    /// Paths into json columns, with the column (and keys) a path skipped filled in,
+    /// for a path that names nothing: `risk_level` or `shipments.risk_level` for
+    /// `shipments.incident_record.risk.risk_level`. The rows it may skip to are this
+    /// row's (each json column of it, or of the relation the first name gives) and
+    /// those of to-one relationships (`store.phone`). Only sampled structure counts.
+    fn json_candidates(&self, rel: &Rel, path: &[Ident]) -> Vec<(Vec<Ident>, u64)> {
+        if self.completion_blocked(rel, path) {
+            return Vec::new();
+        }
+        self.json_candidates_all(rel, path)
+    }
+
+    /// A name that means something in some scope is never read as a json key: a
+    /// column, derived name, row name or relation of an enclosing pipeline, a
+    /// binding, the name of a relation in scope (bare), or a relationship.
+    fn completion_blocked(&self, rel: &Rel, path: &[Ident]) -> bool {
+        let first = path[0].name.as_str();
+        let outer = self
+            .outer
+            .iter()
+            .flatten()
+            .any(|c| c.name == first || c.qual.as_deref() == Some(first))
+            || self.outer_tables.iter().flatten().any(|t| t == first);
+        if outer || self.lets.contains_key(first) {
+            return true;
+        }
+        // A column of a source table, even one a `keep` dropped: the name is that
+        // column's, and its absence here is the error to report.
+        let table_col = |e: &Ent, n: &str| {
+            self.cat
+                .table(&e.table)
+                .is_some_and(|t| t.column(n).is_some())
+        };
+        if path.len() == 1 && rel.ents.iter().any(|e| table_col(e, first)) {
+            return true;
+        }
+        if let [q, n] = path {
+            if rel
+                .ents
+                .iter()
+                .any(|e| (e.qual == q.name || e.table == q.name) && table_col(e, &n.name))
+            {
+                return true;
+            }
+        }
+        if path.len() == 1 {
+            rel.ents.iter().any(|e| e.qual == first || e.table == first)
+                || rel.cols.iter().any(|c| c.qual.as_deref() == Some(first))
+                || !matches!(self.resolve_rel_path(rel, path), RelPath::NotRel)
+        } else {
+            matches!(
+                self.resolve_rel_path(rel, path),
+                RelPath::Found { column: None, .. }
+            )
+        }
+    }
+
+    /// [`Self::json_candidates`] without the names it must not take, each with the
+    /// number of values its column's sample held.
+    fn json_candidates_all(&self, rel: &Rel, path: &[Ident]) -> Vec<(Vec<Ident>, u64)> {
+        fn add(
+            out: &mut Vec<(Vec<Ident>, u64)>,
+            col: Vec<Ident>,
+            shape: &JsonShape,
+            keys: &[Ident],
+        ) {
+            let k: Vec<&str> = keys.iter().map(|i| i.name.as_str()).collect();
+            let span = path_span(keys);
+            for p in shape.paths.iter().filter(|p| ends_with(&p.path, &k)) {
+                let mut full = col.clone();
+                full.extend(p.path.iter().map(|n| Ident {
+                    name: n.clone(),
+                    span,
+                }));
+                if !out.iter().any(|(o, _)| path_text(o) == path_text(&full)) {
+                    out.push((full, shape.sampled));
+                }
+            }
+        }
+        let cat: &'a Catalog = self.cat;
+        let span = path_span(path);
+        let id = |n: &str| Ident {
+            name: n.to_string(),
+            span,
+        };
+        let shape_of = |c: &Col| -> Option<&'a JsonShape> {
+            let (e, name) = c.origin.as_ref()?;
+            cat.table(&rel.ents.get(*e)?.table)?
+                .column(name)?
+                .json
+                .as_ref()
+                // A cut-off sample cannot say that one path is the only one.
+                .filter(|s| s.known() && !s.truncated())
+        };
+        let mut out = Vec::new();
+        // This row's json columns (a bare name, or keys from below the column).
+        for c in rel.cols.iter().filter(|c| c.ty == Type::Json) {
+            let Some(shape) = shape_of(c) else { continue };
+            let col = if rel.cols.iter().filter(|o| o.name == c.name).count() > 1 {
+                match &c.qual {
+                    Some(q) => vec![id(q), id(&c.name)],
+                    None => continue,
+                }
+            } else {
+                vec![id(&c.name)]
+            };
+            add(&mut out, col, shape, path);
+        }
+        if path.len() < 2 {
+            return out;
+        }
+        // The json columns of a relation in scope, by its name or (when one relation
+        // reads it) its table's.
+        let first = &path[0].name;
+        let mut ents: Vec<usize> = (0..rel.ents.len())
+            .filter(|&i| &rel.ents[i].qual == first)
+            .collect();
+        if ents.is_empty() {
+            let by_table: Vec<usize> = (0..rel.ents.len())
+                .filter(|&i| &rel.ents[i].table == first)
+                .collect();
+            if by_table.len() == 1 {
+                ents = by_table;
+            }
+        }
+        for e in ents {
+            for c in rel
+                .cols
+                .iter()
+                .filter(|c| c.ty == Type::Json && c.origin.as_ref().is_some_and(|(x, _)| *x == e))
+            {
+                if let Some(shape) = shape_of(c) {
+                    add(
+                        &mut out,
+                        vec![path[0].clone(), id(&c.name)],
+                        shape,
+                        &path[1..],
+                    );
+                }
+            }
+        }
+        // The json columns of a row reached through to-one relationships.
+        for n in 1..path.len() {
+            let RelPath::Found {
+                ent,
+                hops,
+                column: None,
+            } = self.resolve_rel_path(rel, &path[..n])
+            else {
+                continue;
+            };
+            if !hops.iter().all(|h| h.to_one) {
+                continue;
+            }
+            let table = hops
+                .last()
+                .map_or_else(|| rel.ents[ent].table.clone(), |h| h.to.clone());
+            for c in cat.table(&table).iter().flat_map(|t| &t.columns) {
+                if let Some(shape) = c.json.as_ref().filter(|s| s.known() && !s.truncated()) {
+                    let mut col = path[..n].to_vec();
+                    col.push(id(&c.name));
+                    add(&mut out, col, shape, &path[n..]);
+                }
+            }
+        }
+        out
+    }
+
+    /// A path that names nothing, read as the one json key path that ends with it
+    /// (see [`Self::json_candidates`]). `None` when none does; an error when several do.
+    fn json_complete(&mut self, rel: &Rel, path: &[Ident], ctx: &mut Ctx) -> Option<CExpr> {
+        let found = self.json_candidates(rel, path);
+        match found.as_slice() {
+            [] => None,
+            [(full, sampled)] => {
+                self.json_completed(path, full, *sampled);
+                let before = self.diags.len();
+                let mut c = self.json_field(rel, full, ctx)?;
+                // What the program wrote is what a diagnostic about the field names.
+                let (written, read) = (path_text(path), path_text(full));
+                for d in &mut self.diags[before..] {
+                    if d.kind == "not_grouped" {
+                        d.message = format!(
+                            "'{written}' (the json field {read}) is neither a group key nor inside an aggregate"
+                        );
+                    }
+                }
+
+                if c.nullable {
+                    c.ncols = tested_col(rel, path).map(|id| BTreeSet::from([id]));
+                }
+                Some(c)
+            }
+            many => {
+                let c: Vec<String> = many.iter().map(|(p, _)| path_text(p)).collect();
+                self.err(
+                    Diagnostic::error(
+                        "unknown_column",
+                        path_span(path),
+                        format!(
+                            "no column '{}' at this stage, and {} json key paths end with it: write the one meant",
+                            path_text(path),
+                            c.len()
+                        ),
+                    )
+                    .candidates(c),
+                );
+                Some(CExpr::unknown())
+            }
+        }
+    }
+
+    /// Every sampled key path of this row's json columns, as `col.a.b`.
+    fn json_fields(&self, rel: &Rel) -> Vec<String> {
+        let cat: &'a Catalog = self.cat;
+        rel.cols
+            .iter()
+            .filter(|c| c.ty == Type::Json)
+            .filter_map(|c| {
+                let (e, name) = c.origin.as_ref()?;
+                let shape = cat
+                    .table(&rel.ents.get(*e)?.table)?
+                    .column(name)?
+                    .json
+                    .as_ref()?;
+                Some(
+                    shape
+                        .paths
+                        .iter()
+                        .map(|p| format!("{}.{}", c.name, p.path.join(".")))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// `keep doc.power.watts`: a path that is no column but reads a json field, as
+    /// written or with skipped keys filled in. It is kept as a computed column.
+    fn json_readable(&self, rel: &Rel, path: &[Ident]) -> bool {
+        matches!(self.lookup(rel, path), Found::None)
+            && (self.json_prefix(rel, path).is_some()
+                || !self.json_candidates(rel, path).is_empty())
+    }
+
+    /// Say which path a path with skipped keys was read as: an observation when run.
+    fn json_completed(&mut self, written: &[Ident], full: &[Ident], sampled: u64) {
+        self.err(Diagnostic::warning(
+            "json_path",
+            path_span(written),
+            format!(
+                "'{}' is read as '{}', the one json key path here that ends with it in a sample of {sampled} values",
+                path_text(written),
+                path_text(full)
+            ),
+        ));
+    }
+
+    /// The sampled structure of the json column `col` names: a column of this row,
+    /// or one reached through to-one relationships. `None` when the catalog has
+    /// none, or its sample held no value.
+    fn json_shape(&self, rel: &Rel, col: &[Ident]) -> Option<&'a JsonShape> {
+        let cat: &'a Catalog = self.cat;
+        let (table, column) = match self.lookup(rel, col) {
+            Found::Col(c, false) => {
+                let (e, name) = c.origin.clone()?;
+                (rel.ents.get(e)?.table.clone(), name)
+            }
+            Found::None => match self.resolve_rel_path(rel, col) {
+                RelPath::Found {
+                    ent,
+                    hops,
+                    column: Some(column),
+                } => (
+                    hops.last()
+                        .map_or_else(|| rel.ents[ent].table.clone(), |h| h.to.clone()),
+                    column,
+                ),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        cat.table(&table)?
+            .column(&column)?
+            .json
+            .as_ref()
+            .filter(|s| s.known())
     }
 
     /// The path follows relationships to a json column (navigation then reports a
@@ -1835,6 +2363,28 @@ impl<'a> Cx<'a> {
                 candidates.push(c);
             }
         }
+        // Fields of the row's json columns spelled like it (`temp_value` for `Temp_Value`);
+        // not a one- or two-letter key that any name contains.
+        for c in near(last, &self.json_fields(rel)) {
+            let tail = c.rsplit('.').next().unwrap_or(&c);
+            let close = tail.chars().count().min(last.chars().count()) >= 3
+                || tail.eq_ignore_ascii_case(last);
+            if close && !candidates.contains(&c) {
+                candidates.push(c);
+            }
+        }
+        // `keep except watts`, `sort watts` where a column is wanted: the name is a
+        // json field here, which a column-only position does not read.
+        if let [(full, _)] = self.json_candidates(rel, path).as_slice() {
+            let full = path_text(full);
+            fixes.push(format!(
+                "'{text}' is the json field `{full}` here, not a column: an expression reads it (`derive {} = {full}`), a column-only position does not",
+                path[path.len() - 1].name
+            ));
+            if !candidates.contains(&full) {
+                candidates.insert(0, full);
+            }
+        }
         let mut d = Diagnostic::error(
             "unknown_column",
             path_span(path),
@@ -1859,9 +2409,25 @@ impl<'a> Cx<'a> {
                 .filter_map(|c| c.qual.as_ref().map(|q| format!("{q}.{}", c.name)))
                 .collect();
             if let Some(q) = outer.first() {
-                d = d.fix_strings(vec![format!(
+                let mut fixes = vec![format!(
                     "a column of the enclosing row must be qualified: `{q}`"
-                )]);
+                )];
+                // The name is also a key of this row's json: never taken silently.
+                let json: Vec<String> = self
+                    .json_candidates_all(rel, path)
+                    .iter()
+                    .map(|(p, _)| path_text(p))
+                    .collect();
+                if !json.is_empty() {
+                    fixes.push(format!(
+                        "or, for the json field of this row, write its path: {}",
+                        json.iter()
+                            .map(|p| format!("`{p}`"))
+                            .collect::<Vec<_>>()
+                            .join(" or ")
+                    ));
+                }
+                d = d.fix_strings(fixes);
             }
         }
         self.err(d);
@@ -3932,13 +4498,13 @@ impl<'a> Cx<'a> {
                     && items.iter().any(|it| {
                         it.expr.is_some()
                             || find(&rel.cols, &it.path).is_empty()
-                                && matches!(
+                                && (matches!(
                                     self.resolve_rel_path(&rel, &it.path),
                                     RelPath::Found {
                                         column: Some(_),
                                         ..
                                     }
-                                )
+                                ) || self.json_readable(&rel, &it.path))
                     }) =>
             {
                 // `keep id, customer.region`: a navigated column is derived
@@ -3974,7 +4540,7 @@ impl<'a> Cx<'a> {
                                 column: Some(_),
                                 ..
                             }
-                        )
+                        ) && !self.json_readable(&rel, &it.path)
                     {
                         kept.push(it.clone());
                         continue;
@@ -5456,12 +6022,78 @@ impl<'a> Cx<'a> {
         let date_text =
             (timely(a.ty) && b.is_str_lit.is_some()) || (timely(b.ty) && a.is_str_lit.is_some());
         if !a.ty.comparable(b.ty) && !date_text {
-            self.err(Diagnostic::error(
-                "type_mismatch",
-                span,
-                format!("cannot compare {} with {}", a.ty.name(), b.ty.name()),
-            ));
+            // A json field read as text beside a number: say how to read it as one.
+            let mut fixes = match (a.ty.is_numeric(), b.ty.is_numeric()) {
+                (false, true) => self.as_number(&[a]),
+                (true, false) => self.as_number(&[b]),
+                _ => Vec::new(),
+            };
+            // A number compared with a quoted string (a json field that holds numbers
+            // reads as one: `doc.count = 3`, not `= '3'`).
+            let lit = match (&a.is_str_lit, &b.is_str_lit) {
+                (_, Some(l)) if a.ty.is_numeric() => Some(l),
+                (Some(l), _) if b.ty.is_numeric() => Some(l),
+                _ => None,
+            };
+            if let Some(l) = lit {
+                fixes.push(format!(
+                    "this is a number: compare it with one, not with the string '{l}'"
+                ));
+            }
+            // A boolean compared with a quoted word.
+            let word = match (&a.is_str_lit, &b.is_str_lit) {
+                (_, Some(l)) if a.ty == Type::Bool => Some(l),
+                (Some(l), _) if b.ty == Type::Bool => Some(l),
+                _ => None,
+            };
+            if let Some(l) = word {
+                fixes.push(format!(
+                    "this is a boolean: compare it with true or false, not with the string '{l}'"
+                ));
+            }
+            // A json field typed by its sampled values, beside text: it can be compared
+            // as the text it is stored as, on purpose.
+            for (x, y) in [(a, b), (b, a)] {
+                let typed = x.json_raw.as_ref().and_then(|r| r.json_text);
+                if let (Some(sp), Type::Text) = (typed, y.ty) {
+                    if let Some(text) = self.src.get(sp.0..sp.1) {
+                        fixes.push(format!(
+                            "or, to compare the text it is stored as, write `cast({text} as text)`"
+                        ));
+                    }
+                }
+            }
+            if (a.ty == Type::Json) != (b.ty == Type::Json) {
+                fixes.push(
+                    "a json value is compared after reading it: as text with `->>` (`x ->> 'k'`, `x ->> 0`), or as a number with `cast(x ->> 'k' as num)`"
+                        .to_string(),
+                );
+            }
+            self.err(
+                Diagnostic::error(
+                    "type_mismatch",
+                    span,
+                    format!("cannot compare {} with {}", a.ty.name(), b.ty.name()),
+                )
+                .fix_strings(fixes),
+            );
         }
+    }
+
+    /// For each operand that is a json field read as text, the cast that reads it
+    /// as a number, in the program's own words.
+    fn as_number(&self, parts: &[&CExpr]) -> Vec<String> {
+        parts
+            .iter()
+            .filter(|c| c.ty == Type::Text)
+            .filter_map(|c| c.json_text)
+            .filter_map(|sp| self.src.get(sp.0..sp.1))
+            .map(|text| {
+                format!(
+                    "`{text}` is a json field read as text: write `cast({text} as num)` to use it as a number"
+                )
+            })
+            .collect()
     }
 
     /// A sub-pipeline whose source names a table even when the enclosing row
@@ -5637,17 +6269,23 @@ impl<'a> Cx<'a> {
                     CExpr::unknown()
                 }
                 Found::None => {
-                    match self.json_path(rel, path) {
-                        Some(Ok(x)) => return self.expr(rel, &x, ctx),
-                        Some(Err(())) => return CExpr::unknown(),
-                        None => {}
+                    if let Some(mut c) = self.json_field(rel, path, ctx) {
+                        // Null bookkeeping knows the field by the path as written,
+                        // which is what `x.a.b is not null` names.
+                        if c.nullable {
+                            c.ncols = tested_col(rel, path).map(|id| BTreeSet::from([id]));
+                        }
+                        return c;
                     }
                     match self.navigate(rel, path, ctx) {
                         Some(x) => x,
-                        None => {
-                            self.unknown_column(rel, path);
-                            CExpr::unknown()
-                        }
+                        None => match self.json_complete(rel, path, ctx) {
+                            Some(x) => x,
+                            None => {
+                                self.unknown_column(rel, path);
+                                CExpr::unknown()
+                            }
+                        },
                     }
                 }
             },
@@ -5662,11 +6300,14 @@ impl<'a> Cx<'a> {
             ExprKind::Neg(x) => {
                 let c = self.expr(rel, x, ctx);
                 if !c.ty.is_numeric() && !matches!(c.ty, Type::Interval | Type::Unknown) {
-                    self.err(Diagnostic::error(
-                        "type_mismatch",
-                        e.span,
-                        format!("cannot negate {}", c.ty.name()),
-                    ));
+                    self.err(
+                        Diagnostic::error(
+                            "type_mismatch",
+                            e.span,
+                            format!("cannot negate {}", c.ty.name()),
+                        )
+                        .fix_strings(self.as_number(&[&c])),
+                    );
                 }
                 CExpr::new(format!("-{}", paren(&c, 7)), 6, c.ty).with_parts(&[&c])
             }
@@ -5863,15 +6504,27 @@ impl<'a> Cx<'a> {
                                 Type::Interval
                             }
                             _ => {
-                                self.err(Diagnostic::error(
-                                    "type_mismatch",
-                                    e.span,
-                                    format!(
-                                        "this arithmetic is not defined for {} and {}",
-                                        a.ty.name(),
-                                        b.ty.name()
-                                    ),
-                                ));
+                                // Beside a number, or two fields read as text.
+                                let numeric = a.ty.is_numeric()
+                                    || b.ty.is_numeric()
+                                    || (a.json_text.is_some() && b.json_text.is_some());
+                                let fixes = if numeric {
+                                    self.as_number(&[&a, &b])
+                                } else {
+                                    Vec::new()
+                                };
+                                self.err(
+                                    Diagnostic::error(
+                                        "type_mismatch",
+                                        e.span,
+                                        format!(
+                                            "this arithmetic is not defined for {} and {}",
+                                            a.ty.name(),
+                                            b.ty.name()
+                                        ),
+                                    )
+                                    .fix_strings(fixes),
+                                );
                                 Type::Unknown
                             }
                         };
@@ -6416,7 +7069,7 @@ impl<'a> Cx<'a> {
     fn call(&mut self, rel: &Rel, e: &Expr, name: &Ident, args: &[Expr], ctx: &mut Ctx) -> CExpr {
         // name, min args, max args, result type (None: type of the first argument),
         // result is null only when an argument is.
-        const FUNCS: [(&str, usize, usize, Option<Type>, bool); 56] = [
+        const FUNCS: [(&str, usize, usize, Option<Type>, bool); 57] = [
             ("substring", 2, 3, Some(Type::Text), false),
             ("split_part", 3, 3, Some(Type::Text), true),
             ("left", 2, 2, Some(Type::Text), true),
@@ -6429,6 +7082,7 @@ impl<'a> Cx<'a> {
             ("trim", 1, 1, Some(Type::Text), true),
             ("replace", 3, 3, Some(Type::Text), true),
             ("power", 2, 2, Some(Type::Num), true),
+            ("pow", 2, 2, Some(Type::Num), true),
             ("sqrt", 1, 1, Some(Type::Num), true),
             ("lower", 1, 1, Some(Type::Text), true),
             ("upper", 1, 1, Some(Type::Text), true),
@@ -6483,7 +7137,9 @@ impl<'a> Cx<'a> {
             _ => None,
         };
         if let (Some(op), [a, b]) = (like, args) {
-            let (a, b) = (self.expr(rel, a, ctx), self.expr(rel, b, ctx));
+            let (mut a, mut b) = (self.expr(rel, a, ctx), self.expr(rel, b, ctx));
+            read_as_text(&mut a);
+            read_as_text(&mut b);
             for x in [&a, &b] {
                 if x.ty != Type::Text && x.ty != Type::Unknown {
                     self.err(Diagnostic::error(
@@ -6607,7 +7263,9 @@ impl<'a> Cx<'a> {
             return c;
         }
         if let ("||", [a, b]) = (name.name.as_str(), args) {
-            let (a, b) = (self.expr(rel, a, ctx), self.expr(rel, b, ctx));
+            let (mut a, mut b) = (self.expr(rel, a, ctx), self.expr(rel, b, ctx));
+            read_as_text(&mut a);
+            read_as_text(&mut b);
             for x in [&a, &b] {
                 if x.ty != Type::Text && x.ty != Type::Unknown {
                     self.err(
@@ -6634,9 +7292,13 @@ impl<'a> Cx<'a> {
                 None => (t, ""),
             };
             let target = match t {
-                "int" | "integer" | "bigint" | "smallint" => Some(("bigint", Type::Int)),
+                "int" | "integer" | "bigint" | "smallint" | "int2" | "int4" | "int8" => {
+                    Some(("bigint", Type::Int))
+                }
                 "num" | "numeric" | "decimal" => Some(("numeric", Type::Num)),
-                "real" | "float" | "double" => Some(("double precision", Type::Num)),
+                "real" | "float" | "double" | "float4" | "float8" => {
+                    Some(("double precision", Type::Num))
+                }
                 "text" | "varchar" | "char" | "character" | "string" => Some(("text", Type::Text)),
                 "date" => Some(("date", Type::Date)),
                 "timestamp" | "datetime" => Some(("timestamp", Type::Timestamp)),
@@ -6644,7 +7306,27 @@ impl<'a> Cx<'a> {
                 "bool" | "boolean" => Some(("boolean", Type::Bool)),
                 _ => None,
             };
-            let x = self.expr(rel, x, ctx);
+            let mut x = self.expr(rel, x, ctx);
+            // A number field cast to int: a whole number (3, 3.0, 1e2) converts, and
+            // a fraction fails loudly, as `cast(x ->> 'k' as int)` would; it is not
+            // rounded as a numeric cast to int is.
+            if let (Some(raw), Type::Num, Some((_, Type::Int)), "") =
+                (&x.json_raw, x.ty, target, modifier)
+            {
+                let n = &x.sql;
+                let sql = format!(
+                    "CASE WHEN {n} = trunc({n}) THEN CAST({n} AS bigint) ELSE CAST({} AS bigint) END",
+                    raw.sql
+                );
+                return CExpr::new(sql, 7, Type::Int).with_parts(&[&x]);
+            }
+            // Cast to any other type, a typed json field is cast from its text, as
+            // `cast(x ->> 'k' as t)` is (a boolean field to int stays 1 or 0).
+            if let Some((_, to)) = target {
+                if !(x.ty == Type::Bool && to == Type::Int) {
+                    read_as_text(&mut x);
+                }
+            }
             if x.ty == Type::Json && matches!(target, Some((_, Type::Text))) {
                 self.err(
                     Diagnostic::error(
@@ -6675,10 +7357,30 @@ impl<'a> Cx<'a> {
                     return CExpr::unknown();
                 }
             };
+            // PostgreSQL casts a boolean to integer (1 or 0), but not to bigint.
+            let sql_ty = if x.ty == Type::Bool && sql_ty == "bigint" {
+                "integer".to_string()
+            } else {
+                sql_ty
+            };
             return CExpr::new(format!("CAST({} AS {sql_ty})", x.sql), 7, ty).with_parts(&[&x]);
         }
         if let (op @ ("->" | "->>"), [a, k]) = (name.name.as_str(), args) {
-            let (a, k) = (self.expr(rel, a, ctx), self.expr(rel, k, ctx));
+            // `doc.tags -> 0`, `doc['tags'][0]`: a dotted path into a json column is
+            // read as json here (every step `->`), as the operator needs.
+            let a = match &a.kind {
+                ExprKind::Path(p) if matches!(self.lookup(rel, p), Found::None) => {
+                    match self.json_resolve(rel, p) {
+                        Some(Ok((full, k, _))) if full.len() > k => {
+                            self.expr(rel, &json_chain_ops(&full, k, false), ctx)
+                        }
+                        Some(Err(())) => CExpr::unknown(),
+                        _ => self.expr(rel, a, ctx),
+                    }
+                }
+                _ => self.expr(rel, a, ctx),
+            };
+            let k = self.expr(rel, k, ctx);
             if a.ty != Type::Json && a.ty != Type::Unknown {
                 self.err(
                     Diagnostic::error(
@@ -6714,6 +7416,9 @@ impl<'a> Cx<'a> {
             c.nullable = true;
             c.ncols = json_field_id(rel, e).map(|id| BTreeSet::from([id]));
             c.values = None;
+            if op == "->>" {
+                c.json_text = Some(e.span);
+            }
             return c;
         }
         if name.name == "div" {
@@ -6766,11 +7471,14 @@ impl<'a> Cx<'a> {
                 );
             }
             if !x.ty.is_numeric() && x.ty != Type::Unknown {
-                self.err(Diagnostic::error(
-                    "type_mismatch",
-                    e.span,
-                    format!("{} needs a number, not {}", name.name, x.ty.name()),
-                ));
+                self.err(
+                    Diagnostic::error(
+                        "type_mismatch",
+                        e.span,
+                        format!("{} needs a number, not {}", name.name, x.ty.name()),
+                    )
+                    .fix_strings(self.as_number(&[&x])),
+                );
             }
             return CExpr::new(
                 format!("{}(CAST({} AS numeric), {})", name.name, x.sql, n.sql),
@@ -6788,14 +7496,22 @@ impl<'a> Cx<'a> {
                 .chain(["div".to_string()])
                 .chain(AGGS.iter().map(|a| a.to_string()))
                 .collect();
-            self.err(
-                Diagnostic::error(
-                    "unknown_function",
-                    name.span,
-                    format!("no function '{}'", name.name),
-                )
-                .candidates(nearest(&name.name, &opts)),
-            );
+            let mut d = Diagnostic::error(
+                "unknown_function",
+                name.span,
+                format!("no function '{}'", name.name),
+            )
+            .candidates(nearest(&name.name, &opts));
+            // A list of values in one cell is no value the checker can follow.
+            if matches!(
+                name.name.as_str(),
+                "array_agg" | "string_agg" | "json_agg" | "jsonb_agg"
+            ) {
+                d = d.fixes(&[
+                    "Pipette has no arrays: return one row per value (`group k, v : n = count()`, or `keep k, v | distinct`)",
+                ]);
+            }
+            self.err(d);
             for a in args {
                 self.expr(rel, a, ctx);
             }
@@ -6816,7 +7532,22 @@ impl<'a> Cx<'a> {
                 ),
             ));
         }
-        let cs: Vec<CExpr> = args.iter().map(|a| self.expr(rel, a, ctx)).collect();
+        let mut cs: Vec<CExpr> = args.iter().map(|a| self.expr(rel, a, ctx)).collect();
+        // The text arguments: a typed json field there is read as text.
+        let text_args: &[usize] = match fname {
+            "substring" | "substr" | "split_part" | "left" | "right" | "trim" | "lower"
+            | "upper" | "length" | "char_length" | "initcap" | "ltrim" | "rtrim" | "btrim"
+            | "to_date" | "to_number" => &[0],
+            "strpos" => &[0, 1],
+            "lpad" | "rpad" => &[0, 2],
+            "replace" | "translate" | "regexp_replace" => &[0, 1, 2, 3],
+            _ => &[],
+        };
+        for (i, c) in cs.iter_mut().enumerate() {
+            if text_args.contains(&i) || matches!(fname, "concat" | "concat_ws") {
+                read_as_text(c);
+            }
+        }
         // Positions, lengths and parts of a date are ints in PostgreSQL:
         // left(text, numeric) does not exist. A `/` gives a fraction here.
         let int_args: &[usize] = match fname {
@@ -7101,11 +7832,14 @@ impl<'a> Cx<'a> {
                     ) && !a.ty.is_numeric()
                         && a.ty != Type::Unknown
                     {
-                        self.err(Diagnostic::error(
-                            "type_mismatch",
-                            func.span,
-                            format!("{fname} needs a number, not {}", a.ty.name()),
-                        ));
+                        self.err(
+                            Diagnostic::error(
+                                "type_mismatch",
+                                func.span,
+                                format!("{fname} needs a number, not {}", a.ty.name()),
+                            )
+                            .fix_strings(self.as_number(&[a])),
+                        );
                     }
                     if matches!(fname, "min" | "max") {
                         det_arg = Some(a.sql.clone());
@@ -8033,11 +8767,14 @@ impl<'a> Cx<'a> {
             ) && !a.ty.is_numeric()
                 && a.ty != Type::Unknown
             {
-                self.err(Diagnostic::error(
-                    "type_mismatch",
-                    e.span,
-                    format!("{f} needs a number, not {}", a.ty.name()),
-                ));
+                self.err(
+                    Diagnostic::error(
+                        "type_mismatch",
+                        e.span,
+                        format!("{f} needs a number, not {}", a.ty.name()),
+                    )
+                    .fix_strings(self.as_number(&[a])),
+                );
             }
             if a.nullable && nulls_skip {
                 ctx.sites.push(Site {

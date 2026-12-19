@@ -996,7 +996,7 @@ impl Parser {
     }
 
     fn mul_expr(&mut self) -> PResult<Expr> {
-        let mut left = self.unary_expr()?;
+        let mut left = self.pow_expr()?;
         loop {
             let op = if self.is_sym("*") {
                 BinOp::Mul
@@ -1009,10 +1009,171 @@ impl Parser {
             };
             self.next();
             self.deeper()?;
-            let right = self.unary_expr()?;
+            let right = self.pow_expr()?;
             left = bin(op, left, right);
         }
         Ok(left)
+    }
+
+    /// `a ^ b` (and `a ** b`): `power(a, b)`, binding tighter than `*`. The two
+    /// forms whose reading differs between SQL and the usual one are refused:
+    /// PostgreSQL reads `-a ^ b` as `(-a) ^ b` and `a ^ b ^ c` as `(a ^ b) ^ c`.
+    fn pow_expr(&mut self) -> PResult<Expr> {
+        // `-a ^ b`, not `(-a) ^ b`.
+        let negative = self.is_sym("-");
+        let base = self.unary_expr()?;
+        if !(self.is_sym("^") || self.is_sym("**")) {
+            return Ok(base);
+        }
+        let op = self.next();
+        if negative {
+            return Err(Diagnostic::error(
+                "syntax",
+                (base.span.0, op.span.1),
+                "a negative base of a power is read differently by SQL ((-a) ^ b) and by arithmetic (-(a ^ b))",
+            )
+            .fixes(&["parenthesize the one meant: `(-a) ^ b` or `-(a ^ b)`"]));
+        }
+        self.deeper()?;
+        let exp = self.unary_expr()?;
+        if self.is_sym("^") || self.is_sym("**") {
+            return Err(Diagnostic::error(
+                "syntax",
+                self.peek().span,
+                "a chain of powers is read differently by SQL ((a ^ b) ^ c) and by arithmetic (a ^ (b ^ c))",
+            )
+            .fixes(&["parenthesize the one meant: `(a ^ b) ^ c` or `a ^ (b ^ c)`"]));
+        }
+        let span = (base.span.0, exp.span.1);
+        Ok(Expr {
+            kind: ExprKind::Call {
+                name: Ident {
+                    name: "power".into(),
+                    span: op.span,
+                },
+                args: vec![base, exp],
+            },
+            span,
+        })
+    }
+
+    /// After a value: `[k]` and `::type`, SQL's subscript and cast, which bind
+    /// tighter than any operator. A string subscript of a dotted path is one more
+    /// key of it (`doc['a']['b']` is `doc.a.b`); any other subscript reads a json
+    /// field or array element as json (`x[0]` is `x -> 0`). `x::int` is `cast(x as int)`.
+    fn postfix(&mut self, mut left: Expr) -> PResult<Expr> {
+        loop {
+            if self.is_sym("[") {
+                let open = self.next();
+                if matches!(self.peek().tok, Tok::Quoted(_)) && self.is_sym_at(1, "]") {
+                    return Err(Diagnostic::error(
+                        "syntax",
+                        self.peek().span,
+                        "a double-quoted word is a column name, not a json key",
+                    )
+                    .fixes(&["write the key as a string: `x['key']`"]));
+                }
+                self.deeper()?;
+                let key = self.expr()?;
+                let close = self.expect_sym("]")?;
+                let span = (left.span.0, close.span.1);
+                left = match (left.kind, key.kind) {
+                    (ExprKind::Path(mut p), ExprKind::Str(k)) => {
+                        p.push(Ident {
+                            name: k,
+                            span: key.span,
+                        });
+                        Expr {
+                            kind: ExprKind::Path(p),
+                            span,
+                        }
+                    }
+                    (kind, kkind) => Expr {
+                        kind: ExprKind::Call {
+                            name: Ident {
+                                name: "->".into(),
+                                span: open.span,
+                            },
+                            args: vec![
+                                Expr {
+                                    kind,
+                                    span: left.span,
+                                },
+                                Expr {
+                                    kind: kkind,
+                                    span: key.span,
+                                },
+                            ],
+                        },
+                        span,
+                    },
+                };
+                continue;
+            }
+            // `x['a'].b`: the dotted path goes on.
+            if self.is_sym(".") && self.is_name_at(1) && matches!(left.kind, ExprKind::Path(_)) {
+                self.next();
+                let key = self.ident("a key")?;
+                if let ExprKind::Path(p) = &mut left.kind {
+                    left.span.1 = key.span.1;
+                    p.push(key);
+                }
+                continue;
+            }
+            if self.is_sym("::") {
+                self.next();
+                let (ty, modifier) = self.cast_type()?;
+                let span = (left.span.0, self.prev_end());
+                left = Expr {
+                    kind: ExprKind::Call {
+                        name: Ident {
+                            name: format!("cast {}{modifier}", ty.name.to_lowercase()),
+                            span: ty.span,
+                        },
+                        args: vec![left],
+                    },
+                    span,
+                };
+                continue;
+            }
+            return Ok(left);
+        }
+    }
+
+    /// A primary and its subscripts and casts.
+    fn postfix_primary(&mut self) -> PResult<Expr> {
+        let p = self.primary()?;
+        self.postfix(p)
+    }
+
+    /// A type after `as` in `cast(x as t)` or after `::`: `double precision` and
+    /// `character varying` are one type, and a length or precision may follow.
+    fn cast_type(&mut self) -> PResult<(Ident, String)> {
+        let ty = self.ident("a type: int, num, text, date, timestamp or bool")?;
+        let two_words = matches!(
+            (ty.name.to_lowercase().as_str(), &self.peek().tok),
+            ("double", Tok::Word(w)) if w.eq_ignore_ascii_case("precision")
+        ) || matches!(
+            (ty.name.to_lowercase().as_str(), &self.peek().tok),
+            ("character", Tok::Word(w)) if w.eq_ignore_ascii_case("varying")
+        );
+        if two_words {
+            self.next();
+        }
+        let mut modifier = String::new();
+        if self.eat_sym("(") {
+            loop {
+                match self.peek().tok.clone() {
+                    Tok::Int(n) => modifier.push_str(&n.to_string()),
+                    Tok::Sym(",") => modifier.push(','),
+                    _ => break,
+                }
+                self.next();
+            }
+            self.expect_sym(")")?;
+            modifier = format!("({modifier})");
+        }
+        Ok((ty, modifier))
     }
 
     /// `x -> 'key'` (json) and `x ->> 'key'` (text): PostgreSQL's own operators and
@@ -1023,6 +1184,19 @@ impl Parser {
             let op = self.next();
             self.deeper()?;
             let right = self.primary()?;
+            // `x ->> 'k'::int`: SQL casts the key, which is never what is meant.
+            if self.is_sym("::") {
+                return Err(Diagnostic::error(
+                    "syntax",
+                    self.peek().span,
+                    format!(
+                        "`::` binds tighter than `{name}`, so this casts the key, not the field"
+                    ),
+                )
+                .fixes(&[
+                    "parenthesize the field: `(x ->> 'k')::num`, or write `cast(x ->> 'k' as num)`",
+                ]));
+            }
             let span = (left.span.0, right.span.1);
             left = Expr {
                 kind: ExprKind::Call {
@@ -1057,13 +1231,13 @@ impl Parser {
             });
         }
         // `??` binds tighter than arithmetic: it is the default of one operand.
-        let mut left = self.primary()?;
+        let mut left = self.postfix_primary()?;
         left = self.json_access(left)?;
         while self.eat_sym("??") {
             self.deeper()?;
             let right = if self.is_sym("-") {
                 let start = self.next().span.0;
-                let inner = self.primary()?;
+                let inner = self.postfix_primary()?;
                 let inner = self.json_access(inner)?;
                 let span = (start, inner.span.1);
                 Expr {
@@ -1071,7 +1245,7 @@ impl Parser {
                     span,
                 }
             } else {
-                let p = self.primary()?;
+                let p = self.postfix_primary()?;
                 self.json_access(p)?
             };
             left = bin(BinOp::Default, left, right);
@@ -1276,32 +1450,8 @@ impl Parser {
                         if !self.eat_word("as") {
                             return Err(self.unexpected("`as <type>` (write cast(x as int))"));
                         }
-                        let ty = self.ident("a type: int, num, text, date, timestamp or bool")?;
-                        // `double precision`, `character varying`, and a length or
-                        // precision in parentheses; nothing else may follow the type.
-                        let two_words = matches!(
-                            (ty.name.to_lowercase().as_str(), &self.peek().tok),
-                            ("double", Tok::Word(w)) if w.eq_ignore_ascii_case("precision")
-                        ) || matches!(
-                            (ty.name.to_lowercase().as_str(), &self.peek().tok),
-                            ("character", Tok::Word(w)) if w.eq_ignore_ascii_case("varying")
-                        );
-                        if two_words {
-                            self.next();
-                        }
-                        let mut modifier = String::new();
-                        if self.eat_sym("(") {
-                            loop {
-                                match self.peek().tok.clone() {
-                                    Tok::Int(n) => modifier.push_str(&n.to_string()),
-                                    Tok::Sym(",") => modifier.push(','),
-                                    _ => break,
-                                }
-                                self.next();
-                            }
-                            self.expect_sym(")")?;
-                            modifier = format!("({modifier})");
-                        }
+                        // Nothing may follow the type.
+                        let (ty, modifier) = self.cast_type()?;
                         if !self.is_sym(")") {
                             return Err(self.unexpected(
                                 "')' after the type (int, num, text, date, timestamp or bool)",
@@ -1411,6 +1561,10 @@ impl Parser {
         self.next();
         let mut distinct = false;
         let mut arg = None;
+        // SQL's `count(*)` is `count()`: the rows.
+        if func.name == "count" && self.is_sym("*") && self.is_sym_at(1, ")") {
+            self.next();
+        }
         if !self.is_sym(")") {
             if self.is_word("distinct") && (self.is_name_at(1) || self.is_sym_at(1, "(")) {
                 self.next();

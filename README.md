@@ -37,6 +37,7 @@ Library: `pipette::compile(text, &catalog, &Options::default())`.
 ```
 pipette run --conn "host=127.0.0.1 port=5432 user=postgres dbname=shop" program.pipette
 pipette catalog --conn "..." > catalog.json      # the server's schema as a catalog file
+pipette catalog --conn "..." --merge catalog.json > enriched.json   # add json structure to a file
 ```
 
 `run` translates the program, then, inside one read-only snapshot, runs its probes and
@@ -84,6 +85,31 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   (`--values N`, default 12), so a mistyped literal is caught. `char(n)`, `uuid` and
   `citext` columns get none. In a saved catalog file the list is a snapshot: a value
   inserted later is rejected as unknown until the file is refreshed.
+- A json or jsonb column gets its structure (`json` on the column): from at most
+  `--json-rows N` of its non-null values (default 2000; 0: none), every key path below
+  the top-level object with the JSON types seen there (`number`, `string`, `boolean`,
+  `object`, `array`) and whether a JSON null or a missing key occurs. Arrays are a type
+  and are not entered. The rows are a random sample spread over the whole table and its
+  partitions (`TABLESAMPLE BERNOULLI ... REPEATABLE`, then a fixed pseudo-random order, so
+  the same data gives the same file), not the first ones stored, so a shape that changed
+  over time shows up. This too is a sample: a key only unsampled rows hold is unknown. A
+  sample cut off (keys more than 8 levels down, more than 200,000 nodes, or more than 2000
+  distinct paths, as when keys are data such as dates) records `listed_depth`, the levels
+  it lists whole (keys are walked a level at a time). A key at such a level is checked as
+  usual (and nothing is read below a listed key whose values were never objects); one
+  below them that the sample does not list is read as written, untyped, with an
+  observation that it is unchecked. Keys that skip levels in a cut-off sample are not
+  completed (the error offers what is listed). Each column's query may take 5 s and the
+  whole sampling 60 s (a column's queries share what is left of it); a spread sample that
+  takes too long is replaced by the first rows stored, and a column not read in time gets
+  no structure, each with a note on stderr. The sample is drawn for non-null values, using
+  the planner's null fraction.
+  Only `pipette catalog` samples; `run` and `describe` without `--catalog` do with
+  `--json-rows N`.
+  `pipette catalog --conn ... --merge <file>` prints `<file>` with the structure put into
+  its json columns (matched by table and column name) and everything else kept, so a
+  catalog with descriptions can be enriched; what it cannot match goes to stderr. A
+  catalog without structure reads as before.
 
 Limits: the catalog is read just before the snapshot opens, not inside it; `--max-rows`
 limits what is printed, not what the server sends. Library:
@@ -110,11 +136,12 @@ by stages after `|`. `--` starts a comment.
 | `distinct` | One row per distinct combination of the current columns (`keep a, b \| distinct`). A null counts as one value. |
 
 Expressions: `and or not`, `= != < <= > >=`, `same` (null-safe equality), `is [not] null`,
-`[not] in (...)`, `[not] like` / `ilike`, `in last(90d)`, `cast(x as int|num|text|date|timestamp|time|bool)`, `+ - * / %`, `x ?? default`, `case when .. then .. else ..`,
+`[not] in (...)`, `[not] like` / `ilike`, `in last(90d)`, `cast(x as int|num|text|date|timestamp|time|bool)`
+(also written `x::int`), `+ - * / %`, `a ^ b` (power), `x ?? default`, `case when .. then .. else ..`,
 `div(a, b)`,
 functions (`lower upper length char_length trim ltrim rtrim btrim lpad rpad initcap replace
 translate regexp_replace substr substring split_part left right strpos concat concat_ws abs round
-trunc floor ceil sign mod power sqrt ln exp log log10 date_trunc date_part to_char to_date
+trunc floor ceil sign mod power pow sqrt ln exp log log10 date_trunc date_part to_char to_date
 to_number make_date date age now coalesce nullif greatest least`), PostgreSQL's meaning in each.
 `round(x, n)` and `trunc(x, n)` compute in `numeric`, since PostgreSQL has no
 `round(double precision, int)`. `/` keeps the fraction: `7 / 2` is 3.5 even for two
@@ -122,11 +149,41 @@ integers, where PostgreSQL's integer division gives 3 (the integers are cast to
 `numeric`). `div(a, b)` is the integer quotient, truncated toward zero.
 `scalar(<pipeline>)`, `has(<pipeline>)` / `lacks(<pipeline>)`.
 A `json` or `jsonb` column is read with PostgreSQL's operators: `specs -> 'panel'` is json,
-`specs -> 'panel' ->> 'watts'` is text (cast it for arithmetic: `cast(x ->> 'watts' as num)`),
+`specs -> 'panel' ->> 'watts'` is text (cast it for arithmetic: `cast(x ->> 'watts' as num)`;
+compared or computed with a number, such a field gets that fix in the program's own words),
 and `->> 0` takes an array element. A dotted path past a json column reads the same field:
-`specs.panel.watts` is `specs -> 'panel' ->> 'watts'` (keys are case-sensitive). `jsonb_extract_path_text(specs, 'panel', 'watts')`,
+`specs.panel.watts` is `specs -> 'panel' ->> 'watts'` (keys are case-sensitive), and so are
+`specs['panel']['watts']` and `specs['panel'].watts`; any other subscript reads json
+(`specs.tags[0]` is `specs -> 'tags' -> 0`). `jsonb_extract_path_text(specs, 'panel', 'watts')`,
 `jsonb_extract_path`, `jsonb_array_length` and `jsonb_typeof` (and their `json_` forms) are
 there too. A field is nullable even in a `not null` column, since a missing key reads as null.
+
+When the catalog has the column's structure (above), a dotted path uses it:
+
+- A field every sampled value holds as a number reads as one (`CAST(specs -> 'panel' ->>
+  'watts' AS numeric)`), and one of booleans as a boolean; a value of another type then
+  fails the cast when the query runs, never silently. It behaves as a column of that
+  type: compared with text (`= '5'`, `between '1' and '9'`, `?? ''`) it is the same
+  error, with the fixes `= 5` and `cast(specs.panel.watts as text)`. Only where text is
+  the one reading (a text function's text argument such as `left` or `lower`, `||`,
+  `like`) is it the text it is stored as. Cast to int, a whole number converts (3, 3.0)
+  and a fraction fails rather than rounding; cast to another type, its text is cast, as
+  `cast(x ->> 'k' as t)` is. (jsonb stores a number as written but normalises an exponent:
+  `1e2` reads as `100`.) Strings, mixed types, objects and arrays stay text. Explicit
+  `->>` stays text, as in PostgreSQL.
+- A path whose keys skip levels reads the one key path that ends with them, and an
+  observation names it: `specs.watts` is `specs.panel.watts`. The column may be skipped
+  too: `watts`, `plants.watts` (a relation's name or alias), or `site.watts` through a
+  to-one relationship, when the json columns of those rows hold exactly one such path.
+  Several: an `unknown_column` error lists them. A path no sampled value holds is an
+  `unknown_column` error with the nearest keys; a key the sample missed is read with
+  `->>`, which is not checked. A name that means something else is never completed: a
+  column (one of the source table's, even after `keep` dropped it), a relationship, the
+  name or alias of a row in scope, a `let` binding, or a
+  column, derived name or row of an enclosing pipeline (inside `has(...)` a bare `name`
+  that is the enclosing row's column stays the error that asks to qualify it, which also
+  names the json path).
+- `keep specs.panel.watts` keeps the field as a column named `watts`.
 Strings are single-quoted; a double-quoted word is always an identifier. Dates are
 `date '2026-01-31'` and `timestamp '2026-01-31 10:00:00'` (no time zone offset; a
 quoted string compared with a date column is also read as a date). A time of day is
@@ -210,7 +267,11 @@ sub-query in SQL would read it: `scalar(orders | group : m = max(total))` is the
 total of all orders. `x not in (<pipeline>)` ignores nulls among the pipeline's values,
 where SQL's `NOT IN` would then match nothing.
 
-More SQL spellings are accepted with SQL's meaning: `<>`, `||`, `current_date`,
+More SQL spellings are accepted with SQL's meaning: `<>`, `||`, `current_date`, `x::type`
+(binding as in SQL, tighter than any operator; `x ->> 'k'::int`, which casts the key, is
+refused), `x['k']` and `x[0]` (above), `a ^ b` and `a ** b` for `power(a, b)` (tighter than
+`*`; `-a ^ b` and `a ^ b ^ c`, which SQL reads differently from arithmetic, are refused),
+`pow`, `count(*)` for `count()`,
 `count(orders where status = 'open')` (the condition inside the parentheses), a computed
 column in `keep` (`keep first || ' ' || last as name`), a relation's table name as its
 qualifier after a join by a differently named relationship, and `group name = <expr>`
@@ -527,6 +588,9 @@ the same output.
   sub-pipeline is refused by the server (`FETCH FIRST ... WITH TIES requires the
   iterator executor`). Other `ties: keep` programs ran.
 - An aggregate over a parenthesized pipeline with a column.
+- Arrays: `array_agg`, `string_agg` and other values that hold a list are refused (the
+  checker could neither compare nor check one); return a row per value. PostgreSQL's
+  `#>` and `#>>` path operators (write the dotted path).
 
 Differences from design draft 0.4, to settle there:
 
