@@ -5872,6 +5872,12 @@ impl<'a> Cx<'a> {
                     "this is a number: compare it with one, not with the string '{l}'"
                 ));
             }
+            if (a.ty == Type::Json) != (b.ty == Type::Json) {
+                fixes.push(
+                    "a json value is compared after reading it: as text with `->>` (`x ->> 'k'`, `x ->> 0`), or as a number with `cast(x ->> 'k' as num)`"
+                        .to_string(),
+                );
+            }
             self.err(
                 Diagnostic::error(
                     "type_mismatch",
@@ -6877,7 +6883,7 @@ impl<'a> Cx<'a> {
     fn call(&mut self, rel: &Rel, e: &Expr, name: &Ident, args: &[Expr], ctx: &mut Ctx) -> CExpr {
         // name, min args, max args, result type (None: type of the first argument),
         // result is null only when an argument is.
-        const FUNCS: [(&str, usize, usize, Option<Type>, bool); 56] = [
+        const FUNCS: [(&str, usize, usize, Option<Type>, bool); 57] = [
             ("substring", 2, 3, Some(Type::Text), false),
             ("split_part", 3, 3, Some(Type::Text), true),
             ("left", 2, 2, Some(Type::Text), true),
@@ -6890,6 +6896,7 @@ impl<'a> Cx<'a> {
             ("trim", 1, 1, Some(Type::Text), true),
             ("replace", 3, 3, Some(Type::Text), true),
             ("power", 2, 2, Some(Type::Num), true),
+            ("pow", 2, 2, Some(Type::Num), true),
             ("sqrt", 1, 1, Some(Type::Num), true),
             ("lower", 1, 1, Some(Type::Text), true),
             ("upper", 1, 1, Some(Type::Text), true),
@@ -7095,9 +7102,13 @@ impl<'a> Cx<'a> {
                 None => (t, ""),
             };
             let target = match t {
-                "int" | "integer" | "bigint" | "smallint" => Some(("bigint", Type::Int)),
+                "int" | "integer" | "bigint" | "smallint" | "int2" | "int4" | "int8" => {
+                    Some(("bigint", Type::Int))
+                }
                 "num" | "numeric" | "decimal" => Some(("numeric", Type::Num)),
-                "real" | "float" | "double" => Some(("double precision", Type::Num)),
+                "real" | "float" | "double" | "float4" | "float8" => {
+                    Some(("double precision", Type::Num))
+                }
                 "text" | "varchar" | "char" | "character" | "string" => Some(("text", Type::Text)),
                 "date" => Some(("date", Type::Date)),
                 "timestamp" | "datetime" => Some(("timestamp", Type::Timestamp)),
@@ -7139,7 +7150,21 @@ impl<'a> Cx<'a> {
             return CExpr::new(format!("CAST({} AS {sql_ty})", x.sql), 7, ty).with_parts(&[&x]);
         }
         if let (op @ ("->" | "->>"), [a, k]) = (name.name.as_str(), args) {
-            let (a, k) = (self.expr(rel, a, ctx), self.expr(rel, k, ctx));
+            // `doc.tags -> 0`, `doc['tags'][0]`: a dotted path into a json column is
+            // read as json here (every step `->`), as the operator needs.
+            let a = match &a.kind {
+                ExprKind::Path(p) if matches!(self.lookup(rel, p), Found::None) => {
+                    match self.json_resolve(rel, p) {
+                        Some(Ok((full, k, _))) if full.len() > k => {
+                            self.expr(rel, &json_chain_ops(&full, k, false), ctx)
+                        }
+                        Some(Err(())) => CExpr::unknown(),
+                        _ => self.expr(rel, a, ctx),
+                    }
+                }
+                _ => self.expr(rel, a, ctx),
+            };
+            let k = self.expr(rel, k, ctx);
             if a.ty != Type::Json && a.ty != Type::Unknown {
                 self.err(
                     Diagnostic::error(
@@ -7255,14 +7280,22 @@ impl<'a> Cx<'a> {
                 .chain(["div".to_string()])
                 .chain(AGGS.iter().map(|a| a.to_string()))
                 .collect();
-            self.err(
-                Diagnostic::error(
-                    "unknown_function",
-                    name.span,
-                    format!("no function '{}'", name.name),
-                )
-                .candidates(nearest(&name.name, &opts)),
-            );
+            let mut d = Diagnostic::error(
+                "unknown_function",
+                name.span,
+                format!("no function '{}'", name.name),
+            )
+            .candidates(nearest(&name.name, &opts));
+            // A list of values in one cell is no value the checker can follow.
+            if matches!(
+                name.name.as_str(),
+                "array_agg" | "string_agg" | "json_agg" | "jsonb_agg"
+            ) {
+                d = d.fixes(&[
+                    "Pipette has no arrays: return one row per value (`group k, v : n = count()`, or `keep k, v | distinct`)",
+                ]);
+            }
+            self.err(d);
             for a in args {
                 self.expr(rel, a, ctx);
             }

@@ -229,9 +229,13 @@ fn the_cast_fix_is_not_offered_where_it_does_not_apply() {
     // A json field read as text beside a date is no number problem.
     let d = one_error("gadget | filter doc ->> 'x' > date '2020-01-01' | keep id");
     assert!(d.fixes.iter().all(|f| !f.contains("as num")), "{d:#?}");
-    // A field read as json (`->`) is not text.
+    // A field read as json (`->`) is not text: it is told how to read json.
     let d = one_error("gadget | filter doc -> 'power' > 3 | keep id");
-    assert!(d.fixes.iter().all(|f| !f.contains("as num")), "{d:#?}");
+    assert!(
+        d.fixes.iter().all(|f| !f.contains("read as text")),
+        "{d:#?}"
+    );
+    assert!(d.fixes.iter().any(|f| f.contains("`->>`")), "{d:#?}");
 }
 
 #[test]

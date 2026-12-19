@@ -446,3 +446,37 @@ fn a_path_that_skips_json_keys_runs_as_the_full_path_and_says_so() {
     let out = live.run_read("gadget | filter (doc.power.volts ?? 0) > 1 | keep id");
     assert_eq!(out.status, "rejected", "{out:#?}");
 }
+
+#[test]
+fn sql_spellings_compute_what_sql_computes() {
+    let Some(live) = Live::new("sqlforms", 1) else {
+        return;
+    };
+    let out = live.run_read(
+        "gadget | filter id = 1 \
+         | derive t = doc['tags'][0], u = doc.tags ->> 1, w = doc['power']['watts'] ^ 2, \
+                  r = (doc.power.watts ** 0.5)::numeric(6,2), s = (doc ->> 'rating')::text, \
+                  p = pow(2, 10), m = (-2) ^ 2 \
+         | keep t, u, w, r, p, m",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let row: Vec<Option<&str>> = out.rows[0].iter().map(|c| c.as_deref()).collect();
+    // `doc['tags'][0]` is the json element; `doc.tags ->> 1` the element as text.
+    assert_eq!(
+        row,
+        [
+            Some("\"a\""),
+            Some("b"),
+            Some("14400.000000000000"),
+            Some("10.95"),
+            Some("1024"),
+            Some("4")
+        ]
+    );
+    let out = live.run_read("gadget | group : n = count(*), m = count(*) where doc.power.eco");
+    assert_eq!(out.rows, [[Some("4".to_string()), Some("1".to_string())]]);
+    // `::` on a value that does not fit fails on the server, as a cast does.
+    let out =
+        live.run_read("gadget | filter id = 1 | derive x = (doc ->> 'label')::numeric | keep x");
+    assert_eq!(out.status, "error", "{out:#?}");
+}
