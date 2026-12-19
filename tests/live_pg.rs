@@ -100,6 +100,21 @@ impl Live {
         sample_json(&mut db, &self.schema, &mut def, 2000).expect("sample json");
         def
     }
+
+    /// Run with a catalog read from the server (json structure included).
+    fn run_def(&self, src: &str, def: CatalogDef) -> RunOutput {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        let catalog = Catalog::from_def(def).expect("catalog");
+        let opts = RunOptions {
+            schema: Some(self.schema.clone()),
+            ..RunOptions::default()
+        };
+        run(&mut db, src, &catalog, &opts)
+    }
+
+    fn run_read(&self, src: &str) -> RunOutput {
+        self.run_def(src, self.read_catalog())
+    }
 }
 
 impl Drop for Live {
@@ -336,4 +351,67 @@ fn json_columns_are_sampled_for_their_key_paths_and_types() {
     let city = meta.path(&["origin", "plant", "city"]).expect("city");
     assert_eq!(city.types, ["string"]);
     assert!(meta.path(&["origin", "plant"]).expect("plant").missing);
+}
+
+fn ids(out: &RunOutput) -> Vec<String> {
+    out.rows
+        .iter()
+        .map(|r| r[0].clone().unwrap_or_default())
+        .collect()
+}
+
+#[test]
+fn a_path_of_numbers_or_booleans_reads_as_one_on_the_server() {
+    let Some(live) = Live::new("jsontyped", 1) else {
+        return;
+    };
+    let out = live.run_read("gadget | filter (doc.power.watts ?? 0) > 100 | sort id | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(ids(&out), ["1", "3"]);
+    let out = live.run_read("gadget | filter doc.power.eco ?? false | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(ids(&out), ["1"]);
+    let out = live.run_read(
+        "gadget | group : s = sum(doc.power.watts) nulls: skip, n = count() where doc.power.eco",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [[Some("400.5".to_string()), Some("1".to_string())]]
+    );
+    // The fix offered for `->>` beside a number gives the same rows.
+    let out = live.run_read(
+        "gadget | filter (cast(doc -> 'power' ->> 'watts' as num) ?? 0) > 100 | sort id | keep id",
+    );
+    assert_eq!(ids(&out), ["1", "3"], "{out:#?}");
+    // A path of mixed types is text: compared as text, it matches as text does.
+    let out = live.run_read("gadget | filter (doc.rating.score ?? '') = '5' | keep id");
+    assert_eq!(ids(&out), ["3"], "{out:#?}");
+}
+
+#[test]
+fn a_typed_path_fails_loudly_on_a_value_of_another_type() {
+    let Some(live) = Live::new("jsonloud", 1) else {
+        return;
+    };
+    // A catalog whose sample said `label.color` holds numbers, on data where it
+    // holds a string: the server refuses the cast; no row is silently dropped.
+    let mut def = live.read_catalog();
+    for t in &mut def.tables {
+        for c in &mut t.columns {
+            if let Some(shape) = c.json.as_mut() {
+                for p in &mut shape.paths {
+                    if p.path == ["label", "color"] {
+                        p.types = vec!["number".to_string()];
+                    }
+                }
+            }
+        }
+    }
+    let out = live.run_def("gadget | filter (doc.label.color ?? 0) > 1 | keep id", def);
+    assert_eq!(out.status, "error", "{out:#?}");
+    assert!(
+        out.error.as_deref().unwrap_or("").contains("numeric"),
+        "{out:#?}"
+    );
 }

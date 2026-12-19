@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use serde::Serialize;
 
 use crate::ast::*;
-use crate::catalog::{Catalog, Relationship, Type};
+use crate::catalog::{Catalog, JsonPathDef, JsonShape, Relationship, Type};
 use crate::diag::{near, nearest, Diagnostic, Severity, Span};
 use crate::parser::{parse, AGGS};
 
@@ -656,6 +656,10 @@ struct CExpr {
     has_agg: bool,
     is_str_lit: Option<String>,
     is_null_lit: bool,
+    /// A json field read as text (`x ->> 'k'`, or a dotted path to a field that
+    /// is not a number): the span of what the program wrote, for the cast that
+    /// reads it as a number.
+    json_text: Option<Span>,
 }
 
 impl CExpr {
@@ -674,6 +678,7 @@ impl CExpr {
             has_agg: false,
             is_str_lit: None,
             is_null_lit: false,
+            json_text: None,
         }
     }
 
@@ -1118,12 +1123,21 @@ fn nav_id(p: &[Ident]) -> u32 {
 /// The column a null test names: one of the relation's, or a navigated path.
 /// `path[..k]` is a json column and the rest of `path` are keys into it.
 fn json_chain(path: &[Ident], k: usize) -> Expr {
+    json_chain_ops(path, k, true)
+}
+
+/// As [`json_chain`]; with `text_last` false every step is `->` (the field as json).
+fn json_chain_ops(path: &[Ident], k: usize, text_last: bool) -> Expr {
     let mut cur = Expr {
         kind: ExprKind::Path(path[..k].to_vec()),
         span: (path[0].span.0, path[k - 1].span.1),
     };
     for (i, key) in path[k..].iter().enumerate() {
-        let op = if k + i + 1 == path.len() { "->>" } else { "->" };
+        let op = if k + i + 1 == path.len() && text_last {
+            "->>"
+        } else {
+            "->"
+        };
         let span = (path[0].span.0, key.span.1);
         cur = Expr {
             kind: ExprKind::Call {
@@ -1151,6 +1165,29 @@ fn json_path_of(rel: &Rel, p: &[Ident]) -> Option<Expr> {
         .rev()
         .find(|&k| matches!(find(&rel.cols, &p[..k]).as_slice(), [c] if c.ty == Type::Json))
         .map(|k| json_chain(p, k))
+}
+
+/// A field read as text, cast to the one type every sampled value at its path had:
+/// `CAST(x ->> 'k' AS numeric)` for numbers, `boolean` for booleans. A value of
+/// another type then fails the cast when the query runs. Strings, mixed types,
+/// objects and arrays stay text.
+fn typed_field(chain: Expr, def: &JsonPathDef) -> Expr {
+    let ty = match def.scalar() {
+        Some("number") => "num",
+        Some("boolean") => "bool",
+        _ => return chain,
+    };
+    let span = chain.span;
+    Expr {
+        kind: ExprKind::Call {
+            name: Ident {
+                name: format!("cast {ty}"),
+                span,
+            },
+            args: vec![chain],
+        },
+        span,
+    }
 }
 
 fn tested_col(rel: &Rel, p: &[Ident]) -> Option<u32> {
@@ -1677,7 +1714,48 @@ impl<'a> Cx<'a> {
             );
             return Some(Err(()));
         }
-        Some(Ok(json_chain(path, k)))
+        // With the column's sampled structure, a path every sampled value holds as
+        // one scalar type reads as that type.
+        let typed = self.json_shape(rel, &path[..k]).and_then(|shape| {
+            let keys: Vec<&str> = path[k..].iter().map(|i| i.name.as_str()).collect();
+            shape.path(&keys)
+        });
+        let chain = json_chain(path, k);
+        Some(Ok(match typed {
+            Some(def) => typed_field(chain, def),
+            None => chain,
+        }))
+    }
+
+    /// The sampled structure of the json column `col` names: a column of this row,
+    /// or one reached through to-one relationships. `None` when the catalog has
+    /// none, or its sample held no value.
+    fn json_shape(&self, rel: &Rel, col: &[Ident]) -> Option<&'a JsonShape> {
+        let cat: &'a Catalog = self.cat;
+        let (table, column) = match self.lookup(rel, col) {
+            Found::Col(c, false) => {
+                let (e, name) = c.origin.clone()?;
+                (rel.ents.get(e)?.table.clone(), name)
+            }
+            Found::None => match self.resolve_rel_path(rel, col) {
+                RelPath::Found {
+                    ent,
+                    hops,
+                    column: Some(column),
+                } => (
+                    hops.last()
+                        .map_or_else(|| rel.ents[ent].table.clone(), |h| h.to.clone()),
+                    column,
+                ),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        cat.table(&table)?
+            .column(&column)?
+            .json
+            .as_ref()
+            .filter(|s| s.known())
     }
 
     /// The path follows relationships to a json column (navigation then reports a
@@ -5456,12 +5534,49 @@ impl<'a> Cx<'a> {
         let date_text =
             (timely(a.ty) && b.is_str_lit.is_some()) || (timely(b.ty) && a.is_str_lit.is_some());
         if !a.ty.comparable(b.ty) && !date_text {
-            self.err(Diagnostic::error(
-                "type_mismatch",
-                span,
-                format!("cannot compare {} with {}", a.ty.name(), b.ty.name()),
-            ));
+            // A json field read as text beside a number: say how to read it as one.
+            let mut fixes = match (a.ty.is_numeric(), b.ty.is_numeric()) {
+                (false, true) => self.as_number(&[a]),
+                (true, false) => self.as_number(&[b]),
+                _ => Vec::new(),
+            };
+            // A number compared with a quoted string (a json field that holds numbers
+            // reads as one: `doc.count = 3`, not `= '3'`).
+            let lit = match (&a.is_str_lit, &b.is_str_lit) {
+                (_, Some(l)) if a.ty.is_numeric() => Some(l),
+                (Some(l), _) if b.ty.is_numeric() => Some(l),
+                _ => None,
+            };
+            if let Some(l) = lit {
+                fixes.push(format!(
+                    "this is a number: compare it with one, not with the string '{l}'"
+                ));
+            }
+            self.err(
+                Diagnostic::error(
+                    "type_mismatch",
+                    span,
+                    format!("cannot compare {} with {}", a.ty.name(), b.ty.name()),
+                )
+                .fix_strings(fixes),
+            );
         }
+    }
+
+    /// For each operand that is a json field read as text, the cast that reads it
+    /// as a number, in the program's own words.
+    fn as_number(&self, parts: &[&CExpr]) -> Vec<String> {
+        parts
+            .iter()
+            .filter(|c| c.ty == Type::Text)
+            .filter_map(|c| c.json_text)
+            .filter_map(|sp| self.src.get(sp.0..sp.1))
+            .map(|text| {
+                format!(
+                    "`{text}` is a json field read as text: write `cast({text} as num)` to use it as a number"
+                )
+            })
+            .collect()
     }
 
     /// A sub-pipeline whose source names a table even when the enclosing row
@@ -5638,7 +5753,15 @@ impl<'a> Cx<'a> {
                 }
                 Found::None => {
                     match self.json_path(rel, path) {
-                        Some(Ok(x)) => return self.expr(rel, &x, ctx),
+                        Some(Ok(x)) => {
+                            let mut c = self.expr(rel, &x, ctx);
+                            // Null bookkeeping knows the field by the path as written,
+                            // which is what `x.a.b is not null` names.
+                            if c.nullable {
+                                c.ncols = tested_col(rel, path).map(|id| BTreeSet::from([id]));
+                            }
+                            return c;
+                        }
                         Some(Err(())) => return CExpr::unknown(),
                         None => {}
                     }
@@ -5662,11 +5785,14 @@ impl<'a> Cx<'a> {
             ExprKind::Neg(x) => {
                 let c = self.expr(rel, x, ctx);
                 if !c.ty.is_numeric() && !matches!(c.ty, Type::Interval | Type::Unknown) {
-                    self.err(Diagnostic::error(
-                        "type_mismatch",
-                        e.span,
-                        format!("cannot negate {}", c.ty.name()),
-                    ));
+                    self.err(
+                        Diagnostic::error(
+                            "type_mismatch",
+                            e.span,
+                            format!("cannot negate {}", c.ty.name()),
+                        )
+                        .fix_strings(self.as_number(&[&c])),
+                    );
                 }
                 CExpr::new(format!("-{}", paren(&c, 7)), 6, c.ty).with_parts(&[&c])
             }
@@ -5863,15 +5989,27 @@ impl<'a> Cx<'a> {
                                 Type::Interval
                             }
                             _ => {
-                                self.err(Diagnostic::error(
-                                    "type_mismatch",
-                                    e.span,
-                                    format!(
-                                        "this arithmetic is not defined for {} and {}",
-                                        a.ty.name(),
-                                        b.ty.name()
-                                    ),
-                                ));
+                                // Beside a number, or two fields read as text.
+                                let numeric = a.ty.is_numeric()
+                                    || b.ty.is_numeric()
+                                    || (a.json_text.is_some() && b.json_text.is_some());
+                                let fixes = if numeric {
+                                    self.as_number(&[&a, &b])
+                                } else {
+                                    Vec::new()
+                                };
+                                self.err(
+                                    Diagnostic::error(
+                                        "type_mismatch",
+                                        e.span,
+                                        format!(
+                                            "this arithmetic is not defined for {} and {}",
+                                            a.ty.name(),
+                                            b.ty.name()
+                                        ),
+                                    )
+                                    .fix_strings(fixes),
+                                );
                                 Type::Unknown
                             }
                         };
@@ -6714,6 +6852,9 @@ impl<'a> Cx<'a> {
             c.nullable = true;
             c.ncols = json_field_id(rel, e).map(|id| BTreeSet::from([id]));
             c.values = None;
+            if op == "->>" {
+                c.json_text = Some(e.span);
+            }
             return c;
         }
         if name.name == "div" {
@@ -6766,11 +6907,14 @@ impl<'a> Cx<'a> {
                 );
             }
             if !x.ty.is_numeric() && x.ty != Type::Unknown {
-                self.err(Diagnostic::error(
-                    "type_mismatch",
-                    e.span,
-                    format!("{} needs a number, not {}", name.name, x.ty.name()),
-                ));
+                self.err(
+                    Diagnostic::error(
+                        "type_mismatch",
+                        e.span,
+                        format!("{} needs a number, not {}", name.name, x.ty.name()),
+                    )
+                    .fix_strings(self.as_number(&[&x])),
+                );
             }
             return CExpr::new(
                 format!("{}(CAST({} AS numeric), {})", name.name, x.sql, n.sql),
@@ -7101,11 +7245,14 @@ impl<'a> Cx<'a> {
                     ) && !a.ty.is_numeric()
                         && a.ty != Type::Unknown
                     {
-                        self.err(Diagnostic::error(
-                            "type_mismatch",
-                            func.span,
-                            format!("{fname} needs a number, not {}", a.ty.name()),
-                        ));
+                        self.err(
+                            Diagnostic::error(
+                                "type_mismatch",
+                                func.span,
+                                format!("{fname} needs a number, not {}", a.ty.name()),
+                            )
+                            .fix_strings(self.as_number(&[a])),
+                        );
                     }
                     if matches!(fname, "min" | "max") {
                         det_arg = Some(a.sql.clone());
@@ -8033,11 +8180,14 @@ impl<'a> Cx<'a> {
             ) && !a.ty.is_numeric()
                 && a.ty != Type::Unknown
             {
-                self.err(Diagnostic::error(
-                    "type_mismatch",
-                    e.span,
-                    format!("{f} needs a number, not {}", a.ty.name()),
-                ));
+                self.err(
+                    Diagnostic::error(
+                        "type_mismatch",
+                        e.span,
+                        format!("{f} needs a number, not {}", a.ty.name()),
+                    )
+                    .fix_strings(self.as_number(&[a])),
+                );
             }
             if a.nullable && nulls_skip {
                 ctx.sites.push(Site {
