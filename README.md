@@ -218,9 +218,16 @@ When the catalog has the column's structure (above), a dotted path uses it:
   order do not matter, a row holding a plain string there neither matches nor fails,
   and a `json` column works too; a json `null` there is SQL's null (as `is null` reads
   it), so it equals nothing, is not unequal either, and takes a `??` default; `?? '[]'`
-  keeps it json. The same holds for the comparison on a path sampled with objects or
-  arrays among plain values, where the value itself (kept, derived, grouped, `??`
-  with any default) stays text, so a string reads `red`, not `"red"`. An object or array used as a group key is grouped as json (by value, and a
+  keeps it json. A path sampled with objects or arrays in some rows and plain values
+  in others is read as text everywhere (kept, derived, grouped, sorted, `??` with any
+  default), so a string reads `red`, not `"red"`; comparing it, or anything made from
+  it, with json text (`doc.label = '{"color":"red"}'`, in an `in` list too) is an error
+  (`json_mixed_path`): its text is the object as PostgreSQL prints it, which json text
+  spelled otherwise does not equal. The fix compares as json where it is read, `doc ->
+  'label' = '{"color":"red"}'` (`doc -> 'a' -> 'b'` deeper), which is accepted.
+  Compared with a plain value (`doc.label = 'red'`) it is text, as before. A `json`
+  (not `jsonb`) column is read through `CAST(... AS jsonb)`, so a field's text is the
+  canonical one, not the spacing, key order or repeated keys a row was stored with. An object or array used as a group key is grouped as json (by value, and a
   string `"[]"` apart from the array). A literal that is not json
   text, a text function (`lower(specs.tags)`), another default, and a column derived or
   grouped from the path (`derive t = specs.tags | filter t = ...`) are the error above.

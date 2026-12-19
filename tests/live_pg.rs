@@ -1112,24 +1112,33 @@ fn a_mixed_json_path_reads_strings_as_text_and_objects_as_json() {
     let Some(live) = Live::new("jsonmixed", 1) else {
         return;
     };
-    // Objects and plain values at `label`, sampled together.
+    // Objects and plain values at `label`, sampled together, in a jsonb and a
+    // json column (stored with its own spacing).
     live.exec(
-        "CREATE TABLE thing (id int PRIMARY KEY, doc jsonb NOT NULL); \
+        "CREATE TABLE thing (id int PRIMARY KEY, doc jsonb NOT NULL, raw json NOT NULL); \
          INSERT INTO thing SELECT g, jsonb_build_object('label', CASE WHEN g % 3 = 0 \
-           THEN jsonb_build_object('color', 'blue') ELSE jsonb_build_object('color', 'red') END) \
+           THEN jsonb_build_object('color', 'blue') ELSE jsonb_build_object('color', 'red') END), \
+           CASE WHEN g % 2 = 0 THEN '{\"label\" : {\"color\" : \"red\"}}'::json \
+           ELSE '{\"label\":{\"color\":\"red\"}}'::json END \
          FROM generate_series(1, 9) g; \
-         INSERT INTO thing VALUES (10, '{\"label\": \"red\"}'), (11, '{\"label\": 5}'), \
-           (12, '{\"label\": null}'), (13, '{}'); ANALYZE thing",
+         INSERT INTO thing VALUES (10, '{\"label\": \"red\"}', '{\"label\": \"red\"}'), \
+           (11, '{\"label\": 5}', '{\"label\": 5}'), (12, '{\"label\": null}', '{}'), (13, '{}', '{}'); \
+         ANALYZE thing",
     );
     let def = live.read_catalog();
+    let out = live.run_def_observed(
+        "thing | filter doc.label = '{\"color\": \"red\"}' | group : n = count()",
+        def.clone(),
+    );
+    assert_eq!(out.status, "rejected", "{out:#?}");
     let rows = |src: &str| {
         let out = live.run_def_observed(src, def.clone());
         assert_eq!(out.status, "ok", "{src}: {out:#?}");
         out.rows
     };
-    // Six red objects; the string "red" is not one.
+    // Six red objects compared as json; the string "red" is not one.
     assert_eq!(
-        rows("thing | filter doc.label = '{\"color\": \"red\"}' | group : n = count()")[0][0],
+        rows("thing | filter doc -> 'label' = '{\"color\": \"red\"}' | group : n = count()")[0][0],
         Some("6".into())
     );
     // The string reads as text, through `??` too.
@@ -1139,4 +1148,9 @@ fn a_mixed_json_path_reads_strings_as_text_and_objects_as_json() {
         rows("thing | filter (doc.label ?? '[]') = 'red' | group : n = count()")[0][0],
         Some("1".into())
     );
+    // A json column's objects group by value, not by the spacing they were stored with.
+    let got = rows("thing | filter id < 10 | group t = raw.label : n = count()");
+    assert_eq!(got.len(), 1, "{got:?}");
+    let got = rows("thing | filter id < 10 | derive t = raw.label | group t : n = count()");
+    assert_eq!(got.len(), 1, "{got:?}");
 }

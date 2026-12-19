@@ -282,6 +282,9 @@ pub struct Column {
     pub single: bool,
     /// A json column's sampled key paths; `None` when the catalog has none.
     pub json: Option<JsonShape>,
+    /// Declared `json`, not `jsonb`: stored as written, so an object's text keeps
+    /// the spacing, key order and repeated keys it was written with.
+    pub json_as_written: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -359,6 +362,7 @@ impl Catalog {
                     ),
                     // Structure only means something on a json column.
                     json: c.json.clone().filter(|_| Type::parse(&c.ty) == Type::Json),
+                    json_as_written: c.ty.trim().eq_ignore_ascii_case("json"),
                 })
                 .collect();
             let all = t.primary_key.iter().chain(t.unique.iter().flatten());

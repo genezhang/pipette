@@ -791,31 +791,55 @@ const MIXED: &str = r#"{"tables": [
 ]}"#;
 
 #[test]
-fn json_text_beside_a_path_that_holds_objects_among_scalars_compares_as_json() {
+fn json_text_beside_a_path_that_holds_objects_among_scalars_is_refused_with_the_json_comparison() {
     let cat = Catalog::from_json(MIXED).expect("catalog");
     let run = |src: &str| compile(src, &cat, &Options::default());
-    for src in [
-        "gadget | filter doc.label = '{\"color\":\"red\"}' | keep id",
-        "gadget | filter doc.label != '{\"color\":\"red\"}' | keep id",
-    ] {
+    let refused = |src: &str| {
         let out = run(src);
-        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
-        let sql = out.sql.expect("sql");
-        assert!(
-            sql.contains("NULLIF(CAST((gadget.doc -> 'label') AS jsonb)"),
-            "{src}: {sql}"
-        );
+        let d = out
+            .errors()
+            .first()
+            .map(|d| (*d).clone())
+            .unwrap_or_else(|| panic!("{src}: no error: {:#?}", out.diagnostics));
+        assert_eq!(d.kind, "json_mixed_path", "{src}: {d:#?}");
+        d
+    };
+    let d = refused("gadget | filter doc.label = '{\"color\":\"red\"}' | keep id");
+    assert_eq!(
+        d.fixes,
+        ["compare it as json where it is read: `doc -> 'label' = '{\"color\":\"red\"}'`"]
+    );
+    // Whatever it went through on the way.
+    for src in [
+        "gadget | filter doc.label != '{\"color\":\"red\"}' | keep id",
+        "gadget | filter doc.label in ('{\"color\":\"red\"}', 'red') | keep id",
+        "gadget | filter doc.label not in ('{}') | keep id",
+        "gadget | filter doc.label same '{}' | keep id",
+        "gadget | filter (doc.label ?? '{}') = '{\"color\":\"red\"}' | keep id",
+        "gadget | filter (doc.label ?? 'x') = '{\"color\":\"red\"}' | keep id",
+        "gadget | filter lower(doc.label) = '{}' | keep id",
+        "gadget | derive t = doc.label | filter t = '{}' | keep id",
+        "gadget | derive t = doc.label | keep id, t | filter t = '{}' | keep id",
+        "gadget | group t = doc.label : n = count() | filter t = '{}'",
+        "gadget | group t = doc.label ?? '[]' : n = count() | filter t = '[]'",
+    ] {
+        refused(src);
     }
+    // The json comparison itself is accepted and compares as jsonb.
+    let out = run("gadget | filter doc -> 'label' = '{\"color\":\"red\"}' | keep id");
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+    assert!(out
+        .sql
+        .expect("sql")
+        .contains("NULLIF(CAST((gadget.doc -> 'label') AS jsonb)"));
     // A plain value beside it, and json text beside a path that never held an
     // object or array, stay text.
     let sql = run("gadget | filter doc.label = 'plain' | keep id")
         .sql
         .expect("sql");
     assert!(sql.contains("(gadget.doc ->> 'label') = 'plain'"), "{sql}");
-    let sql = run("gadget | filter doc.note = '{}' | keep id")
-        .sql
-        .unwrap_or_default();
-    assert!(!sql.contains("jsonb"), "{sql}");
+    let out = run("gadget | filter doc.note = '{}' | keep id");
+    assert!(out.diagnostics.iter().all(|d| d.kind != "json_mixed_path"));
 }
 
 #[test]
@@ -844,22 +868,54 @@ fn on_a_path_that_also_holds_plain_values_the_value_stays_text() {
         assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
         out.sql.expect("sql")
     };
-    for src in [
-        "gadget | derive l = doc.label ?? '[]' | keep id, l",
-        "gadget | group l = doc.label ?? '[]' : n = count()",
-        "gadget | filter (doc.label ?? '[]') = 'red' | keep id",
+    for (src, want) in [
+        (
+            "gadget | derive l = doc.label ?? '[]' | keep id, l",
+            "COALESCE((gadget.doc ->> 'label'), '[]')",
+        ),
+        (
+            "gadget | group l = doc.label ?? '{}' : n = count()",
+            "COALESCE((gadget.doc ->> 'label'), '{}')",
+        ),
+        (
+            "gadget | filter (doc.label ?? '[]') = 'red' | keep id",
+            "COALESCE((gadget.doc ->> 'label'), '[]')",
+        ),
+        (
+            "gadget | group l = doc.label : n = count()",
+            "GROUP BY (gadget.doc ->> 'label')",
+        ),
+        (
+            "gadget | sort doc.label | keep id",
+            "ORDER BY (gadget.doc ->> 'label')",
+        ),
     ] {
         let sql = run(src);
-        assert!(
-            sql.contains("COALESCE((gadget.doc ->> 'label'), '[]')"),
-            "{src}: {sql}"
-        );
+        assert!(sql.contains(want), "{src}: {sql}");
         assert!(!sql.contains("jsonb"), "{src}: {sql}");
     }
-    // Beside json text it compares as json.
-    let sql = run("gadget | filter (doc.label ?? '{}') = '{\"color\":\"red\"}' | keep id");
-    assert!(
-        sql.contains("COALESCE(NULLIF(CAST((gadget.doc -> 'label') AS jsonb)"),
-        "{sql}"
-    );
+}
+
+/// A `json` (not `jsonb`) column stores each value as written.
+const AS_WRITTEN: &str = r#"{"tables": [
+  {"name": "thing", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int"},
+    {"name": "doc", "type": "json", "nullable": false, "json": {"sampled": 3, "paths": [
+      {"path": ["label"], "types": ["object"]},
+      {"path": ["label", "color"], "types": ["string"]}]}}]}
+]}"#;
+
+#[test]
+fn a_json_column_is_read_as_jsonb_so_its_text_does_not_keep_the_stored_spacing() {
+    let cat = Catalog::from_json(AS_WRITTEN).expect("catalog");
+    for src in [
+        "thing | derive t = doc.label | group t : n = count()",
+        "thing | group t = doc.label : n = count()",
+        "thing | filter doc.label.color = 'red' | keep id",
+    ] {
+        let out = compile(src, &cat, &Options::default());
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+        let sql = out.sql.expect("sql");
+        assert!(sql.contains("CAST(thing.doc AS jsonb) ->"), "{src}: {sql}");
+    }
 }

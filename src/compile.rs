@@ -617,7 +617,10 @@ struct Col {
     values: Option<Vec<String>>,
     /// A derived or grouped value that is a json object or array (see
     /// [`CExpr::json_composite`]): still not one value where it is read.
-    json_composite: Option<(String, Vec<String>)>,
+    json_composite: Option<Box<(String, Vec<String>)>>,
+    /// A derived or grouped value read from a json path of objects and plain
+    /// values (see [`CExpr::json_mixed`]).
+    json_mixed: Option<Box<(String, String)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -699,9 +702,11 @@ struct CExpr {
     /// (`x -> 'k'`, its json null as SQL's), which a comparison with json text
     /// compares.
     json_value: Option<String>,
-    /// Some sampled value holds an object or an array at this path (not all:
-    /// that is `json_composite`): json text compared with it compares as json.
-    json_holds_composite: bool,
+    /// A json path whose sampled values are objects or arrays in some rows and
+    /// plain values in others, read as text: the path as written and the same
+    /// field as json (`doc -> 'label'`), for the error when it is compared with
+    /// json text, whose spelling its text need not share.
+    json_mixed: Option<(String, String)>,
 }
 
 /// Where a json field read as text lives: `table.column`, and the keys.
@@ -754,7 +759,7 @@ impl CExpr {
             null_src: false,
             cast_of: None,
             json_value: None,
-            json_holds_composite: false,
+            json_mixed: None,
         }
     }
 
@@ -1676,7 +1681,7 @@ fn drop_case_site(sites: &mut Vec<Site>, range: std::ops::Range<usize>, span: Sp
 /// 'tags'`) is itself. `None` for an object or array that has been through
 /// something else (a text function, `??` with no json default, a derived column).
 fn json_value_of(x: &CExpr) -> Option<String> {
-    if x.json_composite.is_some() || x.json_holds_composite {
+    if x.json_composite.is_some() {
         x.json_value.clone()
     } else if x.ty == Type::Json {
         Some(json_or_null(&x.sql))
@@ -1971,7 +1976,16 @@ impl<'a> Cx<'a> {
         if def.scalar() == Some("string") {
             c.values = def.values.clone();
         }
-        c.json_holds_composite = def.types.iter().any(|t| t == "object" || t == "array");
+        let some_composite = def.types.iter().any(|t| t == "object" || t == "array");
+        let all_composite =
+            !def.types.is_empty() && def.types.iter().all(|t| t == "object" || t == "array");
+        if some_composite && !all_composite {
+            let mut json = col_written.clone();
+            for k in &def.path {
+                json.push_str(&format!(" -> {}", str_lit(k)));
+            }
+            c.json_mixed = Some((written(&def.path), json));
+        }
         let composite =
             !def.types.is_empty() && def.types.iter().all(|t| t == "object" || t == "array");
         if composite {
@@ -1996,6 +2010,45 @@ impl<'a> Cx<'a> {
                 .unwrap_or_default();
             c.json_composite = Some((written(&def.path), leaves));
         }
+    }
+
+    /// `x` is a table column declared `json` (not `jsonb`).
+    fn json_as_written(&self, rel: &Rel, x: &CExpr) -> bool {
+        let at = x.base.clone().or_else(|| {
+            let (ent, name) = x.origin.as_ref()?;
+            Some((rel.ents.get(*ent)?.table.clone(), name.clone()))
+        });
+        at.and_then(|(t, c)| self.cat.table(&t)?.column(&c).map(|c| c.json_as_written))
+            .unwrap_or(false)
+    }
+
+    /// `doc.label = '{"color":"red"}'` where `label` is an object in some rows and
+    /// a plain value in others: its text is the object as PostgreSQL prints it,
+    /// which json text written otherwise does not equal. Refused, with the
+    /// comparison as json (`doc -> 'label' = ...`), which does not depend on it.
+    fn json_mixed_cmp(&mut self, x: &CExpr, others: &[&CExpr], span: Span) {
+        let Some((text, json)) = &x.json_mixed else {
+            return;
+        };
+        let Some(lit) = others
+            .iter()
+            .filter_map(|o| o.is_str_lit.as_deref())
+            .find(|l| json_text_lit(l))
+        else {
+            return;
+        };
+        self.err(
+            Diagnostic::error(
+                "json_mixed_path",
+                span,
+                format!(
+                    "`{text}` holds an object or an array in some sampled values and a plain value in others: compared with json text, its text would have to be spelled as PostgreSQL prints the object (spacing, key order), so this can match nothing"
+                ),
+            )
+            .fix_strings(vec![
+                format!("compare it as json where it is read: `{json} = {}`", str_lit(lit)),
+            ]),
+        );
     }
 
     /// `a` compared with `b`, either one an object or array used as one value.
@@ -2980,6 +3033,7 @@ impl<'a> Cx<'a> {
                 ranges: BTreeSet::from([0]),
                 values: c.values.clone(),
                 json_composite: None,
+                json_mixed: None,
             });
         }
         let keys = t
@@ -3111,6 +3165,7 @@ impl<'a> Cx<'a> {
                 ranges: BTreeSet::from([0]),
                 values: None,
                 json_composite: None,
+                json_mixed: None,
             });
         }
         let keys = if key {
@@ -5039,7 +5094,8 @@ impl<'a> Cx<'a> {
                         origin: None,
                         ranges: c.ranges.clone(),
                         values: None,
-                        json_composite: c.json_composite.clone(),
+                        json_composite: c.json_composite.clone().map(Box::new),
+                        json_mixed: c.json_mixed.clone().map(Box::new),
                     });
                     if std::mem::take(&mut self.saw_window) {
                         fresh.push(name.name.clone());
@@ -5791,7 +5847,8 @@ impl<'a> Cx<'a> {
                 origin: c.origin.clone(),
                 ranges: c.ranges.clone(),
                 values: c.values.clone(),
-                json_composite: c.json_composite.clone(),
+                json_composite: c.json_composite.clone().map(Box::new),
+                json_mixed: c.json_mixed.clone().map(Box::new),
             });
         }
         // `group h = qty / 2`: `/` keeps the fraction, so this makes a group per
@@ -5892,6 +5949,7 @@ impl<'a> Cx<'a> {
                 ranges: BTreeSet::new(),
                 values: None,
                 json_composite: None,
+                json_mixed: None,
             });
         }
         self.flush_sites(&rel.block, std::mem::take(&mut ctx.sites));
@@ -6972,7 +7030,8 @@ impl<'a> Cx<'a> {
                     let mut x = CExpr::new(c.sql.clone(), 7, c.ty);
                     x.nullable = c.nullable;
                     x.values = c.values.clone();
-                    x.json_composite = c.json_composite.clone();
+                    x.json_composite = c.json_composite.as_deref().cloned();
+                    x.json_mixed = c.json_mixed.as_deref().cloned();
                     if outer {
                         self.outer_hits.push(c.id);
                         x.ncols = None;
@@ -7127,6 +7186,10 @@ impl<'a> Cx<'a> {
                 }
                 let json_pair = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Same)
                     && (as_json_pair(&mut a, &mut b) || as_json_pair(&mut b, &mut a));
+                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Same) && !json_pair {
+                    self.json_mixed_cmp(&a, &[&b], e.span);
+                    self.json_mixed_cmp(&b, &[&a], e.span);
+                }
                 // `filter (case ... else 'hi' end) = 'lo'`: a row the `case` sends
                 // to its `else` (or to null) is dropped, whichever group it was
                 // meant for, so how a null sorted it changes nothing. Only where a
@@ -7270,13 +7333,13 @@ impl<'a> Cx<'a> {
                             Some(BTreeSet::new())
                         };
                         c.json_composite = a.json_composite.clone();
+                        c.json_mixed = a.json_mixed.clone();
                         // `doc.tags ?? '[]'`: a json default keeps it json.
                         if let (Some(v), true) = (
                             json_value_of(&a),
                             b.is_str_lit.as_deref().is_some_and(json_text_lit),
                         ) {
                             c.json_value = Some(format!("COALESCE({v}, CAST({} AS jsonb))", b.sql));
-                            c.json_holds_composite = a.json_holds_composite;
                             // An object or array (or a json value) is the json value,
                             // also where it is kept or grouped (a string "[]" is not
                             // the array `[]`). On a path that also holds plain values
@@ -7444,6 +7507,21 @@ impl<'a> Cx<'a> {
                     c.json_at = None;
                 } else {
                     self.scalar_use(&c, expr.span);
+                }
+                if !json_items {
+                    let items: Vec<CExpr> = list
+                        .iter()
+                        .filter_map(|i| match &i.kind {
+                            ExprKind::Str(t) => {
+                                let mut v = CExpr::new(str_lit(t), 7, Type::Text);
+                                v.is_str_lit = Some(t.clone());
+                                Some(v)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let refs: Vec<&CExpr> = items.iter().collect();
+                    self.json_mixed_cmp(&c, &refs, e.span);
                 }
                 self.site(ctx, &c, expr.span, &CMP_FIXES);
                 let mut parts = vec![c.clone()];
@@ -8427,6 +8505,7 @@ impl<'a> Cx<'a> {
             c.null_src = x.null_src;
             if ty == Type::Text {
                 c.json_composite = x.json_composite.clone();
+                c.json_mixed = x.json_mixed.clone();
                 // Text cast to text is the same value: it escapes the catalog's
                 // closed list of values (`values` is gone), not the lookup of
                 // the literal in the data. The other checks of the column (its
@@ -8487,9 +8566,16 @@ impl<'a> Cx<'a> {
             } else {
                 paren(&k, 7)
             };
+            // A `json` column is read as jsonb, so a field's text is the canonical
+            // one whatever spacing, key order or repeated keys the row was stored
+            // with (as jsonb columns read): grouping and comparing it agree.
+            let from = if self.json_as_written(rel, &a) {
+                format!("CAST({} AS jsonb)", a.sql)
+            } else {
+                paren(&a, 7)
+            };
             // Parenthesized: SQL's `+` binds tighter than `->>`.
-            let mut c =
-                CExpr::new(format!("({} {op} {key})", paren(&a, 7)), 7, ty).with_parts(&[&a, &k]);
+            let mut c = CExpr::new(format!("({from} {op} {key})"), 7, ty).with_parts(&[&a, &k]);
             // A missing key gives null even when the column is not null; a field with
             // literal keys has an id of its own, so `is not null` can guard it.
             c.nullable = true;
@@ -8506,7 +8592,7 @@ impl<'a> Cx<'a> {
             };
             if op == "->>" {
                 c.json_text = Some(e.span);
-                c.json_value = Some(json_or_null(&format!("({} -> {key})", paren(&a, 7))));
+                c.json_value = Some(json_or_null(&format!("({from} -> {key})")));
             }
             return c;
         }
@@ -8765,6 +8851,12 @@ impl<'a> Cx<'a> {
             }
         }
         out.json_composite = composite;
+        if matches!(
+            fname,
+            "lower" | "upper" | "trim" | "btrim" | "ltrim" | "rtrim" | "initcap"
+        ) {
+            out.json_mixed = cs.first().and_then(|c| c.json_mixed.clone());
+        }
         out
     }
 
@@ -9620,6 +9712,7 @@ impl<'a> Cx<'a> {
                         ranges: v.ranges.clone(),
                         values: None,
                         json_composite: None,
+                        json_mixed: None,
                     })
                 }
             };
