@@ -192,11 +192,12 @@ fn fill(message: &str, k: u64, n: Option<u64>) -> String {
 
 pub fn run(db: &mut dyn Database, src: &str, catalog: &Catalog, opts: &RunOptions) -> RunOutput {
     let out = compile(src, catalog, &opts.compile);
-    // A path read with skipped json keys filled in: said beside the answer.
+    // A path read with skipped json keys filled in, or unchecked below a cut-off
+    // sample: said beside the answer.
     let read_as: Vec<Observation> = out
         .diagnostics
         .iter()
-        .filter(|d| d.kind == "json_path")
+        .filter(|d| d.kind == "json_path" || d.kind == "json_unchecked")
         .map(|d| Observation {
             kind: d.kind.clone(),
             span: d.span,

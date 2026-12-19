@@ -497,10 +497,15 @@ fn sql_spellings_compute_what_sql_computes() {
 }
 
 #[test]
-fn a_typed_field_is_read_as_text_where_text_is_wanted_and_cast_from_its_text() {
+fn a_typed_field_is_text_only_where_text_is_unambiguous_and_casts_whole_numbers() {
     let Some(live) = Live::new("jsonuse", 1) else {
         return;
     };
+    live.exec(
+        "CREATE TABLE gauge (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO gauge VALUES (1, '{\"v\": 3.0}'), (2, '{\"v\": 2.5}'), (3, '{\"v\": 3}'), \
+           (4, '{\"v\": 10}'), (5, '{\"v\": 9}')",
+    );
     let out = live.run_read(
         "gadget | filter id in (1, 2) \
          | derive a = left(doc.power.watts, 2), b = doc.power.watts || '', c = length(doc.power.watts) \
@@ -519,26 +524,35 @@ fn a_typed_field_is_read_as_text_where_text_is_wanted_and_cast_from_its_text() {
             [Some("80"), Some("80.5"), Some("4")]
         ]
     );
-    // Compared with text: the text it is stored as.
-    let out = live.run_read("gadget | filter (doc.power.watts ?? '') = '120' | keep id");
+    // Compared as numbers: 10 > 9, and 3.0 = 3, which as text they are not.
+    let out = live.run_read("gauge | filter doc.v > 9 | keep id");
+    assert_eq!(ids(&out), ["4"]);
+    let out = live.run_read("gauge | filter doc.v = 3 | sort id | keep id");
+    assert_eq!(ids(&out), ["1", "3"]);
+    let out = live.run_read("gauge | filter doc.v between 1 and 9 | sort id | keep id");
+    assert_eq!(ids(&out), ["1", "2", "3", "5"]);
+    let out = live.run_read("gauge | take 2 by doc.v desc ties: keep | keep id");
     assert_eq!(out.status, "ok", "{out:#?}");
-    assert_eq!(ids(&out), ["1"]);
-    // Cast to int from its text: whole numbers convert, 80.5 fails, as SQL's
-    // `cast(x ->> 'k' as int)` does; it is not rounded to 81.
-    let out = live.run_read("gadget | filter id in (1, 3) | derive w = cast(doc.power.watts as int) | sort id | keep id, w");
+    assert_eq!(ids(&out), ["4", "5"]);
+    let out = live.run_read("gauge | group : m = max(doc.v)");
+    assert_eq!(out.rows, [[Some("10".to_string())]]);
+    // Beside text it is refused before anything runs, as a numeric column is.
+    let out = live.run_read("gauge | filter doc.v > '9' | keep id");
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    // Cast to int: a whole number (3.0, 3) converts; 2.5 fails, it is not rounded.
+    let out = live.run_read(
+        "gauge | filter id in (1, 3) | derive w = cast(doc.v as int) | sort id | keep id, w",
+    );
     assert_eq!(out.status, "ok", "{out:#?}");
     assert_eq!(
         out.rows,
         [
-            [Some("1".to_string()), Some("120".to_string())],
-            [Some("3".to_string()), Some("200".to_string())]
+            [Some("1".to_string()), Some("3".to_string())],
+            [Some("3".to_string()), Some("3".to_string())]
         ]
     );
-    let out = live.run_read("gadget | filter id = 2 | derive w = doc.power.watts::int | keep w");
+    let out = live.run_read("gauge | filter id = 2 | derive w = doc.v::int | keep w");
     assert_eq!(out.status, "error", "{out:#?}");
-    // Where a number is wanted, it is one: 80.5 < 100 numerically, not as text.
-    let out = live.run_read("gadget | filter (doc.power.watts ?? 1000) < 100 | keep id");
-    assert_eq!(ids(&out), ["2"]);
 }
 
 #[test]
@@ -546,12 +560,18 @@ fn json_sampling_is_spread_over_the_table_bounded_in_time_and_marks_a_cut() {
     let Some(live) = Live::new("jsonsample", 1) else {
         return;
     };
-    // The first half of the rows has one shape and the second half another; a
-    // column nested deeper than the sampler follows.
+    // A key only the last 20% of the rows hold (as a shape that changed over time),
+    // a key only a partitioned table's last partition holds, and a column nested
+    // deeper than the sampler follows.
     live.exec(
         "CREATE TABLE evolve (id int PRIMARY KEY, doc jsonb NOT NULL); \
-         INSERT INTO evolve SELECT g, CASE WHEN g <= 20000 THEN '{\"old\": 1}' ELSE '{\"new\": 2}' END::jsonb \
+         INSERT INTO evolve SELECT g, CASE WHEN g <= 32000 THEN '{\"old\": 1}' ELSE '{\"new\": 2}' END::jsonb \
            FROM generate_series(1, 40000) g; \
+         CREATE TABLE parted (id int NOT NULL, doc jsonb NOT NULL) PARTITION BY RANGE (id); \
+         CREATE TABLE parted_1 PARTITION OF parted FOR VALUES FROM (0) TO (30000); \
+         CREATE TABLE parted_2 PARTITION OF parted FOR VALUES FROM (30000) TO (40001); \
+         INSERT INTO parted SELECT g, CASE WHEN g < 30000 THEN '{\"first\": 1}' ELSE '{\"second\": 2}' END::jsonb \
+           FROM generate_series(1, 40000) g; ANALYZE parted; \
          CREATE TABLE deeper (id int PRIMARY KEY, doc jsonb NOT NULL); \
          INSERT INTO deeper VALUES (1, '{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":{\"j\":5}}}}}}}}}}'); \
          ANALYZE evolve; ANALYZE deeper",
@@ -571,16 +591,27 @@ fn json_sampling_is_spread_over_the_table_bounded_in_time_and_marks_a_cut() {
     assert_eq!(evolve.sampled, 200);
     assert!(evolve.path(&["old"]).is_some(), "{evolve:#?}");
     assert!(evolve.path(&["new"]).is_some(), "{evolve:#?}");
-    assert!(!evolve.truncated);
+    assert!(!evolve.truncated());
+    let parted = shape(&def, "parted").expect("parted shape");
+    assert!(parted.path(&["first"]).is_some(), "{parted:#?}");
+    assert!(parted.path(&["second"]).is_some(), "{parted:#?}");
     // Cut off below the depth limit: marked, and a path beyond it runs untyped.
     let deeper = shape(&def, "deeper").expect("deeper shape");
-    assert!(deeper.truncated, "{deeper:#?}");
+    assert_eq!(deeper.listed_depth, Some(8), "{deeper:#?}");
     let out = live.run_def(
         "deeper | derive v = doc.a.b.c.d.e.f.g.h.i.j | keep v",
         def.clone(),
     );
     assert_eq!(out.status, "ok", "{out:#?}");
     assert_eq!(out.rows, [[Some("5".to_string())]]);
+    assert!(
+        out.observations.iter().any(|o| o.kind == "json_unchecked"),
+        "{:#?}",
+        out.observations
+    );
+    // A key at a level the sample walked whole is checked: a typo is refused.
+    let out = live.run_def("deeper | derive v = doc.a.bb | keep v", def.clone());
+    assert_eq!(out.status, "rejected", "{out:#?}");
     // A column whose sample takes too long gets no structure, and a note says so.
     let mut def = introspect(&mut db, &live.schema, 0).expect("introspect");
     let notes = sample_json_limited(&mut db, &live.schema, &mut def, 40000, 1).expect("sample");

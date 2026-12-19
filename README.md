@@ -89,14 +89,18 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   `--json-rows N` of its non-null values (default 2000; 0: none), every key path below
   the top-level object with the JSON types seen there (`number`, `string`, `boolean`,
   `object`, `array`) and whether a JSON null or a missing key occurs. Arrays are a type
-  and are not entered. The rows are spread over a table much larger than the sample
-  (`TABLESAMPLE SYSTEM ... REPEATABLE`, so the same data gives the same file), not the
-  first ones stored, so a shape that changed over time shows up. This too is a sample: a
-  key only unsampled rows hold is unknown. A sample cut off (keys more than 8 levels
-  down, more than 200,000 nodes, or more than 2000 distinct paths, as when keys are data
-  such as dates) is marked `truncated`: a path it does not list is then read as written,
-  untyped, and is never completed. Each column's query may take 5 s and the whole
-  sampling 60 s; a column not read in time gets no structure, with a note on stderr.
+  and are not entered. The rows are a random sample spread over the whole table and its
+  partitions (`TABLESAMPLE BERNOULLI ... REPEATABLE`, then a fixed pseudo-random order, so
+  the same data gives the same file), not the first ones stored, so a shape that changed
+  over time shows up. This too is a sample: a key only unsampled rows hold is unknown. A
+  sample cut off (keys more than 8 levels down, more than 200,000 nodes, or more than 2000
+  distinct paths, as when keys are data such as dates) records `listed_depth`, the levels
+  it lists whole (keys are walked a level at a time). A key at such a level is checked as
+  usual; one below them that the sample does not list is read as written, untyped, with
+  an observation that it is unchecked. Keys that skip levels in a cut-off sample are not
+  completed (the error offers what is listed). Each column's query may take 5 s and the
+  whole sampling 60 s; a column not read in time gets no structure (or one from the first
+  rows stored), with a note on stderr.
   Only `pipette catalog` samples; `run` and `describe` without `--catalog` do with
   `--json-rows N`.
   `pipette catalog --conn ... --merge <file>` prints `<file>` with the structure put into
@@ -153,15 +157,17 @@ there too. A field is nullable even in a `not null` column, since a missing key 
 
 When the catalog has the column's structure (above), a dotted path uses it:
 
-- A field every sampled value holds as a number reads as one where a number is used
-  (arithmetic, a comparison with a number, `sum`, `max`, ...: `CAST(specs -> 'panel' ->>
+- A field every sampled value holds as a number reads as one (`CAST(specs -> 'panel' ->>
   'watts' AS numeric)`), and one of booleans as a boolean; a value of another type then
-  fails the cast when the query runs, never silently. Where text is wanted (a text
-  function such as `left` or `lower`, `||`, `like`, a comparison with text, `?? ''`) it
-  is the text it is stored as, as `->>` reads it. A cast casts that text, as
-  `cast(x ->> 'k' as int)` does: 2.5 into an int fails rather than rounding. (jsonb stores
-  a number normalised: `1e2` reads as `100`.) Strings, mixed types, objects and arrays
-  stay text. Explicit `->>` stays text, as in PostgreSQL.
+  fails the cast when the query runs, never silently. It behaves as a column of that
+  type: compared with text (`= '5'`, `between '1' and '9'`, `?? ''`) it is the same
+  error, with the fixes `= 5` and `cast(specs.panel.watts as text)`. Only where text is
+  the one reading (a text function's text argument such as `left` or `lower`, `||`,
+  `like`) is it the text it is stored as. Cast to int, a whole number converts (3, 3.0)
+  and a fraction fails rather than rounding; cast to another type, its text is cast, as
+  `cast(x ->> 'k' as t)` is. (jsonb stores a number as written but normalises an exponent:
+  `1e2` reads as `100`.) Strings, mixed types, objects and arrays stay text. Explicit
+  `->>` stays text, as in PostgreSQL.
 - A path whose keys skip levels reads the one key path that ends with them, and an
   observation names it: `specs.watts` is `specs.panel.watts`. The column may be skipped
   too: `watts`, `plants.watts` (a relation's name or alias), or `site.watts` through a
@@ -169,7 +175,8 @@ When the catalog has the column's structure (above), a dotted path uses it:
   Several: an `unknown_column` error lists them. A path no sampled value holds is an
   `unknown_column` error with the nearest keys; a key the sample missed is read with
   `->>`, which is not checked. A name that means something else is never completed: a
-  column, a relationship, the name or alias of a row in scope, a `let` binding, or a
+  column (one of the source table's, even after `keep` dropped it), a relationship, the
+  name or alias of a row in scope, a `let` binding, or a
   column, derived name or row of an enclosing pipeline (inside `has(...)` a bare `name`
   that is the enclosing row's column stays the error that asks to qualify it, which also
   names the json path).

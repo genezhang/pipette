@@ -21,10 +21,12 @@ const SCOPED: &str = r#"{
         {"path": ["meta", "zip"], "types": ["number"]},
         {"path": ["meta", "flag"], "types": ["boolean"]},
         {"path": ["meta", "x"], "types": ["string"]},
+        {"path": ["meta", "store_id"], "types": ["number"]},
         {"path": ["watts"], "types": ["number"]}]}},
-      {"name": "deep", "type": "jsonb", "nullable": false, "json": {"sampled": 4, "truncated": true, "paths": [
+      {"name": "deep", "type": "jsonb", "nullable": false, "json": {"sampled": 4, "listed_depth": 2, "paths": [
         {"path": ["a"], "types": ["object"]},
-        {"path": ["a", "level"], "types": ["number"]}]}},
+        {"path": ["a", "level"], "types": ["number"]},
+        {"path": ["a", "sub"], "types": ["object"]}]}},
       {"name": "D\"oc", "type": "jsonb", "nullable": false, "json": {"sampled": 4, "paths": [
         {"path": ["k"], "types": ["string"]}]}}],
      "foreign_keys": [{"columns": ["store_id"], "references": "store", "ref_columns": ["id"]}]}
@@ -120,7 +122,7 @@ fn a_number_field_where_text_is_wanted_is_read_as_text() {
     let got = sql(
         "gadget | derive a = left(doc.meta.zip, 3), b = lower(doc.meta.zip), c = length(doc.meta.zip), \
          d = doc.meta.zip || '-', e = split_part(doc.meta.zip, '1', 1), f = concat('z', doc.meta.zip), \
-         g = substring(doc.meta.zip, 1, 2), h = doc.meta.zip ?? 'none' | keep a, b, c, d, e, f, g, h",
+         g = substring(doc.meta.zip, 1, 2) | keep a, b, c, d, e, f, g",
     );
     for want in [
         format!("left({raw}, 3) AS a"),
@@ -129,16 +131,64 @@ fn a_number_field_where_text_is_wanted_is_read_as_text() {
         format!("({raw} || '-') AS d"),
         format!("split_part({raw}, '1', 1) AS e"),
         format!("concat('z', {raw}) AS f"),
-        format!("COALESCE({raw}, 'none') AS h"),
     ] {
         assert!(got.contains(&want), "{want}: {got}");
     }
     assert!(!got.contains("AS numeric"), "{got}");
-    let got = sql(
-        "gadget | filter doc.meta.zip = '02139' or doc.meta.zip like '0%' or doc.meta.zip in ('1', '2') \
-         or doc.meta.zip between '1' and '2' | keep id",
-    );
+    let got = sql("gadget | filter doc.meta.zip like '0%' or doc.meta.zip ilike '1%' | keep id");
     assert!(!got.contains("AS numeric"), "{got}");
+}
+
+#[test]
+fn a_typed_field_compared_with_text_is_an_error_as_for_a_column_of_its_type() {
+    // A number field, as a numeric column: text beside it is refused, never
+    // compared as text ('10' > '9' is false), with both readings offered.
+    for src in [
+        "gadget | filter doc.meta.zip = '5' | keep id",
+        "gadget | filter doc.meta.zip > '9' | keep id",
+        "gadget | filter doc.meta.zip between '1' and '9' | keep id",
+        "gadget | filter doc.meta.zip in ('1', '2') | keep id",
+        "gadget | filter doc.meta.zip same '1' | keep id",
+        "gadget | derive q = doc.meta.zip ?? 'none' | keep q",
+        "gadget | take 3 by doc.meta.zip ?? '' desc | keep id",
+        "gadget | group : m = max(doc.meta.zip ?? '')",
+    ] {
+        let d = error(src);
+        assert_eq!(d.kind, "type_mismatch", "{src}: {d:#?}");
+    }
+    let d = error("gadget | filter doc.meta.zip = '5' | keep id");
+    assert_eq!(
+        d.fixes,
+        [
+            "this is a number: compare it with one, not with the string '5'",
+            "or, to compare the text it is stored as, write `cast(doc.meta.zip as text)`",
+        ]
+    );
+    // A boolean field, as a boolean column.
+    let d = error("gadget | filter doc.meta.flag = 'true' | keep id");
+    assert_eq!(d.kind, "type_mismatch");
+    assert!(
+        d.fixes[0].contains("compare it with true or false"),
+        "{d:#?}"
+    );
+    // Beside a field read as text: an error that offers both casts.
+    let d = error("gadget | filter doc.meta.zip = doc.meta.name | keep id");
+    assert_eq!(d.kind, "type_mismatch");
+    assert!(
+        d.fixes
+            .iter()
+            .any(|f| f.contains("cast(doc.meta.name as num)")),
+        "{d:#?}"
+    );
+    assert!(
+        d.fixes
+            .iter()
+            .any(|f| f.contains("cast(doc.meta.zip as text)")),
+        "{d:#?}"
+    );
+    // Either fix compiles.
+    sql("gadget | filter cast(doc.meta.zip as text) = '5' | keep id");
+    sql("gadget | filter doc.meta.zip = cast(doc.meta.name as num) | keep id");
 }
 
 #[test]
@@ -161,9 +211,13 @@ fn a_cast_of_a_typed_field_casts_its_text_as_sql_does() {
         "gadget | derive i = cast(doc.meta.zip as int), j = doc.meta.zip::int, k = doc.meta.zip::numeric, \
          t = doc.meta.zip::text, f = cast(doc.meta.flag as int) | keep i, j, k, t, f",
     );
+    let n = format!("CAST({raw} AS numeric)");
+    let int = format!(
+        "CASE WHEN {n} = trunc({n}) THEN CAST({n} AS bigint) ELSE CAST({raw} AS bigint) END"
+    );
     for want in [
-        format!("CAST({raw} AS bigint) AS i"),
-        format!("CAST({raw} AS bigint) AS j"),
+        format!("{int} AS i"),
+        format!("{int} AS j"),
         format!("CAST({raw} AS numeric) AS k"),
         format!("CAST({raw} AS text) AS t"),
         // A boolean to int is 1 or 0.
@@ -183,13 +237,60 @@ fn a_path_beyond_a_cut_off_sample_is_read_as_written_untyped() {
         got.contains("CAST(((gadget.deep -> 'a') ->> 'level') AS numeric) > 1"),
         "{got}"
     );
-    // Not listed: as written, text, no refusal.
-    let got = sql("gadget | derive v = deep.a.b.c.d.e.f.g.h.i | keep v");
-    assert!(got.contains("->> 'i') AS v"), "{got}");
+    // Below the listed levels: as written, text, and said to be unchecked.
+    let out = run("gadget | derive v = deep.a.sub.x.y | keep v");
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+    let got = out.sql.expect("sql");
+    assert!(got.contains("->> 'y') AS v"), "{got}");
     assert!(!got.contains("numeric"), "{got}");
-    // Never a completion from a cut-off sample.
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.kind == "json_unchecked"
+                && d.message.contains("lists keys only 2 level(s) down")),
+        "{:#?}",
+        out.diagnostics
+    );
+    // At a listed level a key the sample lacks is still an error: a typo is not read
+    // as null.
+    let d = error("gadget | filter deep.a.levl > 1 | keep id");
+    assert_eq!(d.kind, "unknown_column");
+    assert_eq!(d.candidates[0], "deep.a.level");
+    assert_eq!(
+        error("gadget | filter deep.zz > 1 | keep id").kind,
+        "unknown_column"
+    );
+    // Keys that skip a level are not completed (other paths may end with them),
+    // but the one listed is offered.
+    let d = error("gadget | filter deep.level > 1 | keep id");
+    assert_eq!(d.kind, "unknown_column");
+    assert_eq!(d.candidates, ["deep.a.level"]);
+    // Nor is a bare name.
     let out = run("gadget | filter level > 1 | keep id");
     assert_eq!(out.errors()[0].kind, "unknown_column");
+}
+
+#[test]
+fn a_source_column_that_keep_dropped_is_never_read_as_a_json_key() {
+    for src in [
+        "gadget | keep id, doc | filter store_id = 3 | keep id",
+        "gadget | keep id, doc | filter gadget.store_id = 3 | keep id",
+    ] {
+        let out = run(src);
+        assert_eq!(
+            out.errors()[0].kind,
+            "unknown_column",
+            "{src}: {:#?}",
+            out.diagnostics
+        );
+        assert!(
+            out.diagnostics.iter().all(|d| d.kind != "json_path"),
+            "{src}: {:#?}",
+            out.diagnostics
+        );
+    }
+    // The json path written out is read.
+    sql("gadget | keep id, doc | filter doc.meta.store_id = 3 | keep id");
 }
 
 #[test]

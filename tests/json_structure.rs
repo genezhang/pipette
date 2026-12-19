@@ -239,14 +239,16 @@ fn the_cast_fix_is_not_offered_where_it_does_not_apply() {
 }
 
 #[test]
-fn a_number_field_compared_with_text_is_read_as_the_text_it_is_stored_as() {
-    // As the `->>` it is: a comparison with text compares text.
-    let got = sql("gadget | filter doc.power.watts = '120' | keep id");
-    assert!(
-        got.contains("WHERE ((gadget.doc -> 'power') ->> 'watts') = '120'"),
-        "{got}"
+fn a_number_field_compared_with_a_quoted_number_says_so() {
+    let d = one_error("gadget | filter doc.power.watts = '120' | keep id");
+    assert_eq!(
+        d.fixes,
+        [
+            "this is a number: compare it with one, not with the string '120'",
+            "or, to compare the text it is stored as, write `cast(doc.power.watts as text)`",
+        ]
     );
-    // A numeric column keeps its error, with the fix.
+    // As for a numeric column.
     let d = one_error("gadget | filter id = '120' | keep id");
     assert_eq!(
         d.fixes,

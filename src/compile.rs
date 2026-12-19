@@ -710,23 +710,15 @@ impl CExpr {
     }
 }
 
-/// A typed json field used where text is wanted (a text function, `||`, `like`,
-/// a comparison with text, a cast) is read as the text it is stored as.
+/// A typed json field used where text is unambiguously wanted (a text function's
+/// text argument, `||`, `like`) is read as the text it is stored as. Everywhere
+/// else (comparisons, `??`, sorting, aggregates) it is the number or boolean it
+/// was typed as, and text beside it is the same error as beside such a column.
 fn read_as_text(c: &mut CExpr) {
     if let Some(raw) = c.json_raw.take() {
         let ncols = c.ncols.take();
         *c = *raw;
         c.ncols = ncols;
-    }
-}
-
-/// The two sides of a comparison: a typed json field beside text is read as text.
-fn text_beside(a: &mut CExpr, b: &mut CExpr) {
-    if b.ty == Type::Text {
-        read_as_text(a);
-    }
-    if a.ty == Type::Text {
-        read_as_text(b);
     }
 }
 
@@ -1793,10 +1785,26 @@ impl<'a> Cx<'a> {
         if let Some(def) = shape.path(&keys) {
             return Some(Ok((path.to_vec(), k, Some(def))));
         }
-        // A sample cut off (by depth or size) does not list every path: one it
-        // does not list is read as written, untyped.
-        if shape.truncated {
-            return Some(Ok((path.to_vec(), k, None)));
+        // A sample cut off (by depth or size) lists every key only down to some
+        // level. A key below that level that it does not list is read as written,
+        // untyped, and said to be unchecked; one at a fully listed level is checked.
+        if let Some(depth) = shape.listed_depth {
+            let have = (0..=keys.len())
+                .rev()
+                .find(|&n| n == 0 || shape.path(&keys[..n]).is_some())
+                .unwrap_or(0);
+            if have + 1 > depth {
+                self.err(Diagnostic::warning(
+                    "json_unchecked",
+                    path_span(path),
+                    format!(
+                        "'{}' is read as written and not checked: the catalog's sample of '{}' lists keys only {depth} level(s) down",
+                        path_text(path),
+                        path_text(&path[..k])
+                    ),
+                ));
+                return Some(Ok((path.to_vec(), k, None)));
+            }
         }
         // Keys that skip levels: `doc.risk_level` for `doc.risk.risk_level`, when one
         // path of the column ends with them.
@@ -1810,6 +1818,22 @@ impl<'a> Cx<'a> {
         let col_written = col_written.join(".");
         let span = path_span(path);
         match ends.as_slice() {
+            // A cut-off sample may hold other paths that end with the keys.
+            [def] if shape.truncated() => {
+                self.err(
+                    Diagnostic::error(
+                        "unknown_column",
+                        span,
+                        format!(
+                            "'{}' is not a key path of '{col_text}'; the sample was cut off, so more than '{col_text}.{}' may end with it: write the one meant",
+                            keys.join("."),
+                            def.path.join(".")
+                        ),
+                    )
+                    .candidates(vec![format!("{col_text}.{}", def.path.join("."))]),
+                );
+                Some(Err(()))
+            }
             [def] => {
                 let mut full = path[..k].to_vec();
                 full.extend(def.path.iter().map(|n| Ident {
@@ -1907,6 +1931,25 @@ impl<'a> Cx<'a> {
         if outer || self.lets.contains_key(first) {
             return true;
         }
+        // A column of a source table, even one a `keep` dropped: the name is that
+        // column's, and its absence here is the error to report.
+        let table_col = |e: &Ent, n: &str| {
+            self.cat
+                .table(&e.table)
+                .is_some_and(|t| t.column(n).is_some())
+        };
+        if path.len() == 1 && rel.ents.iter().any(|e| table_col(e, first)) {
+            return true;
+        }
+        if let [q, n] = path {
+            if rel
+                .ents
+                .iter()
+                .any(|e| (e.qual == q.name || e.table == q.name) && table_col(e, &n.name))
+            {
+                return true;
+            }
+        }
         if path.len() == 1 {
             rel.ents.iter().any(|e| e.qual == first || e.table == first)
                 || rel.cols.iter().any(|c| c.qual.as_deref() == Some(first))
@@ -1954,7 +1997,7 @@ impl<'a> Cx<'a> {
                 .json
                 .as_ref()
                 // A cut-off sample cannot say that one path is the only one.
-                .filter(|s| s.known() && !s.truncated)
+                .filter(|s| s.known() && !s.truncated())
         };
         let mut out = Vec::new();
         // This row's json columns (a bare name, or keys from below the column).
@@ -2020,7 +2063,7 @@ impl<'a> Cx<'a> {
                 .last()
                 .map_or_else(|| rel.ents[ent].table.clone(), |h| h.to.clone());
             for c in cat.table(&table).iter().flat_map(|t| &t.columns) {
-                if let Some(shape) = c.json.as_ref().filter(|s| s.known() && !s.truncated) {
+                if let Some(shape) = c.json.as_ref().filter(|s| s.known() && !s.truncated()) {
                     let mut col = path[..n].to_vec();
                     col.push(id(&c.name));
                     add(&mut out, col, shape, &path[n..]);
@@ -5983,6 +6026,29 @@ impl<'a> Cx<'a> {
                     "this is a number: compare it with one, not with the string '{l}'"
                 ));
             }
+            // A boolean compared with a quoted word.
+            let word = match (&a.is_str_lit, &b.is_str_lit) {
+                (_, Some(l)) if a.ty == Type::Bool => Some(l),
+                (Some(l), _) if b.ty == Type::Bool => Some(l),
+                _ => None,
+            };
+            if let Some(l) = word {
+                fixes.push(format!(
+                    "this is a boolean: compare it with true or false, not with the string '{l}'"
+                ));
+            }
+            // A json field typed by its sampled values, beside text: it can be compared
+            // as the text it is stored as, on purpose.
+            for (x, y) in [(a, b), (b, a)] {
+                let typed = x.json_raw.as_ref().and_then(|r| r.json_text);
+                if let (Some(sp), Type::Text) = (typed, y.ty) {
+                    if let Some(text) = self.src.get(sp.0..sp.1) {
+                        fixes.push(format!(
+                            "or, to compare the text it is stored as, write `cast({text} as text)`"
+                        ));
+                    }
+                }
+            }
             if (a.ty == Type::Json) != (b.ty == Type::Json) {
                 fixes.push(
                     "a json value is compared after reading it: as text with `->>` (`x ->> 'k'`, `x ->> 0`), or as a number with `cast(x ->> 'k' as num)`"
@@ -6250,19 +6316,6 @@ impl<'a> Cx<'a> {
                 let (mut a, mut b) = (a, b);
                 if matches!(
                     op,
-                    BinOp::Eq
-                        | BinOp::Ne
-                        | BinOp::Lt
-                        | BinOp::Le
-                        | BinOp::Gt
-                        | BinOp::Ge
-                        | BinOp::Same
-                        | BinOp::Default
-                ) {
-                    text_beside(&mut a, &mut b);
-                }
-                if matches!(
-                    op,
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
                 ) {
                     if self.single(rel, &a) && real_lit(r) {
@@ -6521,10 +6574,7 @@ impl<'a> Cx<'a> {
                 list,
                 negated,
             } => {
-                let mut c = self.expr(rel, expr, ctx);
-                if list.iter().any(|i| matches!(i.kind, ExprKind::Str(_))) {
-                    read_as_text(&mut c);
-                }
+                let c = self.expr(rel, expr, ctx);
                 self.site(ctx, &c, expr.span, &CMP_FIXES);
                 let mut parts = vec![c.clone()];
                 for item in list {
@@ -7157,13 +7207,11 @@ impl<'a> Cx<'a> {
             }
         }
         if let ("between" | "not between", [x, lo, hi]) = (name.name.as_str(), args) {
-            let (mut x, mut lo, mut hi) = (
+            let (x, lo, hi) = (
                 self.expr(rel, x, ctx),
                 self.expr(rel, lo, ctx),
                 self.expr(rel, hi, ctx),
             );
-            text_beside(&mut x, &mut lo);
-            text_beside(&mut x, &mut hi);
             self.comparable(&x, &lo, e.span);
             self.comparable(&x, &hi, e.span);
             let fixes = [
@@ -7245,8 +7293,21 @@ impl<'a> Cx<'a> {
                 _ => None,
             };
             let mut x = self.expr(rel, x, ctx);
-            // A typed json field cast to another type is cast from its text, as
-            // `cast(x ->> 'k' as int)` is: 2.5 into an int fails, it is not rounded.
+            // A number field cast to int: a whole number (3, 3.0, 1e2) converts, and
+            // a fraction fails loudly, as `cast(x ->> 'k' as int)` would; it is not
+            // rounded as a numeric cast to int is.
+            if let (Some(raw), Type::Num, Some((_, Type::Int)), "") =
+                (&x.json_raw, x.ty, target, modifier)
+            {
+                let n = &x.sql;
+                let sql = format!(
+                    "CASE WHEN {n} = trunc({n}) THEN CAST({n} AS bigint) ELSE CAST({} AS bigint) END",
+                    raw.sql
+                );
+                return CExpr::new(sql, 7, Type::Int).with_parts(&[&x]);
+            }
+            // Cast to any other type, a typed json field is cast from its text, as
+            // `cast(x ->> 'k' as t)` is (a boolean field to int stays 1 or 0).
             if let Some((_, to)) = target {
                 if !(x.ty == Type::Bool && to == Type::Int) {
                     read_as_text(&mut x);

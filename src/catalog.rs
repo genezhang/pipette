@@ -121,11 +121,12 @@ pub struct JsonShape {
     /// Non-null values read.
     pub sampled: u64,
     pub paths: Vec<JsonPathDef>,
-    /// The sample was cut off: keys below the depth limit, more nodes than the
-    /// limit, or more distinct paths than the limit (then `paths` is empty). A path
-    /// that is not listed may still exist, so it is read as written, untyped.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub truncated: bool,
+    /// The sample was cut off (keys below the depth limit, more nodes than the
+    /// limit, or more distinct paths than the limit): key paths of at most this many
+    /// keys are all listed, and a longer one may exist unlisted. 0: none is (keys
+    /// that are data, such as dates; `paths` is then empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed_depth: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -154,6 +155,11 @@ impl JsonShape {
     /// column) lists no path, and that is not evidence that a key is absent.
     pub fn known(&self) -> bool {
         self.sampled > 0
+    }
+
+    /// Whether the sample was cut off (see [`JsonShape::listed_depth`]).
+    pub fn truncated(&self) -> bool {
+        self.listed_depth.is_some()
     }
 }
 
