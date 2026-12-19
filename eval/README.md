@@ -344,6 +344,27 @@ These sets were added to test small models trained on Pipette and on SQL
   answers for questions the teacher missed, and repairs of the model's own refused programs.
   `train/recheck.py` replays a teacher's captured conversations through a newer compiler,
   without calling the model.
+- **JSON training databases.** BIRD has no JSON. `train/json_repack.py` copies BIRD's training
+  databases (`bt_<db>` -> `bt_<db>_j`, by `CREATE DATABASE ... TEMPLATE`; the originals are not
+  touched) and moves groups of non-key columns of a few tables into 1-3 jsonb columns each, keyed by
+  the column names, sometimes nested one level (`figures.population.total`), a null as a missing key,
+  some numbers stored as strings. The data is the same, so the gold rows of the training questions
+  still hold; it checks this per table (rebuilt from the json paths, the rows equal the original's) and
+  per question (the gold query, with each repacked table replaced by that rebuild, gives the gold rows
+  on the new database), and drops a question that names a moved column and cannot be checked. Keys,
+  foreign keys, indexed and joined-on columns stay plain. Each new database gets a schema file whose
+  json columns carry their structure (`pipette catalog --merge`) and a description listing their keys
+  with the original columns' descriptions; questions name the new database and schema, and list the
+  paths their gold query names (`json_paths`). Output in `bird/train_json/` (ignored by git):
+
+  ```bash
+  eval "$(python3 bird/setup_bird.py env ROOT)"
+  python3 -I train/json_repack.py --questions bird/train/questions.jsonl --out bird/train_json \
+      --pipette-bin /path/to/pipette [--dbs movies_4,hockey] [--seed 1] [--recreate]
+  python3 run_eval.py --sets bird/train_json/questions.jsonl ...
+  ```
+
+  Databases over `--max-db-mb` (default 2000) are skipped; `--drop` removes the copies.
 - **Training and serving.** `train/sft.py` (LoRA fine-tuning, thinking off as in
   evaluation), `train/merge_lora.py` (merge for GGUF conversion). The trained arms
   (`trained_sql`, `trained_pipette`, `trained_sql_checks`) give the model only the schema
