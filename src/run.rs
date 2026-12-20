@@ -688,6 +688,25 @@ fn execute(
         if p.on_hit != "fail" && p.on_hit != "observe" {
             return Err(format!("probe {}: unknown outcome '{}'", p.kind, p.on_hit));
         }
+        // A value null on every row that reaches it: withheld whatever the
+        // stated policy, observed or not.
+        if let (Some(message), Some(n)) = (&p.all_null, n) {
+            if n >= crate::compile::ALL_NULL_ROWS && k == n {
+                result.failures.push(Failure {
+                    kind: "all_null".to_string(),
+                    span: p.span,
+                    message: message.replace("all n rows", &format!("all {n} rows")),
+                    rows: k,
+                    of: Some(n),
+                    fixes: vec![
+                        "read the value from the column or json path that holds it (the catalog lists a json column's key paths)".to_string(),
+                        "if no row has a value here and that is the answer, test it with `is null` instead".to_string(),
+                        "or give the null rows the value meant for them: `(x ?? 0) > 5`".to_string(),
+                    ],
+                });
+                continue;
+            }
+        }
         if p.on_hit == "fail" {
             if k > 0 {
                 result.failures.push(Failure {

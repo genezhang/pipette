@@ -142,6 +142,11 @@ pub struct JsonPathDef {
     /// Some sampled value whose parent object exists lacks the key.
     #[serde(default, skip_serializing_if = "is_false")]
     pub missing: bool,
+    /// Every string the path holds in the whole table, when it holds only
+    /// strings and few distinct ones over many rows (as a text column's
+    /// `values`): read from the table, not the sample, so it is the full list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<String>>,
 }
 
 impl JsonShape {

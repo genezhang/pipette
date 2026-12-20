@@ -1870,7 +1870,7 @@ fn a_joined_path_is_not_read_from_a_grouped_block() {
 }
 
 #[test]
-fn the_spelling_check_follows_the_position_of_a_sub_pipeline() {
+fn the_spelling_check_runs_inside_a_sub_pipeline_wherever_it_is() {
     let spelling = |src: &str| {
         let out = compile(src, &catalog(), &Options::default());
         assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
@@ -1883,15 +1883,22 @@ fn the_spelling_check_follows_the_position_of_a_sub_pipeline() {
         spelling("orders | filter has(customer | filter region = 'x') | keep id"),
         1
     );
+    // A literal no row holds empties the sub-pipeline's rows, which changes the
+    // answer under `lacks`, `or` and `not in` too.
     assert_eq!(
         spelling("orders | filter lacks(customer | filter region = 'x') | keep id"),
-        0
+        1
     );
     assert_eq!(
         spelling("orders | filter id = 1 or has(customer | filter region = 'x') | keep id"),
+        1
+    );
+    assert_eq!(spelling("orders | filter customer_id not in (customer | filter region = 'x' | keep id) | keep id"), 1);
+    // Inside the sub-pipeline, an `or` still turns it off.
+    assert_eq!(
+        spelling("orders | filter has(customer | filter region = 'x' or region = 'y') | keep id"),
         0
     );
-    assert_eq!(spelling("orders | filter customer_id not in (customer | filter region = 'x' | keep id) | keep id"), 0);
     // A sub-pipeline does not switch the check off for what follows it.
     assert_eq!(
         spelling("customer | filter has(orders | filter id = 1) and region = 'x' | keep id"),

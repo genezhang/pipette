@@ -54,7 +54,16 @@ pub struct Probe {
     /// program in another form, which costs as much as the program itself.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub optional: bool,
+    /// A null probe (`k` nulls of `n` rows): when every one of at least
+    /// [`ALL_NULL_ROWS`] rows is null, the answer is withheld with this message,
+    /// whatever `on_hit` says. A value null on every row it reaches is a wrong
+    /// path or column far more often than a stated choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_null: Option<String>,
 }
+
+/// The fewest rows on which a value null everywhere fails the answer (`all_null`).
+pub const ALL_NULL_ROWS: u64 = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Output {
@@ -288,6 +297,11 @@ fn compile_program(
         fraction_cols: HashSet::new(),
         chasm_lets: HashMap::new(),
         last_chasm: None,
+        bare_groups: Vec::new(),
+        group_row_aggs: 0,
+        json_exact: false,
+        agg_cond: false,
+        filter_rejects: BTreeSet::new(),
     };
     for l in &program.lets {
         let name = &l.name.name;
@@ -512,6 +526,7 @@ fn tie_variant_probe(
         fixes,
         sql: probe_sql,
         optional: true,
+        all_null: None,
     })
 }
 
@@ -600,6 +615,12 @@ struct Col {
     /// Entities whose rows this value ranges over.
     ranges: BTreeSet<usize>,
     values: Option<Vec<String>>,
+    /// A derived or grouped value that is a json object or array (see
+    /// [`CExpr::json_composite`]): still not one value where it is read.
+    json_composite: Option<Box<(String, Vec<String>)>>,
+    /// A derived or grouped value read from a json path of objects and plain
+    /// values (see [`CExpr::json_mixed`]).
+    json_mixed: Option<Box<JsonMixed>>,
 }
 
 #[derive(Debug, Clone)]
@@ -663,6 +684,70 @@ struct CExpr {
     /// A json field typed by its sampled values (`CAST(x ->> 'k' AS numeric)`):
     /// the field as text, which a use that wants text reads instead.
     json_raw: Option<Box<CExpr>>,
+    /// A json field read as text, where its column is a table's: for the checks
+    /// that look a literal up in the data.
+    json_at: Option<Box<JsonAt>>,
+    /// A json field that every sampled value holds as an object or an array, as
+    /// the program wrote it, and the paths of single values below it. Used as one
+    /// value (compared, computed with), it is an error.
+    json_composite: Option<(String, Vec<String>)>,
+    /// Its nulls are the data's: a nullable table column read directly (not from
+    /// the optional side of an outer join), or a json field. Not a null the
+    /// program made (`nullif`, a `case` without `else`, an aggregate).
+    null_src: bool,
+    /// `cast(x as text)` of a text value `x`: the value read, for the lookup of
+    /// a compared literal in the data (`value_spelling`) only.
+    cast_of: Option<Box<CExpr>>,
+    /// A json field read as text (`x ->> 'k'`): the same field as json
+    /// (`x -> 'k'`, its json null as SQL's), which a comparison with json text
+    /// compares.
+    json_value: Option<String>,
+    /// A json path whose sampled values are objects or arrays in some rows and
+    /// plain values in others, read as text: the path as written and the same
+    /// field as json (`doc -> 'label'`), for the error when it is compared with
+    /// json text, whose spelling its text need not share.
+    json_mixed: Option<JsonMixed>,
+}
+
+/// A json path whose sampled values are objects or arrays in some rows and plain
+/// values in others, read as text (see [`CExpr::json_mixed`]).
+#[derive(Debug, Clone)]
+struct JsonMixed {
+    /// The path as written (`doc.label`).
+    written: String,
+    /// The same field as json (`doc -> 'label'`) and as its stored text
+    /// (`doc ->> 'label'`).
+    json: String,
+    text: String,
+    /// Where the program wrote the path, for a fix that rewrites only it.
+    span: Span,
+}
+
+/// Where a json field read as text lives: `table.column`, and the keys.
+#[derive(Debug, Clone)]
+struct JsonAt {
+    table: String,
+    column: String,
+    keys: Vec<String>,
+}
+
+impl JsonAt {
+    /// The field as text in SQL over the table's own rows (a json or jsonb column).
+    fn sql(&self) -> String {
+        let keys: Vec<String> = self.keys.iter().map(|k| str_lit(k)).collect();
+        format!(
+            "json_extract_path_text(CAST({} AS json), {})",
+            qi(&self.column),
+            keys.join(", ")
+        )
+    }
+
+    /// `column.key.key`, each name quoted where a dotted path needs it.
+    fn text(&self) -> String {
+        let mut parts = vec![name_text(&self.column)];
+        parts.extend(self.keys.iter().map(|k| name_text(k)));
+        parts.join(".")
+    }
 }
 
 impl CExpr {
@@ -683,6 +768,12 @@ impl CExpr {
             is_null_lit: false,
             json_text: None,
             json_raw: None,
+            json_at: None,
+            json_composite: None,
+            null_src: false,
+            cast_of: None,
+            json_value: None,
+            json_mixed: None,
         }
     }
 
@@ -752,6 +843,13 @@ struct Site {
     fixes: Vec<String>,
     /// `Some(policy)`: the program stated a policy; report how often it applied.
     observe: Option<String>,
+    /// A `case` whose tests a null makes unknown, so that the row matches no
+    /// `when` and gets the `else` value (written here) or null. `sql` is null
+    /// exactly on such rows. Withheld even when nulls are only observed.
+    case_else: Option<String>,
+    /// Its operand's nulls are the data's (`CExpr::null_src`) and no policy is
+    /// stated for them: a value null on every row there is checked (`all_null`).
+    data: bool,
 }
 
 struct Ctx {
@@ -866,6 +964,18 @@ struct Cx<'a> {
     chasm_lets: HashMap<String, String>,
     /// The unreduced `many_to_many` join at the end of the last pipeline.
     last_chasm: Option<String>,
+    /// Key sets of `group`s with no aggregates (or `distinct`s): the rows are one
+    /// per key there, and the keys as written.
+    bare_groups: Vec<(BTreeSet<u32>, String)>,
+    /// Aggregates compiled over a group's own rows (not over related rows).
+    group_row_aggs: usize,
+    /// Compiling a `->` chain whose keys were checked already.
+    json_exact: bool,
+    /// Compiling an aggregate's `where`.
+    agg_cond: bool,
+    /// Compiling a filter: the columns its top-level conjuncts compare, whose
+    /// null rows it drops whatever else it says.
+    filter_rejects: BTreeSet<u32>,
 }
 
 #[derive(Default, Clone)]
@@ -1209,18 +1319,6 @@ fn starts_with(path: &[String], keys: &[&str]) -> bool {
     path.len() >= keys.len() && path.iter().zip(keys).all(|(a, b)| a == b)
 }
 
-/// `-> 'a' ->> 'b'`: the operators that read `keys` as text.
-fn arrows(keys: &[&str]) -> String {
-    keys.iter()
-        .enumerate()
-        .map(|(i, k)| {
-            let op = if i + 1 == keys.len() { "->>" } else { "->" };
-            format!("{op} {}", str_lit(k))
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn tested_col(rel: &Rel, p: &[Ident]) -> Option<u32> {
     if find(&rel.cols, p).is_empty() {
         if let Some(x) = json_path_of(rel, p) {
@@ -1526,6 +1624,112 @@ fn sub_exprs(e: &Expr) -> Vec<&Expr> {
     }
 }
 
+/// `doc.tags = '["a","b"]'`: an object or array compared with a literal that is
+/// json text compares as json (`CAST(x AS jsonb) = CAST('...' AS jsonb)`), so the
+/// literal's spacing and key order do not decide it. True when it did.
+fn as_json_pair(x: &mut CExpr, lit: &mut CExpr) -> bool {
+    let Some(value) = json_value_of(x) else {
+        return false;
+    };
+    if !lit.is_str_lit.as_deref().is_some_and(json_text_lit) {
+        return false;
+    }
+    x.sql = value;
+    lit.sql = format!("CAST({} AS jsonb)", lit.sql);
+    for c in [&mut *x, &mut *lit] {
+        c.prec = 7;
+        c.ty = Type::Json;
+        c.json_composite = None;
+        c.is_str_lit = None;
+        c.values = None;
+        c.json_at = None;
+    }
+    true
+}
+
+/// `(case ... else e end) = v` or `in (v, ...)`, every `v` a literal that is not
+/// the `else` literal `e` (or there is no `else`): rows that reach the `else` do
+/// not match. A literal is compared as a value (`3` and `3.0` are the same); one
+/// that cannot be compared with it leaves the `case` checked.
+fn case_else_misses(side: &Expr, items: &[Expr]) -> bool {
+    let ExprKind::Case { otherwise, .. } = &side.kind else {
+        return false;
+    };
+    let same = |a: &Expr, b: &Expr| -> Option<bool> {
+        let num = |e: &Expr| match &e.kind {
+            ExprKind::Int(i) => Some(*i as f64),
+            ExprKind::Num(n) => n.parse::<f64>().ok(),
+            _ => None,
+        };
+        match (&a.kind, &b.kind) {
+            (ExprKind::Str(x), ExprKind::Str(y)) => Some(x == y),
+            (ExprKind::Bool(x), ExprKind::Bool(y)) => Some(x == y),
+            _ => Some(num(a)? == num(b)?),
+        }
+    };
+    !items.is_empty()
+        && items.iter().all(|v| {
+            is_literal(v)
+                && !matches!(v.kind, ExprKind::Null)
+                && otherwise.as_ref().is_none_or(|o| same(o, v) == Some(false))
+        })
+}
+
+/// Removes the `case_null_else` site of the `case` at `span` from `range`.
+fn drop_case_site(sites: &mut Vec<Site>, range: std::ops::Range<usize>, span: Span) {
+    let mut i = range.start;
+    let mut end = range.end;
+    while i < end {
+        if sites[i].case_else.is_some() && sites[i].span == span {
+            sites.remove(i);
+            end -= 1;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// The json value compared when `x` meets json text: a field read as text
+/// compares the field itself (`doc -> 'tags'`), never its text cast back to json
+/// (which fails on a row whose field is a plain string). A json value (`doc ->
+/// 'tags'`) is itself, and so is a group key grouped by an object's json value.
+/// `None` for an object or array read as text that has been through something
+/// else (a text function, `??` with no json default, a derived column).
+fn json_value_of(x: &CExpr) -> Option<String> {
+    if let (Some(_), Some(v)) = (&x.json_composite, &x.json_value) {
+        Some(v.clone())
+    } else if x.ty == Type::Json {
+        // Already that (a key grouped by it): as it is.
+        if x.sql.starts_with("NULLIF(CAST(") && x.sql.ends_with(", CAST('null' AS jsonb))") {
+            return Some(x.sql.clone());
+        }
+        Some(json_or_null(&x.sql))
+    } else {
+        None
+    }
+}
+
+/// A json value as jsonb, its json `null` read as SQL's null (as `->>` and `is
+/// null` read it), so that it equals nothing and falls to a `??` default.
+fn json_or_null(sql: &str) -> String {
+    format!("NULLIF(CAST({sql} AS jsonb), CAST('null' AS jsonb))")
+}
+
+/// A string that is a json object or array as written (`'{}'`, `'["a"]'`).
+fn json_text_lit(s: &str) -> bool {
+    let t = s.trim_start();
+    (t.starts_with('{') || t.starts_with('['))
+        && serde_json::from_str::<serde_json::Value>(s).is_ok_and(|v| v.is_object() || v.is_array())
+}
+
+/// The first column path `e` reads, outside sub-pipelines (for a fix's text).
+fn first_path(e: &Expr) -> Option<&Expr> {
+    if matches!(e.kind, ExprKind::Path(_)) {
+        return Some(e);
+    }
+    sub_exprs(e).into_iter().find_map(first_path)
+}
+
 /// Does `e`, or any expression inside it (outside sub-pipelines), satisfy `f`?
 fn any_expr(e: &Expr, f: &dyn Fn(&Expr) -> bool) -> bool {
     f(e) || sub_exprs(e).into_iter().any(|x| any_expr(x, f))
@@ -1610,6 +1814,15 @@ fn listed_holders(cat: &Catalog, got: &str) -> Vec<String> {
                 .is_some_and(|vs| vs.iter().any(|v| v.trim().to_lowercase() == lower));
             if holds {
                 out.push(format!("{}.{}", t.name, c.name));
+            }
+            for p in c.json.iter().flat_map(|j| &j.paths) {
+                let holds = p
+                    .values
+                    .as_ref()
+                    .is_some_and(|vs| vs.iter().any(|v| v.trim().to_lowercase() == lower));
+                if holds {
+                    out.push(format!("{}.{}.{}", t.name, c.name, p.path.join(".")));
+                }
             }
         }
     }
@@ -1717,14 +1930,365 @@ impl<'a> Cx<'a> {
         let Ok((full, k, def)) = self.json_resolve(rel, path)? else {
             return Some(CExpr::unknown());
         };
-        let t = self.expr(rel, &json_chain(&full, k), ctx);
+        let mut t = self.expr_exact(rel, &json_chain(&full, k), ctx);
+        if let Some(def) = def {
+            self.json_meta(rel, &full[..k], def, None, &mut t);
+        }
+        if let Some(m) = &mut t.json_mixed {
+            m.span = path_span(path);
+        }
         let (sql_ty, ty) = match def.and_then(|d| d.scalar()) {
             Some("number") => ("numeric", Type::Num),
             Some("boolean") => ("boolean", Type::Bool),
             _ => return Some(t),
         };
         let mut c = CExpr::new(format!("CAST({} AS {sql_ty})", t.sql), 7, ty).with_parts(&[&t]);
+        c.null_src = t.null_src;
         c.json_raw = Some(Box::new(t));
+        Some(c)
+    }
+
+    /// Compile `e` with the keys of its `->` chains taken as already checked.
+    fn expr_exact(&mut self, rel: &Rel, e: &Expr, ctx: &mut Ctx) -> CExpr {
+        let saved = std::mem::replace(&mut self.json_exact, true);
+        let c = self.expr(rel, e, ctx);
+        self.json_exact = saved;
+        c
+    }
+
+    /// What the sampled structure says about a field read as text (`c`): where
+    /// it lives and its listed values, for the checks of a literal against it, and
+    /// whether every sampled value there is an object or an array. `explicit`: the
+    /// operator the program read it with, for paths written in its own form.
+    fn json_meta(
+        &mut self,
+        rel: &Rel,
+        col: &[Ident],
+        def: &JsonPathDef,
+        explicit: Option<&str>,
+        c: &mut CExpr,
+    ) {
+        if c.ty != Type::Text {
+            return;
+        }
+        let col_written: Vec<String> = col.iter().map(|i| name_text(&i.name)).collect();
+        let col_written = col_written.join(".");
+        let written = |p: &[String]| match explicit {
+            Some(op) => {
+                let n = p.len();
+                let steps: Vec<String> = p
+                    .iter()
+                    .enumerate()
+                    .map(|(i, key)| {
+                        let o = if i + 1 == n { op } else { "->" };
+                        format!("{o} {}", str_lit(key))
+                    })
+                    .collect();
+                format!("{col_written} {}", steps.join(" "))
+            }
+            None => format!("{}.{}", path_text(col), p.join(".")),
+        };
+        if let Some((table, column)) = self.json_column(rel, col) {
+            c.json_at = Some(Box::new(JsonAt {
+                table,
+                column,
+                keys: def.path.clone(),
+            }));
+        }
+        if def.scalar() == Some("string") {
+            c.values = def.values.clone();
+        }
+        let some_composite = def.types.iter().any(|t| t == "object" || t == "array");
+        let all_composite =
+            !def.types.is_empty() && def.types.iter().all(|t| t == "object" || t == "array");
+        // A dotted path only: `doc ->> 'label'` says the text is meant.
+        if some_composite && !all_composite && explicit.is_none() {
+            let mut json = col_written.clone();
+            let mut text = col_written.clone();
+            for (i, k) in def.path.iter().enumerate() {
+                json.push_str(&format!(" -> {}", str_lit(k)));
+                let op = if i + 1 == def.path.len() { "->>" } else { "->" };
+                text.push_str(&format!(" {op} {}", str_lit(k)));
+            }
+            c.json_mixed = Some(JsonMixed {
+                written: written(&def.path),
+                json,
+                text,
+                span: path_span(col),
+            });
+        }
+        let composite =
+            !def.types.is_empty() && def.types.iter().all(|t| t == "object" || t == "array");
+        if composite {
+            let leaves: Vec<String> = self
+                .json_shape(rel, col)
+                .map(|shape| {
+                    shape
+                        .paths
+                        .iter()
+                        .filter(|p| {
+                            p.path.len() > def.path.len()
+                                && starts_with(
+                                    &p.path,
+                                    &def.path.iter().map(String::as_str).collect::<Vec<_>>(),
+                                )
+                                && p.scalar().is_some()
+                        })
+                        .map(|p| written(&p.path))
+                        .take(12)
+                        .collect()
+                })
+                .unwrap_or_default();
+            c.json_composite = Some((written(&def.path), leaves));
+        }
+    }
+
+    /// `doc.label = '{"color":"red"}'` where `label` is an object in some rows and
+    /// a plain value in others: its text is the object as PostgreSQL prints it,
+    /// which json text written otherwise does not equal. Refused, with the
+    /// comparison as json (`doc -> 'label' = ...`), which does not depend on it,
+    /// and as the stored text (`doc ->> 'label'`). A fix is the program's own
+    /// comparison with only the path rewritten, so that it reads the same rows
+    /// (the path may be inside a `scalar(...)`, a `case`, a `coalesce`).
+    /// `x_span`: the operand `x` as written; `list`: the items of an `in` list.
+    fn json_mixed_cmp(
+        &mut self,
+        x: &CExpr,
+        x_span: Span,
+        others: &[&CExpr],
+        op: &str,
+        list: Option<&[Expr]>,
+        span: Span,
+    ) {
+        let Some(m) = &x.json_mixed else {
+            return;
+        };
+        if !others
+            .iter()
+            .filter_map(|o| o.is_str_lit.as_deref())
+            .any(json_text_lit)
+        {
+            return;
+        }
+        let src = |s: Span| self.src.get(s.0..s.1).unwrap_or("").to_string();
+        let inside = span.0 <= m.span.0 && m.span.1 <= span.1;
+        let rewrite = |form: &str| {
+            format!(
+                "{}{form}{}",
+                src((span.0, m.span.0)),
+                src((m.span.1, span.1))
+            )
+        };
+        let (json_fix, text_fix) = if !inside {
+            // Read where it was derived or grouped: the fix is there.
+            (
+                format!(
+                    "to compare the json value, read the field as json where `{}` is read: `{}`",
+                    m.written, m.json
+                ),
+                format!(
+                    "to compare the stored text (which also reaches a string such as '[1]'), read it as text where `{}` is read: `{}`",
+                    m.written, m.text
+                ),
+            )
+        } else {
+            let text_fix = format!(
+                "to compare the stored text (which also reaches a string such as '[1]'): `{}`",
+                rewrite(&m.text)
+            );
+            let json_fix = if x_span != m.span {
+                // Inside a function or a sub-pipeline: json there is not text.
+                format!(
+                    "to compare the json value, compare the field as json (`{}`) with the json text, outside the expression that reads it as text",
+                    m.json
+                )
+            } else if let Some(items) = list {
+                let (json, plain): (Vec<&Expr>, Vec<&Expr>) = items
+                    .iter()
+                    .partition(|i| matches!(&i.kind, ExprKind::Str(t) if json_text_lit(t)));
+                let join =
+                    |v: &[&Expr]| v.iter().map(|i| src(i.span)).collect::<Vec<_>>().join(", ");
+                if plain.is_empty() {
+                    format!("to compare the json value: `{}`", rewrite(&m.json))
+                } else {
+                    let both = format!(
+                        "{} in ({}) or {} in ({})",
+                        m.json,
+                        join(&json),
+                        m.text,
+                        join(&plain)
+                    );
+                    if op == "not in" {
+                        format!(
+                            "to compare the json value (the json items as json, the others as text): `not ({both})`"
+                        )
+                    } else {
+                        format!(
+                            "to compare the json value (the json items as json, the others as text): `({both})`"
+                        )
+                    }
+                }
+            } else {
+                format!("to compare the json value: `{}`", rewrite(&m.json))
+            };
+            (json_fix, text_fix)
+        };
+        let text = m.written.clone();
+        self.err(
+            Diagnostic::error(
+                "json_mixed_path",
+                span,
+                format!(
+                    "`{text}` holds an object or an array in some sampled values and a plain value in others, so a literal that looks like json is ambiguous here: it can mean the json value, or the text stored there"
+                ),
+            )
+            .fix_strings(vec![json_fix, text_fix]),
+        );
+    }
+
+    /// `a` compared with `b`, either one an object or array used as one value.
+    /// (Beside a literal that is json text, [`as_json_pair`] has made both json.)
+    fn scalar_cmp(&mut self, a: &CExpr, b: &CExpr, a_span: Span, b_span: Span) {
+        self.scalar_use(a, a_span);
+        self.scalar_use(b, b_span);
+    }
+
+    /// A json object or array used as one value: compared, computed with, cast.
+    fn scalar_use(&mut self, c: &CExpr, span: Span) {
+        let Some((text, leaves)) = &c.json_composite else {
+            return;
+        };
+        let below = if leaves.is_empty() {
+            String::new()
+        } else {
+            format!("; the single values are below it: {}", leaves.join(", "))
+        };
+        let mut fixes = Vec::new();
+        if let Some(first) = leaves.first() {
+            fixes.push(format!(
+                "compare or compute with one of the values inside it, such as `{first}`"
+            ));
+        }
+        fixes.push("to test that it is there, write `is not null`".to_string());
+        fixes.push(format!(
+            "to compare it with an object or array, compare the field where it is read with json text: `{text} = '[...]'`"
+        ));
+        self.err(
+            Diagnostic::error(
+                "json_not_a_value",
+                span,
+                format!(
+                    "`{text}` is an object or an array in every sampled value, not one value: read as text it is that object's json text ('{{\"key\": ...}}'), which equals no plain value{below}"
+                ),
+            )
+            .candidates(leaves.clone())
+            .fix_strings(fixes),
+        );
+    }
+
+    /// `doc -> 'a' ->> 'b'`, `doc['a'][0]`: the keys of an explicit chain into a
+    /// json column are checked against its sampled structure as a dotted path's
+    /// are, but read exactly as written (no level is filled in). `None`: not such a
+    /// chain, or the column has no structure; compiled as before.
+    fn json_explicit(&mut self, rel: &Rel, e: &Expr, ctx: &mut Ctx) -> Option<CExpr> {
+        // The chain, innermost step first.
+        let mut steps: Vec<(&str, &Expr)> = Vec::new();
+        let mut cur = e;
+        while let ExprKind::Call { name, args } = &cur.kind {
+            match (name.name.as_str(), args.as_slice()) {
+                (op @ ("->" | "->>"), [a, k]) => {
+                    steps.push((op, k));
+                    cur = a;
+                }
+                _ => break,
+            }
+        }
+        steps.reverse();
+        let ExprKind::Path(p) = &cur.kind else {
+            return None;
+        };
+        // The column, and keys a dotted part of the base already names.
+        let (base, k): (Vec<Ident>, usize) = match self.lookup(rel, p) {
+            Found::Col(c, false) if c.ty == Type::Json => (p.clone(), p.len()),
+            Found::None if self.json_prefix(rel, p).is_some() => match self.json_resolve(rel, p)? {
+                Ok((full, k, _)) => (full, k),
+                Err(()) => return Some(CExpr::unknown()),
+            },
+            Found::None if self.navigates_to_json(rel, p) => (p.clone(), p.len()),
+            _ => return None,
+        };
+        // The string keys read before the first `->>` (after it the value is text).
+        let mut keys: Vec<Ident> = Vec::new();
+        let mut last_op = "->";
+        for (op, key) in &steps {
+            let ExprKind::Str(name) = &key.kind else {
+                break;
+            };
+            keys.push(Ident {
+                name: name.clone(),
+                span: key.span,
+            });
+            last_op = op;
+            if *op == "->>" {
+                break;
+            }
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        let shape = self.json_shape(rel, &base[..k])?;
+        let mut full: Vec<Ident> = base.clone();
+        full.extend(keys.iter().cloned());
+        let (checked, k, def) = match self.json_keys(&full, k, shape, Some(last_op)) {
+            Ok(x) => x,
+            Err(()) => return Some(CExpr::unknown()),
+        };
+        // `-> 0` on a field that no sampled value holds as an array reads nothing.
+        if let (Some(def), Some((_, idx))) = (def, steps.get(keys.len())) {
+            let indexed = matches!(idx.kind, ExprKind::Int(_)) && last_op == "->";
+            if indexed && !def.types.is_empty() && !def.types.iter().any(|t| t == "array") {
+                let text = self
+                    .src
+                    .get(cur.span.0..idx.span.1)
+                    .unwrap_or("this")
+                    .to_string();
+                self.err(
+                    Diagnostic::error(
+                        "json_not_an_array",
+                        idx.span,
+                        format!(
+                            "`{text}` takes an array element, but every sampled value of '{}.{}' is {}, so it reads null",
+                            path_text(&checked[..k]),
+                            def.path.join("."),
+                            def.types.join(" or ")
+                        ),
+                    )
+                    .fixes(&["name a key of the object instead (`-> 'key'`)"]),
+                );
+                return Some(CExpr::unknown());
+            }
+        }
+        // The checked chain, with the steps after it as written.
+        let mut chain = json_chain_ops(&checked, k, last_op == "->>");
+        for (op, key) in &steps[keys.len()..] {
+            chain = Expr {
+                span: (chain.span.0, key.span.1),
+                kind: ExprKind::Call {
+                    name: Ident {
+                        name: op.to_string(),
+                        span: key.span,
+                    },
+                    args: vec![chain, (*key).clone()],
+                },
+            };
+        }
+        let mut c = self.expr_exact(rel, &chain, ctx);
+        if c.nullable {
+            c.ncols = json_field_id(rel, e).map(|id| BTreeSet::from([id]));
+        }
+        if let (Some(def), true) = (def, steps.len() == keys.len()) {
+            self.json_meta(rel, &checked[..k], def, Some(last_op), &mut c);
+        }
         Some(c)
     }
 
@@ -1781,10 +2345,43 @@ impl<'a> Cx<'a> {
         let Some(shape) = self.json_shape(rel, &path[..k]) else {
             return Some(Ok((path.to_vec(), k, None)));
         };
+        Some(self.json_keys(path, k, shape, None))
+    }
+
+    /// The keys `path[k..]` of the json column `path[..k]`, checked against the
+    /// column's sampled structure (see [`Self::json_resolve`]). `explicit`: the
+    /// keys were written with `->` / `->>` (the operator of the last one), so
+    /// they are read exactly as written: a path that skips levels is an error
+    /// that offers the full path, not a completion.
+    fn json_keys(
+        &mut self,
+        path: &[Ident],
+        k: usize,
+        shape: &'a JsonShape,
+        explicit: Option<&str>,
+    ) -> Result<(Vec<Ident>, usize, Option<&'a JsonPathDef>), ()> {
         let keys: Vec<&str> = path[k..].iter().map(|i| i.name.as_str()).collect();
         if let Some(def) = shape.path(&keys) {
-            return Some(Ok((path.to_vec(), k, Some(def))));
+            return Ok((path.to_vec(), k, Some(def)));
         }
+        let col_written: Vec<String> = path[..k].iter().map(|i| name_text(&i.name)).collect();
+        let col_written = col_written.join(".");
+        // A path as the program writes it: dotted, or in the operators it used.
+        let written = |p: &[String]| match explicit {
+            Some(op) => {
+                let n = p.len();
+                let steps: Vec<String> = p
+                    .iter()
+                    .enumerate()
+                    .map(|(i, key)| {
+                        let o = if i + 1 == n { op } else { "->" };
+                        format!("{o} {}", str_lit(key))
+                    })
+                    .collect();
+                format!("{col_written} {}", steps.join(" "))
+            }
+            None => format!("{}.{}", path_text(&path[..k]), p.join(".")),
+        };
         // A sample cut off (by depth or size) lists every key only down to some
         // level. A key below that level that it does not list is read as written,
         // untyped, and said to be unchecked; one at a fully listed level is checked.
@@ -1811,7 +2408,7 @@ impl<'a> Cx<'a> {
                         path_text(&path[..k])
                     ),
                 ));
-                return Some(Ok((path.to_vec(), k, None)));
+                return Ok((path.to_vec(), k, None));
             }
         }
         // Keys that skip levels: `doc.risk_level` for `doc.risk.risk_level`, when one
@@ -1822,8 +2419,6 @@ impl<'a> Cx<'a> {
             .filter(|p| p.path.len() > keys.len() && ends_with(&p.path, &keys))
             .collect();
         let col_text = path_text(&path[..k]);
-        let col_written: Vec<String> = path[..k].iter().map(|i| name_text(&i.name)).collect();
-        let col_written = col_written.join(".");
         let span = path_span(path);
         match ends.as_slice() {
             // A cut-off sample may hold other paths that end with the keys.
@@ -1838,9 +2433,35 @@ impl<'a> Cx<'a> {
                             def.path.join(".")
                         ),
                     )
-                    .candidates(vec![format!("{col_text}.{}", def.path.join("."))]),
+                    .candidates(vec![written(&def.path)]),
                 );
-                Some(Err(()))
+                Err(())
+            }
+            // Written with `->`: the keys are what was meant, so a level they skip is
+            // not filled in; the one path that ends with them is offered.
+            [def] if explicit.is_some() => {
+                self.err(
+                    Diagnostic::error(
+                        "unknown_column",
+                        span,
+                        format!(
+                            "'{col_text}' has no key path '{}': none of the {} sampled values holds '{}' at that level; the one path that ends with it is '{col_text}.{}'",
+                            keys.join("."),
+                            shape.sampled,
+                            keys[keys.len() - 1],
+                            def.path.join(".")
+                        ),
+                    )
+                    .candidates(vec![written(&def.path)])
+                    .fix_strings(vec![
+                        format!("write the full path: `{}`", written(&def.path)),
+                        format!(
+                            "if values outside the sample hold it at that level, read it unchecked: `jsonb_extract_path_text({col_written}, {})`",
+                            keys.iter().map(|k| str_lit(k)).collect::<Vec<_>>().join(", ")
+                        ),
+                    ]),
+                );
+                Err(())
             }
             [def] => {
                 let mut full = path[..k].to_vec();
@@ -1849,16 +2470,22 @@ impl<'a> Cx<'a> {
                     span,
                 }));
                 self.json_completed(path, &full, shape.sampled);
-                Some(Ok((full, k, Some(def))))
+                Ok((full, k, Some(def)))
             }
             [] => {
-                let all: Vec<String> = shape
-                    .paths
-                    .iter()
-                    .map(|p| format!("{col_text}.{}", p.path.join(".")))
-                    .collect();
+                let all: Vec<String> = shape.paths.iter().map(|p| written(&p.path)).collect();
                 let last = keys[keys.len() - 1];
-                let mut candidates = near(last, &all);
+                let mut candidates: Vec<String> = {
+                    let dotted: Vec<String> = shape
+                        .paths
+                        .iter()
+                        .map(|p| format!("{col_text}.{}", p.path.join(".")))
+                        .collect();
+                    near(last, &dotted)
+                        .into_iter()
+                        .filter_map(|c| dotted.iter().position(|d| *d == c).map(|i| all[i].clone()))
+                        .collect()
+                };
                 if candidates.is_empty() {
                     // The keys under the deepest part of the path that exists.
                     let have = (0..keys.len())
@@ -1869,7 +2496,7 @@ impl<'a> Cx<'a> {
                         .paths
                         .iter()
                         .filter(|p| p.path.len() == have + 1 && starts_with(&p.path, &keys[..have]))
-                        .map(|p| format!("{col_text}.{}", p.path.join(".")))
+                        .map(|p| written(&p.path))
                         .take(10)
                         .collect();
                 }
@@ -1887,21 +2514,21 @@ impl<'a> Cx<'a> {
                         shape.sampled
                     ),
                 };
+                let quoted: Vec<String> = keys.iter().map(|k| str_lit(k)).collect();
+                // `->>` is checked as a dotted path is; this function is not.
+                let escape = format!(
+                    "if values outside the sample hold it, read it unchecked: `jsonb_extract_path_text({col_written}, {})`",
+                    quoted.join(", ")
+                );
                 self.err(
                     Diagnostic::error("unknown_column", span, message)
-                    .candidates(candidates)
-                    .fix_strings(vec![format!(
-                        "if values outside the sample hold it, read it with `->>`: `{col_written} {}`",
-                        arrows(&keys)
-                    )]),
+                        .candidates(candidates)
+                        .fix_strings(vec![escape]),
                 );
-                Some(Err(()))
+                Err(())
             }
             many => {
-                let c: Vec<String> = many
-                    .iter()
-                    .map(|p| format!("{col_text}.{}", p.path.join(".")))
-                    .collect();
+                let c: Vec<String> = many.iter().map(|p| written(&p.path)).collect();
                 self.err(
                     Diagnostic::error(
                         "unknown_column",
@@ -1914,7 +2541,7 @@ impl<'a> Cx<'a> {
                     )
                     .candidates(c),
                 );
-                Some(Err(()))
+                Err(())
             }
         }
     }
@@ -2097,6 +2724,9 @@ impl<'a> Cx<'a> {
                 self.json_completed(path, full, *sampled);
                 let before = self.diags.len();
                 let mut c = self.json_field(rel, full, ctx)?;
+                if let Some(m) = &mut c.json_mixed {
+                    m.span = path_span(path);
+                }
                 // What the program wrote is what a diagnostic about the field names.
                 let (written, read) = (path_text(path), path_text(full));
                 for d in &mut self.diags[before..] {
@@ -2182,7 +2812,17 @@ impl<'a> Cx<'a> {
     /// none, or its sample held no value.
     fn json_shape(&self, rel: &Rel, col: &[Ident]) -> Option<&'a JsonShape> {
         let cat: &'a Catalog = self.cat;
-        let (table, column) = match self.lookup(rel, col) {
+        let (table, column) = self.json_column(rel, col)?;
+        cat.table(&table)?
+            .column(&column)?
+            .json
+            .as_ref()
+            .filter(|s| s.known())
+    }
+
+    /// The table and column of the json column `col` names (see [`Self::json_shape`]).
+    fn json_column(&self, rel: &Rel, col: &[Ident]) -> Option<(String, String)> {
+        Some(match self.lookup(rel, col) {
             Found::Col(c, false) => {
                 let (e, name) = c.origin.clone()?;
                 (rel.ents.get(e)?.table.clone(), name)
@@ -2200,12 +2840,7 @@ impl<'a> Cx<'a> {
                 _ => return None,
             },
             _ => return None,
-        };
-        cat.table(&table)?
-            .column(&column)?
-            .json
-            .as_ref()
-            .filter(|s| s.known())
+        })
     }
 
     /// The path follows relationships to a json column (navigation then reports a
@@ -2495,6 +3130,8 @@ impl<'a> Cx<'a> {
                 origin: Some((0, c.name.clone())),
                 ranges: BTreeSet::from([0]),
                 values: c.values.clone(),
+                json_composite: None,
+                json_mixed: None,
             });
         }
         let keys = t
@@ -2625,6 +3262,8 @@ impl<'a> Cx<'a> {
                 origin: None,
                 ranges: BTreeSet::from([0]),
                 values: None,
+                json_composite: None,
+                json_mixed: None,
             });
         }
         let keys = if key {
@@ -3574,6 +4213,8 @@ impl<'a> Cx<'a> {
                     // An inner join says that rows without a match go; the
                     // count is reported, and `keep_left` is how to keep them.
                     observe: Some("join: rows with no match are left out".into()),
+                    case_else: None,
+                    data: false,
                 };
                 self.flush_sites(&left.block, vec![site]);
             }
@@ -3941,6 +4582,7 @@ impl<'a> Cx<'a> {
                 kind,
                 "value_elsewhere" | "value_absent" | "value_range" | "parent_over_children"
             ),
+            all_null: None,
         });
     }
 
@@ -3966,10 +4608,24 @@ impl<'a> Cx<'a> {
             }
             seen.push(key);
             if self.depth > 0 {
+                // Its tests' own operands are reported as sites already.
+                if s.case_else.is_some() {
+                    continue;
+                }
                 self.null_site_unprobed(&s);
                 continue;
             }
             let mut s = s;
+            if let Some(otherwise) = s.case_else.clone() {
+                // Not a policy that observing nulls can state: the rows were put
+                // into a branch that was written for other values.
+                if !self.opts.static_nulls {
+                    self.case_else_probe(block, &s, &otherwise);
+                }
+                continue;
+            }
+            // Only where no policy is stated, and the nulls are the data's.
+            let check_all_null = s.data && s.observe.is_none();
             if self.opts.observe_nulls && s.observe.is_none() {
                 s.observe = Some(format!("no policy stated: those rows {}", s.effect));
             }
@@ -3990,6 +4646,13 @@ impl<'a> Cx<'a> {
                 "SELECT COUNT(*) - COUNT(p) AS k, COUNT(*) AS n FROM ({}) q",
                 block.render(&format!("{} AS p", s.sql), " ")
             );
+            let all_null = check_all_null.then(|| {
+                    let text = self.src.get(s.span.0..s.span.1).unwrap_or("this").trim();
+                    format!(
+                        "`{text}` is null on all n rows that reach it here, so what it is used for has no value to work with; check the column or json path (a key that no value holds reads as null on every row)"
+                    )
+                });
+            let before = self.probes.len();
             match &s.observe {
                 Some(policy) => self.probe(
                     "null_policy",
@@ -4011,7 +4674,40 @@ impl<'a> Cx<'a> {
                     sql,
                 ),
             }
+            if self.probes.len() > before {
+                if let Some(p) = self.probes.last_mut() {
+                    p.all_null = all_null;
+                }
+            }
         }
+    }
+
+    /// `case when x > 5 then 'high' else 'low' end` over rows where `x` is null:
+    /// no `when` is true, so they get the `else` value (or null), which was
+    /// written for other values. The probe counts those rows; `s.sql` is null
+    /// exactly on them.
+    /// It fails only when rows with every tested value present reach the `else`
+    /// too: an `else` that only the null rows reach is where the program put them.
+    fn case_else_probe(&mut self, block: &Block, s: &Site, otherwise: &str) {
+        let sql = format!(
+            "SELECT CASE WHEN COUNT(*) FILTER (WHERE p = 2) > 0 THEN COUNT(*) FILTER (WHERE p = 1) ELSE 0 END AS k, COUNT(*) AS n FROM ({}) q",
+            block.render(&format!("{} AS p", s.sql), " ")
+        );
+        let goes = if otherwise.is_empty() {
+            "the null a `case` without `else` gives".to_string()
+        } else {
+            format!("the `else` value {otherwise}")
+        };
+        self.probe(
+            "case_null_else",
+            "fail",
+            s.span,
+            format!(
+                "k of n rows match no `when` of this `case` only because a value it tests is null, so they get {goes}, which rows with their own values there also get: the two are mixed"
+            ),
+            s.fixes.clone(),
+            sql,
+        );
     }
 
     // ---- pipelines and stages ---------------------------------------------
@@ -4339,7 +5035,18 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn stage_inner(&mut self, mut rel: Rel, st: &Stage) -> Rel {
+    /// A stage's expressions are values (a derived column, a sort or group key, an
+    /// aggregate), not a filter's condition, wherever the pipeline is (a
+    /// sub-pipeline in a filter's `has (...)` included): the filter stage and an
+    /// aggregate's `where` say otherwise for their own conditions.
+    fn stage_inner(&mut self, rel: Rel, st: &Stage) -> Rel {
+        let positive = std::mem::replace(&mut self.positive, false);
+        let out = self.stage_at(rel, st);
+        self.positive = positive;
+        out
+    }
+
+    fn stage_at(&mut self, mut rel: Rel, st: &Stage) -> Rel {
         match &st.kind {
             StageKind::Filter(e) => {
                 let sub = has_sub(e);
@@ -4348,18 +5055,23 @@ impl<'a> Cx<'a> {
                 }
                 let mut ctx = Ctx::row("get an unknown comparison, so the filter drops them");
                 null_tests(e, &rel, &mut ctx.ack);
+                // A row the filter drops for a null anyway never shows what a
+                // `case` in another conjunct gave it.
+                let mut rejected = BTreeSet::new();
+                null_rejecting_conjuncts(e, &rel, &mut rejected);
+                not_null_conjuncts_b(e, &rel, &mut rejected);
+                let saved_rejected = std::mem::replace(&mut self.filter_rejects, rejected);
                 // At the top level a conjunct that matches nothing empties the
-                // answer. In a sub-pipeline that is so only where the enclosing
-                // expression says it is (`has` in an `and` chain, not `lacks`).
+                // answer. In a sub-pipeline it empties the sub-pipeline's rows,
+                // which changes the answer wherever the sub-pipeline is (`has`,
+                // `lacks`, `scalar`, an aggregate): a literal no row holds is as
+                // wrong there.
                 let outer = self.positive;
-                self.positive = if self.depth > 0 {
-                    outer
-                } else {
-                    rel.block.phase == Phase::Rows || rel.block.phase == Phase::Grouped
-                };
+                self.positive = rel.block.phase == Phase::Rows || rel.block.phase == Phase::Grouped;
                 let c = self.hosting(&rel, |cx| cx.expr(&rel, e, &mut ctx));
                 self.take_joins(&mut rel.block);
                 self.positive = outer;
+                self.filter_rejects = saved_rejected;
                 if c.ty != Type::Bool && c.ty != Type::Unknown {
                     self.err(Diagnostic::error(
                         "type_mismatch",
@@ -4480,6 +5192,8 @@ impl<'a> Cx<'a> {
                         origin: None,
                         ranges: c.ranges.clone(),
                         values: None,
+                        json_composite: c.json_composite.clone().map(Box::new),
+                        json_mixed: c.json_mixed.clone().map(Box::new),
                     });
                     if std::mem::take(&mut self.saw_window) {
                         fresh.push(name.name.clone());
@@ -4814,6 +5528,8 @@ impl<'a> Cx<'a> {
                         }
                         .into(),
                     ),
+                    case_else: None,
+                    data: false,
                 });
             }
             if c.nullable && k.nulls.is_none() {
@@ -4831,6 +5547,8 @@ impl<'a> Cx<'a> {
                         },
                         fixes: vec!["add `nulls: first` or `nulls: last` to the sort key".into()],
                         observe: None,
+                        case_else: None,
+                        data: false,
                     });
                 }
             }
@@ -5173,6 +5891,8 @@ impl<'a> Cx<'a> {
                             "`nulls: drop` leaves those rows out".into(),
                         ],
                         observe: None,
+                        case_else: None,
+                        data: false,
                     }),
                     Some(GroupNulls::Group) => sites.push(Site {
                         span: k.expr.span,
@@ -5181,6 +5901,8 @@ impl<'a> Cx<'a> {
                         effect: String::new(),
                         fixes: vec![],
                         observe: Some("nulls: group".into()),
+                        case_else: None,
+                        data: false,
                     }),
                     Some(GroupNulls::Same) => {}
                     Some(GroupNulls::Drop) => {
@@ -5191,6 +5913,8 @@ impl<'a> Cx<'a> {
                             effect: String::new(),
                             fixes: vec![],
                             observe: Some("nulls: drop".into()),
+                            case_else: None,
+                            data: false,
                         });
                         drops.push(format!("{} IS NOT NULL", paren(&c, 4)));
                         nullable = false;
@@ -5199,6 +5923,15 @@ impl<'a> Cx<'a> {
             }
             if let Some(id) = c.col {
                 group_ids.insert(id);
+            }
+            // An object or array is grouped as json: by value, not by how its text
+            // is spelled, and a string "[]" apart from the array `[]`.
+            if c.json_composite.is_some() {
+                if let Some(v) = json_value_of(&c) {
+                    c.sql = v;
+                    c.ty = Type::Json;
+                    c.prec = 7;
+                }
             }
             group_by.push(paren(&c, 4));
             let id = self.col_id();
@@ -5212,6 +5945,8 @@ impl<'a> Cx<'a> {
                 origin: c.origin.clone(),
                 ranges: c.ranges.clone(),
                 values: c.values.clone(),
+                json_composite: c.json_composite.clone().map(Box::new),
+                json_mixed: c.json_mixed.clone().map(Box::new),
             });
         }
         // `group h = qty / 2`: `/` keeps the fraction, so this makes a group per
@@ -5261,6 +5996,19 @@ impl<'a> Cx<'a> {
             keys_sql: group_by.clone(),
             one_row,
         };
+        // `group k | group k : n = count()`: the first group left one row per `k`,
+        // so every group here is one row and every count is 1.
+        let regrouped = rel
+            .keys
+            .iter()
+            .filter(|k| !k.is_empty() && k.iter().all(|id| group_ids.contains(id)))
+            .find_map(|k| {
+                self.bare_groups
+                    .iter()
+                    .find(|(s, _)| s == k)
+                    .map(|(_, t)| t.clone())
+            });
+        let aggs_before = self.group_row_aggs;
         let saved_scope = std::mem::replace(&mut self.group, scope);
         let mut ctx = Ctx::row("make the comparison unknown");
         ctx.group_cols = Some(group_ids);
@@ -5298,10 +6046,40 @@ impl<'a> Cx<'a> {
                 origin: None,
                 ranges: BTreeSet::new(),
                 values: None,
+                json_composite: None,
+                json_mixed: None,
             });
         }
         self.flush_sites(&rel.block, std::mem::take(&mut ctx.sites));
+        if let (Some(first), true) = (&regrouped, self.group_row_aggs > aggs_before) {
+            let what = if written { "group" } else { "distinct" };
+            let keys_text = self.group.keys_text.join(", ");
+            let fix = if first.is_empty() {
+                format!("aggregate in the first group: `group {keys_text} : n = count()`")
+            } else {
+                format!("aggregate in the first group: `group {first} : n = count()`")
+            };
+            self.err(
+                Diagnostic::error(
+                    "regroup_one_row",
+                    span,
+                    format!(
+                        "an earlier `group` with no aggregates (or `distinct`) left one row per {}, and this {what} is by the same keys, so each of its groups is one row: every count is 1 and every sum or average is the row's own value",
+                        if first.is_empty() { "key" } else { first.as_str() }
+                    ),
+                )
+                .fix_strings(vec![
+                    fix,
+                    "or, to count the distinct values, group by fewer keys than the first group".to_string(),
+                ]),
+            );
+        }
         self.group = saved_scope;
+        if aggs.is_empty() && !keys.is_empty() {
+            let text = self.src.get(span.0..span.1).unwrap_or("").trim();
+            let text = text.strip_prefix("group").map_or("", str::trim).to_string();
+            self.bare_groups.push((key_ids.clone(), text));
+        }
         rel.block.group_by = Some(group_by);
         rel.block.phase = Phase::Grouped;
         rel.cols = new_cols;
@@ -5545,10 +6323,23 @@ impl<'a> Cx<'a> {
             effect: ctx.effect.to_string(),
             fixes: fixes.iter().map(|s| s.to_string()).collect(),
             observe: None,
+            case_else: None,
+            data: operand.null_src && !operand.has_agg,
         });
     }
 
-    fn ground(&mut self, col: &CExpr, lit: &CExpr, span: Span) {
+    /// `col_span`: the compared value as the program wrote it; `list`: the
+    /// literals of an `in (...)` it belongs to, as written.
+    /// `op`: the comparison as written (`=`, `!=`, `in`, `not in`).
+    fn ground(
+        &mut self,
+        col: &CExpr,
+        lit: &CExpr,
+        span: Span,
+        col_span: Span,
+        op: &str,
+        list: Option<&str>,
+    ) {
         let (Some(values), Some(got)) = (&col.values, &lit.is_str_lit) else {
             return;
         };
@@ -5556,7 +6347,11 @@ impl<'a> Cx<'a> {
             return;
         }
         // Another column may list it: the literal was looked up in the wrong one.
-        let here = col.base.as_ref().map(|(t, c)| format!("{t}.{c}"));
+        let here = match (&col.base, &col.json_at) {
+            (Some((t, c)), _) => Some(format!("{t}.{c}")),
+            (None, Some(at)) => Some(format!("{}.{}", at.table, at.text())),
+            (None, None) => None,
+        };
         let elsewhere: Vec<String> = listed_holders(self.cat, got)
             .into_iter()
             .filter(|w| Some(w) != here.as_ref())
@@ -5570,12 +6365,53 @@ impl<'a> Cx<'a> {
                 elsewhere.join(", ")
             )
         };
+        // A json field's list is all it holds: say what that is.
+        let (what, listing) = match &col.json_at {
+            Some(at) if col.base.is_none() => {
+                let all: Vec<String> = values.iter().map(|v| str_lit(v)).collect();
+                (
+                    format!("the known values of '{}' in '{}'", at.text(), at.table),
+                    format!(" (it holds {})", all.join(", ")),
+                )
+            }
+            _ => ("this column's known values".to_string(), String::new()),
+        };
+        let name = self
+            .src
+            .get(col_span.0..col_span.1)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("<column>")
+            .to_string();
+        let folded = |v: &str| v.trim().to_lowercase();
+        let fix = match values.iter().find(|v| folded(v) == folded(got)) {
+            // Written in another letter case or with spaces: the stored value.
+            Some(stored) => format!("use the value as it is stored: {}", str_lit(stored)),
+            // The list is the catalog's reading of the table: a value added since
+            // is compared without it (a cast is not checked against the list).
+            None => match list {
+                Some(items) => format!(
+                    "if rows added after the catalog was read hold it, compare without the list: `cast({name} as text) {op} ({items})`"
+                ),
+                None => format!(
+                    "if rows added after the catalog was read hold it, compare without the list: `cast({name} as text) {op} {}`",
+                    str_lit(got)
+                ),
+            },
+        };
+        let effect = match op {
+            "=" => "so the comparison would match nothing",
+            "in" => "so it matches no row",
+            "not in" => "so it leaves out no row",
+            _ => "so the comparison would be true on every row that has a value",
+        };
         let d = Diagnostic::error(
             "unknown_value",
             span,
-            format!("'{got}' is not one of this column's known values, so the comparison would match nothing{also}"),
+            format!("'{got}' is not one of {what}{listing}, {effect}{also}"),
         )
-        .candidates(nearest(got, values));
+        .candidates(nearest(got, values))
+        .fix_strings(vec![fix]);
         self.err(d);
     }
 
@@ -5585,30 +6421,46 @@ impl<'a> Cx<'a> {
     /// around it; a value that is simply absent is not reported.
     fn ground_on_data(&mut self, rel: &Rel, col: &CExpr, lit: &CExpr, span: Span) {
         let Some(got) = &lit.is_str_lit else { return };
-        if col.values.is_some() || col.ty != Type::Text {
+        // Under a cast to text the list no longer decides (`ground`): the data does.
+        let (col, cast) = match col.cast_of.as_deref() {
+            Some(x) => (x, true),
+            None => (col, false),
+        };
+        if (col.values.is_some() && !cast) || col.ty != Type::Text {
             return;
         }
         let base = col.base.clone().or_else(|| {
             let (ent, name) = col.origin.as_ref()?;
             Some((rel.ents.get(*ent)?.table.clone(), name.clone()))
         });
-        let Some((table, column)) = base else { return };
+        // The table, the column read, how to name the value, and the value as
+        // text over the table's rows.
+        let on_json = base.is_none();
+        let (table, read, column, value) = match (base, &col.json_at) {
+            (Some((table, column)), _) => {
+                let value = format!("CAST({} AS text)", qi(&column));
+                (table, column.clone(), column, value)
+            }
+            // A json field read as text (`doc.kind`, `doc ->> 'kind'`).
+            (None, Some(at)) => (at.table.clone(), at.column.clone(), at.text(), at.sql()),
+            (None, None) => return,
+        };
         if self
             .cat
             .table(&table)
-            .is_none_or(|t| t.column(&column).is_none())
+            .is_none_or(|t| t.column(&read).is_none())
         {
             return;
         }
         // Where else the value is: wherever the comparison is (an aggregate's
         // condition, a `case`), since it only reports.
-        self.locate_literal(&table, &column, got, span);
+        self.locate_literal(&table, &column, &value, got, span);
         if !self.positive {
             return;
         }
-        let (t, c, v) = (qi(&table), qi(&column), str_lit(got));
+        let (t, c, v) = (qi(&table), value, str_lit(got));
         let sql = format!(
-            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {t} WHERE CAST({c} AS text) = {v}) THEN 0 ELSE COUNT(*) END AS k, NULL AS n, string_agg(quote_literal(x.v), ', ') AS hint FROM (SELECT DISTINCT CAST({c} AS text) AS v FROM {t} WHERE lower(btrim(CAST({c} AS text))) = lower(btrim({v})) LIMIT 5) x"
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {t} WHERE {c} = {v}) THEN 0 ELSE COUNT(*) END AS k, NULL AS n, string_agg(quote_literal(x.v), ', ') AS hint FROM (SELECT DISTINCT {c} AS v FROM {t} WHERE lower(btrim({c})) = lower(btrim({v})) LIMIT 5) x"
         );
         self.probe(
             "value_spelling",
@@ -5621,6 +6473,18 @@ impl<'a> Cx<'a> {
             ],
             sql,
         );
+        // Where the check was added later (a sub-pipeline, an aggregate's `where`,
+        // a json field, whose lookup reads every document), a lookup the server
+        // cannot finish in time is skipped, not a failure.
+        if self.depth > 0 || self.agg_cond || on_json {
+            if let Some(p) = self
+                .probes
+                .last_mut()
+                .filter(|p| p.kind == "value_spelling")
+            {
+                p.optional = true;
+            }
+        }
     }
 
     /// Where does a literal that the column may not hold occur instead? Two
@@ -5633,9 +6497,11 @@ impl<'a> Cx<'a> {
     /// are `optional`: they run under the runner's short limit.
     /// `value_absent` (`explain`: run only after an answer that is empty, zero
     /// or null) says that no row has it.
-    fn locate_literal(&mut self, table: &str, column: &str, got: &str, span: Span) {
-        let (t, c, v) = (qi(table), qi(column), str_lit(got));
-        let present = format!("EXISTS (SELECT 1 FROM {t} WHERE CAST({c} AS text) = {v})");
+    /// `value` is the column (or json field) as text in SQL over the table's rows,
+    /// `column` its name in messages.
+    fn locate_literal(&mut self, table: &str, column: &str, value: &str, got: &str, span: Span) {
+        let (t, c, v) = (qi(table), value, str_lit(got));
+        let present = format!("EXISTS (SELECT 1 FROM {t} WHERE {c} = {v})");
         self.probe(
             "value_absent",
             "explain",
@@ -5730,7 +6596,7 @@ impl<'a> Cx<'a> {
         // Values of the column that contain the literal or that it contains
         // (one scan, read once).
         let near = format!(
-            "SELECT DISTINCT s.v FROM (SELECT CAST({c} AS text) AS v FROM {t}) s \
+            "SELECT DISTINCT s.v FROM (SELECT {c} AS v FROM {t}) s \
              WHERE strpos(lower(s.v), lower({v})) > 0 \
              OR (length(btrim(s.v)) >= 4 AND strpos(lower({v}), lower(btrim(s.v))) > 0) LIMIT 3"
         );
@@ -6117,7 +6983,44 @@ impl<'a> Cx<'a> {
         r
     }
 
+    /// Compiles `e`. Whether it is in a positive position (a filter's or
+    /// `where`'s `and` chain, where a row whose condition fails is dropped) is
+    /// passed only to the expressions that decide it for their operands: a
+    /// comparison, `and`/`or`, `not`, `in`, `between`, `has`/`lacks`. Anything else
+    /// (a `case`'s tests and values, a function's arguments) is a value, so what
+    /// it holds is not positive. The flag is as before when it returns.
     fn expr(&mut self, rel: &Rel, e: &Expr, ctx: &mut Ctx) -> CExpr {
+        let positive = self.positive;
+        let decides = match &e.kind {
+            ExprKind::Binary(..)
+            | ExprKind::Not(_)
+            | ExprKind::InList { .. }
+            | ExprKind::Exists { .. } => true,
+            ExprKind::Call { name, .. } => {
+                matches!(
+                    name.name.as_str(),
+                    "in" | "not in" | "between" | "not between"
+                )
+            }
+            _ => false,
+        };
+        if !decides {
+            self.positive = false;
+        }
+        let c = self.expr_at(rel, e, ctx);
+        self.positive = positive;
+        c
+    }
+
+    /// An operand that is a value whatever the position of what holds it.
+    fn value_expr(&mut self, rel: &Rel, e: &Expr, ctx: &mut Ctx) -> CExpr {
+        let positive = std::mem::replace(&mut self.positive, false);
+        let c = self.expr(rel, e, ctx);
+        self.positive = positive;
+        c
+    }
+
+    fn expr_at(&mut self, rel: &Rel, e: &Expr, ctx: &mut Ctx) -> CExpr {
         const CMP_FIXES: [&str; 3] = [
             "`x ?? <default>` substitutes a value",
             "`x is not null and ...` drops those rows on purpose",
@@ -6225,6 +7128,8 @@ impl<'a> Cx<'a> {
                     let mut x = CExpr::new(c.sql.clone(), 7, c.ty);
                     x.nullable = c.nullable;
                     x.values = c.values.clone();
+                    x.json_composite = c.json_composite.as_deref().cloned();
+                    x.json_mixed = c.json_mixed.as_deref().cloned();
                     if outer {
                         self.outer_hits.push(c.id);
                         x.ncols = None;
@@ -6237,6 +7142,10 @@ impl<'a> Cx<'a> {
                         x.ranges = c.ranges.clone();
                         x.col = Some(c.id);
                         x.origin = c.origin.clone();
+                        x.null_src = c.nullable
+                            && c.origin.as_ref().is_some_and(|(e, _)| {
+                                rel.ents.get(*e).is_some_and(|e| !e.null_ext)
+                            });
                     }
                     x
                 }
@@ -6317,11 +7226,44 @@ impl<'a> Cx<'a> {
                 let positive = self.positive;
                 let cmp = matches!(op, BinOp::Eq);
                 self.positive = positive && *op == BinOp::And;
+                // `x is null or (case ... end) = 'low'`: the rows where `x` is null
+                // pass by the other side, whatever the `case` gives them.
+                let saved_handled = (*op == BinOp::Or).then(|| {
+                    let saved = self.filter_rejects.clone();
+                    is_null_disjuncts(r, rel, &mut self.filter_rejects);
+                    saved
+                });
+                let n0 = ctx.sites.len();
                 let a = self.expr(rel, l, ctx);
+                let n1 = ctx.sites.len();
+                if let Some(saved) = &saved_handled {
+                    self.filter_rejects = saved.clone();
+                    is_null_disjuncts(l, rel, &mut self.filter_rejects);
+                }
                 // A comparison leaves the flag as its own position wants it, so
                 // the right operand of an `and` is set again.
                 self.positive = positive && *op == BinOp::And;
                 let b = self.expr(rel, r, ctx);
+                if let Some(saved) = saved_handled {
+                    self.filter_rejects = saved;
+                }
+                // In a filter's `a and b`, what a `case` in one side gives matters
+                // only on rows where the other side is true: its probe counts only
+                // those. (Not under `not` or as a value: probed on every row.)
+                if *op == BinOp::And && positive {
+                    let n2 = ctx.sites.len();
+                    for (range, other) in [(n0..n1, &b), (n1..n2, &a)] {
+                        if other.has_agg {
+                            continue;
+                        }
+                        for s in &mut ctx.sites[range] {
+                            if s.case_else.is_some() {
+                                s.sql =
+                                    format!("CASE WHEN {} THEN {} ELSE 0 END", other.sql, s.sql);
+                            }
+                        }
+                    }
+                }
                 self.positive = positive && (cmp || *op == BinOp::And);
                 // `price = 548.4` on a `real` column: SQL widens the column to
                 // double precision, where the stored value is 548.4000244, and
@@ -6338,6 +7280,31 @@ impl<'a> Cx<'a> {
                     } else if self.single(rel, &b) && real_lit(l) {
                         a.sql = format!("CAST({} AS real)", a.sql);
                         a.prec = 7;
+                    }
+                }
+                let json_pair = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Same)
+                    && (as_json_pair(&mut a, &mut b) || as_json_pair(&mut b, &mut a));
+                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Same) && !json_pair {
+                    let o = match op {
+                        BinOp::Eq => "=",
+                        BinOp::Ne => "!=",
+                        _ => "same",
+                    };
+                    self.json_mixed_cmp(&a, l.span, &[&b], o, None, e.span);
+                    self.json_mixed_cmp(&b, r.span, &[&a], o, None, e.span);
+                }
+                // `filter (case ... else 'hi' end) = 'lo'`: a row the `case` sends
+                // to its `else` (or to null) is dropped, whichever group it was
+                // meant for, so how a null sorted it changes nothing. Only where a
+                // row that fails is dropped (a filter's or `where`'s `and` chain),
+                // not under `not` or as a value.
+                if *op == BinOp::Eq && positive {
+                    let n2 = ctx.sites.len();
+                    // The right side first: removing from it leaves the left's indices.
+                    for (side, other, range) in [(&**r, &**l, n1..n2), (&**l, &**r, n0..n1)] {
+                        if case_else_misses(side, std::slice::from_ref(other)) {
+                            drop_case_site(&mut ctx.sites, range, side.span);
+                        }
                     }
                 }
                 if *op == BinOp::Or {
@@ -6363,6 +7330,7 @@ impl<'a> Cx<'a> {
                     )
                     .with_parts(&[&a, &b]),
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        self.scalar_cmp(&a, &b, l.span, r.span);
                         if a.is_null_lit || b.is_null_lit {
                             self.err(
                                 Diagnostic::error(
@@ -6373,7 +7341,9 @@ impl<'a> Cx<'a> {
                                 .fixes(&["write `x is null` or `x is not null`"]),
                             );
                         }
-                        self.comparable(&a, &b, e.span);
+                        if !json_pair {
+                            self.comparable(&a, &b, e.span);
+                        }
                         // `orders as o | filter o.placed_at < placed_at`: inside a
                         // sub-pipeline a bare name is the inner row, so this compares
                         // a column with itself.
@@ -6388,8 +7358,9 @@ impl<'a> Cx<'a> {
                             );
                         }
                         if matches!(op, BinOp::Eq | BinOp::Ne) {
-                            self.ground(&a, &b, r.span);
-                            self.ground(&b, &a, l.span);
+                            let o = if *op == BinOp::Eq { "=" } else { "!=" };
+                            self.ground(&a, &b, r.span, l.span, o, None);
+                            self.ground(&b, &a, l.span, r.span, o, None);
                             if *op == BinOp::Eq {
                                 self.ground_on_data(rel, &a, &b, r.span);
                                 self.ground_on_data(rel, &b, &a, l.span);
@@ -6422,7 +7393,10 @@ impl<'a> Cx<'a> {
                         .with_parts(&[&a, &b])
                     }
                     BinOp::Same => {
-                        self.comparable(&a, &b, e.span);
+                        self.scalar_cmp(&a, &b, l.span, r.span);
+                        if !json_pair {
+                            self.comparable(&a, &b, e.span);
+                        }
                         let mut c = CExpr::new(
                             format!("{} IS NOT DISTINCT FROM {}", paren(&a, 4), paren(&b, 4)),
                             3,
@@ -6447,6 +7421,8 @@ impl<'a> Cx<'a> {
                                 effect: String::new(),
                                 fixes: vec![],
                                 observe: Some(text),
+                                case_else: None,
+                                data: false,
                             });
                         }
                         let ty = if a.ty == Type::Unknown { b.ty } else { a.ty };
@@ -6459,9 +7435,29 @@ impl<'a> Cx<'a> {
                         } else {
                             Some(BTreeSet::new())
                         };
+                        c.json_composite = a.json_composite.clone();
+                        c.json_mixed = a.json_mixed.clone().or_else(|| b.json_mixed.clone());
+                        // `doc.tags ?? '[]'`: a json default keeps it json.
+                        if let (Some(v), true) = (
+                            json_value_of(&a),
+                            b.is_str_lit.as_deref().is_some_and(json_text_lit),
+                        ) {
+                            c.json_value = Some(format!("COALESCE({v}, CAST({} AS jsonb))", b.sql));
+                            // An object or array (or a json value) is the json value,
+                            // also where it is kept or grouped (a string "[]" is not
+                            // the array `[]`). On a path that also holds plain values
+                            // the value stays text (`red`, not `"red"`): json only
+                            // beside json text.
+                            if a.json_composite.is_some() || a.ty == Type::Json {
+                                c.ty = Type::Json;
+                                c.sql = c.json_value.clone().unwrap_or_default();
+                            }
+                        }
                         c
                     }
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        self.scalar_use(&a, l.span);
+                        self.scalar_use(&b, r.span);
                         let additive = matches!(op, BinOp::Add | BinOp::Sub);
                         let ty = match (a.ty, b.ty) {
                             (Type::Unknown, _) | (_, Type::Unknown) => Type::Unknown,
@@ -6588,17 +7584,73 @@ impl<'a> Cx<'a> {
                 list,
                 negated,
             } => {
-                let c = self.expr(rel, expr, ctx);
+                let positive = self.positive;
+                let n0 = ctx.sites.len();
+                let mut c = self.value_expr(rel, expr, ctx);
+                // `filter (case ... else 'hi' end) in ('lo', 'mid')`: as for `=`.
+                if positive && !*negated && case_else_misses(expr, list) {
+                    let n1 = ctx.sites.len();
+                    drop_case_site(&mut ctx.sites, n0..n1, expr.span);
+                }
+                let json_items = json_value_of(&c).filter(|_| {
+                    list.iter()
+                        .all(|i| matches!(&i.kind, ExprKind::Str(t) if json_text_lit(t)))
+                });
+                let json_items = if let Some(value) = json_items {
+                    c.sql = value;
+                    true
+                } else {
+                    false
+                };
+                if json_items {
+                    c.prec = 7;
+                    c.ty = Type::Json;
+                    c.json_composite = None;
+                    c.values = None;
+                    c.json_at = None;
+                } else {
+                    self.scalar_use(&c, expr.span);
+                }
+                if !json_items {
+                    let items: Vec<CExpr> = list
+                        .iter()
+                        .filter_map(|i| match &i.kind {
+                            ExprKind::Str(t) => {
+                                let mut v = CExpr::new(str_lit(t), 7, Type::Text);
+                                v.is_str_lit = Some(t.clone());
+                                Some(v)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let refs: Vec<&CExpr> = items.iter().collect();
+                    let o = if *negated { "not in" } else { "in" };
+                    self.json_mixed_cmp(&c, expr.span, &refs, o, Some(list), e.span);
+                }
                 self.site(ctx, &c, expr.span, &CMP_FIXES);
                 let mut parts = vec![c.clone()];
                 for item in list {
-                    let mut v = self.expr(rel, item, ctx);
+                    let mut v = self.value_expr(rel, item, ctx);
+                    if json_items {
+                        v.sql = format!("CAST({} AS jsonb)", v.sql);
+                        v.prec = 7;
+                        v.ty = Type::Json;
+                        v.is_str_lit = None;
+                    }
                     if self.single(rel, &c) && real_lit(item) {
                         v.sql = format!("CAST({} AS real)", v.sql);
                         v.prec = 7;
                     }
-                    self.comparable(&c, &v, item.span);
-                    self.ground(&c, &v, item.span);
+                    if !json_items {
+                        self.comparable(&c, &v, item.span);
+                    }
+                    let items = list
+                        .first()
+                        .zip(list.last())
+                        .and_then(|(f, l)| self.src.get(f.span.0..l.span.1))
+                        .map(str::to_string);
+                    let o = if *negated { "not in" } else { "in" };
+                    self.ground(&c, &v, item.span, expr.span, o, items.as_deref());
                     if !*negated {
                         self.ground_on_data(rel, &c, &v, item.span);
                     }
@@ -6743,18 +7795,70 @@ impl<'a> Cx<'a> {
                 );
                 c.nullable = true;
                 c.ncols = None;
+                c.json_mixed = sub.cols[0].json_mixed.as_deref().cloned();
                 c
             }
             ExprKind::Case { arms, otherwise } => {
                 let mut sql = String::from("CASE");
                 let mut parts = Vec::new();
                 let mut ty = Type::Unknown;
+                // Tests that a null in the data can make unknown: (SQL, the test, the
+                // columns whose nulls do it, the outer-joined rows it reads).
+                let mut unknown: Vec<(String, &Expr, BTreeSet<u32>, BTreeSet<usize>)> = Vec::new();
+                let mut tests: Vec<String> = Vec::new();
+                let mut agg_test = false;
+                let mut branch_marks: Option<JsonMixed> = None;
+                // A column a `when` tests for null: its null rows are said where to go.
+                // (Not a filter's `x is null or ...`: under `or` the null rows may
+                // still reach the `case`.)
+                let mut tested = BTreeSet::new();
+                for (cond, _) in arms {
+                    null_tests(cond, rel, &mut tested);
+                }
+                // Dropped by the filter this is in, or null only because an outer
+                // join found no row (a column `not null` in its table), where the
+                // `else` is "no match" as written.
+                tested.extend(self.filter_rejects.iter().copied());
+                for c in &rel.cols {
+                    let Some((e, name)) = &c.origin else { continue };
+                    let Some(ent) = rel.ents.get(*e).filter(|e| e.null_ext) else {
+                        continue;
+                    };
+                    let own_null = self
+                        .cat
+                        .table(&ent.table)
+                        .and_then(|t| t.column(name))
+                        .is_none_or(|d| d.nullable);
+                    if !own_null {
+                        tested.insert(c.id);
+                    }
+                }
                 for (cond, val) in arms {
                     let c = self.expr(rel, cond, ctx);
                     self.need_bool(&c, cond.span);
+                    tests.push(c.sql.clone());
+                    agg_test |= c.has_agg;
+                    if let Some(open) = c
+                        .ncols
+                        .as_ref()
+                        .filter(|_| c.nullable)
+                        .map(|s| s.difference(&tested).copied().collect::<BTreeSet<u32>>())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let outer: BTreeSet<usize> = c
+                            .ranges
+                            .iter()
+                            .copied()
+                            .filter(|e| rel.ents.get(*e).is_some_and(|e| e.null_ext))
+                            .collect();
+                        unknown.push((c.sql.clone(), cond, open, outer));
+                    }
                     let v = self.expr(rel, val, ctx);
                     if ty == Type::Unknown {
                         ty = v.ty;
+                    }
+                    if branch_marks.is_none() {
+                        branch_marks = v.json_mixed.clone();
                     }
                     self.comparable(&CExpr::new("", 7, ty), &v, val.span);
                     sql.push_str(&format!(" WHEN {} THEN {}", c.sql, v.sql));
@@ -6770,6 +7874,9 @@ impl<'a> Cx<'a> {
                         if ty == Type::Unknown {
                             ty = v.ty;
                         }
+                        if branch_marks.is_none() {
+                            branch_marks = v.json_mixed.clone();
+                        }
                         self.comparable(&CExpr::new("", 7, ty), &v, o.span);
                         sql.push_str(&format!(" ELSE {}", v.sql));
                         parts.push(v);
@@ -6777,8 +7884,132 @@ impl<'a> Cx<'a> {
                     None => no_else = true,
                 }
                 sql.push_str(" END");
+                // Rows on which no test is true and one is unknown get the `else`
+                // value only because a value they test is null. Only for a column
+                // that two or more `when`s test, sorting rows into several groups by
+                // it: tested by one `when`, the `else` is "not that", which a null
+                // usually is meant to be (`case when x > 5 then 1 else 0 end`).
+                let mut uses: std::collections::BTreeMap<u32, usize> = Default::default();
+                for (_, _, open, _) in &unknown {
+                    for id in open {
+                        *uses.entry(*id).or_default() += 1;
+                    }
+                }
+                let (counted, mut other): (Vec<_>, Vec<_>) = unknown
+                    .iter()
+                    .partition(|(_, _, open, _)| open.iter().any(|id| uses[id] >= 2));
+                // A row an outer join found no match for is "no match", the `else`
+                // as written: only matched rows are counted, told apart by a column
+                // that is never null on a matched row (the side's key, or a `not
+                // null` column). A side with none: its tests are not counted.
+                let mut unmatched: Vec<String> = Vec::new();
+                let mut counted_ok = Vec::new();
+                for entry in counted {
+                    let mut ok = true;
+                    for e in &entry.3 {
+                        let marker = rel.ents.get(*e).and_then(|ent| {
+                            let t = self.cat.table(&ent.table)?;
+                            // The key, a `not null` column, or the column the
+                            // relationship to another table here joins on (equal to
+                            // that table's on a matched row, so not null there).
+                            let others: Vec<&str> = rel
+                                .ents
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| i != e)
+                                .map(|(_, o)| o.table.as_str())
+                                .collect();
+                            let joined: Vec<String> = self
+                                .cat
+                                .relationships_from(&ent.table)
+                                .filter(|r| others.contains(&r.to.as_str()))
+                                .flat_map(|r| r.pairs.iter().map(|(from, _)| from.clone()))
+                                .collect();
+                            t.primary_key
+                                .iter()
+                                .cloned()
+                                .chain(
+                                    t.columns
+                                        .iter()
+                                        .filter(|c| !c.nullable)
+                                        .map(|c| c.name.clone()),
+                                )
+                                .chain(joined)
+                                .find_map(|name| ent_col(rel, *e, &name))
+                                .map(|c| format!("{} IS NULL", c.sql))
+                        });
+                        match marker {
+                            Some(k) => {
+                                if !unmatched.contains(&k) {
+                                    unmatched.push(k);
+                                }
+                            }
+                            None => ok = false,
+                        }
+                    }
+                    if ok {
+                        counted_ok.push(entry);
+                    } else {
+                        // Its nulls are neither group.
+                        other.push(entry);
+                    }
+                }
+                let counted = counted_ok;
+                if !counted.is_empty() && !agg_test {
+                    // 0: a `when` matched (or the row is left out); 1: none did,
+                    // because of a null; 2: none did, every value tested being
+                    // there. The `else` is a group of its own values only when 2
+                    // occurs.
+                    let mut whens: String =
+                        tests.iter().map(|t| format!(" WHEN {t} THEN 0")).collect();
+                    for u in &unmatched {
+                        whens.push_str(&format!(" WHEN {u} THEN 0"));
+                    }
+                    let nulls: Vec<String> = counted
+                        .iter()
+                        .map(|(t, ..)| format!("({t}) IS NULL"))
+                        .collect();
+                    // A null in a column one `when` tests: neither.
+                    if !other.is_empty() {
+                        let o: Vec<String> = other
+                            .iter()
+                            .map(|(t, ..)| format!("({t}) IS NULL"))
+                            .collect();
+                        whens.push_str(&format!(" WHEN {} THEN 1", nulls.join(" OR ")));
+                        whens.push_str(&format!(" WHEN {} THEN 0", o.join(" OR ")));
+                    } else {
+                        whens.push_str(&format!(" WHEN {} THEN 1", nulls.join(" OR ")));
+                    }
+                    let x = first_path(counted[0].1)
+                        .and_then(|p| self.src.get(p.span.0..p.span.1))
+                        .unwrap_or("x")
+                        .to_string();
+                    let otherwise_text = otherwise
+                        .as_ref()
+                        .and_then(|o| self.src.get(o.span.0..o.span.1))
+                        .map(|t| format!("`{}`", t.trim()))
+                        .unwrap_or_default();
+                    ctx.sites.push(Site {
+                        span: e.span,
+                        sql: format!("CASE{whens} ELSE 2 END"),
+                        col: None,
+                        effect: String::new(),
+                        fixes: vec![
+                            format!("say where those rows go: `case when {x} is null then ... when ...`"),
+                            format!("or give them a value to test: `({x} ?? <default>)`"),
+                            format!("or leave them out before: `filter {x} is not null`"),
+                        ],
+                        observe: None,
+                        case_else: Some(otherwise_text),
+                        data: false,
+                    });
+                }
                 let refs: Vec<&CExpr> = parts.iter().collect();
                 let mut c = CExpr::new(sql, 7, ty).with_parts(&refs);
+                // A branch's value is the result: a mixed json path's text still.
+                if c.ty == Type::Text {
+                    c.json_mixed = branch_marks;
+                }
                 if no_else {
                     c.nullable = true;
                     c.ncols = None;
@@ -6786,6 +8017,18 @@ impl<'a> Cx<'a> {
                 c
             }
         }
+    }
+
+    /// An aggregate's `where`: a literal there that no row holds leaves the
+    /// aggregate nothing to count, as a filter's leaves the answer no rows, so
+    /// it is checked against the data the same way (`value_spelling`).
+    fn agg_condition(&mut self, rel: &Rel, x: &Expr, ctx: &mut Ctx) -> CExpr {
+        let saved = std::mem::replace(&mut self.positive, true);
+        let in_cond = std::mem::replace(&mut self.agg_cond, true);
+        let c = self.expr(rel, x, ctx);
+        self.positive = saved;
+        self.agg_cond = in_cond;
+        c
     }
 
     fn need_bool(&mut self, c: &CExpr, span: Span) {
@@ -6940,6 +8183,7 @@ impl<'a> Cx<'a> {
                 nullable |= c.nullable;
                 let mut x = CExpr::new(format!("{}.{}", qi(alias), qi(&column)), 7, c.ty);
                 x.values = c.values.clone();
+                x.null_src = c.nullable;
                 x.base = Some((table.clone(), column.clone()));
                 x.ranges = BTreeSet::from([ent]);
                 x.nullable = nullable;
@@ -6963,6 +8207,11 @@ impl<'a> Cx<'a> {
         nullable |= col.nullable;
         let mut x = CExpr::new(format!("({})", sub.block.render(&col.sql, " ")), 7, col.ty);
         x.values = col.values.clone();
+        x.null_src = self
+            .cat
+            .table(&table)
+            .and_then(|t| t.column(&column))
+            .is_some_and(|c| c.nullable);
         x.base = Some((table.clone(), column.clone()));
         x.ranges = BTreeSet::from([ent]);
         x.nullable = nullable;
@@ -7168,7 +8417,8 @@ impl<'a> Cx<'a> {
         if let ("in" | "not in", [x, sub]) = (name.name.as_str(), args) {
             if let ExprKind::Scalar(p) = &sub.kind {
                 self.no_test_in_group(ctx, e.span);
-                let x = self.expr(rel, x, ctx);
+                let x = self.value_expr(rel, x, ctx);
+                self.scalar_use(&x, e.span);
                 let positive = self.positive;
                 self.positive = positive && name.name == "in";
                 let sub = self.sub_query(rel, p);
@@ -7222,10 +8472,11 @@ impl<'a> Cx<'a> {
         }
         if let ("between" | "not between", [x, lo, hi]) = (name.name.as_str(), args) {
             let (x, lo, hi) = (
-                self.expr(rel, x, ctx),
-                self.expr(rel, lo, ctx),
-                self.expr(rel, hi, ctx),
+                self.value_expr(rel, x, ctx),
+                self.value_expr(rel, lo, ctx),
+                self.value_expr(rel, hi, ctx),
             );
+            self.scalar_use(&x, args[0].span);
             self.comparable(&x, &lo, e.span);
             self.comparable(&x, &hi, e.span);
             let fixes = [
@@ -7307,6 +8558,9 @@ impl<'a> Cx<'a> {
                 _ => None,
             };
             let mut x = self.expr(rel, x, ctx);
+            if !matches!(target, Some((_, Type::Text))) {
+                self.scalar_use(&x, args[0].span);
+            }
             // A number field cast to int: a whole number (3, 3.0, 1e2) converts, and
             // a fraction fails loudly, as `cast(x ->> 'k' as int)` would; it is not
             // rounded as a numeric cast to int is.
@@ -7363,16 +8617,36 @@ impl<'a> Cx<'a> {
             } else {
                 sql_ty
             };
-            return CExpr::new(format!("CAST({} AS {sql_ty})", x.sql), 7, ty).with_parts(&[&x]);
+            let mut c = CExpr::new(format!("CAST({} AS {sql_ty})", x.sql), 7, ty).with_parts(&[&x]);
+            c.null_src = x.null_src;
+            if ty == Type::Text {
+                c.json_composite = x.json_composite.clone();
+                c.json_mixed = x.json_mixed.clone();
+                // Text cast to text is the same value: it escapes the catalog's
+                // closed list of values (`values` is gone), not the lookup of
+                // the literal in the data. The other checks of the column (its
+                // text order, ranges) it still escapes, as before.
+                if x.ty == Type::Text {
+                    let mut inner = x.clone();
+                    inner.cast_of = None;
+                    c.cast_of = Some(Box::new(inner));
+                }
+            }
+            return c;
         }
         if let (op @ ("->" | "->>"), [a, k]) = (name.name.as_str(), args) {
+            if !self.json_exact {
+                if let Some(c) = self.json_explicit(rel, e, ctx) {
+                    return c;
+                }
+            }
             // `doc.tags -> 0`, `doc['tags'][0]`: a dotted path into a json column is
             // read as json here (every step `->`), as the operator needs.
             let a = match &a.kind {
                 ExprKind::Path(p) if matches!(self.lookup(rel, p), Found::None) => {
                     match self.json_resolve(rel, p) {
                         Some(Ok((full, k, _))) if full.len() > k => {
-                            self.expr(rel, &json_chain_ops(&full, k, false), ctx)
+                            self.expr_exact(rel, &json_chain_ops(&full, k, false), ctx)
                         }
                         Some(Err(())) => CExpr::unknown(),
                         _ => self.expr(rel, a, ctx),
@@ -7408,16 +8682,26 @@ impl<'a> Cx<'a> {
             } else {
                 paren(&k, 7)
             };
+            let from = paren(&a, 7);
             // Parenthesized: SQL's `+` binds tighter than `->>`.
-            let mut c =
-                CExpr::new(format!("({} {op} {key})", paren(&a, 7)), 7, ty).with_parts(&[&a, &k]);
+            let mut c = CExpr::new(format!("({from} {op} {key})"), 7, ty).with_parts(&[&a, &k]);
             // A missing key gives null even when the column is not null; a field with
             // literal keys has an id of its own, so `is not null` can guard it.
             c.nullable = true;
             c.ncols = json_field_id(rel, e).map(|id| BTreeSet::from([id]));
             c.values = None;
+            // The data's nulls, unless the document is on the optional side of an
+            // outer join (a row with no match has no document).
+            c.null_src = match &a.origin {
+                Some((ent, _)) => rel.ents.get(*ent).is_some_and(|e| !e.null_ext),
+                None => a
+                    .ranges
+                    .iter()
+                    .all(|e| rel.ents.get(*e).is_none_or(|e| !e.null_ext)),
+            };
             if op == "->>" {
                 c.json_text = Some(e.span);
+                c.json_value = Some(json_or_null(&format!("({from} -> {key})")));
             }
             return c;
         }
@@ -7575,6 +8859,13 @@ impl<'a> Cx<'a> {
                 );
             }
         }
+        // `lower(doc.name)` of an object is still the whole document.
+        let composite = match fname {
+            "lower" | "upper" | "trim" | "btrim" | "ltrim" | "rtrim" | "initcap" => {
+                cs.first().and_then(|c| c.json_composite.clone())
+            }
+            _ => None,
+        };
         let is_json_fn = fname.starts_with("json_") || fname.starts_with("jsonb_");
         if is_json_fn {
             if let Some(j) = cs.first() {
@@ -7648,6 +8939,13 @@ impl<'a> Cx<'a> {
                 | "json_extract_path" => {
                     out.nullable = true;
                     out.ncols = None;
+                    // A key path read from the data: null where no value holds it.
+                    out.null_src = fname != "nullif"
+                        && cs.first().is_some_and(|a| {
+                            a.ranges
+                                .iter()
+                                .all(|e| rel.ents.get(*e).is_none_or(|e| !e.null_ext))
+                        });
                 }
                 // null only when the separator is
                 "concat_ws" => {
@@ -7660,6 +8958,20 @@ impl<'a> Cx<'a> {
                 }
                 _ => {}
             }
+        }
+        out.json_composite = composite;
+        // A mixed json path's text stays that text through what returns it as it
+        // is (only its case or spacing changed, which still looks like json): an
+        // argument that can be the result. Not through what makes new text from
+        // it (`left`, `replace`, `||`, `concat`).
+        if out.ty == Type::Text {
+            out.json_mixed = match fname {
+                "lower" | "upper" | "trim" | "btrim" | "ltrim" | "rtrim" | "initcap" | "nullif" => {
+                    cs.first().and_then(|c| c.json_mixed.clone())
+                }
+                "coalesce" | "greatest" | "least" => cs.iter().find_map(|c| c.json_mixed.clone()),
+                _ => None,
+            };
         }
         out
     }
@@ -7855,6 +9167,8 @@ impl<'a> Cx<'a> {
                                 effect: String::new(),
                                 fixes: vec![],
                                 observe: Some("nulls: skip".into()),
+                                case_else: None,
+                                data: false,
                             });
                         } else if !acked {
                             ctx.sites.push(Site {
@@ -7867,6 +9181,8 @@ impl<'a> Cx<'a> {
                                     format!("`{fname}(x ?? <default>)` counts them with a value"),
                                 ],
                                 observe: None,
+                                case_else: None,
+            data: false,
                             });
                         }
                     }
@@ -7938,6 +9254,8 @@ impl<'a> Cx<'a> {
                     effect: String::new(),
                     fixes: vec![],
                     observe: Some("rows with no partition key form one partition".into()),
+                    case_else: None,
+                    data: false,
                 });
             }
             tie_items.push(c.sql.clone());
@@ -7974,6 +9292,8 @@ impl<'a> Cx<'a> {
                         vec!["add `nulls: first` or `nulls: last` to the window's order key".into()]
                     },
                     observe: stated.map(str::to_string),
+                    case_else: None,
+                    data: false,
                 });
             }
             let mut s = paren(&c, 4);
@@ -8389,7 +9709,7 @@ impl<'a> Cx<'a> {
                 ctx.in_agg = true;
                 let saved = ctx.effect;
                 ctx.effect = "are not counted";
-                let cond = self.expr(rel, x, ctx);
+                let cond = self.agg_condition(rel, x, ctx);
                 ctx.effect = saved;
                 ctx.in_agg = false;
                 self.need_bool(&cond, x.span);
@@ -8398,6 +9718,7 @@ impl<'a> Cx<'a> {
                 }
             }
             c.has_agg = true;
+            self.group_row_aggs += 1;
             return c;
         }
 
@@ -8485,7 +9806,7 @@ impl<'a> Cx<'a> {
             if let Some(cond) = filter {
                 let mut fctx = Ctx::row("are not aggregated");
                 null_tests(cond, &sub, &mut fctx.ack);
-                let c = self.expr(&sub, cond, &mut fctx);
+                let c = self.agg_condition(&sub, cond, &mut fctx);
                 self.flush_sites(&sub.block, std::mem::take(&mut fctx.sites));
                 sub.block.wheres.push(paren(&c, 1));
             }
@@ -8506,6 +9827,8 @@ impl<'a> Cx<'a> {
                         origin: None,
                         ranges: v.ranges.clone(),
                         values: None,
+                        json_composite: None,
+                        json_mixed: None,
                     })
                 }
             };
@@ -8544,6 +9867,8 @@ impl<'a> Cx<'a> {
                                 "`{f}(...) nulls: skip` says skipping is intended"
                             )],
                             observe: None,
+                            case_else: None,
+                            data: false,
                         });
                     }
                     if dup_sensitive
@@ -8696,15 +10021,43 @@ impl<'a> Cx<'a> {
             self.err(d);
             return CExpr::unknown();
         }
+        // Over one row, a count is 1 and a sum or average the row's own value;
+        // `min`, `max` and the rest are what the row holds, as meant.
+        if matches!(f, "count" | "sum" | "avg") {
+            self.group_row_aggs += 1;
+        }
         ctx.in_agg = true;
+        // The rows the `where` leaves out are not aggregated: a value one of its
+        // top-level `and` conjuncts tests `is not null`, or compares, is never null
+        // in the argument (under `or` or `not` it may be).
+        let saved_ack = ctx.ack.clone();
+        let mut dropped = self.filter_rejects.clone();
+        if let Some(x) = filter {
+            not_null_conjuncts_b(x, rel, &mut dropped);
+            null_rejecting_conjuncts(x, rel, &mut dropped);
+            ctx.ack.extend(dropped.iter().copied());
+        }
+        let saved_rejects = std::mem::replace(&mut self.filter_rejects, dropped);
+        let n0 = ctx.sites.len();
         let a = plain.map(|x| self.expr(rel, x, ctx));
+        let n1 = ctx.sites.len();
+        ctx.ack = saved_ack;
+        self.filter_rejects = saved_rejects;
         let cond = filter.map(|x| {
             let saved = ctx.effect;
             ctx.effect = "are not aggregated";
-            let c = self.expr(rel, x, ctx);
+            let c = self.agg_condition(rel, x, ctx);
             ctx.effect = saved;
             c
         });
+        // A `case` in the argument is probed on the rows the `where` keeps.
+        if let Some(c) = cond.as_ref().filter(|c| !c.has_agg) {
+            for s in &mut ctx.sites[n0..n1] {
+                if s.case_else.is_some() {
+                    s.sql = format!("CASE WHEN {} THEN {} ELSE 0 END", c.sql, s.sql);
+                }
+            }
+        }
         ctx.in_agg = false;
         if a.is_none() && f != "count" {
             self.err(Diagnostic::error(
@@ -8784,6 +10137,8 @@ impl<'a> Cx<'a> {
                     effect: String::new(),
                     fixes: vec![],
                     observe: Some("nulls: skip".into()),
+                    case_else: None,
+                    data: false,
                 });
             }
             if a.nullable && !nulls_skip && !a.is_null_lit {
@@ -8803,6 +10158,8 @@ impl<'a> Cx<'a> {
                             format!("`{f}(x ?? <default>)` counts them with a value"),
                         ],
                         observe: None,
+                        case_else: None,
+                        data: false,
                     });
                 }
             }
@@ -8956,6 +10313,60 @@ fn not_null_conjuncts(e: &Expr, rel: &Rel, out: &mut HashSet<u32>) {
         ExprKind::IsNull {
             expr,
             negated: true,
+        } => {
+            if let ExprKind::Path(p) = &expr.kind {
+                if let Some(id) = tested_col(rel, p) {
+                    out.insert(id);
+                }
+            } else if let Some(id) = json_field_id(rel, expr) {
+                out.insert(id);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Columns a top-level conjunct of a filter compares (`x > 0`, `x in (...)`):
+/// a row where one is null fails the filter whatever the other conjuncts say.
+fn null_rejecting_conjuncts(e: &Expr, rel: &Rel, out: &mut BTreeSet<u32>) {
+    let mut side = |x: &Expr| {
+        if let ExprKind::Path(p) = &x.kind {
+            if let Some(id) = tested_col(rel, p) {
+                out.insert(id);
+            }
+        } else if let Some(id) = json_field_id(rel, x) {
+            out.insert(id);
+        }
+    };
+    match &e.kind {
+        ExprKind::Binary(BinOp::And, a, b) => {
+            null_rejecting_conjuncts(a, rel, out);
+            null_rejecting_conjuncts(b, rel, out);
+        }
+        ExprKind::Binary(
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+            a,
+            b,
+        ) => {
+            side(a);
+            side(b);
+        }
+        ExprKind::InList { expr, .. } => side(expr),
+        _ => {}
+    }
+}
+
+/// The columns `e` tests `is null` as one of its `or`ed alternatives (not
+/// inside an `and` or a `not`): where one is null, `e` is true.
+fn is_null_disjuncts(e: &Expr, rel: &Rel, out: &mut BTreeSet<u32>) {
+    match &e.kind {
+        ExprKind::Binary(BinOp::Or, a, b) => {
+            is_null_disjuncts(a, rel, out);
+            is_null_disjuncts(b, rel, out);
+        }
+        ExprKind::IsNull {
+            expr,
+            negated: false,
         } => {
             if let ExprKind::Path(p) = &expr.kind {
                 if let Some(id) = tested_col(rel, p) {

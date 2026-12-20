@@ -343,9 +343,25 @@ fn an_equality_literal_is_looked_up_in_the_column_and_elsewhere() {
 }
 
 #[test]
-fn a_literal_in_an_aggregates_condition_is_located_but_not_spell_checked() {
+fn a_literal_in_an_aggregates_condition_is_located_and_spell_checked() {
+    // A literal no row holds leaves the aggregate nothing to count, as a filter's
+    // leaves the answer no rows.
     let out = no_error("store | group : n = count() where city = 'Lyon'");
     assert!(probe(&out, "value_elsewhere").is_some());
+    assert!(probe(&out, "value_spelling").is_some());
+    let out = no_error("store | group manager : n = count() where city in ('Lyon', 'Rome')");
+    assert_eq!(
+        out.probes
+            .iter()
+            .filter(|p| p.kind == "value_spelling")
+            .count(),
+        2
+    );
+    // Per row over related rows, and a relation's count, too.
+    let out = no_error("region | derive n = count(store where city = 'Lyon') | keep id, n");
+    assert!(probe(&out, "value_spelling").is_some(), "{:#?}", out.probes);
+    // Under `or` it is not: either side may be the one that matches.
+    let out = no_error("store | group : n = count() where (city = 'Lyon' or city = 'lyon')");
     assert!(probe(&out, "value_spelling").is_none());
     // A comparison with a column, not a literal, looks nothing up.
     let out = no_error("store | filter city = manager | keep id");
@@ -1019,4 +1035,472 @@ fn a_reduction_that_keeps_both_sides_rows_apart_still_reads_pairs() {
     no_error(&format!(
         "{J} | keep store.city, s.amount | distinct | take 1 by amount desc ties: break(city)"
     ));
+}
+
+// ---- a group of one-row groups ----------------------------------------------
+
+#[test]
+fn counting_by_the_keys_of_a_group_without_aggregates_is_an_error() {
+    for src in [
+        "sale | group store_id | group store_id : n = count()",
+        "sale | group store_id, sold_on | group store_id, sold_on : n = count()",
+        "sale | keep store_id | distinct | group store_id : n = count()",
+        "sale | group store_id | filter store_id > 1 | group store_id : n = count()",
+        "sale | group store_id, lap | group lap, store_id : n = count(), m = min(lap)",
+    ] {
+        let d = error(src);
+        assert_eq!(d.kind, "regroup_one_row", "{src}: {d:#?}");
+    }
+    let d = error("sale | group store_id | group store_id : n = count()");
+    assert!(
+        d.fixes[0].contains("`group store_id : n = count()`"),
+        "{:?}",
+        d.fixes
+    );
+    // Fewer keys count something; aggregates in the first group, a group
+    // with nothing aggregated, and counts over related rows are fine.
+    for src in [
+        "sale | group store_id, sold_on | group store_id : n = count()",
+        "sale | group store_id : n = count() | group store_id : m = max(n)",
+        "sale | group store_id | group store_id",
+        "store | group id | derive n = count(sale) | keep id, n",
+    ] {
+        let out = compiled(src);
+        assert!(
+            out.errors().iter().all(|d| d.kind != "regroup_one_row"),
+            "{src}: {:#?}",
+            out.diagnostics
+        );
+    }
+}
+
+// ---- null rules that hold even when nulls are observed -----------------------
+
+fn observed(src: &str) -> Output {
+    compile(
+        src,
+        &catalog(),
+        &Options {
+            observe_nulls: true,
+            ..Options::default()
+        },
+    )
+}
+
+#[test]
+fn a_null_site_carries_the_all_null_check_and_a_case_gets_its_else_probe() {
+    let out = observed("store | filter manager > 'm' | keep id");
+    let p = out
+        .probes
+        .iter()
+        .find(|p| p.kind == "null_policy")
+        .expect("null_policy");
+    assert_eq!(p.on_hit, "observe");
+    assert!(
+        p.all_null
+            .as_deref()
+            .is_some_and(|m| m.contains("`manager`")),
+        "{p:#?}"
+    );
+    let out = observed(
+        "store | derive b = case when manager > 'm' then 1 when manager > 'f' then 2 else 0 end | keep id, b",
+    );
+    let p = out
+        .probes
+        .iter()
+        .find(|p| p.kind == "case_null_else")
+        .expect("case_null_else");
+    assert_eq!(p.on_hit, "fail");
+    assert!(p.message.contains("`0`"), "{}", p.message);
+    // A test of a column that cannot be null, or that is tested for null, or a
+    // single `when`: none.
+    for src in [
+        "store | derive b = case when size > 1 then 1 when size > 0 then 2 else 0 end | keep id, b",
+        "store | derive b = case when manager > 'm' then 1 else 0 end | keep id, b",
+        "store | derive b = case when manager is null then 2 when manager > 'm' then 1 else 0 end | keep id, b",
+    ] {
+        let out = observed(src);
+        assert!(
+            out.probes.iter().all(|p| p.kind != "case_null_else"),
+            "{src}: {:#?}",
+            out.probes
+        );
+    }
+}
+
+// ---- review round 1: what the new rules must leave alone ----------------------
+
+#[test]
+fn a_group_of_one_row_groups_is_fine_for_min_and_max() {
+    for src in [
+        "sale | group store_id | group store_id : m = max(store.city)",
+        "sale | group store_id | join store | group store_id : r = max(store.city)",
+        "sale | group store_id, lap | group store_id, lap : m = min(lap)",
+    ] {
+        let out = compiled(src);
+        assert!(
+            out.errors().iter().all(|d| d.kind != "regroup_one_row"),
+            "{src}: {:#?}",
+            out.diagnostics
+        );
+    }
+}
+
+fn all_null_on(out: &Output) -> Vec<String> {
+    out.probes
+        .iter()
+        .filter(|p| p.all_null.is_some())
+        .map(|p| p.sql.clone())
+        .collect()
+}
+
+#[test]
+fn the_all_null_check_is_only_on_data_nulls_with_no_policy_stated() {
+    // The data's nulls, no policy: checked.
+    let out = observed("store | filter manager > 'm' | keep id");
+    assert_eq!(all_null_on(&out).len(), 1, "{:#?}", out.probes);
+    // A stated policy (`??`, `nulls: skip`) is the program's answer for them.
+    for src in [
+        "store | derive m = manager ?? 'none' | keep id, m",
+        "store | derive big = (case when size > 5000 then 1 end) ?? 0 | group : n = sum(big)",
+        "store | group : m = max(manager) nulls: skip",
+        "region | join keep_left store | group region.id : s = sum(store.size ?? 0)",
+        // Nulls the program makes itself, and the optional side of an outer join.
+        "store | derive y = case when size > 5000 then 1 end | filter y = 1 | keep id",
+        "store | derive y = nullif(city, 'x') | filter y > 'a' | keep id",
+        "region | join keep_left store | filter store.size > 5 | keep region.id",
+    ] {
+        let out = observed(src);
+        assert!(all_null_on(&out).is_empty(), "{src}: {:#?}", out.probes);
+    }
+}
+
+#[test]
+fn a_case_null_probe_counts_only_where_the_else_is_also_a_group_of_values() {
+    let out = observed(
+        "store | derive b = case when manager > 'm' then 1 when manager > 'f' then 2 else 0 end | keep id, b",
+    );
+    let p = out
+        .probes
+        .iter()
+        .find(|p| p.kind == "case_null_else")
+        .expect("case_null_else");
+    // Null rows count only when rows with every tested value also reach the `else`.
+    assert!(
+        p.sql
+            .contains("CASE WHEN COUNT(*) FILTER (WHERE p = 2) > 0"),
+        "{}",
+        p.sql
+    );
+    // A filter that drops the null rows anyway, and the optional side of an outer
+    // join (its `else` is "no match"): no probe.
+    for src in [
+        "store | filter manager > 'a' and (case when manager > 'm' then 1 when manager > 'f' then 2 else 0 end) = 0 | keep id",
+        "region | join keep_left store | derive b = case when store.size > 10 then 1 when store.size > 5 then 2 else 0 end | keep region.id, b",
+    ] {
+        let out = observed(src);
+        assert!(
+            out.probes.iter().all(|p| p.kind != "case_null_else"),
+            "{src}: {:#?}",
+            out.probes
+        );
+    }
+}
+
+// ---- review round 2 ------------------------------------------------------------
+
+fn case_probe(src: &str) -> Option<pipette::Probe> {
+    observed(src)
+        .probes
+        .into_iter()
+        .find(|p| p.kind == "case_null_else")
+}
+
+#[test]
+fn a_case_in_an_aggregate_is_probed_on_the_rows_its_where_keeps() {
+    // The `where` leaves out the rows where `manager` is null.
+    for src in [
+        "store | group region_id : s = sum(case when manager < 'f' then 1 when manager < 'm' then 2 else 3 end) where manager is not null",
+        "store | group region_id : s = sum(case when manager < 'f' then 1 when manager < 'm' then 2 else 3 end) where manager > 'a'",
+    ] {
+        assert!(case_probe(src).is_none(), "{src}");
+    }
+    // Another condition: probed, on the rows it keeps.
+    let p = case_probe(
+        "store | group region_id : s = sum(case when manager < 'f' then 1 when manager < 'm' then 2 else 3 end) where size > 10",
+    )
+    .expect("probe");
+    assert!(
+        p.sql.contains("CASE WHEN store.size > 10 THEN CASE"),
+        "{}",
+        p.sql
+    );
+}
+
+#[test]
+fn a_case_counts_only_a_column_two_whens_test() {
+    // `manager` is tested by one `when`: its `else` is "not that".
+    assert!(case_probe(
+        "store | derive c = case when city = 'x' then 1 when manager > 'm' then 2 else 0 end | keep id, c"
+    )
+    .is_none());
+    // Tested by two: probed, and a null of the column one `when` tests counts
+    // as neither group.
+    let p = case_probe(
+        "sale | join store | derive c = case when store.manager > 'm' then 1 when store.manager > 'f' then 2 when sale.lap > '3' then 4 else 0 end | keep c",
+    );
+    assert!(p.is_some());
+}
+
+#[test]
+fn on_an_outer_joins_optional_side_only_matched_rows_are_counted() {
+    // `manager` can be null in `store` itself: those nulls are probed, and the
+    // rows with no store at all are "no match", the `else` as written.
+    let p = case_probe(
+        "region | join keep_left store | derive b = case when store.manager > 'm' then 1 when store.manager > 'f' then 2 else 0 end | keep region.id, b",
+    )
+    .expect("probe");
+    assert!(p.sql.contains("WHEN store.id IS NULL THEN 0"), "{}", p.sql);
+}
+
+#[test]
+fn a_case_compared_with_a_value_its_else_is_not_is_not_probed() {
+    // A row sent to the `else` ('hi') fails `= 'lo'` whichever group it was meant
+    // for.
+    assert!(case_probe(
+        "store | filter (case when manager < 'f' then 'lo' when manager < 'm' then 'mid' else 'hi' end) = 'lo' | keep id"
+    )
+    .is_none());
+    // Compared with the `else` value it is.
+    assert!(case_probe(
+        "store | filter (case when manager < 'f' then 'lo' when manager < 'm' then 'mid' else 'hi' end) = 'hi' | keep id"
+    )
+    .is_some());
+}
+
+#[test]
+fn a_case_in_an_and_is_probed_where_the_other_side_holds_but_not_under_or() {
+    let p = case_probe(
+        "store | filter city = 'x' and (case when manager < 'f' then 'lo' when manager < 'm' then 'mid' else 'hi' end) = 'hi' | keep id",
+    )
+    .expect("probe");
+    assert!(
+        p.sql.contains("CASE WHEN store.city = 'x' THEN CASE"),
+        "{}",
+        p.sql
+    );
+    // Under `or` the other side does not decide the rows: probed on all of them.
+    let p = case_probe(
+        "store | filter size > 0 or (case when manager < 'f' then 'lo' when manager < 'm' then 'mid' else 'hi' end) = 'hi' | keep id",
+    )
+    .expect("probe");
+    assert!(
+        !p.sql.contains("CASE WHEN store.size > 0 THEN"),
+        "{}",
+        p.sql
+    );
+    // `not` is not read as dropping the null rows (only a comparison is): probed,
+    // where it holds.
+    let p = case_probe(
+        "store | filter not (manager > 'a') and (case when manager < 'f' then 'lo' when manager < 'm' then 'mid' else 'hi' end) = 'hi' | keep id",
+    )
+    .expect("probe");
+    assert!(p.sql.contains("CASE WHEN NOT"), "{}", p.sql);
+}
+
+#[test]
+fn a_cast_to_text_still_escapes_the_text_order_check() {
+    let kinds = |src: &str| -> Vec<String> {
+        let out = compiled(src);
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+        out.probes.into_iter().map(|p| p.kind).collect()
+    };
+    let has = |src: &str| kinds(src).contains(&"text_order".to_string());
+    assert!(has("sale | take 1 by lap ties: break(id)"));
+    assert!(!has("sale | take 1 by cast(lap as text) ties: break(id)"));
+    assert!(has("sale | group store_id : best = min(lap)"));
+    assert!(!has(
+        "sale | group store_id : best = min(cast(lap as text))"
+    ));
+}
+
+// ---- review round 3 ------------------------------------------------------------
+
+#[test]
+fn a_case_compared_under_not_or_as_a_value_is_still_probed() {
+    let c = "(case when manager < 'f' then 'lo' when manager < 'm' then 'mid' else 'hi' end)";
+    for src in [
+        format!("store | filter not ({c} = 'lo') | keep id"),
+        format!("store | derive b = {c} = 'lo' | keep id, b"),
+        format!("store | group region_id : n = count() where not ({c} = 'lo')"),
+        format!("store | filter {c} in ('lo', 'hi') | keep id"),
+        format!("store | filter {c} not in ('lo', 'mid') | keep id"),
+    ] {
+        assert!(case_probe(&src).is_some(), "{src}");
+    }
+    // In a filter's `and` chain, with a list that leaves the `else` value out.
+    for src in [
+        format!("store | filter {c} in ('lo', 'mid') | keep id"),
+        format!("store | group region_id : n = count() where {c} = 'lo'"),
+    ] {
+        assert!(case_probe(&src).is_none(), "{src}");
+    }
+}
+
+#[test]
+fn the_else_value_and_the_literal_are_compared_as_values() {
+    let c = "(case when manager < 'f' then 1 when manager < 'm' then 2 else 3 end)";
+    assert!(case_probe(&format!("store | filter {c} = 3.0 | keep id")).is_some());
+    assert!(case_probe(&format!("store | filter {c} = 1.0 | keep id")).is_none());
+    // A literal of another kind than the `else`'s: kept checked.
+    let t = "(case when manager < 'f' then '1' when manager < 'm' then '2' else 'x' end)";
+    assert!(case_probe(&format!("store | filter {t} = 'y' | keep id")).is_none());
+    assert!(
+        case_probe(&format!("store | filter {c} = true | keep id")).is_some()
+            || !observed(&format!("store | filter {c} = true | keep id"))
+                .errors()
+                .is_empty()
+    );
+}
+
+#[test]
+fn an_aggregates_where_lifts_the_rule_only_by_a_top_level_conjunct() {
+    let p = case_probe(
+        "store | group region_id : s = sum(case when manager < 'f' then 1 when manager < 'm' then 2 else 3 end) where manager is null or city = 'x'",
+    );
+    assert!(p.is_some());
+}
+
+#[test]
+fn under_not_an_and_does_not_narrow_the_rows_probed() {
+    let p = case_probe(
+        "store | filter not (city = 'x' and (case when manager < 'f' then 'lo' when manager < 'm' then 'mid' else 'hi' end) = 'hi') | keep id",
+    )
+    .expect("probe");
+    assert!(
+        !p.sql.contains("CASE WHEN store.city = 'x' THEN"),
+        "{}",
+        p.sql
+    );
+}
+
+/// `side` has no key and a `not null` column; `loose` has neither.
+const KEYLESS: &str = r#"{"tables": [
+  {"name": "a", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int"}, {"name": "x", "type": "int"}]},
+  {"name": "side", "columns": [
+    {"name": "a_id", "type": "int", "nullable": false}, {"name": "w", "type": "int"}],
+   "foreign_keys": [{"columns": ["a_id"], "references": "a", "ref_columns": ["id"]}]},
+  {"name": "loose", "columns": [
+    {"name": "a_id", "type": "int"}, {"name": "w", "type": "int"}],
+   "foreign_keys": [{"columns": ["a_id"], "references": "a", "ref_columns": ["id"]}]}
+]}"#;
+
+#[test]
+fn an_outer_joins_keyless_side_is_still_probed_on_matched_rows() {
+    let cat = Catalog::from_json(KEYLESS).expect("catalog");
+    let probe = |src: &str| {
+        let out = compile(
+            src,
+            &cat,
+            &Options {
+                observe_nulls: true,
+                ..Options::default()
+            },
+        );
+        assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+        out.probes.into_iter().find(|p| p.kind == "case_null_else")
+    };
+    // A `not null` column tells matched rows apart.
+    let p = probe(
+        "a | join keep_left side | derive k = case when side.w > 10 then 1 when side.w > 0 then 2 else 0 end | keep a.id, k",
+    )
+    .expect("probe");
+    assert!(p.sql.contains("WHEN side.a_id IS NULL THEN 0"), "{}", p.sql);
+    // Neither: the column the relationship joins on, never null on a matched row.
+    let p = probe(
+        "a | join keep_left loose | derive k = case when loose.w > 10 then 1 when loose.w > 0 then 2 else 0 end | keep a.id, k",
+    )
+    .expect("probe");
+    assert!(
+        p.sql.contains("WHEN loose.a_id IS NULL THEN 0"),
+        "{}",
+        p.sql
+    );
+    // Also after a `keep` that dropped the key and the `not null` columns.
+    let p = probe(
+        "a | join keep_left (loose | keep a_id, w) via loose | derive k = case when loose.w > 10 then 1 when loose.w > 0 then 2 else 0 end | keep a.id, k",
+    )
+    .expect("probe");
+    assert!(p.sql.contains(".a_id IS NULL THEN 0"), "{}", p.sql);
+}
+
+// ---- review round 4 ------------------------------------------------------------
+
+#[test]
+fn a_comparison_inside_a_case_or_an_in_operand_is_a_value_not_a_filter_condition() {
+    let c = "(case when manager < 'f' then 'lo' when manager < 'm' then 'mid' else 'hi' end)";
+    for src in [
+        format!("store | filter (case when {c} = 'lo' then 'small' else 'big' end) in ('big') | keep id"),
+        format!("store | filter case when {c} = 'lo' then false else true end | keep id"),
+        format!("store | filter coalesce({c} = 'lo', false) | keep id"),
+        format!("store | filter ({c} = 'lo') in (false) | keep id"),
+    ] {
+        assert!(case_probe(&src).is_some(), "{src}");
+    }
+}
+
+#[test]
+fn a_null_test_under_or_in_a_filter_does_not_lift_the_case_rule() {
+    let c = "(case when manager < 'f' then 'lo' when manager < 'm' then 'mid' else 'hi' end)";
+    assert!(case_probe(&format!(
+        "store | filter {c} = 'hi' and (city = 'x' or manager is not null) | keep id"
+    ))
+    .is_some());
+    // At the top level it does.
+    assert!(case_probe(&format!(
+        "store | filter {c} = 'hi' and manager is not null | keep id"
+    ))
+    .is_none());
+}
+
+// ---- review round 5 ------------------------------------------------------------
+
+#[test]
+fn an_is_null_alternative_beside_a_case_lets_its_null_rows_through() {
+    let c = "(case when manager < 'f' then 'lo' when manager < 'm' then 'mid' else 'hi' end)";
+    for src in [
+        format!("store | filter manager is null or {c} = 'hi' | keep id"),
+        format!("store | filter {c} = 'hi' or manager is null | keep id"),
+        format!("store | filter manager is null or city = 'x' or {c} = 'hi' | keep id"),
+    ] {
+        assert!(case_probe(&src).is_none(), "{src}");
+    }
+    // Beside the `case` in an `and`, or testing another column: still probed.
+    for src in [
+        format!("store | filter (manager is null or city = 'x') and {c} = 'hi' | keep id"),
+        format!("store | filter city is null or {c} = 'hi' | keep id"),
+        format!("store | filter not (manager is null) or {c} = 'hi' | keep id"),
+    ] {
+        assert!(case_probe(&src).is_some(), "{src}");
+    }
+}
+
+#[test]
+fn a_derived_value_in_a_sub_pipeline_is_not_a_filter_condition() {
+    let out =
+        observed("region | filter has (store | derive m = manager = 'Bob' | filter m) | keep id");
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+    assert!(
+        !out.probes.iter().any(|p| p.kind == "value_spelling"),
+        "{:#?}",
+        out.probes
+    );
+    // Its filter still is.
+    let out = observed("region | filter has (store | filter manager = 'Bob') | keep id");
+    assert!(
+        out.probes.iter().any(|p| p.kind == "value_spelling"),
+        "{:#?}",
+        out.probes
+    );
 }

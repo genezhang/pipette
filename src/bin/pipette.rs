@@ -69,7 +69,7 @@ fn parse_args() -> Result<Args, String> {
         catalog: None,
         conn: None,
         schema: None,
-        values: 12,
+        values: 20,
         json_rows: None,
         merge: None,
         max_rows: None,
@@ -259,7 +259,7 @@ fn dispatch(a: &Args) -> Result<bool, String> {
         }
         #[cfg(feature = "runner")]
         "run" | "catalog" | "describe" => {
-            use pipette::pg::{introspect, sample_json, PgDatabase};
+            use pipette::pg::{introspect, list_json_values, sample_json, PgDatabase};
             let conn = a
                 .conn
                 .as_ref()
@@ -276,6 +276,9 @@ fn dispatch(a: &Args) -> Result<bool, String> {
             let read = |db: &mut PgDatabase| -> Result<pipette::catalog::CatalogDef, String> {
                 let mut def = introspect(db, schema, a.values)?;
                 for note in sample_json(db, schema, &mut def, json_rows)? {
+                    eprintln!("pipette: {note}");
+                }
+                for note in list_json_values(db, schema, &mut def, a.values)? {
                     eprintln!("pipette: {note}");
                 }
                 Ok(def)

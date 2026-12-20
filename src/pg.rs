@@ -386,6 +386,119 @@ pub fn sample_json_limited(
     Ok(notes)
 }
 
+/// At most this many string leaves of one json column are looked up for values.
+const JSON_MAX_VALUE_PATHS: usize = 64;
+
+/// List the values of the json string leaves of `def` (as [`introspect`] does for
+/// text columns): a key path whose sampled values are all strings gets every
+/// string it holds in the whole table, when those are at most `max_values` and
+/// at most half as many as the values that hold one. One query per column, under
+/// the same time limits as [`sample_json`]; a column whose query does not finish
+/// in time gets no values (a partial list would refuse correct literals), and the
+/// returned notes say which.
+pub fn list_json_values(
+    db: &mut dyn Database,
+    schema: &str,
+    def: &mut CatalogDef,
+    max_values: usize,
+) -> Result<Vec<String>, String> {
+    list_json_values_limited(db, schema, def, max_values, JSON_COLUMN_TIMEOUT_MS)
+}
+
+/// [`list_json_values`] with another time limit for each column's query.
+pub fn list_json_values_limited(
+    db: &mut dyn Database,
+    schema: &str,
+    def: &mut CatalogDef,
+    max_values: usize,
+    column_timeout_ms: u64,
+) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    if max_values == 0 {
+        return Ok(notes);
+    }
+    let previous = db
+        .query("SHOW statement_timeout")
+        .ok()
+        .and_then(|r| r.rows.first().map(|row| cell(row, 0)));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(JSON_TOTAL_SECONDS);
+    for t in &mut def.tables {
+        for c in &mut t.columns {
+            let Some(shape) = c.json.as_mut() else {
+                continue;
+            };
+            // Leaves whose keys are all listed, and that held only strings.
+            let listed = shape.listed_depth.unwrap_or(usize::MAX);
+            let leaves: Vec<usize> = shape
+                .paths
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.path.len() <= listed && p.types == ["string"])
+                .map(|(i, _)| i)
+                .take(JSON_MAX_VALUE_PATHS)
+                .collect();
+            if leaves.is_empty() {
+                continue;
+            }
+            let col = ident(&c.name);
+            let reads: Vec<String> = leaves
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| {
+                    let keys: Vec<String> = shape.paths[p].path.iter().map(|k| lit(k)).collect();
+                    format!(
+                        "({i}, CAST({col} AS jsonb) #>> CAST(ARRAY[{}] AS text[]))",
+                        keys.join(", ")
+                    )
+                })
+                .collect();
+            // Per leaf: its first `max_values + 1` values, and how many values hold
+            // a string there.
+            let sql = format!(
+                "SELECT i::text, v, h::text FROM (SELECT i, v, row_number() OVER (PARTITION BY i ORDER BY v) AS rn,                    sum(n) OVER (PARTITION BY i) AS h FROM (SELECT x.i, x.v, count(*) AS n                    FROM {sch}.{tab} CROSS JOIN LATERAL (VALUES {vals}) AS x(i, v)                    WHERE {col} IS NOT NULL AND x.v IS NOT NULL GROUP BY x.i, x.v) d) e                  WHERE rn <= {lim} ORDER BY i, v",
+                sch = ident(schema),
+                tab = ident(&t.name),
+                vals = reads.join(", "),
+                lim = max_values + 1,
+            );
+            let r = match attempt(db, deadline, column_timeout_ms, &sql) {
+                Ok(r) => r,
+                Err(e) => {
+                    let name = format!("{}.{}", t.name, c.name);
+                    notes.push(if e.contains("57014") {
+                        format!(
+                            "{name}: no json values: reading them took longer than {column_timeout_ms} ms"
+                        )
+                    } else {
+                        format!("{name}: no json values: {e}")
+                    });
+                    continue;
+                }
+            };
+            for (i, &p) in leaves.iter().enumerate() {
+                let rows: Vec<&Vec<Option<String>>> = r
+                    .rows
+                    .iter()
+                    .filter(|row| cell(row, 0) == i.to_string())
+                    .collect();
+                let holders: usize = rows
+                    .first()
+                    .and_then(|row| cell(row, 2).parse().ok())
+                    .unwrap_or(0);
+                if rows.is_empty() || rows.len() > max_values || rows.len() * 2 > holders {
+                    continue;
+                }
+                shape.paths[p].values = Some(rows.iter().map(|row| cell(row, 1)).collect());
+            }
+        }
+    }
+    let _ = db.query(&match previous {
+        Some(v) => format!("SET statement_timeout = {}", lit(&v)),
+        None => "RESET statement_timeout".to_string(),
+    });
+    Ok(notes)
+}
+
 /// Run one sampling query, limited to `column_ms` and to what is left before
 /// `deadline`; past it, the query is not sent and the answer is a timeout.
 fn attempt(
@@ -506,6 +619,7 @@ fn shape_of(rows: &[Vec<Option<String>>]) -> Option<JsonShape> {
                 types: types.keys().filter(|t| *t != "null").cloned().collect(),
                 null: types.contains_key("null"),
                 missing: count(path, None) < parents,
+                values: None,
             }
         })
         .collect();
