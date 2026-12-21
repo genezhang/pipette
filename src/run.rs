@@ -707,20 +707,6 @@ fn execute(
                 continue;
             }
         }
-        // An answer column that is an aggregate's default on every row.
-        if let (Some(fb), Some(n)) = (&p.all_fallback, n) {
-            if n >= crate::compile::ALL_FALLBACK_ROWS && k == n {
-                result.failures.push(Failure {
-                    kind: "all_fallback".to_string(),
-                    span: p.span,
-                    message: fb.message.replace("all n rows", &format!("all {n} rows")),
-                    rows: k,
-                    of: Some(n),
-                    fixes: fb.fixes.clone(),
-                });
-                continue;
-            }
-        }
         if p.on_hit == "fail" {
             if k > 0 {
                 result.failures.push(Failure {

@@ -60,26 +60,14 @@ pub struct Probe {
     /// path or column far more often than a stated choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub all_null: Option<String>,
-    /// A null probe of an aggregate's `??` (or `coalesce`) default whose value
-    /// is an answer column: when every one of at least [`ALL_FALLBACK_ROWS`]
-    /// rows took the default, the column is that one value, and the answer is
-    /// withheld with this message and these fixes, whatever `on_hit` says.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub all_fallback: Option<AllFallback>,
-}
-
-/// What an `all_fallback` failure says (see [`Probe::all_fallback`]).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct AllFallback {
-    pub message: String,
-    pub fixes: Vec<String>,
 }
 
 /// The fewest rows on which a value null everywhere fails the answer (`all_null`).
 pub const ALL_NULL_ROWS: u64 = 5;
 
-/// The fewest rows on which an aggregate's default taken by every row fails the
-/// answer (`all_fallback`).
+/// The fewest rows an answer column must have for an aggregate's default taken
+/// on every one, its path reaching no related row from any, to fail the answer
+/// (`all_fallback`).
 pub const ALL_FALLBACK_ROWS: u64 = 5;
 
 /// How many of the rows a group's aggregate reads its `where` would be true on,
@@ -321,6 +309,9 @@ fn compile_program(
         agg_null_cols: HashSet::new(),
         agg_defaults: HashSet::new(),
         fallback_cols: HashMap::new(),
+        fallback_probes: Vec::new(),
+        row_changes: 0,
+        site_unit: "rows",
         fraction_cols: HashSet::new(),
         chasm_lets: HashMap::new(),
         last_chasm: None,
@@ -382,52 +373,10 @@ fn compile_program(
             nullable: c.nullable,
         })
         .collect();
-    let mut probes = cx.probes;
-    // An answer column that is an aggregate's default (with literals only):
-    // its null probe withholds the answer when every row took the default.
-    let defaults: HashMap<Span, (String, Span, bool)> = rel
-        .cols
-        .iter()
-        .zip(&names)
-        .filter_map(|(c, n)| {
-            let (l, r, whole) = cx.fallback_cols.get(&c.id)?;
-            Some((*l, (n.clone(), *r, *whole)))
-        })
-        .collect();
+    let mut probes = std::mem::take(&mut cx.probes);
+    fallback_answers(&mut probes, &cx, &rel, &names, src);
     for p in &mut probes {
         p.sql = format!("{with}{}", p.sql);
-        let Some(fallback) = p.all_fallback.take() else {
-            continue;
-        };
-        if !fallback.message.is_empty() {
-            p.all_fallback = Some(fallback);
-            continue;
-        }
-        if let Some((name, r, whole)) = defaults.get(&(p.span[0], p.span[1])) {
-            let value = src.get(p.span[0]..p.span[1]).unwrap_or("").trim();
-            let given = src.get(r.0..r.1).unwrap_or("").trim();
-            let policy = if src.get(p.span[1]..r.0).is_some_and(|t| t.contains("??")) {
-                format!("?? {given}")
-            } else {
-                format!("coalesce(..., {given})")
-            };
-            let name = name_text(name);
-            // `round(x ?? 0, 2)` is 0 too, but `(x ?? 0) + 1` is not.
-            let write = if *whole {
-                format!("`derive {name} = {given}`")
-            } else {
-                format!("`derive {name} = <what it comes to with {given}>`")
-            };
-            p.all_fallback = Some(AllFallback {
-                message: format!(
-                    "`{value}` is null on all n rows here, so every one took `{policy}` and the answer's column `{name}` is that one value: an aggregate that finds nothing on every row is usually reading the wrong rows"
-                ),
-                fixes: vec![
-                    "check which rows the aggregate reads: its path may reach no related rows from any of these rows (they may be reached another way, as a parent's rows through its children), or a filter or `where` before it may have removed them".to_string(),
-                    format!("if none of these rows has any and {given} is the answer for every one, write that value itself instead of the aggregate: {write}"),
-                ],
-            });
-        }
     }
     if !failed && variants {
         let sql = format!("{with}{body}");
@@ -448,6 +397,64 @@ fn compile_program(
         diagnostics: cx.diags,
         fork: None,
     }
+}
+
+/// The `all_fallback` probes, once the answer's columns are known: a probe
+/// stays where a default it counts is the value of an answer column (alone or
+/// with literals) and no stage after it changed which rows there are; it then
+/// says which column. The others go.
+fn fallback_answers(probes: &mut Vec<Probe>, cx: &Cx, rel: &Rel, names: &[String], src: &str) {
+    let defaults: HashMap<Span, (String, Span, bool)> = rel
+        .cols
+        .iter()
+        .zip(names)
+        .filter_map(|(c, n)| {
+            let (l, r, whole, at) = cx.fallback_cols.get(&c.id)?;
+            (*at == cx.row_changes).then(|| (*l, (n.clone(), *r, *whole)))
+        })
+        .collect();
+    probes.retain_mut(|p| {
+        if p.kind != "all_fallback" {
+            return true;
+        }
+        let Some((spans, unit)) = p
+            .message
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| cx.fallback_probes.get(i))
+        else {
+            return false;
+        };
+        let Some((span, (name, r, whole))) = spans
+            .iter()
+            .find_map(|s| defaults.get(s).map(|d| (*s, d.clone())))
+        else {
+            return false;
+        };
+        let value = src.get(span.0..span.1).unwrap_or("").trim();
+        let given = src.get(r.0..r.1).unwrap_or("").trim();
+        let policy = if src.get(span.1..r.0).is_some_and(|t| t.contains("??")) {
+            format!("?? {given}")
+        } else {
+            format!("coalesce(..., {given})")
+        };
+        let name = name_text(&name);
+        // `round(x ?? 0, 2)` is 0 too, but `(x ?? 0) + 1` is not.
+        let write = if whole {
+            format!("`derive {name} = {given}`")
+        } else {
+            format!("`derive {name} = <what it comes to with {given}>`")
+        };
+        p.span = [span.0, span.1];
+        p.message = format!(
+            "`{value}` reaches no related row from any of the {{hint}} {unit} here, so every one took `{policy}` and the answer's column `{name}` is that one value: an aggregate whose path reaches nothing from every row is usually reading the wrong rows"
+        );
+        p.fixes = vec![
+            "check the path: from these rows it reaches no related row at all (they may be reached another way, as a parent's rows through its children), or a filter before it may have kept only rows that have none".to_string(),
+            format!("if none of these rows has any and {given} is the answer for every one, write that value itself instead of the aggregate: {write}"),
+        ];
+        true
+    });
 }
 
 /// `take n by k ties: break(id)` where rows tie on `k` at the cut: does the
@@ -597,7 +604,6 @@ fn tie_variant_probe(
         sql: probe_sql,
         optional: true,
         all_null: None,
-        all_fallback: None,
     })
 }
 
@@ -781,9 +787,12 @@ struct CExpr {
     /// Null where an aggregate found no value: a group's or a window's
     /// aggregate other than `count`, one over a relationship path or a
     /// sub-pipeline, a `scalar(...)` of one, or a column holding one (and,
-    /// while nullable, what is computed from them). A `??` default taken on
-    /// every row of such a value is checked (`all_fallback`).
+    /// while nullable, what is computed from them): `coalesce(<it>, d)` is
+    /// then a stated default, noted like `?? d`.
     agg_null: bool,
+    /// An aggregate over a relationship path: SQL true where the path reaches
+    /// a related row from this row (see [`Site::present`]).
+    present: Option<String>,
 }
 
 /// A json path whose sampled values are objects or arrays in some rows and plain
@@ -852,6 +861,7 @@ impl CExpr {
             json_value: None,
             json_mixed: None,
             agg_null: false,
+            present: None,
         }
     }
 
@@ -932,8 +942,12 @@ struct Site {
     /// Its operand holds an aggregate of a group's rows: counted over the
     /// groups, not the rows.
     agg: bool,
-    /// A `??` default (or `coalesce`): its probe may carry `all_fallback`.
+    /// A `??` default (or `coalesce`).
     default: bool,
+    /// For a default of an aggregate over a relationship path: SQL true where
+    /// the path reaches a related row (whatever the aggregate's `where`).
+    /// Such a default is checked (`all_fallback`) when it is an answer column.
+    present: Option<String>,
 }
 
 struct Ctx {
@@ -1043,13 +1057,23 @@ struct Cx<'a> {
     parent_agg_cols: HashMap<u32, String>,
     /// Columns holding an aggregate's value that can be null (`CExpr::agg_null`).
     agg_null_cols: HashSet<u32>,
-    /// The left operands of `??` (and first arguments of `coalesce`) that are
-    /// an aggregate's value: their null probes carry the `all_fallback` check
-    /// when the default is the whole value of an answer column.
+    /// The left operands of `??` (and first arguments of a two-argument
+    /// `coalesce`) that are an aggregate over a relationship path.
     agg_defaults: HashSet<Span>,
-    /// Columns whose value is such a default and literals only: the default's
-    /// two operands, and whether the default is the whole value.
-    fallback_cols: HashMap<u32, (Span, Span, bool)>,
+    /// Columns whose value is such a default (of a literal) and literals only:
+    /// the default's two operands, whether the default is the whole value, and
+    /// [`Cx::row_changes`] when it was computed.
+    fallback_cols: HashMap<u32, (Span, Span, bool, usize)>,
+    /// The `all_fallback` probes made so far: the spans of the defaults each
+    /// counts, and whether it counts rows or groups. A probe's message names
+    /// its entry until the answer's columns are known.
+    fallback_probes: Vec<(Vec<Span>, &'static str)>,
+    /// Stages of the program's own pipelines (not sub-pipelines) that change
+    /// which rows there are: a filter, a join, a group, a distinct, a take.
+    /// A default probed before one of them is not checked on the answer.
+    row_changes: usize,
+    /// What a null probe's rows are called: "groups" for a group's aggregates.
+    site_unit: &'static str,
     /// Columns computed as a fraction: a division and no 100.
     fraction_cols: HashSet<u32>,
     /// Bindings whose rows are the unreduced pairs of a `many_to_many` join:
@@ -1079,6 +1103,10 @@ struct GroupScope {
     keys_sql: Vec<String>,
     /// The keys include a key of the rows: each group is one row.
     one_row: bool,
+    /// The conditions of the block the program wrote (its filters), before
+    /// those the group adds for its keys (a link that must be there, `nulls:
+    /// drop`): the first this many of its `wheres`.
+    user_wheres: usize,
 }
 
 const RESERVED: [&str; 102] = [
@@ -4310,6 +4338,7 @@ impl<'a> Cx<'a> {
                     data: false,
                     agg: false,
                     default: false,
+                    present: None,
                 };
                 self.flush_sites(&left.block, vec![site]);
             }
@@ -4661,7 +4690,9 @@ impl<'a> Cx<'a> {
             }
             return;
         }
-        if table_only && self.probes.iter().any(|p| p.kind == kind && p.sql == sql) {
+        // One probe of each: two `where`s alike over the same rows ask one question.
+        let once = table_only || kind == "where_never_true";
+        if once && self.probes.iter().any(|p| p.kind == kind && p.sql == sql) {
             return;
         }
         self.probes.push(Probe {
@@ -4673,12 +4704,18 @@ impl<'a> Cx<'a> {
             sql,
             // Lookups of where a value occurs and reruns in another form:
             // a refusal or a timeout skips them instead of stopping the run.
+            // And the aggregate checks, which count rows the query does not
+            // read (a condition may raise there) or many more than it does.
             optional: matches!(
                 kind,
-                "value_elsewhere" | "value_absent" | "value_range" | "parent_over_children"
+                "value_elsewhere"
+                    | "value_absent"
+                    | "value_range"
+                    | "parent_over_children"
+                    | "where_never_true"
+                    | "all_fallback"
             ),
             all_null: None,
-            all_fallback: None,
         });
     }
 
@@ -4698,6 +4735,11 @@ impl<'a> Cx<'a> {
     fn flush_sites(&mut self, block: &Block, sites: Vec<Site>) {
         let mut seen: Vec<(String, bool)> = Vec::new();
         for s in sites {
+            // Each default of an aggregate over a path, also one written the
+            // same way twice (whose null probe is the first one's).
+            if let (0, true, Some(present)) = (self.depth, s.default, &s.present) {
+                self.fallback_probe(block, s.span, present, s.agg);
+            }
             let key = (s.sql.clone(), s.observe.is_some());
             if seen.contains(&key) {
                 continue;
@@ -4723,7 +4765,10 @@ impl<'a> Cx<'a> {
             // Only where no policy is stated, and the nulls are the data's.
             let check_all_null = s.data && s.observe.is_none();
             if self.opts.observe_nulls && s.observe.is_none() {
-                s.observe = Some(format!("no policy stated: those rows {}", s.effect));
+                s.observe = Some(format!(
+                    "no policy stated: those {} {}",
+                    self.site_unit, s.effect
+                ));
             }
             if self.opts.static_nulls && s.observe.is_none() {
                 let d = Diagnostic::error(
@@ -4754,7 +4799,10 @@ impl<'a> Cx<'a> {
                     "null_policy",
                     "observe",
                     s.span,
-                    format!("k of n rows were null here and took the stated policy `{policy}`"),
+                    format!(
+                        "k of n {} were null here and took the stated policy `{policy}`",
+                        self.site_unit
+                    ),
                     vec![],
                     sql,
                 ),
@@ -4763,27 +4811,55 @@ impl<'a> Cx<'a> {
                     "fail",
                     s.span,
                     format!(
-                        "k of n rows are null here and no policy is stated; those rows {}",
-                        s.effect
+                        "k of n {unit} are null here and no policy is stated; those {unit} {}",
+                        s.effect,
+                        unit = self.site_unit
                     ),
                     s.fixes.clone(),
                     sql,
                 ),
             }
-            // A default of an aggregate: checked once the answer's columns are
-            // known (`compile_program`), if it is the whole value of one.
-            let fallback =
-                (s.default && self.agg_defaults.contains(&s.span)).then(|| AllFallback {
-                    message: String::new(),
-                    fixes: Vec::new(),
-                });
             if self.probes.len() > before {
                 if let Some(p) = self.probes.last_mut() {
                     p.all_null = all_null;
-                    p.all_fallback = fallback;
                 }
             }
         }
+    }
+
+    /// `sum(products.order_items.quantity) ?? 0` on rows from none of which the
+    /// path reaches a related row: every row takes the default. The probe
+    /// counts the rows (or groups, `groups`) and those the path reaches a row
+    /// from (`present`); it fails, with the rows, when there are at least
+    /// [`ALL_FALLBACK_ROWS`] and the path reaches nothing from any. Kept only
+    /// where the default is an answer column ([`fallback_answers`]); one probe
+    /// serves the defaults written the same way over the same rows.
+    fn fallback_probe(&mut self, block: &Block, span: Span, present: &str, groups: bool) {
+        let sql = format!(
+            "SELECT CASE WHEN COUNT(*) >= {ALL_FALLBACK_ROWS} AND COUNT(*) FILTER (WHERE p) = 0 THEN COUNT(*) ELSE 0 END AS k, \
+             COUNT(*) AS n, CAST(COUNT(*) AS text) AS hint FROM ({}) q",
+            block.render(&format!("{present} AS p"), " ")
+        );
+        let same = self
+            .probes
+            .iter()
+            .find(|p| p.kind == "all_fallback" && p.sql == sql)
+            .and_then(|p| p.message.parse::<usize>().ok());
+        if let Some(i) = same {
+            self.fallback_probes[i].0.push(span);
+            return;
+        }
+        let unit = if groups { "groups" } else { "rows" };
+        self.fallback_probes.push((vec![span], unit));
+        let id = self.fallback_probes.len() - 1;
+        self.probe(
+            "all_fallback",
+            "fail",
+            span,
+            id.to_string(),
+            Vec::new(),
+            sql,
+        );
     }
 
     /// `case when x > 5 then 'high' else 'low' end` over rows where `x` is null:
@@ -4968,6 +5044,18 @@ impl<'a> Cx<'a> {
     }
 
     fn stage(&mut self, mut rel: Rel, st: &Stage) -> Rel {
+        if self.depth == 0
+            && matches!(
+                st.kind,
+                StageKind::Distinct
+                    | StageKind::Filter(_)
+                    | StageKind::Group { .. }
+                    | StageKind::Join(_)
+                    | StageKind::Take(_)
+            )
+        {
+            self.row_changes += 1;
+        }
         // `keep text | sort date desc`: the order may use what the keep dropped.
         let hidden = std::mem::take(&mut rel.hidden);
         let hidden_keys = std::mem::take(&mut rel.hidden_keys);
@@ -5637,6 +5725,7 @@ impl<'a> Cx<'a> {
                     data: false,
                     agg: false,
                     default: false,
+                    present: None,
                 });
             }
             if c.nullable && k.nulls.is_none() {
@@ -5658,6 +5747,7 @@ impl<'a> Cx<'a> {
                         data: false,
                         agg: false,
                         default: false,
+                        present: None,
                     });
                 }
             }
@@ -5902,6 +5992,8 @@ impl<'a> Cx<'a> {
             ));
             return rel;
         }
+        // The program's filters; the group adds conditions of its own below.
+        let user_wheres = rel.block.wheres.len();
         let mut new_cols: Vec<Col> = Vec::new();
         let mut group_by = Vec::new();
         let mut group_ids = HashSet::new();
@@ -6004,6 +6096,7 @@ impl<'a> Cx<'a> {
                         data: false,
                         agg: false,
                         default: false,
+                        present: None,
                     }),
                     Some(GroupNulls::Group) => sites.push(Site {
                         span: k.expr.span,
@@ -6016,6 +6109,7 @@ impl<'a> Cx<'a> {
                         data: false,
                         agg: false,
                         default: false,
+                        present: None,
                     }),
                     Some(GroupNulls::Same) => {}
                     Some(GroupNulls::Drop) => {
@@ -6030,6 +6124,7 @@ impl<'a> Cx<'a> {
                             data: false,
                             agg: false,
                             default: false,
+                            present: None,
                         });
                         drops.push(format!("{} IS NOT NULL", paren(&c, 4)));
                         nullable = false;
@@ -6110,6 +6205,7 @@ impl<'a> Cx<'a> {
                 .collect(),
             keys_sql: group_by.clone(),
             one_row,
+            user_wheres,
         };
         // `group k | group k : n = count()`: the first group left one row per `k`,
         // so every group here is one row and every count is 1.
@@ -6175,7 +6271,9 @@ impl<'a> Cx<'a> {
         let mut groups = rel.block.clone();
         groups.group_by = Some(group_by.clone());
         groups.phase = Phase::Grouped;
+        let unit = std::mem::replace(&mut self.site_unit, "groups");
         self.flush_sites(&groups, per_group);
+        self.site_unit = unit;
         if let (Some(first), true) = (&regrouped, self.group_row_aggs > aggs_before) {
             let what = if written { "group" } else { "distinct" };
             let keys_text = self.group.keys_text.join(", ");
@@ -6370,7 +6468,13 @@ impl<'a> Cx<'a> {
         if let Some((l, r)) = fallback_only(e).filter(|(l, _)| self.agg_defaults.contains(l)) {
             let whole = matches!(&e.kind, ExprKind::Binary(BinOp::Default, ..))
                 || matches!(&e.kind, ExprKind::Call { name, .. } if name.name == "coalesce");
-            self.fallback_cols.insert(id, (l, r, whole));
+            self.fallback_cols
+                .insert(id, (l, r, whole, self.row_changes));
+        } else if let (ExprKind::Path(_), Some(from)) = (&e.kind, c.col) {
+            // `derive t = s`: the same value, probed where `s` was.
+            if let Some(v) = self.fallback_cols.get(&from).copied() {
+                self.fallback_cols.insert(id, v);
+            }
         }
     }
 
@@ -6378,16 +6482,26 @@ impl<'a> Cx<'a> {
     /// the aggregate's `where` no row to be true on, so every group gets 0 (a
     /// `sum` null). The probe counts the rows the aggregate reads (`rows`, with
     /// the group's keys `keys`) and the rows its condition is true on; when that
-    /// is none, it counts the rows of the same tables before this block's
-    /// filters, and those the condition is true on. It fails, with the rows
-    /// read, when the condition is true on none of them while it would be true
-    /// on at least [`WHERE_NEVER_TRUE_EXPECTED`] of them if the filters had
-    /// kept rows whatever the condition. A condition true on no row at all, or
-    /// on too few to expect one among the rows read, says what the data holds
-    /// (a year with no rows, a rare event), which an answer of zeros may well
-    /// be meant to say. Only at the top level.
+    /// is none, it counts the rows of the same tables before the program's
+    /// filters (with the conditions the group adds for its keys), and those the
+    /// condition is true on. It fails, with the rows read, when the condition is
+    /// true on none of them while it would be true on at least
+    /// [`WHERE_NEVER_TRUE_EXPECTED`] of them if the filters had kept rows
+    /// whatever the condition. A condition true on no row at all, or on too few
+    /// to expect one among the rows read, says what the data holds (a year with
+    /// no rows, a rare event), which an answer of zeros may well be meant to
+    /// say. Not made: with no filter written before the group; where the
+    /// condition reads a per-row aggregate's join, which holds only the rows
+    /// the filters keep (the others would read 0 or null there); inside a
+    /// sub-pipeline. `optional`: a condition that raises on a row the filters
+    /// removed, or a count past the short limit, skips it.
     fn where_never_true(&mut self, f: &str, e: &Expr, cond: &str, rows: &Block, keys: &[String]) {
-        if self.depth > 0 || rows.wheres.is_empty() {
+        let written = self.group.user_wheres.min(rows.wheres.len());
+        let reads_agg = self
+            .agg_aliases
+            .iter()
+            .any(|a| cond.contains(&format!("{}.", qi(a))));
+        if self.depth > 0 || written == 0 || reads_agg {
             return;
         }
         let mut items: Vec<String> = keys
@@ -6397,18 +6511,19 @@ impl<'a> Cx<'a> {
             .collect();
         items.push(format!("({cond}) AS p"));
         let g: Vec<String> = (0..keys.len()).map(|i| format!("g{i}")).collect();
-        // The same tables before the filters, counted only when the condition is
-        // true on none of the rows read (the gate is one-time: no scan otherwise).
+        // The same tables before the filters, with the group's own conditions,
+        // counted only when the condition is true on none of the rows read (the
+        // gate is one-time: no scan otherwise).
         let mut before = Block::new(rows.from.clone());
         before.joins = rows.joins.clone();
-        before.wheres = vec![
-            "pipette_read.m = 0".to_string(),
-            "pipette_read.n > 0".to_string(),
-        ];
+        before.wheres = rows.wheres[written..].to_vec();
+        before.wheres.push("pipette_read.m = 0".to_string());
+        before.wheres.push("pipette_read.n > 0".to_string());
         let sql = format!(
             "SELECT CASE WHEN pipette_before.r > 0 AND pipette_before.r * pipette_read.n >= {WHERE_NEVER_TRUE_EXPECTED} * pipette_before.t \
              THEN pipette_read.n ELSE 0 END AS k, pipette_read.n AS n, \
-             concat(pipette_read.g, ' groups; the filters before the `group` removed every row it is true on (', pipette_before.r, ' of the ', pipette_before.t, ' rows they were given)') AS hint \
+             concat(CASE WHEN pipette_read.g = 1 THEN 'its one group' ELSE concat('every one of the ', pipette_read.g, ' groups') END, \
+             '; the filters before the `group` removed every row it is true on (', pipette_before.r, ' of the ', pipette_before.t, ' rows they were given)') AS hint \
              FROM (SELECT COALESCE(SUM(m), 0) AS m, COALESCE(SUM(c), 0) AS n, COUNT(*) AS g FROM (\
              SELECT COUNT(*) FILTER (WHERE p) AS m, COUNT(*) AS c FROM ({}) q GROUP BY {}) x) pipette_read \
              CROSS JOIN LATERAL ({}) pipette_before",
@@ -6428,7 +6543,7 @@ impl<'a> Cx<'a> {
             "fail",
             e.span,
             format!(
-                "k rows reach `{text}`, and its condition is true on none of them, so it is {empty} in every one of the {{hint}}"
+                "k rows reach `{text}`, and its condition is true on none of them, so it is {empty} in {{hint}}"
             ),
             vec![
                 "a filter before the `group` removes rows from every aggregate: to count rows it removes, give its condition to the aggregates that need it as their own `where` instead (`group k : a = count() where <that filter>, b = count() where <this condition>`)".to_string(),
@@ -6532,6 +6647,7 @@ impl<'a> Cx<'a> {
             data: operand.null_src && !operand.has_agg,
             agg: operand.has_agg,
             default: false,
+            present: None,
         });
     }
 
@@ -7633,8 +7749,9 @@ impl<'a> Cx<'a> {
                                 data: false,
                                 agg: a.has_agg,
                                 default: true,
+                                present: a.present.clone(),
                             });
-                            if a.agg_null {
+                            if a.present.is_some() {
                                 self.agg_defaults.insert(l.span);
                             }
                         }
@@ -8219,6 +8336,7 @@ impl<'a> Cx<'a> {
                         data: false,
                         agg: false,
                         default: false,
+                        present: None,
                     });
                 }
                 let refs: Vec<&CExpr> = parts.iter().collect();
@@ -9133,7 +9251,7 @@ impl<'a> Cx<'a> {
             _ => ret.unwrap_or_else(|| cs.first().map(|c| c.ty).unwrap_or(Type::Unknown)),
         };
         // `coalesce(sum(x), 0)` is `sum(x) ?? 0`: a stated default, reported
-        // where it applied and checked as one (`all_fallback`).
+        // where it applied, and with two arguments checked as one (`all_fallback`).
         if let (true, Some(first), Some(rest)) = (fname == "coalesce", cs.first(), args.get(1..)) {
             if first.nullable && first.agg_null && !rest.is_empty() {
                 let given: Vec<&str> = rest
@@ -9151,8 +9269,11 @@ impl<'a> Cx<'a> {
                     data: false,
                     agg: first.has_agg,
                     default: true,
+                    present: first.present.clone().filter(|_| args.len() == 2),
                 });
-                self.agg_defaults.insert(args[0].span);
+                if first.present.is_some() && args.len() == 2 {
+                    self.agg_defaults.insert(args[0].span);
+                }
             }
         }
         let refs: Vec<&CExpr> = cs.iter().collect();
@@ -9411,6 +9532,7 @@ impl<'a> Cx<'a> {
                                 data: false,
                                 agg: false,
                                 default: false,
+                                present: None,
                             });
                         } else if !acked {
                             ctx.sites.push(Site {
@@ -9427,6 +9549,7 @@ impl<'a> Cx<'a> {
             data: false,
             agg: false,
             default: false,
+            present: None,
                             });
                         }
                     }
@@ -9502,6 +9625,7 @@ impl<'a> Cx<'a> {
                     data: false,
                     agg: false,
                     default: false,
+                    present: None,
                 });
             }
             tie_items.push(c.sql.clone());
@@ -9542,6 +9666,7 @@ impl<'a> Cx<'a> {
                     data: false,
                     agg: false,
                     default: false,
+                    present: None,
                 });
             }
             let mut s = paren(&c, 4);
@@ -10056,6 +10181,8 @@ impl<'a> Cx<'a> {
                     self.prejoin(&mut sub, p);
                 }
             }
+            // The related rows whatever the `where`: whether the path reaches any.
+            let reach = sub.block.clone();
             if let Some(cond) = filter {
                 let mut fctx = Ctx::row("are not aggregated");
                 null_tests(cond, &sub, &mut fctx.ack);
@@ -10124,6 +10251,7 @@ impl<'a> Cx<'a> {
                             data: false,
                             agg: false,
                             default: false,
+                            present: None,
                         });
                     }
                     if dup_sensitive
@@ -10198,6 +10326,7 @@ impl<'a> Cx<'a> {
             // there (a cast, a division by zero) would fail the whole query where
             // the subquery never meets it. Only what cannot raise goes into it.
             let safe = filter.is_none_or(cannot_raise) && over.as_ref().is_none_or(cannot_raise);
+            let mut joined_as: Option<String> = None;
             let joined = match host {
                 Some(host) if safe && !reads_row && !ties.is_empty() && rel_path.is_some() => {
                     let mut b = sub.block.clone();
@@ -10213,6 +10342,7 @@ impl<'a> Cx<'a> {
                     items.push(format!("{inner} AS v"));
                     let alias = self.alias(&format!("{last_hop}_agg"));
                     self.agg_aliases.push(alias.clone());
+                    joined_as = Some(alias.clone());
                     let on: Vec<String> = ties
                         .iter()
                         .enumerate()
@@ -10249,6 +10379,22 @@ impl<'a> Cx<'a> {
                 c.nullable = true;
                 c.ncols = None;
                 c.agg_null = true;
+                // Null on a row whose path reaches no related row: `?? 0` there is
+                // what `all_fallback` counts (a related row with a null value,
+                // or one the `where` passes over, is the data's).
+                // With no `where`, the grouped pass has a row for exactly the
+                // rows the path reaches a row from: its key says so at no cost.
+                c.present = match (&joined_as, filter, rel_path.is_some() && !ties.is_empty()) {
+                    (_, _, false) => None,
+                    (Some(a), None, true) => Some(format!("{}.k0 IS NOT NULL", qi(a))),
+                    _ => {
+                        let mut b = reach;
+                        let t: Vec<String> =
+                            ties.iter().map(|(i, o)| format!("{i} = {o}")).collect();
+                        b.wheres.splice(0..0, t);
+                        Some(format!("EXISTS ({})", b.render("1", " ")))
+                    }
+                };
             }
             return c;
         }
@@ -10405,6 +10551,7 @@ impl<'a> Cx<'a> {
                     data: false,
                     agg: false,
                     default: false,
+                    present: None,
                 });
             }
             if a.nullable && !nulls_skip && !a.is_null_lit {
@@ -10428,6 +10575,7 @@ impl<'a> Cx<'a> {
                         data: false,
                         agg: false,
                         default: false,
+                        present: None,
                     });
                 }
             }
@@ -10500,9 +10648,9 @@ impl<'a> Cx<'a> {
     }
 }
 
-/// The `??` default (or `coalesce`) that, with literals only, makes `e`:
-/// the spans of its value and of its default. Where every row takes the
-/// default, such a column is that one value.
+/// The `??` default of a literal (or `coalesce(x, <literal>)`) that, with
+/// literals only, makes `e`: the spans of its value and of its default. Where
+/// every row takes the default, such a column is that one value.
 fn fallback_only(e: &Expr) -> Option<(Span, Span)> {
     let literal = |x: &Expr| {
         matches!(
@@ -10516,11 +10664,18 @@ fn fallback_only(e: &Expr) -> Option<(Span, Span)> {
                 | ExprKind::Typed(..)
         )
     };
+    // `-1` is a literal too.
+    let constant = |x: &Expr| literal(x) || matches!(&x.kind, ExprKind::Neg(y) if literal(y));
     match &e.kind {
-        ExprKind::Binary(BinOp::Default, l, r) => Some((l.span, r.span)),
-        ExprKind::Call { name, args } if name.name == "coalesce" && args.len() >= 2 => {
-            Some((args[0].span, (args[1].span.0, args[args.len() - 1].span.1)))
+        // The default a literal: with one taken on every row, the column is one
+        // value (`?? opened`, `coalesce(max(a), max(b))` are not).
+        ExprKind::Binary(BinOp::Default, l, r) => constant(r).then_some((l.span, r.span)),
+        ExprKind::Call { name, args }
+            if name.name == "coalesce" && args.len() == 2 && constant(&args[1]) =>
+        {
+            Some((args[0].span, args[1].span))
         }
+        ExprKind::Call { name, .. } if name.name == "coalesce" => None,
         ExprKind::Neg(x) => fallback_only(x),
         ExprKind::Binary(_, a, b) => match (literal(a), literal(b)) {
             (true, false) => fallback_only(b),

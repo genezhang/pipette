@@ -1065,7 +1065,6 @@ impl<'a> Ck<'a> {
             sql: format!("{prefix}{sql}"),
             optional: false,
             all_null: None,
-            all_fallback: None,
         };
         if let Some(col) = defer {
             self.deferred.push((col, p));

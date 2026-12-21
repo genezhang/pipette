@@ -1333,12 +1333,16 @@ fn an_answer_column_that_is_an_aggregates_fallback_in_every_row_is_an_error() {
     assert_eq!(out.status, "failed", "{out:#?}");
     let f = &out.failures[0];
     assert_eq!(f.kind, "all_fallback", "{f:#?}");
-    assert!(f.message.contains("all 6 rows"), "{}", f.message);
-    // The same from a group's aggregate, counted over its groups.
+    assert!(
+        f.message.contains("any of the 6 rows here"),
+        "{}",
+        f.message
+    );
+    // A group's aggregate reads its group's rows: a discount null on all of
+    // them is the right rows with an empty column, the stated policy's case.
     let out =
         live.run_observed("line | group product_id : d = sum(discount) ?? 0 | keep product_id, d");
-    assert_eq!(failed_kinds(&out), ["all_fallback"], "{out:#?}");
-    assert!(out.failures[0].message.contains("all 12 rows"), "{out:#?}");
+    assert_eq!(out.status, "ok", "{out:#?}");
     // When the aggregate's `where` is true on no row, that is the one error.
     let out = live.run_observed(&format!(
         "line | filter {JAN} | group product_id : feb = (sum(qty) where {FEB}) ?? 0 | keep product_id, feb"
@@ -1360,6 +1364,105 @@ fn an_answer_column_that_is_an_aggregates_fallback_in_every_row_is_an_error() {
         "shelf | derive units = sum(product.line.qty) ?? 0 | keep name, units",
         "shelf | filter parent_id is null and id <= 2 | derive units = sum(product.line.qty) ?? 0 | keep name, units",
         "shelf | filter parent_id is null | derive units = 0 | keep name, units",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
+}
+
+/// Areas 1 to 3 have shops, 4 to 9 none. Every shop has four purchases; ten
+/// shops are in Lyon; shops 1 to 30 belong to a chain; a purchase's discount
+/// is 0 on a fifth of them. (The tables of `DATA` are named otherwise.)
+const STORES: &str = "CREATE TABLE area (id int PRIMARY KEY, name text NOT NULL); \
+     CREATE TABLE chain (id int PRIMARY KEY, name text NOT NULL); \
+     CREATE TABLE shop (id int PRIMARY KEY, area_id int NOT NULL REFERENCES area, chain_id int REFERENCES chain, city text NOT NULL, opened date NOT NULL); \
+     CREATE TABLE purchase (id int PRIMARY KEY, shop_id int NOT NULL REFERENCES shop, amount int NOT NULL, discount int NOT NULL, sold_on date NOT NULL); \
+     INSERT INTO area SELECT g, 'area ' || g FROM generate_series(1, 9) g; \
+     INSERT INTO chain SELECT g, 'chain ' || g FROM generate_series(1, 3) g; \
+     INSERT INTO shop SELECT g, 1 + g % 3, CASE WHEN g <= 30 THEN 1 + g % 3 END, \
+       CASE WHEN g <= 10 THEN 'Lyon' ELSE 'Paris' END, date '2020-01-01' + g FROM generate_series(1, 60) g; \
+     INSERT INTO purchase SELECT g, 1 + g % 60, 1 + g % 7, g % 5, date '2025-01-01' + g % 30 FROM generate_series(1, 240) g; \
+     ANALYZE area; ANALYZE chain; ANALYZE shop; ANALYZE purchase";
+
+#[test]
+fn where_never_true_leaves_alone_what_it_cannot_count_fairly() {
+    let Some(live) = Live::new("wntfair", 1) else {
+        return;
+    };
+    live.exec(STORES);
+    for src in [
+        // The condition reads a per-row aggregate, whose join holds only the
+        // rows the filter keeps: before the filter the others would read 0.
+        "shop | filter city = 'Lyon' | derive n = count(purchase) | group area_id : idle = count() where n = 0",
+        "shop | filter city = 'Lyon' | derive spent = sum(purchase.amount) ?? 0 | group area_id : low = count() where spent < 1",
+        // A condition that raises on rows the filter removed: the check is
+        // skipped, and the answer returned.
+        "purchase | filter discount <> 0 | group shop_id : n = count(), huge = count() where 100 / discount > 1000",
+        // No filter written before the group: the group's own conditions (a
+        // key through a relationship that may be missing, `nulls: drop`) are not filters.
+        "shop | group chain.name : n = count(), late = count() where opened > date '2020-01-31'",
+        "shop | group chain_id nulls: drop : n = count(), late = count() where opened > date '2020-01-31'",
+        // With one, the rows before it still meet the group's own conditions:
+        // no shop of a chain opened after January.
+        "shop | filter area_id <> 3 | group chain.name : n = count(), late = count() where opened > date '2020-01-31'",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
+    let out = live.run_observed(
+        "purchase | filter discount <> 0 | group shop_id : n = count(), huge = count() where 100 / discount > 1000",
+    );
+    assert!(
+        out.observations
+            .iter()
+            .any(|o| o.kind == "probe_skipped" && o.message.contains("where_never_true")),
+        "{out:#?}"
+    );
+    // One group: said so.
+    live.exec(SHELVES);
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} | group y = date_part('year', placed) : feb = count() where {FEB}"
+    ));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0].message.contains("0 in its one group;"),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn all_fallback_is_a_path_that_reaches_no_row_on_every_row_returned() {
+    let Some(live) = Live::new("affair", 1) else {
+        return;
+    };
+    live.exec(STORES);
+    // Areas 4 to 9 have no shops: their sums take the default on every row.
+    for src in [
+        "area | filter id > 3 | derive s = sum(shop.purchase.amount) ?? 0 | keep id, s",
+        // Through a plain copy, and on a second default written the same way.
+        "area | filter id > 3 | derive s = sum(shop.purchase.amount) ?? 0 | derive t = s | keep id, t",
+        "area | filter id > 3 | derive a = sum(shop.purchase.amount) ?? 0, b = sum(shop.purchase.amount) ?? 0 | keep id, b",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(failed_kinds(&out), ["all_fallback"], "{src}: {out:#?}");
+        assert!(out.failures[0].message.contains("6 rows"), "{src}: {out:#?}");
+    }
+    // Four rows: fewer than it takes to say.
+    let out = live.run_observed(
+        "area | filter id > 5 | derive s = sum(shop.purchase.amount) ?? 0 | keep id, s",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    for src in [
+        // The default is not a literal: the column is not one value.
+        "shop | derive last = max(purchase.sold_on where amount > 1000) ?? opened | keep id, last",
+        "shop | derive last = coalesce(max(purchase.sold_on where amount > 1000), max(purchase.sold_on)) | keep id, last",
+        "area | filter id > 3 | derive s = coalesce(sum(shop.purchase.amount), 0, 1) | keep id, s",
+        // A later filter returns fewer rows than the default was counted on.
+        "area | filter id > 3 | derive s = sum(shop.purchase.amount) ?? 0 | filter id <= 5 | keep id, s",
+        // Rows were read: their values are null, or too few for the aggregate.
+        "shop | derive big = sum(purchase.amount where amount > 1000) ?? 0 | keep id, big",
+        "shop | derive sd = stddev_samp(purchase.amount where discount = 0 and amount = 1) ?? 0 | keep id, sd",
+        "purchase | group id : sd = stddev_samp(amount) ?? 0",
     ] {
         let out = live.run_observed(src);
         assert_eq!(out.status, "ok", "{src}: {out:#?}");
