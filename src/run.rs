@@ -707,6 +707,20 @@ fn execute(
                 continue;
             }
         }
+        // An answer column that is an aggregate's default on every row.
+        if let (Some(fb), Some(n)) = (&p.all_fallback, n) {
+            if n >= crate::compile::ALL_FALLBACK_ROWS && k == n {
+                result.failures.push(Failure {
+                    kind: "all_fallback".to_string(),
+                    span: p.span,
+                    message: fb.message.replace("all n rows", &format!("all {n} rows")),
+                    rows: k,
+                    of: Some(n),
+                    fixes: fb.fixes.clone(),
+                });
+                continue;
+            }
+        }
         if p.on_hit == "fail" {
             if k > 0 {
                 result.failures.push(Failure {
@@ -729,6 +743,17 @@ fn execute(
             });
         }
     }
+    // An aggregate whose `where` is true on no row it reads also takes its
+    // default on every row: the condition is the one error to fix.
+    let never: Vec<[usize; 2]> = result
+        .failures
+        .iter()
+        .filter(|f| f.kind == "where_never_true")
+        .map(|f| f.span)
+        .collect();
+    result.failures.retain(|f| {
+        f.kind != "all_fallback" || !never.iter().any(|s| s[0] < f.span[1] && f.span[0] < s[1])
+    });
     if !result.failures.is_empty() {
         result.status = "failed".to_string();
         result.observations.clear();

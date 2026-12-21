@@ -60,10 +60,34 @@ pub struct Probe {
     /// path or column far more often than a stated choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub all_null: Option<String>,
+    /// A null probe of an aggregate's `??` (or `coalesce`) default whose value
+    /// is an answer column: when every one of at least [`ALL_FALLBACK_ROWS`]
+    /// rows took the default, the column is that one value, and the answer is
+    /// withheld with this message and these fixes, whatever `on_hit` says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_fallback: Option<AllFallback>,
+}
+
+/// What an `all_fallback` failure says (see [`Probe::all_fallback`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AllFallback {
+    pub message: String,
+    pub fixes: Vec<String>,
 }
 
 /// The fewest rows on which a value null everywhere fails the answer (`all_null`).
 pub const ALL_NULL_ROWS: u64 = 5;
+
+/// The fewest rows on which an aggregate's default taken by every row fails the
+/// answer (`all_fallback`).
+pub const ALL_FALLBACK_ROWS: u64 = 5;
+
+/// How many of the rows a group's aggregate reads its `where` would be true on,
+/// at least, if the filters before the `group` had kept rows whatever the
+/// condition: when it is true on none of them, the answer fails
+/// (`where_never_true`). Counted as the rows read times the share of the
+/// tables' rows (before those filters) that the condition is true on.
+pub const WHERE_NEVER_TRUE_EXPECTED: u64 = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Output {
@@ -294,6 +318,9 @@ fn compile_program(
         reversed_at,
         parent_aggs: Vec::new(),
         parent_agg_cols: HashMap::new(),
+        agg_null_cols: HashSet::new(),
+        agg_defaults: HashSet::new(),
+        fallback_cols: HashMap::new(),
         fraction_cols: HashSet::new(),
         chasm_lets: HashMap::new(),
         last_chasm: None,
@@ -356,8 +383,51 @@ fn compile_program(
         })
         .collect();
     let mut probes = cx.probes;
+    // An answer column that is an aggregate's default (with literals only):
+    // its null probe withholds the answer when every row took the default.
+    let defaults: HashMap<Span, (String, Span, bool)> = rel
+        .cols
+        .iter()
+        .zip(&names)
+        .filter_map(|(c, n)| {
+            let (l, r, whole) = cx.fallback_cols.get(&c.id)?;
+            Some((*l, (n.clone(), *r, *whole)))
+        })
+        .collect();
     for p in &mut probes {
         p.sql = format!("{with}{}", p.sql);
+        let Some(fallback) = p.all_fallback.take() else {
+            continue;
+        };
+        if !fallback.message.is_empty() {
+            p.all_fallback = Some(fallback);
+            continue;
+        }
+        if let Some((name, r, whole)) = defaults.get(&(p.span[0], p.span[1])) {
+            let value = src.get(p.span[0]..p.span[1]).unwrap_or("").trim();
+            let given = src.get(r.0..r.1).unwrap_or("").trim();
+            let policy = if src.get(p.span[1]..r.0).is_some_and(|t| t.contains("??")) {
+                format!("?? {given}")
+            } else {
+                format!("coalesce(..., {given})")
+            };
+            let name = name_text(name);
+            // `round(x ?? 0, 2)` is 0 too, but `(x ?? 0) + 1` is not.
+            let write = if *whole {
+                format!("`derive {name} = {given}`")
+            } else {
+                format!("`derive {name} = <what it comes to with {given}>`")
+            };
+            p.all_fallback = Some(AllFallback {
+                message: format!(
+                    "`{value}` is null on all n rows here, so every one took `{policy}` and the answer's column `{name}` is that one value: an aggregate that finds nothing on every row is usually reading the wrong rows"
+                ),
+                fixes: vec![
+                    "check which rows the aggregate reads: its path may reach no related rows from any of these rows (they may be reached another way, as a parent's rows through its children), or a filter or `where` before it may have removed them".to_string(),
+                    format!("if none of these rows has any and {given} is the answer for every one, write that value itself instead of the aggregate: {write}"),
+                ],
+            });
+        }
     }
     if !failed && variants {
         let sql = format!("{with}{body}");
@@ -527,6 +597,7 @@ fn tie_variant_probe(
         sql: probe_sql,
         optional: true,
         all_null: None,
+        all_fallback: None,
     })
 }
 
@@ -707,6 +778,12 @@ struct CExpr {
     /// field as json (`doc -> 'label'`), for the error when it is compared with
     /// json text, whose spelling its text need not share.
     json_mixed: Option<JsonMixed>,
+    /// Null where an aggregate found no value: a group's or a window's
+    /// aggregate other than `count`, one over a relationship path or a
+    /// sub-pipeline, a `scalar(...)` of one, or a column holding one (and,
+    /// while nullable, what is computed from them). A `??` default taken on
+    /// every row of such a value is checked (`all_fallback`).
+    agg_null: bool,
 }
 
 /// A json path whose sampled values are objects or arrays in some rows and plain
@@ -774,6 +851,7 @@ impl CExpr {
             cast_of: None,
             json_value: None,
             json_mixed: None,
+            agg_null: false,
         }
     }
 
@@ -788,6 +866,7 @@ impl CExpr {
             self.has_agg |= p.has_agg;
             if p.nullable {
                 self.nullable = true;
+                self.agg_null |= p.agg_null;
                 self.ncols = match (self.ncols.take(), &p.ncols) {
                     (Some(mut a), Some(b)) => {
                         a.extend(b.iter().copied());
@@ -850,6 +929,11 @@ struct Site {
     /// Its operand's nulls are the data's (`CExpr::null_src`) and no policy is
     /// stated for them: a value null on every row there is checked (`all_null`).
     data: bool,
+    /// Its operand holds an aggregate of a group's rows: counted over the
+    /// groups, not the rows.
+    agg: bool,
+    /// A `??` default (or `coalesce`): its probe may carry `all_fallback`.
+    default: bool,
 }
 
 struct Ctx {
@@ -957,6 +1041,15 @@ struct Cx<'a> {
     parent_aggs: Vec<(Span, String)>,
     /// Columns a `derive` made of one of those.
     parent_agg_cols: HashMap<u32, String>,
+    /// Columns holding an aggregate's value that can be null (`CExpr::agg_null`).
+    agg_null_cols: HashSet<u32>,
+    /// The left operands of `??` (and first arguments of `coalesce`) that are
+    /// an aggregate's value: their null probes carry the `all_fallback` check
+    /// when the default is the whole value of an answer column.
+    agg_defaults: HashSet<Span>,
+    /// Columns whose value is such a default and literals only: the default's
+    /// two operands, and whether the default is the whole value.
+    fallback_cols: HashMap<u32, (Span, Span, bool)>,
     /// Columns computed as a fraction: a division and no 100.
     fraction_cols: HashSet<u32>,
     /// Bindings whose rows are the unreduced pairs of a `many_to_many` join:
@@ -4215,6 +4308,8 @@ impl<'a> Cx<'a> {
                     observe: Some("join: rows with no match are left out".into()),
                     case_else: None,
                     data: false,
+                    agg: false,
+                    default: false,
                 };
                 self.flush_sites(&left.block, vec![site]);
             }
@@ -4583,6 +4678,7 @@ impl<'a> Cx<'a> {
                 "value_elsewhere" | "value_absent" | "value_range" | "parent_over_children"
             ),
             all_null: None,
+            all_fallback: None,
         });
     }
 
@@ -4674,9 +4770,17 @@ impl<'a> Cx<'a> {
                     sql,
                 ),
             }
+            // A default of an aggregate: checked once the answer's columns are
+            // known (`compile_program`), if it is the whole value of one.
+            let fallback =
+                (s.default && self.agg_defaults.contains(&s.span)).then(|| AllFallback {
+                    message: String::new(),
+                    fixes: Vec::new(),
+                });
             if self.probes.len() > before {
                 if let Some(p) = self.probes.last_mut() {
                     p.all_null = all_null;
+                    p.all_fallback = fallback;
                 }
             }
         }
@@ -5156,6 +5260,7 @@ impl<'a> Cx<'a> {
                     if let Some(ops) = self.int_divs.get(&e.span).cloned() {
                         self.int_div_cols.insert(id, ops);
                     }
+                    self.aggregate_value(id, e, &c);
                     // The count itself, or a linear function of it (`n + 0`,
                     // `n * 2`), of a per-row parent aggregate or of a column made
                     // of one; not a flag computed from it.
@@ -5530,6 +5635,8 @@ impl<'a> Cx<'a> {
                     ),
                     case_else: None,
                     data: false,
+                    agg: false,
+                    default: false,
                 });
             }
             if c.nullable && k.nulls.is_none() {
@@ -5549,6 +5656,8 @@ impl<'a> Cx<'a> {
                         observe: None,
                         case_else: None,
                         data: false,
+                        agg: false,
+                        default: false,
                     });
                 }
             }
@@ -5893,6 +6002,8 @@ impl<'a> Cx<'a> {
                         observe: None,
                         case_else: None,
                         data: false,
+                        agg: false,
+                        default: false,
                     }),
                     Some(GroupNulls::Group) => sites.push(Site {
                         span: k.expr.span,
@@ -5903,6 +6014,8 @@ impl<'a> Cx<'a> {
                         observe: Some("nulls: group".into()),
                         case_else: None,
                         data: false,
+                        agg: false,
+                        default: false,
                     }),
                     Some(GroupNulls::Same) => {}
                     Some(GroupNulls::Drop) => {
@@ -5915,6 +6028,8 @@ impl<'a> Cx<'a> {
                             observe: Some("nulls: drop".into()),
                             case_else: None,
                             data: false,
+                            agg: false,
+                            default: false,
                         });
                         drops.push(format!("{} IS NOT NULL", paren(&c, 4)));
                         nullable = false;
@@ -6036,6 +6151,7 @@ impl<'a> Cx<'a> {
             if fraction {
                 self.fraction_cols.insert(id);
             }
+            self.aggregate_value(id, e, &c);
             new_cols.push(Col {
                 id,
                 qual: None,
@@ -6050,7 +6166,16 @@ impl<'a> Cx<'a> {
                 json_mixed: None,
             });
         }
-        self.flush_sites(&rel.block, std::mem::take(&mut ctx.sites));
+        // A null of an aggregate (`sum(x) ?? 0`) is one per group: counted over
+        // the groups. Its argument's are counted over the rows.
+        let (per_group, per_row): (Vec<Site>, Vec<Site>) = std::mem::take(&mut ctx.sites)
+            .into_iter()
+            .partition(|s| s.agg);
+        self.flush_sites(&rel.block, per_row);
+        let mut groups = rel.block.clone();
+        groups.group_by = Some(group_by.clone());
+        groups.phase = Phase::Grouped;
+        self.flush_sites(&groups, per_group);
         if let (Some(first), true) = (&regrouped, self.group_row_aggs > aggs_before) {
             let what = if written { "group" } else { "distinct" };
             let keys_text = self.group.keys_text.join(", ");
@@ -6234,6 +6359,86 @@ impl<'a> Cx<'a> {
         );
     }
 
+    /// A column made by `derive` or `group`: whether it holds an aggregate's
+    /// value that can be null, and whether it is a `??` default of one (with
+    /// literals only), which the `all_fallback` check reads when the column is
+    /// in the answer.
+    fn aggregate_value(&mut self, id: u32, e: &Expr, c: &CExpr) {
+        if c.nullable && c.agg_null {
+            self.agg_null_cols.insert(id);
+        }
+        if let Some((l, r)) = fallback_only(e).filter(|(l, _)| self.agg_defaults.contains(l)) {
+            let whole = matches!(&e.kind, ExprKind::Binary(BinOp::Default, ..))
+                || matches!(&e.kind, ExprKind::Call { name, .. } if name.name == "coalesce");
+            self.fallback_cols.insert(id, (l, r, whole));
+        }
+    }
+
+    /// `filter jan | group product_id : feb = count() where feb`: the filter left
+    /// the aggregate's `where` no row to be true on, so every group gets 0 (a
+    /// `sum` null). The probe counts the rows the aggregate reads (`rows`, with
+    /// the group's keys `keys`) and the rows its condition is true on; when that
+    /// is none, it counts the rows of the same tables before this block's
+    /// filters, and those the condition is true on. It fails, with the rows
+    /// read, when the condition is true on none of them while it would be true
+    /// on at least [`WHERE_NEVER_TRUE_EXPECTED`] of them if the filters had
+    /// kept rows whatever the condition. A condition true on no row at all, or
+    /// on too few to expect one among the rows read, says what the data holds
+    /// (a year with no rows, a rare event), which an answer of zeros may well
+    /// be meant to say. Only at the top level.
+    fn where_never_true(&mut self, f: &str, e: &Expr, cond: &str, rows: &Block, keys: &[String]) {
+        if self.depth > 0 || rows.wheres.is_empty() {
+            return;
+        }
+        let mut items: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| format!("{k} AS g{i}"))
+            .collect();
+        items.push(format!("({cond}) AS p"));
+        let g: Vec<String> = (0..keys.len()).map(|i| format!("g{i}")).collect();
+        // The same tables before the filters, counted only when the condition is
+        // true on none of the rows read (the gate is one-time: no scan otherwise).
+        let mut before = Block::new(rows.from.clone());
+        before.joins = rows.joins.clone();
+        before.wheres = vec![
+            "pipette_read.m = 0".to_string(),
+            "pipette_read.n > 0".to_string(),
+        ];
+        let sql = format!(
+            "SELECT CASE WHEN pipette_before.r > 0 AND pipette_before.r * pipette_read.n >= {WHERE_NEVER_TRUE_EXPECTED} * pipette_before.t \
+             THEN pipette_read.n ELSE 0 END AS k, pipette_read.n AS n, \
+             concat(pipette_read.g, ' groups; the filters before the `group` removed every row it is true on (', pipette_before.r, ' of the ', pipette_before.t, ' rows they were given)') AS hint \
+             FROM (SELECT COALESCE(SUM(m), 0) AS m, COALESCE(SUM(c), 0) AS n, COUNT(*) AS g FROM (\
+             SELECT COUNT(*) FILTER (WHERE p) AS m, COUNT(*) AS c FROM ({}) q GROUP BY {}) x) pipette_read \
+             CROSS JOIN LATERAL ({}) pipette_before",
+            rows.render(&items.join(", "), " "),
+            g.join(", "),
+            before.render(&format!("COUNT(*) FILTER (WHERE {cond}) AS r, COUNT(*) AS t"), " ")
+        );
+        let text = self
+            .src
+            .get(e.span.0..e.span.1)
+            .unwrap_or(f)
+            .trim()
+            .to_string();
+        let empty = if f == "count" { "0" } else { "null" };
+        self.probe(
+            "where_never_true",
+            "fail",
+            e.span,
+            format!(
+                "k rows reach `{text}`, and its condition is true on none of them, so it is {empty} in every one of the {{hint}}"
+            ),
+            vec![
+                "a filter before the `group` removes rows from every aggregate: to count rows it removes, give its condition to the aggregates that need it as their own `where` instead (`group k : a = count() where <that filter>, b = count() where <this condition>`)".to_string(),
+                "or ask it of each row's related rows with `has(...)` and `lacks(...)`, which no earlier filter narrows (`<table> | filter has(<rows> | filter ...) and lacks(<rows> | filter <this condition>)`)".to_string(),
+                format!("if no row the filters keep can meet the condition and {empty} is the answer for every group, write that value itself (in a `derive` after the group), or leave the aggregate out"),
+            ],
+            sql,
+        );
+    }
+
     /// `min(time)` / `max(time)` over a text column: per group (`keys`: the
     /// group's keys, or the link to the row a per-row aggregate is for), the
     /// probe reads each value as a number (digits with an optional fraction) or
@@ -6325,6 +6530,8 @@ impl<'a> Cx<'a> {
             observe: None,
             case_else: None,
             data: operand.null_src && !operand.has_agg,
+            agg: operand.has_agg,
+            default: false,
         });
     }
 
@@ -7127,6 +7334,7 @@ impl<'a> Cx<'a> {
                     }
                     let mut x = CExpr::new(c.sql.clone(), 7, c.ty);
                     x.nullable = c.nullable;
+                    x.agg_null = c.nullable && self.agg_null_cols.contains(&c.id);
                     x.values = c.values.clone();
                     x.json_composite = c.json_composite.as_deref().cloned();
                     x.json_mixed = c.json_mixed.as_deref().cloned();
@@ -7423,7 +7631,12 @@ impl<'a> Cx<'a> {
                                 observe: Some(text),
                                 case_else: None,
                                 data: false,
+                                agg: a.has_agg,
+                                default: true,
                             });
+                            if a.agg_null {
+                                self.agg_defaults.insert(l.span);
+                            }
                         }
                         let ty = if a.ty == Type::Unknown { b.ty } else { a.ty };
                         let mut c = CExpr::new(format!("COALESCE({}, {})", a.sql, b.sql), 7, ty);
@@ -7796,6 +8009,8 @@ impl<'a> Cx<'a> {
                 c.nullable = true;
                 c.ncols = None;
                 c.json_mixed = sub.cols[0].json_mixed.as_deref().cloned();
+                // `scalar(orders | ... | group : m = max(total))`: an aggregate's value.
+                c.agg_null = self.agg_null_cols.contains(&sub.cols[0].id);
                 c
             }
             ExprKind::Case { arms, otherwise } => {
@@ -8002,6 +8217,8 @@ impl<'a> Cx<'a> {
                         observe: None,
                         case_else: Some(otherwise_text),
                         data: false,
+                        agg: false,
+                        default: false,
                     });
                 }
                 let refs: Vec<&CExpr> = parts.iter().collect();
@@ -8915,6 +9132,29 @@ impl<'a> Cx<'a> {
             "mod" if cs.iter().any(|c| c.ty == Type::Num) => Type::Num,
             _ => ret.unwrap_or_else(|| cs.first().map(|c| c.ty).unwrap_or(Type::Unknown)),
         };
+        // `coalesce(sum(x), 0)` is `sum(x) ?? 0`: a stated default, reported
+        // where it applied and checked as one (`all_fallback`).
+        if let (true, Some(first), Some(rest)) = (fname == "coalesce", cs.first(), args.get(1..)) {
+            if first.nullable && first.agg_null && !rest.is_empty() {
+                let given: Vec<&str> = rest
+                    .iter()
+                    .map(|a| self.src.get(a.span.0..a.span.1).unwrap_or("").trim())
+                    .collect();
+                ctx.sites.push(Site {
+                    span: args[0].span,
+                    sql: first.sql.clone(),
+                    col: first.col,
+                    effect: String::new(),
+                    fixes: vec![],
+                    observe: Some(format!("coalesce(..., {})", given.join(", "))),
+                    case_else: None,
+                    data: false,
+                    agg: first.has_agg,
+                    default: true,
+                });
+                self.agg_defaults.insert(args[0].span);
+            }
+        }
         let refs: Vec<&CExpr> = cs.iter().collect();
         let mut out = CExpr::new(sql, 7, ty).with_parts(&refs);
         if !propagates {
@@ -9169,6 +9409,8 @@ impl<'a> Cx<'a> {
                                 observe: Some("nulls: skip".into()),
                                 case_else: None,
                                 data: false,
+                                agg: false,
+                                default: false,
                             });
                         } else if !acked {
                             ctx.sites.push(Site {
@@ -9183,6 +9425,8 @@ impl<'a> Cx<'a> {
                                 observe: None,
                                 case_else: None,
             data: false,
+            agg: false,
+            default: false,
                             });
                         }
                     }
@@ -9256,6 +9500,8 @@ impl<'a> Cx<'a> {
                     observe: Some("rows with no partition key form one partition".into()),
                     case_else: None,
                     data: false,
+                    agg: false,
+                    default: false,
                 });
             }
             tie_items.push(c.sql.clone());
@@ -9294,6 +9540,8 @@ impl<'a> Cx<'a> {
                     observe: stated.map(str::to_string),
                     case_else: None,
                     data: false,
+                    agg: false,
+                    default: false,
                 });
             }
             let mut s = paren(&c, 4);
@@ -9417,6 +9665,7 @@ impl<'a> Cx<'a> {
         let mut out = CExpr::new(format!("{head}{filter} OVER ({})", over.join(" ")), 7, ty);
         out.nullable = nullable;
         out.ncols = None;
+        out.agg_null = nullable && matches!(kind, Kind::Agg);
         out.ranges = (0..rel.ents.len()).collect();
         out
     }
@@ -9715,6 +9964,10 @@ impl<'a> Cx<'a> {
                 self.need_bool(&cond, x.span);
                 if c.ty != Type::Unknown {
                     c.sql.push_str(&format!(" FILTER (WHERE {})", cond.sql));
+                    if !cond.has_agg && !ctx.no_keys && ctx.group_cols.is_some() {
+                        let keys = self.group.keys_sql.clone();
+                        self.where_never_true(f, e, &cond.sql, &rel.block, &keys);
+                    }
                 }
             }
             c.has_agg = true;
@@ -9869,6 +10122,8 @@ impl<'a> Cx<'a> {
                             observe: None,
                             case_else: None,
                             data: false,
+                            agg: false,
+                            default: false,
                         });
                     }
                     if dup_sensitive
@@ -9993,6 +10248,7 @@ impl<'a> Cx<'a> {
             if f != "count" {
                 c.nullable = true;
                 c.ncols = None;
+                c.agg_null = true;
             }
             return c;
         }
@@ -10050,6 +10306,14 @@ impl<'a> Cx<'a> {
             ctx.effect = saved;
             c
         });
+        // A `where` true on none of the rows the aggregate reads, because a
+        // filter before the group removed them: every group gets the same empty
+        // value. With no keys the answer is that value, which is reported as an
+        // answer of zeros or nulls.
+        if let Some(c) = cond.as_ref().filter(|c| !c.has_agg && !ctx.no_keys) {
+            let keys = self.group.keys_sql.clone();
+            self.where_never_true(f, e, &c.sql, &rel.block, &keys);
+        }
         // A `case` in the argument is probed on the rows the `where` keeps.
         if let Some(c) = cond.as_ref().filter(|c| !c.has_agg) {
             for s in &mut ctx.sites[n0..n1] {
@@ -10139,6 +10403,8 @@ impl<'a> Cx<'a> {
                     observe: Some("nulls: skip".into()),
                     case_else: None,
                     data: false,
+                    agg: false,
+                    default: false,
                 });
             }
             if a.nullable && !nulls_skip && !a.is_null_lit {
@@ -10160,6 +10426,8 @@ impl<'a> Cx<'a> {
                         observe: None,
                         case_else: None,
                         data: false,
+                        agg: false,
+                        default: false,
                     });
                 }
             }
@@ -10226,8 +10494,47 @@ impl<'a> Cx<'a> {
         {
             out.nullable = true;
             out.ncols = None;
+            out.agg_null = true;
         }
         out
+    }
+}
+
+/// The `??` default (or `coalesce`) that, with literals only, makes `e`:
+/// the spans of its value and of its default. Where every row takes the
+/// default, such a column is that one value.
+fn fallback_only(e: &Expr) -> Option<(Span, Span)> {
+    let literal = |x: &Expr| {
+        matches!(
+            x.kind,
+            ExprKind::Int(_)
+                | ExprKind::Num(_)
+                | ExprKind::Str(_)
+                | ExprKind::Bool(_)
+                | ExprKind::Null
+                | ExprKind::Duration(..)
+                | ExprKind::Typed(..)
+        )
+    };
+    match &e.kind {
+        ExprKind::Binary(BinOp::Default, l, r) => Some((l.span, r.span)),
+        ExprKind::Call { name, args } if name.name == "coalesce" && args.len() >= 2 => {
+            Some((args[0].span, (args[1].span.0, args[args.len() - 1].span.1)))
+        }
+        ExprKind::Neg(x) => fallback_only(x),
+        ExprKind::Binary(_, a, b) => match (literal(a), literal(b)) {
+            (true, false) => fallback_only(b),
+            (false, true) => fallback_only(a),
+            _ => None,
+        },
+        ExprKind::Call { args, .. } => {
+            let mut rest = args.iter().filter(|a| !literal(a));
+            match (rest.next(), rest.next()) {
+                (Some(x), None) => fallback_only(x),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 

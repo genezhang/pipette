@@ -1504,3 +1504,239 @@ fn a_derived_value_in_a_sub_pipeline_is_not_a_filter_condition() {
         out.probes
     );
 }
+
+// ---- aggregates that read nothing: `where_never_true`, `all_fallback` ---------
+
+/// January's sales, grouped, counting February's: the filter left the
+/// aggregate's `where` no row to be true on.
+const JAN_FEB: &str = "sale | filter sold_on >= date '2025-01-01' and sold_on < date '2025-02-01' \
+     | group store_id : feb = count() where sold_on >= date '2025-02-01' and sold_on < date '2025-03-01' \
+     | filter feb = 0 | keep store_id";
+
+#[test]
+fn an_aggregates_where_is_probed_on_the_rows_the_aggregate_reads() {
+    let out = no_error(JAN_FEB);
+    let p = probe(&out, "where_never_true").expect("where_never_true probe");
+    assert_eq!(p.on_hit, "fail");
+    // The group's own rows: the filter before it, the condition as a value.
+    assert!(
+        p.sql.contains("sale.sold_on >= DATE '2025-01-01'"),
+        "{}",
+        p.sql
+    );
+    assert!(
+        p.sql.contains("sale.sold_on >= DATE '2025-02-01'"),
+        "{}",
+        p.sql
+    );
+    assert!(p.sql.contains("GROUP BY g0"), "{}", p.sql);
+    // And the same table before the filter, counted only when the condition is
+    // true on none of the rows read.
+    assert!(
+        p.sql.contains(
+            "SELECT COUNT(*) FILTER (WHERE sale.sold_on >= DATE '2025-02-01' AND sale.sold_on < DATE '2025-03-01') AS r, COUNT(*) AS t FROM sale WHERE pipette_read.m = 0"
+        ),
+        "{}",
+        p.sql
+    );
+}
+
+#[test]
+fn no_where_probe_without_groups_a_condition_or_rows_it_can_read_alone() {
+    for src in [
+        // One group: the answer is the value itself (an answer of zeros is reported).
+        "sale | filter amount > 5 | group : n = count() where amount > 100",
+        // No condition.
+        "sale | filter amount > 5 | group store_id : n = count()",
+        // No filter before the group: a condition no row meets is what the data holds.
+        "sale | group store_id : n = count() where lap = 'x'",
+        // A per-row aggregate reads each row's related rows whatever the filters
+        // before it, so a condition none of them meets says what the data holds.
+        "store | filter city = 'Lyon' | derive big = count(sale where amount > 100) | keep id, big",
+        // Inside a sub-pipeline: not checked in this version, and no error.
+        "region | filter has(store | filter (count(sale where amount > 100)) = 0) | keep id",
+        "store | derive m = scalar(sale | filter sale.store_id = store.id | group lap : n = count() where amount > 5 | group : m = max(n)) | keep id, m",
+        // A condition that reads the enclosing row is a subquery per row.
+        "store | derive n = count(sale where sold_on > store.opened) | keep id, n",
+        // An aggregate over a pipeline.
+        "store | derive n = count(sale | filter amount > 100) | keep id, n",
+    ] {
+        let out = no_error(src);
+        assert!(
+            probe(&out, "where_never_true").is_none(),
+            "{src}: {:#?}",
+            out.probes
+        );
+    }
+}
+
+#[test]
+fn a_where_true_on_no_row_withholds_the_answer() {
+    let (out, _) = go(
+        JAN_FEB,
+        vec![
+            (
+                "pipette_read.n AS n",
+                Ok(vec![vec![
+                    Some("40"),
+                    Some("40"),
+                    Some("8 groups; the filters before the `group` removed every row it is true on (30 of the 90 rows they were given)"),
+                ]]),
+            ),
+            ("SELECT sale.store_id", Ok(vec![vec![Some("1")]])),
+        ],
+    );
+    assert_eq!(out.status, "failed", "{out:#?}");
+    let f = &out.failures[0];
+    assert_eq!(f.kind, "where_never_true", "{f:#?}");
+    assert!(f.message.starts_with("40 rows reach"), "{}", f.message);
+    assert!(
+        f.message
+            .contains("8 groups; the filters before the `group` removed every row it is true on (30 of the 90 rows"),
+        "{}",
+        f.message
+    );
+    assert!(f.message.contains("is 0 in every"), "{}", f.message);
+    assert!(
+        f.fixes.iter().any(|x| x.contains("lacks(")),
+        "{:?}",
+        f.fixes
+    );
+    // True on some row: the answer.
+    let (out, _) = go(
+        JAN_FEB,
+        vec![
+            (
+                "pipette_read.n AS n",
+                Ok(vec![vec![Some("0"), Some("40"), Some("8")]]),
+            ),
+            ("SELECT sale.store_id", Ok(vec![vec![Some("1")]])),
+        ],
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+fn fallback_on(out: &Output) -> Vec<String> {
+    out.probes
+        .iter()
+        .filter(|p| p.all_fallback.is_some())
+        .map(|p| p.sql.clone())
+        .collect()
+}
+
+#[test]
+fn a_default_of_an_aggregate_that_is_the_answer_column_is_checked() {
+    for src in [
+        // Per row, over a path.
+        "region | derive s = sum(store.sale.amount) ?? 0 | keep name, s",
+        // Through a name given to the aggregate.
+        "store | derive t = sum(sale.amount) | derive u = t ?? 0 | keep id, u",
+        // A sub-pipeline's aggregate.
+        "region | derive m = scalar(store | filter store.region_id = region.id | group : m = max(size)) ?? 0 | keep id, m",
+        // A window aggregate.
+        "sale | derive r = (sum(amount) over (partition store_id)) ?? 0 | keep id, r",
+        // `coalesce` is `??` too.
+        "region | derive s = coalesce(sum(store.size), 0) | keep name, s",
+        // A function of it and literals only is as constant.
+        "region | derive s = round(sum(store.size) ?? 0, 1) | keep name, s",
+    ] {
+        let out = no_error(src);
+        assert_eq!(fallback_on(&out).len(), 1, "{src}: {:#?}", out.probes);
+    }
+    // The escape names the value: the default itself, or what the column comes to.
+    let out = no_error("region | derive s = sum(store.size) ?? 0 | keep name, s");
+    let f = out
+        .probes
+        .iter()
+        .find_map(|p| p.all_fallback.clone())
+        .unwrap();
+    assert!(f.fixes[1].contains("`derive s = 0`"), "{:?}", f.fixes);
+    let out = no_error("region | derive s = (sum(store.size) ?? 0) + 1 | keep name, s");
+    let f = out
+        .probes
+        .iter()
+        .find_map(|p| p.all_fallback.clone())
+        .unwrap();
+    assert!(
+        f.fixes[1].contains("`derive s = <what it comes to with 0>`"),
+        "{:?}",
+        f.fixes
+    );
+    // A group's aggregate: counted over the groups.
+    let out = no_error("sale | group store_id : s = (sum(amount) where lap = 'x') ?? 0");
+    let sqls = fallback_on(&out);
+    assert_eq!(sqls.len(), 1, "{:#?}", out.probes);
+    assert!(sqls[0].contains("GROUP BY sale.store_id"), "{}", sqls[0]);
+}
+
+#[test]
+fn a_default_that_is_not_an_aggregate_or_not_the_answer_is_not_checked() {
+    for src in [
+        // A column's nulls: a stated policy (`all_null` leaves it alone too).
+        "store | derive m = manager ?? 'none' | keep id, m",
+        // One part of the answer's value.
+        "region | derive a = sum(store.size) ?? 0, b = count(store) | derive t = a + b | keep name, t",
+        "region | derive t = (sum(store.size) ?? 0) + (max(store.size) ?? 0) | keep name, t",
+        // Read by a filter or a sort, not returned.
+        "region | filter (sum(store.size) ?? 0) > 5 | keep name",
+        "region | derive s = sum(store.size) ?? 0 | filter s > 5 | keep name",
+        // A count is never null.
+        "region | derive n = count(store) | keep name, n",
+    ] {
+        let out = no_error(src);
+        assert!(fallback_on(&out).is_empty(), "{src}: {:#?}", out.probes);
+    }
+}
+
+fn fallback_rules(k: &'static str, n: &'static str) -> Rules {
+    vec![
+        ("COUNT(*) - COUNT(p) AS k", Ok(vec![vec![Some(k), Some(n)]])),
+        (
+            "SELECT region.name",
+            Ok(vec![vec![Some("North"), Some("0")]]),
+        ),
+    ]
+}
+
+#[test]
+fn every_row_taking_the_fallback_of_an_aggregate_withholds_the_answer() {
+    let src = "region | derive s = sum(store.sale.amount) ?? 0 | keep name, s";
+    let (out, _) = go(src, fallback_rules("6", "6"));
+    assert_eq!(out.status, "failed", "{out:#?}");
+    let f = &out.failures[0];
+    assert_eq!(f.kind, "all_fallback", "{f:#?}");
+    assert!(f.message.contains("all 6 rows"), "{}", f.message);
+    assert!(f.message.contains("`?? 0`"), "{}", f.message);
+    // The escape: the value itself.
+    assert!(
+        f.fixes.iter().any(|x| x.contains("`derive s = 0`")),
+        "{:?}",
+        f.fixes
+    );
+    // Some rows have a value: a note, as before.
+    let (out, _) = go(src, fallback_rules("4", "6"));
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.observations[0].kind, "null_policy", "{out:#?}");
+    // Too few rows to say (fewer than `ALL_FALLBACK_ROWS`).
+    let (out, _) = go(src, fallback_rules("2", "2"));
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+#[test]
+fn the_where_probe_says_what_a_sum_gets_and_covers_counts_of_a_joined_relation() {
+    // A sum is null, not 0.
+    let out = no_error(
+        "sale | filter amount > 5 | group store_id : s = sum(amount) where lap = 'x' | keep store_id, s",
+    );
+    let p = probe(&out, "where_never_true").expect("probe");
+    assert!(p.message.contains("is null in every"), "{}", p.message);
+    // `count(<relation>) where ...` after a join and a filter.
+    let out = no_error(
+        "store | join sale | filter store.size > 5 | group store.id : n = count(sale) where sale.amount > 5",
+    );
+    assert!(
+        probe(&out, "where_never_true").is_some(),
+        "{:#?}",
+        out.probes
+    );
+}

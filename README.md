@@ -411,6 +411,50 @@ These checks exist because of answers that were silently wrong in evaluation run
   keys (in any order, filters between allowed) that counts, sums or averages its rows
   gets 1, or the row's own value, in every group. The fix is to aggregate in the first
   group (`group k : n = count()`).
+- **An aggregate's `where` that only rows the filters removed meet** (`where_never_true`,
+  fails, also with `--observe-nulls`). `order_items | filter <January> | group product_id :
+  feb = count() where <February> | filter feb = 0` keeps January's lines and then counts the
+  February ones among them: there are none, so every count is 0 and the answer is every
+  product ordered in January. A probe counts, in the same snapshot, the rows a `group`'s
+  aggregate reads and those its `where` is true on; when that is none, it also counts the
+  rows of the same tables before the filters ahead of the `group`, and those the condition
+  is true on. It fails when, had the filters kept rows whatever the condition, at least 5 of
+  the rows read would be expected to meet it (rows read times the share of the tables' rows
+  it is true on): "329 rows reach `count() where ...`, and its condition is true on none of
+  them, so it is 0 in every one of the 103 groups; the filters before the `group` removed
+  every row it is true on (243 of the 7754 rows they were given)". The fixes: give the
+  filter's condition to the aggregates that need it as their own `where` (`group product_id
+  : jan = count() where <January>, feb = count() where <February> | filter jan > 0 and feb =
+  0`), or ask it of each row with `has(...)` and `lacks(...)` (`products | filter
+  has(order_items | filter <January>) and lacks(order_items | filter <February>)`); when no
+  row the filters keep can meet it and the 0 (or null) is the answer, write that value
+  instead of the aggregate. A condition true on no row of the tables (a year with no rows),
+  or on too few to expect one among the rows read (a rare event), says what the data holds,
+  which an answer of zeros may well be meant to say: not checked. Nor are a `group` without
+  keys (its answer is the value itself, reported as an answer of zeros or nulls), a `group`
+  with no filter before it, a per-row aggregate over a relationship (`count(orders where
+  status = 'open')` reads each row's related rows whatever the filters before it), a window,
+  and anything inside a sub-pipeline.
+- **An answer column that is an aggregate's default on every row** (`all_fallback`, fails,
+  also with `--observe-nulls`). `categories | filter parent_category_id is null | derive
+  units = sum(products.order_items.quantity) ?? 0` when products sit only in the
+  sub-categories: the sum is null for every top-level category, so every row gets 0. When
+  a column of the answer is a `??` (or `coalesce`) default of an aggregate's value (a
+  group's or a window's aggregate, one over a relationship path, a `scalar(...)` of one, or
+  a column holding one), alone or with literals (`round(x ?? 0, 2)`), and every one of at
+  least 5 rows took the default, the answer is withheld: "`sum(...)` is null on all 6 rows
+  here, so every one took `?? 0` and the answer's column `units` is that one value". Fewer
+  rows are not checked: a figure for each of a small listed set, none of which has any, is
+  a correct answer of zeros. The fixes: check which rows the aggregate reads (a path that
+  reaches no related row from any of these rows, a filter or `where` that removed them),
+  or, when none of the rows has any and the default is the answer, write that value itself
+  (`derive units = 0`). Not checked either: a default that is one part of the answer's
+  value (`own + below`, where `own` may well be 0 everywhere), one read only by a filter or
+  a sort, and a default of a column (`manager ?? 'none'`, which `all_null` leaves alone
+  too). Its `null_policy` note is as before, with two changes: for a group's aggregate
+  (`group k : s = sum(x) ?? 0`) the note, and the null check of an aggregate compared among
+  a group's aggregates, count the groups (they counted one total over all rows before), and
+  `coalesce(<aggregate>, d)` is reported like `?? d`.
 - **Nulls in a descending sort go last** unless `nulls: first` is written. SQL's default
   puts them first, so `take 1 by total desc` would return a row with no total.
 

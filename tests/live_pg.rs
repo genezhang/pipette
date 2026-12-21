@@ -1247,3 +1247,121 @@ fn json_column_probes_fixes_and_grouped_objects_read_the_rows_the_program_does()
         [[Some("{\"a\": 1}".to_string()), Some("15".to_string())]]
     );
 }
+
+/// Shelves (the six top-level ones hold only sub-shelves), the twelve products
+/// on them, and five order lines of each: products 1, 5 and 9 were ordered in
+/// February only, the others in January only. No line has a discount.
+const SHELVES: &str = "CREATE TABLE shelf (id int PRIMARY KEY, name text NOT NULL, parent_id int REFERENCES shelf); \
+     CREATE TABLE product (id int PRIMARY KEY, shelf_id int NOT NULL REFERENCES shelf); \
+     CREATE TABLE line (id int PRIMARY KEY, product_id int NOT NULL REFERENCES product, qty int NOT NULL, placed date NOT NULL, discount numeric); \
+     INSERT INTO shelf SELECT g, 'top ' || g, NULL FROM generate_series(1, 6) g; \
+     INSERT INTO shelf SELECT 10 + g, 'sub ' || g, g FROM generate_series(1, 6) g; \
+     INSERT INTO product SELECT g, 10 + (g % 6) + 1 FROM generate_series(1, 12) g; \
+     INSERT INTO line SELECT g, (g % 12) + 1, 1 + g % 3, \
+       CASE WHEN g % 4 = 0 THEN date '2025-02-10' ELSE date '2025-01-10' END + (g % 9), NULL \
+     FROM generate_series(1, 60) g; ANALYZE shelf; ANALYZE product; ANALYZE line";
+
+const JAN: &str = "placed >= date '2025-01-01' and placed < date '2025-02-01'";
+const FEB: &str = "placed >= date '2025-02-01' and placed < date '2025-03-01'";
+
+#[test]
+fn an_aggregates_where_that_no_row_it_reads_meets_is_an_error() {
+    let Some(live) = Live::new("wherenever", 1) else {
+        return;
+    };
+    live.exec(SHELVES);
+    // The filter keeps January's lines; the aggregate counts February's.
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} | group product_id : feb = count() where {FEB} | filter feb = 0 | keep product_id"
+    ));
+    assert_eq!(out.status, "failed", "{out:#?}");
+    let f = &out.failures[0];
+    assert_eq!(f.kind, "where_never_true", "{f:#?}");
+    assert_eq!(f.rows, 45, "{f:#?}");
+    assert!(f.message.contains("9 groups"), "{}", f.message);
+    // A sum is null there; the message counts the rows the filter removed.
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} | group product_id : q = sum(qty) where {FEB} | keep product_id, q"
+    ));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(out.failures[0].message.contains("null"), "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .contains("the filters before the `group` removed every row it is true on (15 of the 60 rows they were given)"),
+        "{out:#?}"
+    );
+    // Products ordered in January and not in February, asked of each product.
+    let out = live.run_observed(&format!(
+        "product | filter has(line | filter {JAN}) and lacks(line | filter {FEB}) | keep id"
+    ));
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows.len(), 9, "{out:#?}");
+    // Every aggregate reads every row: the condition is true on some.
+    let out = live.run_observed(&format!(
+        "line | group product_id : jan = count() where {JAN}, feb = count() where {FEB} | filter jan > 0 and feb = 0 | keep product_id"
+    ));
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows.len(), 9, "{out:#?}");
+    // Not checked: too few rows to expect one that meets it (2 of the 60 lines, a
+    // quarter of which are from February), a condition too rare to expect one
+    // among the 45 (one line has id 60), one group, a condition no line meets (no
+    // line is from June), or a per-row aggregate, which reads each row's lines
+    // whatever the filters.
+    for src in [
+        format!("line | filter id <= 2 | group product_id : feb = count() where {FEB} | keep product_id, feb"),
+        format!("line | filter {JAN} | group product_id : last = count() where id = 60 | keep product_id, last"),
+        format!("line | filter {JAN} | group : feb = count() where {FEB}"),
+        format!("line | filter {JAN} | group product_id : june = count() where placed > date '2025-06-01' | keep product_id, june"),
+        format!("product | filter has(line | filter {JAN}) | derive feb = count(line where {FEB}) | keep id, feb"),
+    ] {
+        let out = live.run_observed(&src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
+}
+
+#[test]
+fn an_answer_column_that_is_an_aggregates_fallback_in_every_row_is_an_error() {
+    let Some(live) = Live::new("allfallback", 1) else {
+        return;
+    };
+    live.exec(SHELVES);
+    // Products sit on the sub-shelves only, so a top shelf's own products sum to null.
+    let out = live.run_observed(
+        "shelf | filter parent_id is null | derive units = sum(product.line.qty) ?? 0 | keep name, units",
+    );
+    assert_eq!(out.status, "failed", "{out:#?}");
+    let f = &out.failures[0];
+    assert_eq!(f.kind, "all_fallback", "{f:#?}");
+    assert!(f.message.contains("all 6 rows"), "{}", f.message);
+    // The same from a group's aggregate, counted over its groups.
+    let out =
+        live.run_observed("line | group product_id : d = sum(discount) ?? 0 | keep product_id, d");
+    assert_eq!(failed_kinds(&out), ["all_fallback"], "{out:#?}");
+    assert!(out.failures[0].message.contains("all 12 rows"), "{out:#?}");
+    // When the aggregate's `where` is true on no row, that is the one error.
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} | group product_id : feb = (sum(qty) where {FEB}) ?? 0 | keep product_id, feb"
+    ));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    // The answer the question meant: the sub-shelves' products too.
+    let out = live.run_observed(
+        "shelf | filter parent_id is null \
+         | derive own = sum(product.line.qty) ?? 0, below = sum(shelf_by_parent.product.line.qty) ?? 0 \
+         | derive units = own + below | keep name, units",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(
+        out.rows.iter().any(|r| r[1].as_deref() != Some("0")),
+        "{out:#?}"
+    );
+    // Some rows have a value: a note. Too few rows: a note. The value itself: no check.
+    for src in [
+        "shelf | derive units = sum(product.line.qty) ?? 0 | keep name, units",
+        "shelf | filter parent_id is null and id <= 2 | derive units = sum(product.line.qty) ?? 0 | keep name, units",
+        "shelf | filter parent_id is null | derive units = 0 | keep name, units",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
+}
