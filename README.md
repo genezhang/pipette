@@ -415,24 +415,32 @@ These checks exist because of answers that were silently wrong in evaluation run
   fails, also with `--observe-nulls`). `order_items | filter <January> | group product_id :
   feb = count() where <February> | filter feb = 0` keeps January's lines and then counts the
   February ones among them: there are none, so every count is 0 and the answer is every
-  product ordered in January. The mark of the mistake is a filter before the `group` that
-  tests a column the aggregate's `where` reads (`placed_at` in both; a derived column is
-  its expression there, and a relationship's column is that column, so `order.placed_at`
-  in one and the other is the same). With no column in common, no probe: a rule of the data
-  often ties a filter to the condition (`orders | filter status = 'delivered' | group
-  rep_id : missing = count() where delivered_at is null` counts what should be none, and
-  0 is the answer). Where there is one, a probe counts, in the same snapshot and in the
-  groups the answer returns (a filter on the groups after the `group`, SQL's HAVING, is
-  applied), the rows the aggregate reads and those its `where` is true on; when that is
-  none, it counts per group the rows of the same tables without the filters on those
-  columns (keeping the other filters, and the conditions the group adds itself: a key's
-  link that must be there, `nulls: drop`), and those the condition is true on. It fails
+  product ordered in January. The mark of the mistake is a condition that contradicts the
+  filters: the filters before the `group` test every column the aggregate's `where` reads
+  (`placed_at` in both). Where the condition reads a column no filter tests, no probe: a
+  rule of the data often ties the two (`orders | filter status = 'delivered' | group rep_id
+  : missing = count() where delivered_at is null`, or `filter delivered >= <June> | group
+  c : bad = count() where shipped is null or delivered < shipped`, count what should be
+  none, and 0 is the answer). The columns are the compiler's, not the SQL text's: a derived
+  column is its expression's; a relationship's column read through the join a filter made
+  is that column (`order.placed_at` in both); each json path is a column of its own
+  (`doc.kind` and `doc.amount` are two, and `doc ->> 'kind'` is `doc.kind`); a column read
+  inside a sub-query (`has`, `lacks`, `scalar`, a to-one lookup the condition makes for
+  itself) is none of the row's, so a condition that reads one gets no probe. A filter is
+  split at its own top-level `and`s (`between ... and ...`, a `case`, a literal, a quoted
+  name are each inside one conjunct); a conjunct that holds a sub-query tests nothing. The
+  conjuncts that test a column the condition reads are the ones lifted. A probe counts, in
+  the same snapshot and in the groups the answer returns (a filter on the groups after the
+  `group`, SQL's HAVING, is applied), the rows the aggregate reads and those its `where` is
+  true on; when that is none, it counts per group the rows of the same tables without the
+  lifted conjuncts (keeping the other filters, and the conditions the group adds itself: a
+  key's link that must be there, `nulls: drop`), and those the condition is true on. It fails
   when, had those filters kept rows whatever the condition, at least 5 of the rows read
   would be expected to meet it, summed group by group (a group's rows read times the share
   of its rows the condition is true on), so a group kept whole adds nothing: "329 rows reach
   `count() where ...`, and its condition is true on none of them, so it is 0 in every one
-  of the 103 groups; the filters before the `group` that test `placed_at` removed every row
-  it is true on (237 of the 7445 rows of those groups they were given, where about 10.0 of
+  of the 103 groups; the filters before the `group` that test `order.placed_at` removed every
+  row it is true on (237 of the 7445 rows of those groups they were given, where about 10.0 of
   the rows read would meet it)". The groups read and their rows before the filters are
   matched by one GROUP BY over both, so the group of no key (`nulls: group`) is counted like
   the others. The fixes: give the filter's condition to the aggregates that need it as their
@@ -447,10 +455,13 @@ These checks exist because of answers that were silently wrong in evaluation run
   that shapes the answer's rows, along what the answer uses (an aggregate dropped by a
   `keep`, read only by a `derive` that is dropped, or held in a `let` that the answer does
   not use, changes no answer). After a stage other than a filter on the groups that changes
-  which rows are returned (a `take`, a `join`, a `distinct`, a filter after a sub-query), or
-  for a group in a `let`, the groups counted are not known to be those returned: a note. The
-  probe is `optional`: a condition that raises on a row the filters removed (`100 / discount`
-  where a filter drops the zero discounts and the groups kept hold some), or a count past
+  which rows are returned (a `take`, a `join`, a `distinct`, a filter after a sub-query,
+  which a filter on a column derived after the `group` is: `group ... | derive y = x + 1 |
+  filter y = 1` reads the group as a sub-query), or for a group in a `let`, the groups
+  counted are not known to be those returned: a note, which says whether the filters on
+  the groups were applied. The probe is `optional`: a condition that raises on a row the
+  filters removed (`100 / discount` where a filter drops the zero discounts and the groups
+  kept hold some), or a count past
   the short probe limit, skips it with a `probe_skipped` note and the answer is returned. Its
   own aliases are chosen to be none of the program's tables. Not checked: a condition true
   on no row of those groups (a year with no rows), or on too few to expect 5 among the rows
@@ -459,7 +470,7 @@ These checks exist because of answers that were silently wrong in evaluation run
   answer of zeros or nulls); a `group` with no filter written before it on the same rows (a
   filter held in a `let`, or put behind a `sort | take`, a window `derive` or a `distinct`,
   counts as none: the group then reads a subquery); a condition, a key or a filter that
-  reads a per-row aggregate computed for the filtered rows (`derive n = count(sale) | group
+  reads a window or a per-row aggregate computed for the filtered rows (`derive n = count(sale) | group
   k : idle = count() where n = 0`, `group n = count(ord) : ...`, whose join holds only the
   rows the filters keep); a per-row aggregate over a relationship (`count(orders where
   status = 'open')` reads each row's related rows whatever the filters before it); a

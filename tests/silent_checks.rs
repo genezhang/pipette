@@ -2105,3 +2105,271 @@ fn the_where_probes_aliases_are_none_of_the_programs_tables() {
     assert!(!p.sql.contains("pipette_read.m "), "{}", p.sql);
     assert!(p.sql.contains("pipette_read_1.m = 0"), "{}", p.sql);
 }
+
+/// Orders with customers, payments, tickets, and events with a json payload:
+/// the shapes of the questions where a filter and an aggregate's `where` read
+/// different columns, or the same column through a sub-query.
+const ORDERS: &str = r#"{"tables": [
+  {"name": "cust", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int", "nullable": false},
+    {"name": "segment", "type": "text", "nullable": false, "values": ["ent", "smb"]}]},
+  {"name": "ord", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int", "nullable": false},
+    {"name": "cust_id", "type": "int", "nullable": false},
+    {"name": "placed", "type": "date", "nullable": false},
+    {"name": "status", "type": "text", "nullable": false, "values": ["cancelled", "delivered"]},
+    {"name": "shipped", "type": "date"},
+    {"name": "delivered", "type": "date"},
+    {"name": "region", "type": "text", "values": ["north", "south"]},
+    {"name": "note", "type": "text", "values": ["plain", "showcase"]}],
+   "foreign_keys": [{"columns": ["cust_id"], "references": "cust", "ref_columns": ["id"]}]},
+  {"name": "pay", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int", "nullable": false},
+    {"name": "ord_id", "type": "int", "nullable": false},
+    {"name": "amount", "type": "numeric", "nullable": false}],
+   "foreign_keys": [{"columns": ["ord_id"], "references": "ord", "ref_columns": ["id"]}]},
+  {"name": "ticket", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int", "nullable": false},
+    {"name": "ord_id", "type": "int", "nullable": false}],
+   "foreign_keys": [{"columns": ["ord_id"], "references": "ord", "ref_columns": ["id"]}]},
+  {"name": "evj", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int", "nullable": false},
+    {"name": "k", "type": "int", "nullable": false},
+    {"name": "doc", "type": "jsonb", "nullable": false, "json": {"sampled": 400, "paths": [
+      {"path": ["amount"], "types": ["number"]},
+      {"path": ["kind"], "types": ["string"], "values": ["refund", "sale"]}]}}]},
+  {"name": "odd", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int", "nullable": false},
+    {"name": "k", "type": "int", "nullable": false},
+    {"name": "x and y", "type": "int", "nullable": false},
+    {"name": "lap", "type": "text", "nullable": false}]}
+]}"#;
+
+fn on_orders(src: &str) -> Output {
+    let cat = Catalog::from_json(ORDERS).expect("catalog");
+    let out = compile(src, &cat, &Options::default());
+    assert!(
+        out.errors().is_empty(),
+        "unexpected errors for {src:?}: {:#?}",
+        out.diagnostics
+    );
+    out
+}
+
+/// The probe's count of the rows before the lifted filters: its second branch.
+fn before_branch(p: &pipette::Probe) -> &str {
+    p.sql
+        .split(" UNION ALL ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no before branch: {}", p.sql))
+}
+
+#[test]
+fn a_where_probe_needs_every_column_its_condition_reads_tested_by_the_filters() {
+    for src in [
+        // Sub-queries: a `has`/`lacks` in the condition and the filter.
+        "ord | filter has(ticket) | group cust_id : unpaid = count() where lacks(pay)",
+        // A to-one lookup the condition makes for itself is a sub-query.
+        "ord | filter cust_id in (2, 4, 6, 8, 10) | group region nulls: group : ent = count() where cust.segment = 'ent'",
+        "ord | filter placed >= date '2025-01-01' | group region nulls: group : ent = count() where cust.segment = 'ent' and placed < date '2025-01-01'",
+        "ord | filter placed >= date '2025-01-01' | group cust_id : c = count() where lacks(pay) and placed < date '2025-01-01'",
+        "ord | filter placed >= date '2025-01-01' | group region nulls: group : c = count() where cust_id in (cust | filter segment = 'ent' | keep id) and placed < date '2025-01-01'",
+        // Two paths of one json column are two columns; the column alone is none.
+        "evj | filter doc.kind = 'refund' | group k : positive = count() where doc.amount > 0",
+        "evj | filter doc ->> 'kind' = 'refund' | group k : positive = count() where cast(doc ->> 'amount' as num) > 0",
+        // The condition reads a column no filter tests.
+        "ord | filter delivered is not null and delivered >= date '2024-06-01' | group cust_id : bad = count() where shipped is null or delivered < shipped",
+        "ord | filter status = 'delivered' and delivered is not null and delivered >= date '2024-06-01' | group cust_id : bad = count() where shipped is null or delivered < shipped",
+        "ord | filter placed >= date '2025-01-01' | group cust_id : bad = count() where delivered < placed",
+        "ord | filter placed >= date '2025-01-01' | group cust_id : late = count() where placed >= date '2025-02-01' and status = 'cancelled'",
+        // `between ... and ...` and a literal that holds `case` are one test each,
+        // as their twins are.
+        "ord | filter status = 'delivered' and delivered is not null and delivered between date '2024-06-01' and date '2025-12-31' | group cust_id : bad = count() where shipped is null or delivered < shipped",
+        "ord | filter status = 'delivered' and delivered is not null and delivered >= date '2024-06-01' and delivered <= date '2025-12-31' | group cust_id : bad = count() where shipped is null or delivered < shipped",
+        "ord | filter status = 'delivered' and cast(note as text) <> 'no case' and delivered is not null and delivered >= date '2024-06-01' | group cust_id : bad = count() where shipped is null or delivered < shipped",
+        "ord | filter status = 'delivered' and cast(note as text) <> 'no match' and delivered is not null and delivered >= date '2024-06-01' | group cust_id : bad = count() where shipped is null or delivered < shipped",
+    ] {
+        let out = on_orders(src);
+        assert!(
+            probe(&out, "where_never_true").is_none(),
+            "{src}: {:#?}",
+            out.probes
+        );
+    }
+    // Every column the condition reads is one a filter tests: the trap.
+    for (src, tests) in [
+        ("ord | filter placed >= date '2025-01-01' and placed < date '2025-02-01' | group cust_id : feb = count() where placed >= date '2025-02-01' and placed < date '2025-03-01'", "`placed`"),
+        ("ord | filter placed >= date '2025-01-01' and status = 'delivered' | group cust_id : c = count() where placed < date '2025-01-01' and status = 'cancelled'", "`placed`, `status`"),
+        ("evj | filter doc.kind = 'sale' | group k : refunds = count() where doc.kind = 'refund'", "`doc.kind`"),
+        ("evj | filter doc ->> 'kind' = 'sale' | group k : refunds = count() where doc.kind = 'refund'", "`doc.kind`"),
+        // Through the join the filter made, a relationship's column is the column.
+        ("ord | filter cust.segment = 'smb' | group region nulls: group : ent = count() where cust.segment = 'ent'", "`cust.segment`"),
+    ] {
+        let out = on_orders(src);
+        let p = probe(&out, "where_never_true").unwrap_or_else(|| panic!("{src}: {:#?}", out.probes));
+        assert!(p.sql.contains(&format!("that test {tests} removed")), "{src}: {}", p.sql);
+    }
+}
+
+#[test]
+fn a_where_probes_filters_are_split_at_the_programs_own_ands() {
+    let q = "| group store_id : big = count() where amount > 100";
+    // What is kept of the filters, before the probe's own conditions.
+    for (filter, kept) in [
+        // A literal is a value, whatever it spells.
+        (
+            "lap = 'x and y' and amount > 5",
+            "sale.lap = 'x and y' AND ",
+        ),
+        (
+            "lap = 'x or amount > 5' and amount > 5",
+            "sale.lap = 'x or amount > 5' AND ",
+        ),
+        (
+            "lap = 'between 1 and 2' and amount > 5",
+            "sale.lap = 'between 1 and 2' AND ",
+        ),
+        (
+            "lap = 'case when end' and amount > 5",
+            "sale.lap = 'case when end' AND ",
+        ),
+        // `between ... and ...` is one test, of `amount`.
+        (
+            "amount between 5 and 50 and lap = 'a'",
+            "sale.lap = 'a' AND ",
+        ),
+        (
+            "lap = 'a' and amount between 5 and 50",
+            "sale.lap = 'a' AND ",
+        ),
+        // A `case` is one value, of the columns it reads.
+        (
+            "(case when amount > 5 then 1 else 0 end) = 1 and lap = 'a'",
+            "sale.lap = 'a' AND ",
+        ),
+        // An `or` at the top is one test, of both columns: lifted whole.
+        ("amount > 5 or lap = 'a'", ""),
+        ("lap = 'a' or (lap = 'b' and amount > 5)", ""),
+    ] {
+        let src = format!("sale | filter {filter} {q}");
+        let out = no_error(&src);
+        let p =
+            probe(&out, "where_never_true").unwrap_or_else(|| panic!("{src}: {:#?}", out.probes));
+        let want = format!("FROM sale WHERE {kept}pipette_read.m = 0");
+        assert!(
+            before_branch(p).contains(&want),
+            "{src}: {}",
+            before_branch(p)
+        );
+    }
+    // A `case` of another column is kept whole; so is a sub-query.
+    let out = no_error(&format!(
+        "sale | filter (case when lap = 'a' then 1 else 0 end) = 1 and amount > 5 {q}"
+    ));
+    let b = before_branch(probe(&out, "where_never_true").expect("probe"));
+    assert!(
+        b.contains("CASE WHEN sale.lap = 'a'") && !b.contains("sale.amount > 5"),
+        "{b}"
+    );
+    let out = no_error(&format!(
+        "sale | filter has(store | filter size > 5) and amount > 5 {q}"
+    ));
+    let b = before_branch(probe(&out, "where_never_true").expect("probe"));
+    assert!(
+        b.contains("EXISTS") && !b.contains("sale.amount > 5"),
+        "{b}"
+    );
+    // A column of no test: none. A sub-query that reads the row's own column
+    // tests nothing either.
+    let q2 = "| group store_id : feb = count() where sold_on >= date '2025-02-01'";
+    let out = no_error(&format!(
+        "sale | filter has(store | filter opened < sale.sold_on) {q2}"
+    ));
+    assert!(
+        probe(&out, "where_never_true").is_none(),
+        "{:#?}",
+        out.probes
+    );
+    let out = no_error(&format!("sale | filter sold_on < date '2025-02-01' {q2}"));
+    assert!(
+        probe(&out, "where_never_true").is_some(),
+        "{:#?}",
+        out.probes
+    );
+    for filter in ["lap = 'a' or lap = 'b'", "lap = 'amount > 5'"] {
+        let src = format!("sale | filter {filter} {q}");
+        let out = no_error(&src);
+        assert!(
+            probe(&out, "where_never_true").is_none(),
+            "{src}: {:#?}",
+            out.probes
+        );
+    }
+    // A quoted name is one column, whatever it spells.
+    let out = on_orders(
+        "odd | filter \"x and y\" > 5 and lap = 'a' | group k : c = count() where \"x and y\" > 100",
+    );
+    let p = probe(&out, "where_never_true").expect("probe");
+    assert!(
+        before_branch(p).contains("FROM odd WHERE odd.lap = 'a' AND pipette_read.m = 0"),
+        "{}",
+        before_branch(p)
+    );
+    assert!(p.sql.contains("that test `x and y` removed"), "{}", p.sql);
+    let out =
+        on_orders("odd | filter lap = 'x and y' | group k : c = count() where \"x and y\" > 100");
+    assert!(
+        probe(&out, "where_never_true").is_none(),
+        "{:#?}",
+        out.probes
+    );
+}
+
+#[test]
+fn the_where_probe_is_optional_and_needs_five_expected_rows() {
+    let out = no_error(
+        "sale | filter amount > 5 | group store_id : n = count(), x = count() where amount > 100",
+    );
+    let p = probe(&out, "where_never_true").expect("probe");
+    assert!(p.optional, "{p:#?}");
+    assert!(
+        p.sql.starts_with(
+            "SELECT CASE WHEN pipette_expect.v >= 5 THEN pipette_read.n ELSE 0 END AS k"
+        ),
+        "{}",
+        p.sql
+    );
+}
+
+#[test]
+fn a_where_note_says_which_groups_it_counted() {
+    let head =
+        "sale | filter amount > 5 | group store_id : n = count(), x = count() where amount > 100";
+    let out = no_error(&format!(
+        "{head} | take 3 by store_id ties: break(store_id) | keep store_id, x"
+    ));
+    let p = probe(&out, "where_never_true").expect("probe");
+    assert!(
+        p.message
+            .contains("counted over every group the `group` makes"),
+        "{}",
+        p.message
+    );
+    let out = no_error(&format!(
+        "{head} | filter store_id > 3 | take 3 by store_id ties: break(store_id) | keep store_id, x"
+    ));
+    let p = probe(&out, "where_never_true").expect("probe");
+    assert_eq!(p.on_hit, "observe", "{p:#?}");
+    assert!(
+        p.message
+            .contains("counted over the groups the filters after the `group` keep"),
+        "{}",
+        p.message
+    );
+    // A filter on a column derived after the group reads a sub-query: a note.
+    let out = no_error(&format!(
+        "{head} | derive y = x + 1 | filter y = 1 | keep store_id"
+    ));
+    let p = probe(&out, "where_never_true").expect("probe");
+    assert_eq!(p.on_hit, "observe", "{p:#?}");
+}
