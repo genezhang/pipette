@@ -1280,22 +1280,36 @@ fn an_aggregates_where_that_no_row_it_reads_meets_is_an_error() {
     assert_eq!(out.status, "failed", "{out:#?}");
     let f = &out.failures[0];
     assert_eq!(f.kind, "where_never_true", "{f:#?}");
-    assert_eq!(f.rows, 105, "{f:#?}");
+    // The groups returned that have rows the condition is true on.
+    assert_eq!(f.rows, 3, "{f:#?}");
     assert!(
-        f.message.contains("every one of the 12 groups"),
+        f.message.ends_with(
+            "without that filter, 3 of the 12 groups have 15 rows the condition is true on"
+        ),
         "{}",
         f.message
     );
-    // A sum is null there; the message counts the rows the filter removed.
+    // A sum is null there.
     let out = live.run_observed(&format!(
         "line | filter {JAN} | group product_id : q = sum(qty) where {FEB} | keep product_id, q"
     ));
     assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
-    assert!(out.failures[0].message.contains("null"), "{out:#?}");
+    assert!(
+        out.failures[0].message.contains(&format!(
+            "so `sum(qty) where {FEB}` is null in every group; without that filter, 3 of the 12 groups have 15 rows"
+        )),
+        "{out:#?}"
+    );
+    // One group returned with such rows is enough: product 9 has five
+    // February lines.
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} and product_id = 9 | group product_id : feb = count() where {FEB} | keep product_id, feb"
+    ));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
     assert!(
         out.failures[0]
             .message
-            .contains("the filters before the `group` that test `placed` removed every row it is true on (15 of the 120 rows of those groups they were given"),
+            .ends_with("its one group has 5 rows the condition is true on"),
         "{out:#?}"
     );
     // Products ordered in January and not in February, asked of each product.
@@ -1310,14 +1324,14 @@ fn an_aggregates_where_that_no_row_it_reads_meets_is_an_error() {
     ));
     assert_eq!(out.status, "ok", "{out:#?}");
     assert_eq!(out.rows.len(), 9, "{out:#?}");
-    // Not checked: too few rows to expect one that meets it (product 9's five
-    // January lines, where half its lines are from February: 2.5), a condition
-    // on a column the filter does not test (one line has id 8), one group, a
-    // condition no line meets (no line is from June), or a per-row aggregate,
-    // which reads each row's lines whatever the filters.
+    // Not checked: a condition on a column the filter does not test (one line
+    // has id 8), one group, a condition the filter contradicts that no line
+    // meets anyway (no line is from June: the zeros are right), a product
+    // without February lines, or a per-row aggregate, which reads each row's
+    // lines whatever the filters.
     for src in [
-        format!("line | filter {JAN} and product_id = 9 | group product_id : feb = count() where {FEB} | keep product_id, feb"),
         format!("line | filter {JAN} | group product_id : last = count() where id = 8 | keep product_id, last"),
+        format!("line | filter {JAN} and product_id = 2 | group product_id : feb = count() where {FEB} | keep product_id, feb"),
         format!("line | filter {JAN} | group : feb = count() where {FEB}"),
         format!("line | filter {JAN} | group product_id : june = count() where placed > date '2025-06-01' | keep product_id, june"),
         format!("product | filter has(line | filter {JAN}) | derive feb = count(line where {FEB}) | keep id, feb"),
@@ -1434,7 +1448,7 @@ fn where_never_true_leaves_alone_what_it_cannot_count_fairly() {
         assert_eq!(out.status, "ok", "{src}: {out:#?}");
     }
     let out = live.run_observed(
-        "purchase | filter discount <> 0 | group amount : n = count(), huge = count() where 100 / discount > 1000",
+        "purchase | filter discount <> 0 | group amount : n = count(), huge = count() where discount = 0 and 100 / discount > 1000",
     );
     assert!(
         out.observations
@@ -1449,7 +1463,9 @@ fn where_never_true_leaves_alone_what_it_cannot_count_fairly() {
     ));
     assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
     assert!(
-        out.failures[0].message.contains("0 in its one group;"),
+        out.failures[0]
+            .message
+            .ends_with("is 0 in every group; without that filter, its one group has 15 rows the condition is true on"),
         "{out:#?}"
     );
 }
@@ -1629,7 +1645,7 @@ fn where_never_true_reads_the_groups_the_answer_returns() {
     assert!(
         out.failures[0]
             .message
-            .contains("every one of the 12 groups"),
+            .ends_with("3 of the 12 groups have 15 rows the condition is true on"),
         "{out:#?}"
     );
     let out = live.run_observed(&format!(
@@ -1639,7 +1655,7 @@ fn where_never_true_reads_the_groups_the_answer_returns() {
     assert!(
         out.failures[0]
             .message
-            .contains("every one of the 6 groups"),
+            .ends_with("2 of the 6 groups have 10 rows the condition is true on"),
         "{out:#?}"
     );
     // A stage that is not a filter on the groups: a note.
@@ -1670,20 +1686,19 @@ fn where_never_true_counts_the_group_of_no_key_like_the_others() {
     };
     live.exec(NK);
     // The group of no `k` has 21 rows with `v` 10 or more, which the filter
-    // removed from its 30: 9 * 21 / 30 = 6.3 of its 9 rows read would meet the
-    // condition. Groups 'a' and 'b' have none.
+    // removed from its 30. Groups 'a' and 'b' have none.
     let out = live.run_observed(
         "nk | filter v < 10 | group k nulls: group : n = count(), big = count() where v >= 10 | keep k, n, big",
     );
     assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
     let f = &out.failures[0];
-    assert_eq!(f.rows, 27, "{f:#?}");
+    assert_eq!(f.rows, 1, "{f:#?}");
     assert!(
-        f.message.contains("every one of the 3 groups")
-            && f.message.contains("(21 of the 48 rows of those groups"),
+        f.message
+            .ends_with("1 of the 3 groups has 21 rows the condition is true on"),
         "{f:#?}"
     );
-    // Without the group of no key, nothing to expect.
+    // Without the group of no key, none has such rows.
     let out = live.run_observed(
         "nk | filter v < 10 and k is not null | group k : n = count(), big = count() where v >= 10 | keep k, n, big",
     );
@@ -1698,16 +1713,37 @@ const SKEW: &str = "CREATE TABLE skew (id int PRIMARY KEY, k text NOT NULL, v in
      ANALYZE skew";
 
 #[test]
-fn where_never_true_expects_group_by_group() {
+fn where_never_true_reads_the_rows_of_each_group_returned() {
     let Some(live) = Live::new("wntskew", 1) else {
         return;
     };
     live.exec(SKEW);
-    // Group 'b' alone had rows the condition is true on: one row read of its
-    // ten, so 0.9 expected. Pooled, group 'a''s 100 rows read would be taken at
-    // 'b''s share: 101 * 9 / 110 = 8.3.
+    // Group 'b' has rows the condition is true on, however few of its rows the
+    // filter keeps.
     let out = live.run_observed(
         "skew | filter v < 10 | group k : n = count(), big = count() where v >= 10 | keep k, n, big",
+    );
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("1 of the 2 groups has 9 rows the condition is true on"),
+        "{out:#?}"
+    );
+    // One row is enough.
+    let out = live.run_observed(
+        "skew | filter v <> 18 | group k : n = count(), top = count() where v = 18 | keep k, n, top",
+    );
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("1 of the 2 groups has 1 row the condition is true on"),
+        "{out:#?}"
+    );
+    // Group 'a' alone has none: its zero is right.
+    let out = live.run_observed(
+        "skew | filter v < 10 | group k : n = count(), big = count() where v >= 10 | filter k = 'a' | keep k, n, big",
     );
     assert_eq!(out.status, "ok", "{out:#?}");
 }

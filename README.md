@@ -411,70 +411,96 @@ These checks exist because of answers that were silently wrong in evaluation run
   keys (in any order, filters between allowed) that counts, sums or averages its rows
   gets 1, or the row's own value, in every group. The fix is to aggregate in the first
   group (`group k : n = count()`).
-- **An aggregate's `where` that only rows the filters removed meet** (`where_never_true`,
-  fails, also with `--observe-nulls`). `order_items | filter <January> | group product_id :
-  feb = count() where <February> | filter feb = 0` keeps January's lines and then counts the
-  February ones among them: there are none, so every count is 0 and the answer is every
-  product ordered in January. The mark of the mistake is a condition that contradicts the
-  filters: the filters before the `group` test every column the aggregate's `where` reads
-  (`placed_at` in both). Where the condition reads a column no filter tests, no probe: a
-  rule of the data often ties the two (`orders | filter status = 'delivered' | group rep_id
-  : missing = count() where delivered_at is null`, or `filter delivered >= <June> | group
-  c : bad = count() where shipped is null or delivered < shipped`, count what should be
-  none, and 0 is the answer). The columns are the compiler's, not the SQL text's: a derived
-  column is its expression's; a relationship's column read through the join a filter made
-  is that column (`order.placed_at` in both); each json path is a column of its own
-  (`doc.kind` and `doc.amount` are two, and `doc ->> 'kind'` is `doc.kind`); a column read
-  inside a sub-query (`has`, `lacks`, `scalar`, a to-one lookup the condition makes for
-  itself) is none of the row's, so a condition that reads one gets no probe. A filter is
-  split at its own top-level `and`s (`between ... and ...`, a `case`, a literal, a quoted
-  name are each inside one conjunct); a conjunct that holds a sub-query tests nothing. The
-  conjuncts that test a column the condition reads are the ones lifted. A probe counts, in
-  the same snapshot and in the groups the answer returns (a filter on the groups after the
-  `group`, SQL's HAVING, is applied), the rows the aggregate reads and those its `where` is
-  true on; when that is none, it counts per group the rows of the same tables without the
-  lifted conjuncts (keeping the other filters, and the conditions the group adds itself: a
-  key's link that must be there, `nulls: drop`), and those the condition is true on. It fails
-  when, had those filters kept rows whatever the condition, at least 5 of the rows read
-  would be expected to meet it, summed group by group (a group's rows read times the share
-  of its rows the condition is true on), so a group kept whole adds nothing: "329 rows reach
-  `count() where ...`, and its condition is true on none of them, so it is 0 in every one
-  of the 103 groups; the filters before the `group` that test `order.placed_at` removed every
-  row it is true on (237 of the 7445 rows of those groups they were given, where about 10.0 of
-  the rows read would meet it)". The groups read and their rows before the filters are
-  matched by one GROUP BY over both, so the group of no key (`nulls: group`) is counted like
-  the others. The fixes: give the filter's condition to the aggregates that need it as their
-  own `where` (`group product_id : jan = count() where <January>, feb = count() where
-  <February> | filter jan > 0 and feb = 0`), or ask it of each row with `has(...)` and
-  `lacks(...)` (`products | filter has(order_items | filter <January>) and
-  lacks(order_items | filter <February>)`); when no row the filters keep can meet it and
-  the 0 (or null) is the answer, write that value instead of the aggregate. Aggregates with
-  the same `where` in one group share one probe, which names those the answer reaches, each
-  with its own value (0 for a count, null for a sum). It is made only for an aggregate whose
-  column the answer reaches: an answer column, or a filter, sort, take, join or group key
-  that shapes the answer's rows, along what the answer uses (an aggregate dropped by a
-  `keep`, read only by a `derive` that is dropped, or held in a `let` that the answer does
-  not use, changes no answer). After a stage other than a filter on the groups that changes
-  which rows are returned (a `take`, a `join`, a `distinct`, a filter after a sub-query,
-  which a filter on a column derived after the `group` is: `group ... | derive y = x + 1 |
-  filter y = 1` reads the group as a sub-query), or for a group in a `let`, the groups
-  counted are not known to be those returned: a note, which says whether the filters on
-  the groups were applied. The probe is `optional`: a condition that raises on a row the
-  filters removed (`100 / discount` where a filter drops the zero discounts and the groups
-  kept hold some), or a count past
-  the short probe limit, skips it with a `probe_skipped` note and the answer is returned. Its
-  own aliases are chosen to be none of the program's tables. Not checked: a condition true
-  on no row of those groups (a year with no rows), or on too few to expect 5 among the rows
-  read (a rare event), which is what the data holds and what an answer of zeros may well be
-  meant to say; a `group` without keys (its answer is the value itself, reported as an
-  answer of zeros or nulls); a `group` with no filter written before it on the same rows (a
-  filter held in a `let`, or put behind a `sort | take`, a window `derive` or a `distinct`,
-  counts as none: the group then reads a subquery); a condition, a key or a filter that
-  reads a window or a per-row aggregate computed for the filtered rows (`derive n = count(sale) | group
-  k : idle = count() where n = 0`, `group n = count(ord) : ...`, whose join holds only the
-  rows the filters keep); a per-row aggregate over a relationship (`count(orders where
-  status = 'open')` reads each row's related rows whatever the filters before it); a
-  window; and anything inside a sub-pipeline (`scalar(...)`, `has(...)`).
+- **An aggregate's `where` that the filters before its group contradict**
+  (`where_never_true`, fails, also with `--observe-nulls`). `order_items | filter <January>
+  | group product_id : feb = count() where <February> | filter feb = 0` keeps January's
+  lines and then counts the February ones among them: there are none, so every count is 0
+  and the answer is every product ordered in January. A probe is made only where the
+  compiler proves that no row can meet both the filters written before the `group` and the
+  aggregate's `where`, on any database: for some expression that both compare with literals,
+  the values the filters allow it and those the condition asks for share none
+  (`order.placed_at` in [2025-01-01, 2025-02-01) and in [2025-02-01, 2025-03-01)). Where they
+  only overlap (`filter amount > 100 | group c : small = count() where amount < 150`, or a
+  gap in the data: `filter placed >= <2024> | group c : q1 = count() where placed <
+  <April 2024>`), or read different expressions, there is no probe: a rule of the data often
+  ties the two (`orders | filter status = 'delivered' | group rep_id : missing = count() where
+  delivered_at is null` counts what should be none, and 0 is the answer). What it reasons
+  about:
+  - Atoms are `x <op> literal` (`=`, `<>`, `<`, `<=`, `>`, `>=`, either way round), `x [not]
+    between a and b`, `x [not] in (literals)` and `x is [not] null`. An `and` meets its
+    sides' sets; an `or` joins the sets of an expression both branches constrain. A
+    condition that is an `or` needs every branch disproved.
+  - Numbers are compared exactly. On a column that is not an integer, a literal may have
+    at most 6 significant digits and 2 decimals, because a `real` or `money` column rounds
+    one with more and two such literals could round to one value. Dates and timestamps are
+    compared as times (a date is its midnight). Texts are compared for equality only, since
+    a range of texts depends on the collation, and two literals that a case- or
+    accent-insensitive collation, `char(n)` padding or a uuid's spelling could make one value
+    are taken as equal.
+  - Nothing is compared across types: a date with a string, or a json path read as a number
+    with the same path read as text.
+  - An expression is the compiler's, compared as a tree, not as SQL text. A derived column is
+    its expression, and a relationship's column read through the join a filter made is that
+    column (`order.placed_at` in both). Each json path is its own value (`doc ->> 'kind'` is
+    `doc.kind`). A function call is opaque and equal only to the same call:
+    `date_part('month', placed) = 1` and `= 2` contradict, but `date_part('year', placed) =
+    2024` and `date_part('quarter', placed) = 1` do not, nor do `placed < <February>` and
+    `date_part('month', placed) = 2`.
+  - A condition that reads a sub-query (`has`, `lacks`, `scalar`, `in (pipeline)`, or a
+    to-one lookup it makes for itself) is not proven.
+  - A filter is split at its own top-level `and`s; `between ... and ...`, a `case`, a
+    literal and a quoted name each stay inside one conjunct. Each conjunct is the SQL the
+    compiler made of it, json casts included.
+
+  The data then says whether the empty value could be other than the answer. In the same
+  snapshot, over the groups the answer returns (a filter on the groups after the `group`,
+  SQL's HAVING, is applied), the probe first checks that the condition is true on none of
+  the rows the aggregate reads. If so, it counts each group's rows of the same tables
+  without the conjuncts that contradict the condition, keeping the other filters and the
+  conditions the group adds itself (a key's link that must be there, `nulls: drop`). It
+  fails when a returned group has a row the condition is true on: "the filter keeps
+  `order.placed_at` in [2025-01-01, 2025-02-01) and the condition asks for `order.placed_at`
+  in [2025-02-01, 2025-03-01), so `count() where ...` is 0 in every group; without that
+  filter, 94 of the 103 groups have 237 rows the condition is true on". A contradicted condition that no row meets
+  even then (no line is from June) gives the zero the data holds, and the answer is returned.
+  The groups read and their rows before the filters are matched by one GROUP BY over both,
+  so the group of no key (`nulls: group`) is counted like the others.
+
+  The fixes: give the filter's condition to the aggregates that need it as their own `where`
+  (`group product_id : jan = count() where <January>, feb = count() where <February> |
+  filter jan > 0 and feb = 0`), or ask it of each row with `has(...)` and `lacks(...)`
+  (`products | filter has(order_items | filter <January>) and lacks(order_items | filter
+  <February>)`); where the 0 (or null) is the answer, write that value instead of the
+  aggregate. Aggregates with the same `where` in one group share one probe, which names
+  each aggregate the answer reaches and its empty value (0 for a count, null for a sum).
+
+  A probe is made only for an aggregate whose column the answer reaches: an answer column,
+  or a filter, sort, take, join or group key that shapes the answer's rows, along what the
+  answer uses (an aggregate dropped by a `keep`, read only by a `derive` that is dropped, or
+  held in a `let` that the answer does not use, changes no answer). After a stage other than
+  a filter on the groups that changes which rows are returned (a `take`, a `join`, a
+  `distinct`, or a filter after a sub-query, which is what a filter on a column derived after
+  the `group` is: `group ... | derive y = x + 1 | filter y = 1` reads the group as a
+  sub-query), or for a group in a `let`, the groups counted are not known to be those
+  returned. The finding is then a note, which says whether the filters on the groups were
+  applied. The probe is `optional`: a condition that raises on a row the filters removed
+  (`discount = 0 and 100 / discount > 1000` where a filter drops the zero discounts), or a
+  count past the short probe limit, skips it with a `probe_skipped` note and the answer is
+  returned. Its own aliases are chosen to be none of the program's tables.
+
+  Not checked:
+  - a `group` without keys (its answer is the value itself, reported as an answer of zeros
+    or nulls);
+  - a `group` with no filter written before it on the same rows (a filter held in a `let`,
+    or put behind a `sort | take`, a window `derive` or a `distinct`, counts as none: the
+    group then reads a sub-query);
+  - a condition, a key or a filter that reads a window or a per-row aggregate computed for
+    the filtered rows (`derive n = count(sale) | group k : idle = count() where n = 0`, `group
+    n = count(ord) : ...`, whose join holds only the rows the filters keep);
+  - a per-row aggregate over a relationship (`count(orders where status = 'open')` reads each
+    row's related rows whatever the filters before it);
+  - a window;
+  - anything inside a sub-pipeline (`scalar(...)`, `has(...)`).
 - **An answer column that is a path's default on every row** (`all_fallback`, a note).
   `categories | filter parent_category_id is null | derive units =
   sum(products.order_items.quantity) ?? 0` when products sit only in the sub-categories:

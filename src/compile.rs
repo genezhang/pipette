@@ -6,7 +6,7 @@
 //! per stage, the columns in scope, the entities they came from, the keys
 //! (grain) and whether a to-many join multiplied an entity's rows.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -14,6 +14,7 @@ use crate::ast::*;
 use crate::catalog::{Catalog, JsonPathDef, JsonShape, Relationship, Type};
 use crate::diag::{near, nearest, Diagnostic, Severity, Span};
 use crate::parser::{parse, AGGS};
+use crate::prove::{parse_time, Dec, Dom, Lit, VSet, Val};
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -69,13 +70,6 @@ pub const ALL_NULL_ROWS: u64 = 5;
 /// on every one, its path reaching no related row from any, to fail the answer
 /// (`all_fallback`).
 pub const ALL_FALLBACK_ROWS: u64 = 5;
-
-/// How many of the rows a group's aggregate reads its `where` would be true on,
-/// at least, if the filters before the `group` had kept rows whatever the
-/// condition: when it is true on none of them, the answer fails
-/// (`where_never_true`). Counted as the rows read times the share of the
-/// tables' rows (before those filters) that the condition is true on.
-pub const WHERE_NEVER_TRUE_EXPECTED: u64 = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Output {
@@ -320,6 +314,11 @@ fn compile_program(
         conj_spans: None,
         conj_parts: Vec::new(),
         filter_parts: HashMap::new(),
+        span_types: HashMap::new(),
+        path_keys: HashMap::new(),
+        nav_leaf: None,
+        key_ids: HashMap::new(),
+        col_keys: HashMap::new(),
         groups_info: Vec::new(),
         reads: Vec::new(),
         deps: Vec::new(),
@@ -959,32 +958,14 @@ fn and_list(items: &[String]) -> String {
     }
 }
 
-/// The spans of the top-level `and` conjuncts of a condition, in order.
-fn and_leaves(e: &Expr, out: &mut Vec<Span>) {
+/// The top-level `and` conjuncts of a condition, in order.
+fn and_leaves<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
     match &e.kind {
         ExprKind::Binary(BinOp::And, a, b) => {
             and_leaves(a, out);
             and_leaves(b, out);
         }
-        _ => out.push(e.span),
-    }
-}
-
-/// `doc ->> 'kind'` as a dotted path names it (`doc.kind`), for a message.
-fn json_call_text(e: &Expr) -> Option<String> {
-    match &e.kind {
-        ExprKind::Call { name, args }
-            if (name.name == "->" || name.name == "->>") && args.len() == 2 =>
-        {
-            let key = match &args[1].kind {
-                ExprKind::Str(k) => name_text(k),
-                ExprKind::Int(i) => i.to_string(),
-                _ => return None,
-            };
-            Some(format!("{}.{key}", json_call_text(&args[0])?))
-        }
-        ExprKind::Path(p) => Some(path_text(p)),
-        _ => None,
+        _ => out.push(e),
     }
 }
 
@@ -1183,8 +1164,21 @@ struct Cx<'a> {
     /// and each one's SQL and atoms once compiled.
     conj_spans: Option<Vec<Span>>,
     conj_parts: Vec<(Span, String, Vec<Atom>)>,
-    /// A filter's `wheres` entry: its conjuncts' SQL and atoms.
-    filter_parts: HashMap<String, Vec<(String, Vec<Atom>)>>,
+    /// A filter's `wheres` entry (at the top level): its conjuncts.
+    filter_parts: HashMap<String, Vec<Part>>,
+    /// The type each expression compiled to, by its span: the outermost
+    /// expression of a span, compiled last, is the one.
+    span_types: HashMap<Span, Type>,
+    /// What each path compiled to, by its span.
+    path_keys: HashMap<Span, PathKey>,
+    /// A relationship's column read through a join the block holds, as
+    /// [`Cx::navigate`] found it.
+    nav_leaf: Option<String>,
+    /// Expression keys: equal trees, their columns resolved, get one number
+    /// ([`Cx::expr_key`]).
+    key_ids: HashMap<String, u32>,
+    /// A derived column's key, its expression's (`None`: it has none).
+    col_keys: HashMap<u32, Option<u32>>,
     /// Each `group` compiled, by [`GroupScope::gid`].
     groups_info: Vec<GroupInfo>,
     /// The columns expressions read, in order, until a stage or a column takes
@@ -1245,19 +1239,112 @@ struct GroupScope {
     keys_agg: bool,
 }
 
-/// What an expression reads, as the compiler resolved it (see [`Cx::atoms`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What an expression reads besides the row's own columns, as the compiler
+/// resolved it (see [`Cx::atoms`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Atom {
-    /// A column of the row: a table's (by its id in the relation), a json path
-    /// of one (each path its own), or a relationship's column through a join
-    /// the block holds; and its name as the program wrote it.
-    Col(String, String),
-    /// A sub-query of its own (`has`, `lacks`, `scalar`, a to-one lookup made
-    /// for this expression): its columns are not the row's.
+    /// A sub-query of its own (`has`, `lacks`, `scalar`, `in (pipeline)`, a
+    /// to-one lookup made for this expression): its columns are not the row's.
     Sub,
     /// A value over other rows (an aggregate, a window), whose rows may be
     /// those the filters keep.
     Agg,
+}
+
+/// Functions whose value is not fixed by their arguments: two calls with
+/// the same arguments are two values (by part of the name).
+const VOLATILE: [&str; 8] = [
+    "random",
+    "clock_",
+    "timeofday",
+    "statement_timestamp",
+    "nextval",
+    "setval",
+    "uuid",
+    "now",
+];
+
+/// A literal operand: a number, a string, a typed date or timestamp, and
+/// whether it is negated (`-5`).
+fn literal(e: &Expr) -> Option<(bool, &ExprKind)> {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Num(_) | ExprKind::Str(_) | ExprKind::Typed(..) => {
+            Some((false, &e.kind))
+        }
+        ExprKind::Neg(x) => match &x.kind {
+            ExprKind::Int(_) | ExprKind::Num(_) => Some((true, &x.kind)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `(x)` as `x`, where the parentheses hold all of it.
+fn unparen(t: &str) -> &str {
+    let Some(inner) = t.strip_prefix('(').and_then(|t| t.strip_suffix(')')) else {
+        return t;
+    };
+    // Every `(` inside closes inside, in order: `(a) + (b)` is not wrapped.
+    let mut depth = 0i32;
+    let mut quote = false;
+    for c in inner.chars() {
+        match c {
+            '\'' => quote = !quote,
+            '(' if !quote => depth += 1,
+            ')' if !quote => {
+                depth -= 1;
+                if depth < 0 {
+                    return t;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        unparen(inner.trim())
+    } else {
+        t
+    }
+}
+
+/// Each atom once.
+fn dedup_atoms(atoms: &[Atom]) -> Vec<Atom> {
+    let mut out = Vec::new();
+    for a in atoms {
+        if !out.contains(a) {
+            out.push(*a);
+        }
+    }
+    out
+}
+
+/// The values a condition lets each expression it compares take: by the
+/// expression's key ([`Cx::expr_key`]), the set and the expression as the
+/// program wrote it.
+type Cons = BTreeMap<u32, (VSet, String)>;
+
+/// A filter's top-level conjunct: its SQL, what it reads besides the row's
+/// columns, and the values it allows.
+#[derive(Debug, Clone)]
+struct Part {
+    sql: String,
+    atoms: Vec<Atom>,
+    cons: Option<Cons>,
+}
+
+/// What a path compiled to, for its key ([`Cx::expr_key`]).
+#[derive(Debug, Clone)]
+enum PathKey {
+    /// A column of the row, by id: a derived one is its expression.
+    Col(u32),
+    /// A json path's or a relationship column's own name.
+    Leaf(String),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The longest list of atoms a derived column was given.
+    static LONGEST_ATOMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// An aggregate with a `where` among a group's ([`Cx::where_never_true`]).
@@ -1272,10 +1359,11 @@ struct WhereProbe {
     keys: Vec<String>,
     /// The rows the aggregate reads (before the group).
     rows: Block,
-    /// Their conditions without the filters on a column the condition reads.
+    /// Their conditions without the filter conjuncts that contradict the
+    /// condition.
     kept: Vec<String>,
-    /// Those columns' names.
-    tests: Vec<String>,
+    /// What those conjuncts allow and what the condition asks for.
+    contra: String,
     /// The column it makes, and its name.
     col: Option<(u32, String)>,
 }
@@ -5487,14 +5575,33 @@ impl<'a> Cx<'a> {
                 let outer = self.positive;
                 self.positive = rel.block.phase == Phase::Rows || rel.block.phase == Phase::Grouped;
                 // Its conjuncts, as the program wrote them: each one's SQL and atoms.
-                let mut spans = Vec::new();
-                and_leaves(e, &mut spans);
+                let mut leaves = Vec::new();
+                and_leaves(e, &mut leaves);
+                let spans: Vec<Span> = leaves.iter().map(|l| l.span).collect();
                 let saved_spans = self.conj_spans.replace(spans);
                 let saved_parts = std::mem::take(&mut self.conj_parts);
                 let c = self.hosting(&rel, |cx| cx.expr(&rel, e, &mut ctx));
                 let parts = std::mem::replace(&mut self.conj_parts, saved_parts);
-                let spans =
-                    std::mem::replace(&mut self.conj_spans, saved_spans).unwrap_or_default();
+                self.conj_spans = saved_spans;
+                // Each conjunct compiled, in order, with the values it allows
+                // (only at the top level, where they are read).
+                let parts: Option<Vec<Part>> = leaves
+                    .iter()
+                    .map(|l| {
+                        let (_, sql, atoms) = parts.iter().find(|(s, ..)| *s == l.span)?;
+                        Some(Part {
+                            sql: sql.clone(),
+                            atoms: atoms.clone(),
+                            cons: None,
+                        })
+                    })
+                    .collect();
+                let parts = parts.filter(|_| self.depth == 0).map(|mut ps| {
+                    for (p, l) in ps.iter_mut().zip(&leaves) {
+                        p.cons = self.constraints(l);
+                    }
+                    ps
+                });
                 self.take_joins(&mut rel.block);
                 self.positive = outer;
                 self.filter_rejects = saved_rejected;
@@ -5508,19 +5615,17 @@ impl<'a> Cx<'a> {
                 self.bool_site(&mut ctx, e, &c);
                 self.flush_sites(&rel.block, std::mem::take(&mut ctx.sites));
                 let piece = paren(&c, 1);
-                // Each conjunct compiled once, in order: else the filter is one
-                // part that tests nothing.
-                let parts: Vec<(String, Vec<Atom>)> = spans
-                    .iter()
-                    .map(|s| parts.iter().find(|(p, ..)| p == s))
-                    .collect::<Option<Vec<_>>>()
-                    .map(|v| {
-                        v.into_iter()
-                            .map(|(_, sql, a)| (sql.clone(), a.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_else(|| vec![(piece.clone(), vec![Atom::Sub])]);
-                self.filter_parts.insert(piece.clone(), parts);
+                // Else the filter is one part that allows anything.
+                if self.depth == 0 {
+                    let parts = parts.unwrap_or_else(|| {
+                        vec![Part {
+                            sql: piece.clone(),
+                            atoms: vec![Atom::Sub],
+                            cons: None,
+                        }]
+                    });
+                    self.filter_parts.insert(piece.clone(), parts);
+                }
                 if rel.block.phase == Phase::Grouped {
                     rel.block.havings.push(piece);
                 } else {
@@ -5599,8 +5704,12 @@ impl<'a> Cx<'a> {
                     }
                     let read = self.reads.split_off(mark.min(self.reads.len()));
                     self.deps.push((id, read));
-                    let atoms = self.atoms[atoms_mark.min(self.atoms.len())..].to_vec();
+                    let atoms = dedup_atoms(&self.atoms[atoms_mark.min(self.atoms.len())..]);
+                    #[cfg(test)]
+                    LONGEST_ATOMS.with(|l| l.set(l.get().max(atoms.len())));
                     self.col_atoms.insert(id, atoms);
+                    let key = self.expr_key(e);
+                    self.col_keys.insert(id, key);
                     self.aggregate_value(id, e, &c);
                     // The count itself, or a linear function of it (`n + 0`,
                     // `n * 2`), of a per-row parent aggregate or of a column made
@@ -6764,88 +6873,98 @@ impl<'a> Cx<'a> {
 
     /// `filter jan | group product_id : feb = count() where feb`: the filter left
     /// the aggregate's `where` no row to be true on, so every group gets 0 (a
-    /// `sum` null). Made only where the filters written before the group test
-    /// every column the condition reads (`placed` in both): a condition that
-    /// contradicts them. Where it reads a column no filter tests, a rule of the
-    /// data may well tie the two (delivered orders have a delivery date, and
-    /// one before its shipping date is an error to count), and a count of none
-    /// is the answer. Columns are as the compiler resolved them ([`Atom`]): a
-    /// derived column is its expression's, a relationship's column through a
-    /// join is that column, a json path is its own; one read inside a
-    /// sub-query is none of the row's, and a filter's conjunct that holds one
-    /// tests nothing. The conjuncts that test a column the condition reads are
-    /// lifted, the others kept. Recorded here and probed once the answer is
-    /// known ([`Cx::where_probes_answered`]). Not made: inside a sub-pipeline;
-    /// where the condition reads a sub-query; where it, a key or a filter reads
-    /// a value over other rows (a per-row aggregate's join holds only the rows
-    /// the filters keep, a window is computed over them).
+    /// `sum` null). Made only where the conjuncts of the filters written before
+    /// the group provably contradict the condition: for some expression both
+    /// compare with literals, the values the filters allow it and those the
+    /// condition asks for share none, on every database ([`Cx::prove`]). Where
+    /// they only overlap (`amount > 100` and `amount < 150`), or read other
+    /// columns, a rule of the data may tie the two (delivered orders have a
+    /// delivery date), and a count of none is the answer. The conjuncts that
+    /// contradict it are lifted for the probe, the others kept. Recorded here
+    /// and probed once the answer is known ([`Cx::where_probes_answered`]). Not
+    /// made: inside a sub-pipeline; where the condition reads a sub-query;
+    /// where it, a key or a filter reads a value over other rows (a per-row
+    /// aggregate's join holds only the rows the filters keep, a window is
+    /// computed over them).
     fn where_never_true(
         &mut self,
         f: &str,
         e: &Expr,
-        cond: &str,
+        (cond, cond_e): (&str, &Expr),
         cond_atoms: &[Atom],
         rows: &Block,
         keys: &[String],
     ) {
         let written = self.group.user_wheres.min(rows.wheres.len());
-        if self.depth > 0 || written == 0 || self.group.keys_agg {
+        if self.depth > 0 || written == 0 || self.group.keys_agg || !cond_atoms.is_empty() {
             return;
         }
-        // The condition's columns, each with its name as written.
-        let mut reads: Vec<(&str, &str)> = Vec::new();
-        for a in cond_atoms {
-            match a {
-                Atom::Col(k, n) => {
-                    if !reads.iter().any(|(r, _)| r == k) {
-                        reads.push((k, n));
-                    }
-                }
-                Atom::Sub | Atom::Agg => return,
-            }
-        }
-        if reads.is_empty() {
-            return;
-        }
-        let mut kept = Vec::new();
-        let mut tested: HashSet<&str> = HashSet::new();
+        let mut parts: Vec<Part> = Vec::new();
         for w in &rows.wheres[..written] {
-            let Some(parts) = self.filter_parts.get(w) else {
+            let Some(ps) = self.filter_parts.get(w) else {
                 return;
             };
-            for (sql, atoms) in parts {
-                if atoms.contains(&Atom::Agg) {
-                    return;
-                }
-                let cols: Vec<&str> = if atoms.contains(&Atom::Sub) {
-                    Vec::new()
-                } else {
-                    atoms
-                        .iter()
-                        .filter_map(|a| match a {
-                            Atom::Col(k, _) => Some(k.as_str()),
-                            _ => None,
-                        })
-                        .collect()
-                };
-                if cols.iter().any(|c| reads.iter().any(|(r, _)| r == c)) {
-                    tested.extend(cols);
-                } else {
-                    kept.push(sql.clone());
+            if ps.iter().any(|p| p.atoms.contains(&Atom::Agg)) {
+                return;
+            }
+            parts.extend(ps.iter().cloned());
+        }
+        // What the filters allow each expression: the conjuncts' sets met, and
+        // which conjuncts gave it.
+        let mut allowed: BTreeMap<u32, (VSet, String, Vec<usize>)> = BTreeMap::new();
+        for (i, p) in parts.iter().enumerate() {
+            for (k, (set, text)) in p.cons.iter().flatten() {
+                match allowed.get_mut(k) {
+                    None => {
+                        allowed.insert(*k, (set.clone(), text.clone(), vec![i]));
+                    }
+                    Some(a) => {
+                        // Read as another type: the first one stands.
+                        if let Some(x) = a.0.intersect(set) {
+                            a.0 = x;
+                            a.2.push(i);
+                        }
+                    }
                 }
             }
         }
-        if !reads.iter().all(|(r, _)| tested.contains(r)) {
+        let Some(proof) = self.prove(cond_e, &allowed) else {
             return;
-        }
-        let tests: Vec<String> = reads.iter().map(|(_, n)| n.to_string()).collect();
+        };
+        let lifted: HashSet<usize> = proof
+            .iter()
+            .flat_map(|k| allowed[k].2.iter().copied())
+            .collect();
+        let mut kept: Vec<String> = parts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !lifted.contains(i))
+            .map(|(_, p)| p.sql.clone())
+            .collect();
         kept.extend(rows.wheres[written..].iter().cloned());
-        let text = self
-            .src
-            .get(e.span.0..e.span.1)
-            .unwrap_or(f)
-            .trim()
-            .to_string();
+        let keeps: Vec<String> = proof
+            .iter()
+            .map(|k| format!("`{}` {}", allowed[k].1, allowed[k].0.phrase()))
+            .collect();
+        let asked = self.constraints(cond_e).unwrap_or_default();
+        let asks: Option<Vec<String>> = proof
+            .iter()
+            .map(|k| {
+                asked
+                    .get(k)
+                    .map(|(set, t)| format!("`{t}` {}", set.phrase()))
+            })
+            .collect();
+        let contra = format!(
+            "the filter keeps {}{} and the condition asks for {}",
+            and_list(&keeps),
+            if keeps.len() > 1 { "," } else { "" },
+            match asks {
+                Some(a) => and_list(&a),
+                None => "other values in each of its branches".to_string(),
+            }
+        );
+        let text = unparen(self.src.get(e.span.0..e.span.1).unwrap_or(f).trim()).to_string();
         self.where_probes.push(WhereProbe {
             gid: self.group.gid,
             span: e.span,
@@ -6855,9 +6974,271 @@ impl<'a> Cx<'a> {
             keys: keys.to_vec(),
             rows: rows.clone(),
             kept,
-            tests,
+            contra,
             col: None,
         });
+    }
+
+    /// The keys of the expressions whose allowed values (`allowed`, by
+    /// [`Cx::constraints`]) the condition `e` asks for none of: proof that no
+    /// row meets both, and every such expression. An `or` needs each branch
+    /// disproved, an `and` one of its sides (or the two together on one
+    /// expression). Anything else proves nothing.
+    fn prove(
+        &mut self,
+        e: &Expr,
+        allowed: &BTreeMap<u32, (VSet, String, Vec<usize>)>,
+    ) -> Option<Vec<u32>> {
+        if let ExprKind::Binary(BinOp::Or, a, b) = &e.kind {
+            let mut x = self.prove(a, allowed)?;
+            for k in self.prove(b, allowed)? {
+                if !x.contains(&k) {
+                    x.push(k);
+                }
+            }
+            return Some(x);
+        }
+        let mut keys: Vec<u32> = Vec::new();
+        for (k, (set, _)) in self.constraints(e).iter().flatten() {
+            if let Some((a, ..)) = allowed.get(k) {
+                if a.intersect(set).is_some_and(|x| x.is_empty()) {
+                    keys.push(*k);
+                }
+            }
+        }
+        if let ExprKind::Binary(BinOp::And, a, b) = &e.kind {
+            for k in [self.prove(a, allowed), self.prove(b, allowed)]
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+        (!keys.is_empty()).then_some(keys)
+    }
+
+    /// The values a condition lets each expression it compares with literals
+    /// take, where it is true: more than it lets, never fewer. An atom is
+    /// `x <op> literal` (either way round), `x between a and b`, `x in (a, b)`
+    /// and `x is [not] null`, `x` an expression with a key ([`Cx::expr_key`])
+    /// compiled already, and its type one the literal is of. An `and` meets
+    /// its sides' sets, an `or` joins those of an expression both constrain.
+    fn constraints(&mut self, e: &Expr) -> Option<Cons> {
+        match &e.kind {
+            ExprKind::Binary(BinOp::And, a, b) => {
+                match (self.constraints(a), self.constraints(b)) {
+                    (Some(mut x), Some(y)) => {
+                        for (k, (set, text)) in y {
+                            match x.get_mut(&k) {
+                                None => {
+                                    x.insert(k, (set, text));
+                                }
+                                Some(o) => {
+                                    if let Some(m) = o.0.intersect(&set) {
+                                        o.0 = m;
+                                    }
+                                }
+                            }
+                        }
+                        Some(x)
+                    }
+                    (x, None) | (None, x) => x,
+                }
+            }
+            ExprKind::Binary(BinOp::Or, a, b) => {
+                let x = self.constraints(a)?;
+                let y = self.constraints(b)?;
+                let out: Cons = x
+                    .into_iter()
+                    .filter_map(|(k, (set, text))| {
+                        let (o, _) = y.get(&k)?;
+                        set.union(o).map(|u| (k, (u, text)))
+                    })
+                    .collect();
+                (!out.is_empty()).then_some(out)
+            }
+            ExprKind::Binary(
+                op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
+                a,
+                b,
+            ) => {
+                let flip = |op: &BinOp| match op {
+                    BinOp::Lt => ">",
+                    BinOp::Le => ">=",
+                    BinOp::Gt => "<",
+                    BinOp::Ge => "<=",
+                    BinOp::Eq => "=",
+                    _ => "<>",
+                };
+                let sym = match op {
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                    BinOp::Eq => "=",
+                    _ => "<>",
+                };
+                let (x, lit, sym) = if literal(b).is_some() {
+                    (a, b, sym)
+                } else {
+                    (b, a, flip(op))
+                };
+                let (k, dom, text) = self.keyed(x)?;
+                let set = VSet::compare(dom, sym, self.lit(dom, x, lit)?)?;
+                Some(BTreeMap::from([(k, (set, text))]))
+            }
+            ExprKind::Call { name, args }
+                if name.name == "between" || name.name == "not between" =>
+            {
+                let [x, lo, hi] = args.as_slice() else {
+                    return None;
+                };
+                let (k, dom, text) = self.keyed(x)?;
+                let (lo, hi) = (self.lit(dom, x, lo)?, self.lit(dom, x, hi)?);
+                let set = VSet::between(dom, lo, hi, name.name == "not between")?;
+                Some(BTreeMap::from([(k, (set, text))]))
+            }
+            ExprKind::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let (k, dom, text) = self.keyed(expr)?;
+                let lits: Option<Vec<Lit>> = list.iter().map(|l| self.lit(dom, expr, l)).collect();
+                let set = VSet::one_of(dom, lits?, *negated)?;
+                Some(BTreeMap::from([(k, (set, text))]))
+            }
+            ExprKind::IsNull { expr, negated } => {
+                let (k, dom, text) = self.keyed(expr)?;
+                Some(BTreeMap::from([(k, (VSet::null(dom, !*negated), text))]))
+            }
+            _ => None,
+        }
+    }
+
+    /// An expression a constraint can be on: its key, the domain its type
+    /// compares in, and its text as written.
+    fn keyed(&mut self, x: &Expr) -> Option<(u32, Dom, String)> {
+        if literal(x).is_some() {
+            return None;
+        }
+        let dom = match self.span_types.get(&x.span)? {
+            Type::Int | Type::Num => Dom::Num,
+            Type::Date | Type::Timestamp => Dom::Time,
+            Type::Text => Dom::Text,
+            Type::Unknown => return None,
+            _ => Dom::Any,
+        };
+        let k = self.expr_key(x)?;
+        let text = self.src.get(x.span.0..x.span.1)?.trim().to_string();
+        Some((k, dom, text))
+    }
+
+    /// A literal compared with `x`, in `x`'s domain: a number with a number, a
+    /// date or timestamp with a time, a string with a text; never across them.
+    fn lit(&self, dom: Dom, x: &Expr, l: &Expr) -> Option<Lit> {
+        let text = self.src.get(l.span.0..l.span.1)?.trim().to_string();
+        let exact = self.span_types.get(&x.span) == Some(&Type::Int);
+        match (dom, literal(l)?) {
+            (Dom::Num, (neg, ExprKind::Int(v))) => Some(Lit::Val(
+                Val::Num(Dec::parse(
+                    neg != (*v < 0),
+                    &v.unsigned_abs().to_string(),
+                    exact,
+                )?),
+                text,
+            )),
+            (Dom::Num, (neg, ExprKind::Num(n))) => {
+                Some(Lit::Val(Val::Num(Dec::parse(neg, n, exact)?), text))
+            }
+            (Dom::Time, (false, ExprKind::Typed(kind, t))) => {
+                Some(Lit::Val(Val::Time(parse_time(kind, t)?), t.clone()))
+            }
+            (Dom::Text, (false, ExprKind::Str(s))) => Some(Lit::Text(s.clone())),
+            _ => None,
+        }
+    }
+
+    /// A number for the expression `e`'s tree, the same for equal trees: a
+    /// column resolved (a derived one is its expression's), a json path or a
+    /// relationship's column as [`Cx::path_keys`] holds it, a literal, an
+    /// operator or a function of keyed operands. `None` for what has no fixed
+    /// value per row: an aggregate, a window, a sub-query, a volatile function.
+    fn expr_key(&mut self, e: &Expr) -> Option<u32> {
+        let text = match &e.kind {
+            ExprKind::Path(_) => match self.path_keys.get(&e.span)? {
+                PathKey::Col(id) => match self.col_keys.get(id) {
+                    Some(k) => return *k,
+                    None => format!("c{id}"),
+                },
+                PathKey::Leaf(l) => l.clone(),
+            },
+            ExprKind::Int(v) => format!("i{v}"),
+            ExprKind::Num(n) => format!("n{n}"),
+            ExprKind::Str(t) => format!("s{t:?}"),
+            ExprKind::Bool(b) => format!("b{b}"),
+            ExprKind::Null => "null".to_string(),
+            ExprKind::Duration(n, u) => format!("d{n}{u}"),
+            ExprKind::Typed(k, t) => format!("t{k}:{t:?}"),
+            ExprKind::Not(x) => format!("not({})", self.expr_key(x)?),
+            ExprKind::Neg(x) => format!("neg({})", self.expr_key(x)?),
+            ExprKind::Binary(op, a, b) => {
+                format!("{op:?}({},{})", self.expr_key(a)?, self.expr_key(b)?)
+            }
+            ExprKind::IsNull { expr, negated } => {
+                format!("isnull{negated}({})", self.expr_key(expr)?)
+            }
+            ExprKind::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let mut t = format!("in{negated}({}", self.expr_key(expr)?);
+                for l in list {
+                    t.push_str(&format!(",{}", self.expr_key(l)?));
+                }
+                t + ")"
+            }
+            ExprKind::Call { name, args } => {
+                if (name.name == "->" || name.name == "->>") && self.path_keys.contains_key(&e.span)
+                {
+                    let PathKey::Leaf(l) = &self.path_keys[&e.span] else {
+                        return None;
+                    };
+                    l.clone()
+                } else {
+                    let f = name.name.to_ascii_lowercase();
+                    if VOLATILE.iter().any(|v| f.contains(v)) {
+                        return None;
+                    }
+                    let mut t = format!("f{f}(");
+                    for a in args {
+                        t.push_str(&format!("{},", self.expr_key(a)?));
+                    }
+                    t + ")"
+                }
+            }
+            ExprKind::Case { arms, otherwise } => {
+                let mut t = "case(".to_string();
+                for (w, v) in arms {
+                    t.push_str(&format!("{},{};", self.expr_key(w)?, self.expr_key(v)?));
+                }
+                if let Some(o) = otherwise {
+                    t.push_str(&format!("else {}", self.expr_key(o)?));
+                }
+                t + ")"
+            }
+            ExprKind::InLast { .. }
+            | ExprKind::Agg { .. }
+            | ExprKind::Window { .. }
+            | ExprKind::Exists { .. }
+            | ExprKind::Scalar(_) => return None,
+        };
+        let n = self.key_ids.len() as u32;
+        Some(*self.key_ids.entry(text).or_insert(n))
     }
 
     /// An alias of a probe's own that no table, binding or alias of `sqls` is.
@@ -6919,15 +7300,12 @@ impl<'a> Cx<'a> {
     /// The probe counts, in the groups the answer returns (the group's, with
     /// the filters on its groups after it, SQL's HAVING), the rows read and
     /// those the condition is true on; when that is none, it counts per group
-    /// the rows of the same tables without the filters on what the condition
-    /// reads (keeping the others and the group's own conditions) and those the
-    /// condition is true on. It fails, with the rows read, when the rows read
-    /// would meet the condition at least [`WHERE_NEVER_TRUE_EXPECTED`] times
-    /// had those filters kept rows whatever the condition: the sum over the
-    /// groups of their rows read times the share of their rows it is true on.
-    /// A condition true on no row of the groups (a year with no rows), or on
-    /// too few to expect one among the rows read (a rare event), says what the
-    /// data holds. The groups read and their rows before the filters are
+    /// the rows of the same tables without the filter conjuncts that contradict
+    /// the condition (keeping the others and the group's own conditions) and
+    /// those the condition is true on. It fails, with the groups that have one,
+    /// when a group returned has such a row. A condition true on no row of the
+    /// groups even then (a year with no rows) gives the zero the data holds.
+    /// The groups read and their rows before the filters are
     /// matched by one GROUP BY over both, so the group of no key is one too.
     /// After any other stage that changes which rows there are (a `take`, a
     /// `join`), or in a binding, the groups returned are not known: a note.
@@ -6989,53 +7367,37 @@ impl<'a> Cx<'a> {
         before.wheres.extend(gate.iter().cloned());
         before.group_by = Some(first.keys.clone());
         before.phase = Phase::Grouped;
-        // Inside the hint's SQL string.
-        let tests: Vec<String> = first
-            .tests
-            .iter()
-            .map(|t| format!("`{}`", t.replace('\'', "''")))
-            .collect();
+        // Proof that no row meets the filters and the condition is static: the
+        // data only says whether the answer could be other than the empty
+        // value, i.e. whether a group returned has rows the condition is true
+        // on once the conjuncts that contradict it are lifted.
         let sql = format!(
-            "SELECT CASE WHEN {ex}.v >= {WHERE_NEVER_TRUE_EXPECTED} THEN {rd}.n ELSE 0 END AS k, {rd}.n AS n, \
-             concat(CASE WHEN {rd}.g = 1 THEN 'its one group' ELSE concat('every one of the ', {rd}.g, ' groups') END, \
-             '; the filters before the `group` that test {tests} removed every row it is true on (', {ex}.r, ' of the ', {ex}.t, \
-             ' rows of those groups they were given, where about ', round({ex}.v, 1), ' of the rows read would meet it)') AS hint \
+            "SELECT {ex}.hit AS k, {rd}.n AS n, \
+             concat(CASE WHEN {rd}.g = 1 THEN 'its one group has ' \
+             ELSE concat({ex}.hit, ' of the ', {rd}.g, CASE WHEN {ex}.hit = 1 THEN ' groups has ' ELSE ' groups have ' END) END, \
+             {ex}.r, CASE WHEN {ex}.r = 1 THEN ' row' ELSE ' rows' END, ' the condition is true on') AS hint \
              FROM (SELECT COALESCE(SUM(m), 0) AS m, COALESCE(SUM(c), 0) AS n, COUNT(*) AS g FROM ({totals}) x) {rd} \
-             CROSS JOIN LATERAL (SELECT COALESCE(SUM(c * r / CAST(NULLIF(t, 0) AS numeric)), 0) AS v, \
-             COALESCE(SUM(r), 0) AS r, COALESCE(SUM(t), 0) AS t FROM (SELECT SUM(c) AS c, SUM(r) AS r, SUM(t) AS t FROM (\
-             {} UNION ALL {}) u GROUP BY {} HAVING SUM(c) > 0) v) {ex}",
-            returned.render(&format!("{}, COUNT(*) AS c, 0 AS r, 0 AS t", keyed.join(", ")), " "),
+             CROSS JOIN LATERAL (SELECT COUNT(*) FILTER (WHERE r > 0) AS hit, COALESCE(SUM(r), 0) AS r \
+             FROM (SELECT SUM(r) AS r FROM ({} UNION ALL {}) u GROUP BY {} HAVING SUM(c) > 0) v) {ex}",
+            returned.render(&format!("{}, COUNT(*) AS c, 0 AS r", keyed.join(", ")), " "),
             before.render(
-                &format!(
-                    "{}, 0 AS c, COUNT(*) FILTER (WHERE {cond}) AS r, COUNT(*) AS t",
-                    keyed.join(", ")
-                ),
+                &format!("{}, 0 AS c, COUNT(*) FILTER (WHERE {cond}) AS r", keyed.join(", ")),
                 " "
             ),
             g.join(", "),
-            tests = tests.join(", "),
         );
-        let mut message = match set.as_slice() {
-            [one] => format!(
-                "k rows reach `{}`, and its condition is true on none of them, so it is {} in {{hint}}",
-                one.text, one.empty
-            ),
-            _ => {
-                let texts: Vec<String> = set.iter().map(|w| format!("`{}`", w.text)).collect();
-                let values: Vec<String> = set
-                    .iter()
-                    .map(|w| {
-                        let name = w.col.as_ref().map_or("it", |(_, n)| n.as_str());
-                        format!("`{}` is {}", name_text(name), w.empty)
-                    })
-                    .collect();
-                format!(
-                    "k rows reach {}, and their condition is true on none of them, so {} in {{hint}}",
-                    and_list(&texts),
-                    and_list(&values)
-                )
+        let mut texts: Vec<String> = Vec::new();
+        for w in &set {
+            let t = format!("`{}` is {}", w.text, w.empty);
+            if !texts.contains(&t) {
+                texts.push(t);
             }
-        };
+        }
+        let mut message = format!(
+            "{}, so {} in every group; without that filter, {{hint}}",
+            first.contra,
+            and_list(&texts)
+        );
         let fail = info
             .after
             .is_some_and(|a| a + info.havings.len() == self.row_changes);
@@ -7807,7 +8169,12 @@ impl<'a> Cx<'a> {
         self.outer_tables
             .push(rel.ents.iter().map(|e| e.table.clone()).collect());
         self.depth += 1;
+        // What the sub-query reads is its own: one marker for the expression
+        // that holds it, and none of its columns.
+        let atoms = self.atoms.len();
         let r = self.pipeline(p, Some(rel));
+        self.atoms.truncate(atoms);
+        self.atoms.push(Atom::Sub);
         self.depth -= 1;
         self.outer.pop();
         self.outer_tables.pop();
@@ -7839,19 +8206,22 @@ impl<'a> Cx<'a> {
             self.positive = false;
         }
         let start = self.atoms.len();
-        match &e.kind {
-            ExprKind::Exists { .. } | ExprKind::Scalar(_) => self.atoms.push(Atom::Sub),
-            ExprKind::Agg { .. } | ExprKind::Window { .. } => self.atoms.push(Atom::Agg),
-            _ => {}
+        if matches!(e.kind, ExprKind::Agg { .. } | ExprKind::Window { .. }) {
+            self.atoms.push(Atom::Agg);
         }
-        let mark = self.atoms.len();
+        // What this compile finds, not an earlier one of the same span.
+        self.path_keys.remove(&e.span);
         let c = self.expr_at(rel, e, ctx);
-        // `doc ->> 'k'`: the path is its own column, not `doc`.
+        // A json path read as a typed field compiles its `->>` chain first,
+        // under the same span: the outermost expression, compiled last, is the
+        // one recorded.
+        self.span_types.insert(e.span, c.ty);
+        // `doc ->> 'k'`: the path is its own value, not `doc`.
         if let ExprKind::Call { name, .. } = &e.kind {
             if name.name == "->" || name.name == "->>" {
-                if let (Some(id), Some(text)) = (json_field_id(rel, e), json_call_text(e)) {
-                    self.atoms.truncate(mark);
-                    self.atoms.push(Atom::Col(format!("j{id}"), text));
+                if let Some(id) = json_field_id(rel, e) {
+                    self.path_keys
+                        .insert(e.span, PathKey::Leaf(format!("j{id}")));
                 }
             }
         }
@@ -7859,9 +8229,9 @@ impl<'a> Cx<'a> {
             .conj_spans
             .as_ref()
             .is_some_and(|s| s.contains(&e.span))
-            && !self.conj_parts.iter().any(|(s, ..)| *s == e.span)
         {
-            let atoms = self.atoms[start..].to_vec();
+            let atoms = dedup_atoms(&self.atoms[start..]);
+            self.conj_parts.retain(|(s, ..)| *s != e.span);
             self.conj_parts.push((e.span, paren(&c, 1), atoms));
         }
         self.positive = positive;
@@ -7964,14 +8334,12 @@ impl<'a> Cx<'a> {
             ExprKind::Path(path) => match self.lookup(rel, path) {
                 Found::Col(c, outer) => {
                     self.reads.push(c.id);
-                    match self.col_atoms.get(&c.id) {
-                        Some(a) => {
-                            let a = a.clone();
-                            self.atoms.extend(a);
-                        }
-                        None => self
-                            .atoms
-                            .push(Atom::Col(format!("c{}", c.id), c.name.clone())),
+                    if let Some(a) = self.col_atoms.get(&c.id) {
+                        let a = a.clone();
+                        self.atoms.extend(a);
+                    }
+                    if !outer {
+                        self.path_keys.insert(e.span, PathKey::Col(c.id));
                     }
                     if let Some(keys) = &ctx.group_cols {
                         if !ctx.in_agg && (outer || !keys.contains(&c.id)) {
@@ -8051,13 +8419,21 @@ impl<'a> Cx<'a> {
                         if c.nullable {
                             c.ncols = tested_col(rel, path).map(|id| BTreeSet::from([id]));
                         }
-                        self.atoms.push(match tested_col(rel, path) {
-                            Some(id) => Atom::Col(format!("j{id}"), path_text(path)),
-                            None => Atom::Sub,
-                        });
+                        match tested_col(rel, path) {
+                            Some(id) => {
+                                self.path_keys
+                                    .insert(e.span, PathKey::Leaf(format!("j{id}")));
+                            }
+                            None => self.atoms.push(Atom::Sub),
+                        }
                         return c;
                     }
-                    match self.navigate(rel, path, ctx) {
+                    let saved = self.nav_leaf.take();
+                    let found = self.navigate(rel, path, ctx);
+                    if let Some(leaf) = std::mem::replace(&mut self.nav_leaf, saved) {
+                        self.path_keys.insert(e.span, PathKey::Leaf(leaf));
+                    }
+                    match found {
                         Some(x) => x,
                         None => {
                             // A json path completed from its last key, or no column.
@@ -9067,8 +9443,7 @@ impl<'a> Cx<'a> {
         {
             if let Some(c) = self.cat.table(&table).and_then(|t| t.column(&column)) {
                 nullable |= c.nullable;
-                self.atoms
-                    .push(Atom::Col(format!("n{ent}:{key}:{column}"), path_text(path)));
+                self.nav_leaf = Some(format!("n{ent}:{key}:{column}"));
                 let mut x = CExpr::new(format!("{}.{}", qi(alias), qi(&column)), 7, c.ty);
                 x.values = c.values.clone();
                 x.null_src = c.nullable;
@@ -10639,7 +11014,7 @@ impl<'a> Cx<'a> {
                 ctx.effect = "are not counted";
                 let atoms_mark = self.atoms.len();
                 let cond = self.agg_condition(rel, x, ctx);
-                let reads = self.atoms[atoms_mark..].to_vec();
+                let reads = dedup_atoms(&self.atoms[atoms_mark..]);
                 ctx.effect = saved;
                 ctx.in_agg = false;
                 self.need_bool(&cond, x.span);
@@ -10647,7 +11022,7 @@ impl<'a> Cx<'a> {
                     c.sql.push_str(&format!(" FILTER (WHERE {})", cond.sql));
                     if !cond.has_agg && !ctx.no_keys && ctx.group_cols.is_some() {
                         let keys = self.group.keys_sql.clone();
-                        self.where_never_true(f, e, &cond.sql, &reads, &rel.block, &keys);
+                        self.where_never_true(f, e, (&cond.sql, x), &reads, &rel.block, &keys);
                     }
                 }
             }
@@ -11022,14 +11397,14 @@ impl<'a> Cx<'a> {
             ctx.effect = saved;
             c
         });
-        let reads = self.atoms[atoms_mark..].to_vec();
+        let reads = dedup_atoms(&self.atoms[atoms_mark..]);
         // A `where` true on none of the rows the aggregate reads, because a
         // filter before the group removed them: every group gets the same empty
         // value. With no keys the answer is that value, which is reported as an
         // answer of zeros or nulls.
-        if let Some(c) = cond.as_ref().filter(|c| !c.has_agg && !ctx.no_keys) {
+        if let (Some(c), Some(x)) = (cond.as_ref().filter(|c| !c.has_agg && !ctx.no_keys), filter) {
             let keys = self.group.keys_sql.clone();
-            self.where_never_true(f, e, &c.sql, &reads, &rel.block, &keys);
+            self.where_never_true(f, e, (&c.sql, x), &reads, &rel.block, &keys);
         }
         // A `case` in the argument is probed on the rows the `where` keeps.
         if let Some(c) = cond.as_ref().filter(|c| !c.has_agg) {
@@ -11481,5 +11856,31 @@ fn eq_pairs<'e>(e: &'e Expr, out: &mut Vec<(&'e [Ident], &'e [Ident])>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_derived_columns_atoms_are_each_once() {
+        let cat = Catalog::from_json(
+            r#"{"tables": [{"name": "t", "primary_key": ["id"], "columns": [
+                {"name": "id", "type": "int", "nullable": false},
+                {"name": "v", "type": "int", "nullable": false}]}]}"#,
+        )
+        .expect("catalog");
+        // Each column reads the one before twice: without merging, the last
+        // one's list would hold 2^16 markers.
+        let mut src = "t | derive a0 = v + scalar(t | group : m = max(v))".to_string();
+        for i in 1..=16 {
+            src.push_str(&format!(" | derive a{i} = a{} + a{}", i - 1, i - 1));
+        }
+        src.push_str(" | keep id, a16");
+        LONGEST_ATOMS.with(|l| l.set(0));
+        let out = compile(&src, &cat, &Options::default());
+        assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+        assert_eq!(LONGEST_ATOMS.with(|l| l.get()), 1);
     }
 }

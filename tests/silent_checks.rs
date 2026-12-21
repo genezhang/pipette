@@ -1535,16 +1535,16 @@ fn an_aggregates_where_is_probed_on_the_rows_the_aggregate_reads() {
     // rows read.
     assert!(
         p.sql.contains(
-            "0 AS c, COUNT(*) FILTER (WHERE sale.sold_on >= DATE '2025-02-01' AND sale.sold_on < DATE '2025-03-01') AS r, COUNT(*) AS t FROM sale WHERE pipette_read.m = 0"
+            "0 AS c, COUNT(*) FILTER (WHERE sale.sold_on >= DATE '2025-02-01' AND sale.sold_on < DATE '2025-03-01') AS r FROM sale WHERE pipette_read.m = 0"
         ),
         "{}",
         p.sql
     );
     // The groups the answer returns: the trap's `filter feb = 0` is the read
-    // side's HAVING, and the expectation is summed group by group.
+    // side's HAVING, and a group counts where it has a row the condition meets.
     assert!(p.sql.contains("HAVING COUNT(*) FILTER"), "{}", p.sql);
     assert!(
-        p.sql.contains("SUM(c * r / CAST(NULLIF(t, 0) AS numeric))"),
+        p.sql.contains("COUNT(*) FILTER (WHERE r > 0) AS hit"),
         "{}",
         p.sql
     );
@@ -1554,7 +1554,7 @@ fn an_aggregates_where_is_probed_on_the_rows_the_aggregate_reads() {
 fn no_where_probe_without_groups_a_condition_or_rows_it_can_read_alone() {
     for src in [
         // One group: the answer is the value itself (an answer of zeros is reported).
-        "sale | filter amount > 5 | group : n = count() where amount > 100",
+        "sale | filter amount > 5 | group : n = count() where amount < 5",
         // No condition.
         "sale | filter amount > 5 | group store_id : n = count()",
         // No filter before the group: a condition no row meets is what the data holds.
@@ -1587,9 +1587,9 @@ fn a_where_true_on_no_row_withholds_the_answer() {
             (
                 "pipette_read.n AS n",
                 Ok(vec![vec![
+                    Some("3"),
                     Some("40"),
-                    Some("40"),
-                    Some("every one of the 8 groups; the filters before the `group` removed every row it is true on (30 of the 90 rows they were given)"),
+                    Some("3 of the 8 groups have 30 rows the condition is true on"),
                 ]]),
             ),
             ("SELECT sale.store_id", Ok(vec![vec![Some("1")]])),
@@ -1598,15 +1598,8 @@ fn a_where_true_on_no_row_withholds_the_answer() {
     assert_eq!(out.status, "failed", "{out:#?}");
     let f = &out.failures[0];
     assert_eq!(f.kind, "where_never_true", "{f:#?}");
-    assert!(f.message.starts_with("40 rows reach"), "{}", f.message);
     assert!(
-        f.message
-            .contains("8 groups; the filters before the `group` removed every row it is true on (30 of the 90 rows"),
-        "{}",
-        f.message
-    );
-    assert!(
-        f.message.contains("is 0 in every one of the 8 groups"),
+        f.message.starts_with("the filter keeps `sold_on` in [2025-01-01, 2025-02-01) and the condition asks for `sold_on` in [2025-02-01, 2025-03-01), so `count() where sold_on >= date '2025-02-01' and sold_on < date '2025-03-01'` is 0 in every group; without that filter, 3 of the 8 groups have 30 rows the condition is true on"),
         "{}",
         f.message
     );
@@ -1784,13 +1777,18 @@ fn a_groups_default_is_noted_with_its_own_escape_and_after_a_lacks_too() {
 fn the_where_probe_says_what_a_sum_gets_and_covers_counts_of_a_joined_relation() {
     // A sum is null, not 0.
     let out = no_error(
-        "sale | filter amount > 5 | group store_id : s = sum(amount) where amount > 100 | keep store_id, s",
+        "sale | filter amount > 5 | group store_id : s = sum(amount) where amount < 5 | keep store_id, s",
     );
     let p = probe(&out, "where_never_true").expect("probe");
-    assert!(p.message.contains("is null in {hint}"), "{}", p.message);
+    assert!(
+        p.message
+            .contains("so `sum(amount) where amount < 5` is null in every group"),
+        "{}",
+        p.message
+    );
     // `count(<relation>) where ...` after a join and a filter.
     let out = no_error(
-        "store | join sale | filter store.size > 5 | group store.id : n = count(sale) where store.size > 50",
+        "store | join sale | filter store.size > 5 | group store.id : n = count(sale) where store.size < 5",
     );
     assert!(
         probe(&out, "where_never_true").is_some(),
@@ -1819,7 +1817,7 @@ fn a_groups_default_is_reported_in_groups_and_one_where_probe_serves_equal_ones(
     );
     // Two aggregates with the same `where` over the same rows: one probe.
     let out = no_error(
-        "sale | filter amount > 5 | group store_id : a = count() where amount > 100, b = sum(amount) where amount > 100",
+        "sale | filter amount > 5 | group store_id : a = count() where amount < 5, b = sum(amount) where amount < 5",
     );
     let ps: Vec<_> = out
         .probes
@@ -1829,19 +1827,21 @@ fn a_groups_default_is_reported_in_groups_and_one_where_probe_serves_equal_ones(
     assert_eq!(ps.len(), 1, "{:#?}", out.probes);
     // Each named, with its own value.
     assert!(
-        ps[0].message.contains("so `a` is 0 and `b` is null in"),
+        ps[0].message.contains(
+            "so `count() where amount < 5` is 0 and `sum(amount) where amount < 5` is null in every group"
+        ),
         "{}",
         ps[0].message
     );
     // Only the one the answer reads.
     let out = no_error(
-        "sale | filter amount > 5 | group store_id : a = count() where amount > 100, b = sum(amount) where amount > 100 | keep store_id, b",
+        "sale | filter amount > 5 | group store_id : a = count() where amount < 5, b = sum(amount) where amount < 5 | keep store_id, b",
     );
     let p = probe(&out, "where_never_true").expect("probe");
     assert!(
         p.message
-            .contains("sum(amount) where amount > 100`, and its condition")
-            && p.message.contains("so it is null in"),
+            .contains("so `sum(amount) where amount < 5` is null in every group")
+            && !p.message.contains("count()"),
         "{}",
         p.message
     );
@@ -1922,7 +1922,7 @@ fn a_default_off_the_answers_own_pipeline_is_not_checked() {
 #[test]
 fn a_where_probe_is_made_only_for_an_aggregate_the_answer_reaches() {
     let head =
-        "sale | filter amount > 5 | group store_id : n = count(), x = count() where amount > 100";
+        "sale | filter amount > 5 | group store_id : n = count(), x = count() where amount < 5";
     for src in [
         format!("{head} | keep store_id, n"),
         format!("let g = {head}\nstore | filter has(g | filter store_id = store.id) | keep id"),
@@ -1995,10 +1995,17 @@ fn a_where_probe_needs_a_filter_on_a_column_its_condition_reads() {
             out.probes
         );
     }
+    // A function is a value of its own: no proof from `sold_on`'s.
+    let out = no_error("sale | derive m = date_part('month', sold_on) | filter m = 1 | group store_id : feb = count() where sold_on >= date '2025-02-01'");
+    assert!(
+        probe(&out, "where_never_true").is_none(),
+        "{:#?}",
+        out.probes
+    );
     for src in [
-        "sale | filter amount > 5 | group store_id : x = count() where amount > 100",
+        "sale | filter amount > 5 | group store_id : x = count() where amount < 5",
         // Through a derive, and through a relationship (the column itself).
-        "sale | derive m = date_part('month', sold_on) | filter m = 1 | group store_id : feb = count() where sold_on >= date '2025-02-01'",
+        "sale | derive m = date_part('month', sold_on) | filter m = 1 | group store_id : feb = count() where date_part('month', sold_on) = 2",
         "sale | filter store.city = 'Lyon' | group store_id : x = count() where store.city = 'Paris'",
     ] {
         let out = no_error(src);
@@ -2011,22 +2018,26 @@ fn a_where_probe_needs_a_filter_on_a_column_its_condition_reads() {
     // Only the filters on what the condition reads are left out of the rows
     // counted before them: the others stay.
     let out = no_error(
-        "sale | filter lap = 'a' and amount > 5 | group store_id : x = count() where amount > 100",
+        "sale | filter lap = 'a' and amount > 5 | group store_id : x = count() where amount < 5",
     );
     let p = probe(&out, "where_never_true").expect("probe");
     assert!(
         p.sql
-            .contains("AS t FROM sale WHERE sale.lap = 'a' AND pipette_read.m = 0"),
+            .contains("AS r FROM sale WHERE sale.lap = 'a' AND pipette_read.m = 0"),
         "{}",
         p.sql
     );
-    assert!(p.sql.contains("that test `amount`"), "{}", p.sql);
+    assert!(
+        p.message.contains("the filter keeps `amount` > 5"),
+        "{}",
+        p.message
+    );
 }
 
 #[test]
 fn the_where_probe_matches_the_groups_by_grouping_them_so_no_key_is_lost() {
     let out = no_error(
-        "store | filter size > 5 | group manager nulls: group : n = count(), big = count() where size > 50",
+        "store | filter size > 5 | group manager nulls: group : n = count(), big = count() where size < 5",
     );
     let p = probe(&out, "where_never_true").expect("probe");
     // The groups read and their rows before the filter are matched by one
@@ -2042,12 +2053,12 @@ fn no_where_probe_where_a_key_or_the_condition_reads_a_per_row_aggregate() {
     for src in [
         // A per-row aggregate's join holds only the rows the filters keep: before
         // them, the other rows would read null there.
-        "store | filter size > 5 | group n = count(sale) : k = count(), big = count() where size > 50",
-        "store | filter size > 5 | derive n = count(sale) | group n : k = count(), big = count() where size > 50",
+        "store | filter size > 5 | group n = count(sale) : k = count(), big = count() where size < 5",
+        "store | filter size > 5 | derive n = count(sale) | group n : k = count(), big = count() where size < 5",
         "store | derive n = count(sale) | filter n > 1 | group region_id : k = count(), idle = count() where n = 0",
         // Only the condition reads it; only a filter does.
-        "store | filter size > 5 | derive n = count(sale) | group region_id : k = count(), idle = count() where n = 0 and size > 50",
-        "store | filter size > 5 | derive n = count(sale) | filter n > 1 | group region_id : k = count(), big = count() where size > 50",
+        "store | filter size > 5 | derive n = count(sale) | group region_id : k = count(), idle = count() where n = 0 and size < 5",
+        "store | filter size > 5 | derive n = count(sale) | filter n > 1 | group region_id : k = count(), big = count() where size < 5",
     ] {
         let out = no_error(src);
         assert!(
@@ -2058,7 +2069,7 @@ fn no_where_probe_where_a_key_or_the_condition_reads_a_per_row_aggregate() {
     }
     // The same without the per-row aggregate: made.
     let out = no_error(
-        "store | filter size > 5 | group region_id : k = count(), big = count() where size > 50",
+        "store | filter size > 5 | group region_id : k = count(), big = count() where size < 5",
     );
     assert!(
         probe(&out, "where_never_true").is_some(),
@@ -2070,7 +2081,7 @@ fn no_where_probe_where_a_key_or_the_condition_reads_a_per_row_aggregate() {
 #[test]
 fn a_where_probe_after_a_stage_other_than_a_filter_on_the_groups_is_a_note() {
     let head =
-        "sale | filter amount > 5 | group store_id : n = count(), x = count() where amount > 100";
+        "sale | filter amount > 5 | group store_id : n = count(), x = count() where amount < 5";
     // A filter on the groups is the read side's HAVING.
     let out = no_error(&format!("{head} | filter store_id > 3 | keep store_id, x"));
     let p = probe(&out, "where_never_true").expect("probe");
@@ -2173,7 +2184,7 @@ fn a_where_probe_needs_every_column_its_condition_reads_tested_by_the_filters() 
         "ord | filter cust_id in (2, 4, 6, 8, 10) | group region nulls: group : ent = count() where cust.segment = 'ent'",
         "ord | filter placed >= date '2025-01-01' | group region nulls: group : ent = count() where cust.segment = 'ent' and placed < date '2025-01-01'",
         "ord | filter placed >= date '2025-01-01' | group cust_id : c = count() where lacks(pay) and placed < date '2025-01-01'",
-        "ord | filter placed >= date '2025-01-01' | group region nulls: group : c = count() where cust_id in (cust | filter segment = 'ent' | keep id) and placed < date '2025-01-01'",
+        "ord | filter placed >= date '2025-01-01' | group region nulls: group : c = count() where cust_id in (cust | keep id) and placed < date '2025-01-01'",
         // Two paths of one json column are two columns; the column alone is none.
         "evj | filter doc.kind = 'refund' | group k : positive = count() where doc.amount > 0",
         "evj | filter doc ->> 'kind' = 'refund' | group k : positive = count() where cast(doc ->> 'amount' as num) > 0",
@@ -2196,24 +2207,26 @@ fn a_where_probe_needs_every_column_its_condition_reads_tested_by_the_filters() 
             out.probes
         );
     }
-    // Every column the condition reads is one a filter tests: the trap.
-    for (src, tests) in [
-        ("ord | filter placed >= date '2025-01-01' and placed < date '2025-02-01' | group cust_id : feb = count() where placed >= date '2025-02-01' and placed < date '2025-03-01'", "`placed`"),
-        ("ord | filter placed >= date '2025-01-01' and status = 'delivered' | group cust_id : c = count() where placed < date '2025-01-01' and status = 'cancelled'", "`placed`, `status`"),
-        ("evj | filter doc.kind = 'sale' | group k : refunds = count() where doc.kind = 'refund'", "`doc.kind`"),
-        ("evj | filter doc ->> 'kind' = 'sale' | group k : refunds = count() where doc.kind = 'refund'", "`doc.kind`"),
+    // The condition contradicts the filters: the trap. Every conjunct it
+    // contradicts is lifted.
+    for (src, keeps) in [
+        ("ord | filter placed >= date '2025-01-01' and placed < date '2025-02-01' | group cust_id : feb = count() where placed >= date '2025-02-01' and placed < date '2025-03-01'", "`placed` in [2025-01-01, 2025-02-01) and the condition asks for `placed` in [2025-02-01, 2025-03-01)"),
+        ("ord | filter placed >= date '2025-01-01' and status = 'delivered' | group cust_id : c = count() where placed < date '2025-01-01' and status = 'cancelled'", "`placed` >= 2025-01-01 and `status` = 'delivered', and the condition asks for `placed` < 2025-01-01 and `status` = 'cancelled'"),
+        ("evj | filter doc.kind = 'sale' | group k : refunds = count() where doc.kind = 'refund'", "`doc.kind` = 'sale'"),
+        ("evj | filter doc ->> 'kind' = 'sale' | group k : refunds = count() where doc.kind = 'refund'", "`doc ->> 'kind'` = 'sale'"),
         // Through the join the filter made, a relationship's column is the column.
-        ("ord | filter cust.segment = 'smb' | group region nulls: group : ent = count() where cust.segment = 'ent'", "`cust.segment`"),
+        ("ord | filter cust.segment = 'smb' | group region nulls: group : ent = count() where cust.segment = 'ent'", "`cust.segment` = 'smb'"),
     ] {
         let out = on_orders(src);
         let p = probe(&out, "where_never_true").unwrap_or_else(|| panic!("{src}: {:#?}", out.probes));
-        assert!(p.sql.contains(&format!("that test {tests} removed")), "{src}: {}", p.sql);
+        assert!(p.message.contains(&format!("the filter keeps {keeps}")), "{src}: {}", p.message);
+        assert!(!before_branch(p).contains("'delivered'"), "{src}: {}", before_branch(p));
     }
 }
 
 #[test]
 fn a_where_probes_filters_are_split_at_the_programs_own_ands() {
-    let q = "| group store_id : big = count() where amount > 100";
+    let q = "| group store_id : big = count() where amount < 5";
     // What is kept of the filters, before the probe's own conditions.
     for (filter, kept) in [
         // A literal is a value, whatever it spells.
@@ -2242,14 +2255,8 @@ fn a_where_probes_filters_are_split_at_the_programs_own_ands() {
             "lap = 'a' and amount between 5 and 50",
             "sale.lap = 'a' AND ",
         ),
-        // A `case` is one value, of the columns it reads.
-        (
-            "(case when amount > 5 then 1 else 0 end) = 1 and lap = 'a'",
-            "sale.lap = 'a' AND ",
-        ),
-        // An `or` at the top is one test, of both columns: lifted whole.
-        ("amount > 5 or lap = 'a'", ""),
-        ("lap = 'a' or (lap = 'b' and amount > 5)", ""),
+        // An `or` on one column is one set of its values.
+        ("amount > 50 or amount between 5 and 10", ""),
     ] {
         let src = format!("sale | filter {filter} {q}");
         let out = no_error(&src);
@@ -2296,7 +2303,15 @@ fn a_where_probes_filters_are_split_at_the_programs_own_ands() {
         "{:#?}",
         out.probes
     );
-    for filter in ["lap = 'a' or lap = 'b'", "lap = 'amount > 5'"] {
+    // A `case` is a value of its own; an `or` of two columns allows each one
+    // anything.
+    for filter in [
+        "lap = 'a' or lap = 'b'",
+        "lap = 'amount > 5'",
+        "(case when amount > 5 then 1 else 0 end) = 1 and lap = 'a'",
+        "amount > 5 or lap = 'a'",
+        "lap = 'a' or (lap = 'b' and amount > 5)",
+    ] {
         let src = format!("sale | filter {filter} {q}");
         let out = no_error(&src);
         assert!(
@@ -2307,7 +2322,7 @@ fn a_where_probes_filters_are_split_at_the_programs_own_ands() {
     }
     // A quoted name is one column, whatever it spells.
     let out = on_orders(
-        "odd | filter \"x and y\" > 5 and lap = 'a' | group k : c = count() where \"x and y\" > 100",
+        "odd | filter \"x and y\" > 5 and lap = 'a' | group k : c = count() where \"x and y\" < 5",
     );
     let p = probe(&out, "where_never_true").expect("probe");
     assert!(
@@ -2315,7 +2330,11 @@ fn a_where_probes_filters_are_split_at_the_programs_own_ands() {
         "{}",
         before_branch(p)
     );
-    assert!(p.sql.contains("that test `x and y` removed"), "{}", p.sql);
+    assert!(
+        p.message.contains("the filter keeps `\"x and y\"` > 5"),
+        "{}",
+        p.message
+    );
     let out =
         on_orders("odd | filter lap = 'x and y' | group k : c = count() where \"x and y\" > 100");
     assert!(
@@ -2326,25 +2345,9 @@ fn a_where_probes_filters_are_split_at_the_programs_own_ands() {
 }
 
 #[test]
-fn the_where_probe_is_optional_and_needs_five_expected_rows() {
-    let out = no_error(
-        "sale | filter amount > 5 | group store_id : n = count(), x = count() where amount > 100",
-    );
-    let p = probe(&out, "where_never_true").expect("probe");
-    assert!(p.optional, "{p:#?}");
-    assert!(
-        p.sql.starts_with(
-            "SELECT CASE WHEN pipette_expect.v >= 5 THEN pipette_read.n ELSE 0 END AS k"
-        ),
-        "{}",
-        p.sql
-    );
-}
-
-#[test]
 fn a_where_note_says_which_groups_it_counted() {
     let head =
-        "sale | filter amount > 5 | group store_id : n = count(), x = count() where amount > 100";
+        "sale | filter amount > 5 | group store_id : n = count(), x = count() where amount < 5";
     let out = no_error(&format!(
         "{head} | take 3 by store_id ties: break(store_id) | keep store_id, x"
     ));
@@ -2372,4 +2375,356 @@ fn a_where_note_says_which_groups_it_counted() {
     ));
     let p = probe(&out, "where_never_true").expect("probe");
     assert_eq!(p.on_hit, "observe", "{p:#?}");
+}
+
+/// Orders with price tiers, dates with a gap, a json payload, holidays and
+/// promotions: the shapes where a filter and an aggregate's `where` read the
+/// same column without contradicting each other.
+const SHOP: &str = r#"{"tables": [
+  {"name": "cust", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int", "nullable": false},
+    {"name": "segment", "type": "text", "nullable": false, "values": ["ent", "smb"]},
+    {"name": "name", "type": "text", "nullable": false},
+    {"name": "tier", "type": "text"},
+    {"name": "signup", "type": "date", "nullable": false}]},
+  {"name": "ord", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int", "nullable": false},
+    {"name": "cust_id", "type": "int", "nullable": false},
+    {"name": "placed", "type": "date", "nullable": false},
+    {"name": "status", "type": "text", "nullable": false},
+    {"name": "amount", "type": "numeric", "nullable": false},
+    {"name": "priority", "type": "text", "nullable": false},
+    {"name": "doc", "type": "jsonb", "nullable": false, "json": {"sampled": 600, "paths": [
+      {"path": ["amount"], "types": ["number"]},
+      {"path": ["kind"], "types": ["string"], "values": ["refund", "sale"]}]}},
+    {"name": "shipped", "type": "date"},
+    {"name": "note", "type": "text", "values": ["gift", "plain"]},
+    {"name": "score", "type": "real"}],
+   "foreign_keys": [{"columns": ["cust_id"], "references": "cust", "ref_columns": ["id"]}]},
+  {"name": "job", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int", "nullable": false},
+    {"name": "cust_id", "type": "int"},
+    {"name": "placed", "type": "date", "nullable": false}],
+   "foreign_keys": [{"columns": ["cust_id"], "references": "cust", "ref_columns": ["id"]}]},
+  {"name": "item", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int", "nullable": false},
+    {"name": "ord_id", "type": "int", "nullable": false},
+    {"name": "qty", "type": "int", "nullable": false}],
+   "foreign_keys": [{"columns": ["ord_id"], "references": "ord", "ref_columns": ["id"]}]},
+  {"name": "promo", "primary_key": ["day"], "columns": [
+    {"name": "day", "type": "date", "nullable": false},
+    {"name": "label", "type": "text", "nullable": false}]},
+  {"name": "evb", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int", "nullable": false},
+    {"name": "k", "type": "int", "nullable": false},
+    {"name": "doc", "type": "jsonb", "nullable": false, "json": {"sampled": 500, "paths": [
+      {"path": ["flag"], "types": ["boolean"]},
+      {"path": ["n"], "types": ["number"]}]}}]}
+]}"#;
+
+fn on_shop(src: &str) -> Output {
+    let cat = Catalog::from_json(SHOP).expect("catalog");
+    let out = compile(src, &cat, &Options::default());
+    assert!(
+        out.errors().is_empty(),
+        "unexpected errors for {src:?}: {:#?}",
+        out.diagnostics
+    );
+    out
+}
+
+#[test]
+fn a_where_probe_needs_a_proof_that_the_filter_and_the_condition_are_disjoint() {
+    for (filter, cond, disjoint) in [
+        // Intervals, half open where they meet.
+        (
+            "placed >= date '2023-01-01' and placed < date '2023-02-01'",
+            "placed >= date '2023-02-01' and placed < date '2023-03-01'",
+            true,
+        ),
+        (
+            "placed < date '2023-02-01'",
+            "placed >= date '2023-02-01'",
+            true,
+        ),
+        (
+            "placed <= date '2023-02-01'",
+            "placed >= date '2023-02-01'",
+            false,
+        ),
+        (
+            "placed < date '2023-02-01'",
+            "placed > date '2023-01-31'",
+            false,
+        ),
+        (
+            "placed < timestamp '2023-02-01 00:00'",
+            "placed >= date '2023-02-01'",
+            true,
+        ),
+        (
+            "placed < date '2023-02-01'",
+            "placed between date '2023-02-01' and date '2023-03-01'",
+            true,
+        ),
+        (
+            "placed between date '2023-01-01' and date '2023-02-01'",
+            "placed > date '2023-02-01'",
+            true,
+        ),
+        (
+            "placed between date '2023-01-01' and date '2023-02-01'",
+            "placed >= date '2023-02-01'",
+            false,
+        ),
+        // A gap in the data is no contradiction, nor is a range inside another.
+        (
+            "placed >= date '2024-01-01'",
+            "placed < date '2024-04-01'",
+            false,
+        ),
+        (
+            "placed >= date '2024-01-01'",
+            "placed >= date '2025-06-01'",
+            false,
+        ),
+        // Numbers, exactly.
+        ("amount > 100", "amount < 150", false),
+        ("amount > 100", "amount <= 100", true),
+        ("amount > -5", "amount < -10", true),
+        ("amount > 100", "amount > 1000", false),
+        ("amount in (50, 99)", "amount > 99", true),
+        ("amount in (50, 99)", "amount >= 99", false),
+        ("amount <> 50", "amount = 50", true),
+        ("amount <> 50", "amount >= 50", false),
+        // A `real` column rounds a literal of more than 6 digits, or of more
+        // than 2 decimals in `money`: 0.1000001 may be 0.1 there.
+        ("score > 0.5", "score <= 0.5", true),
+        ("score > 0.1000001", "score <= 0.1", false),
+        ("score > 0.125", "score < 0.1", false),
+        // Texts: equality only, and not where a collation may make them one.
+        ("status = 'cancelled'", "status = 'delivered'", true),
+        (
+            "status in ('cancelled', 'delivered')",
+            "status = 'delivered'",
+            false,
+        ),
+        (
+            "status in ('cancelled', 'delivered')",
+            "status in ('lost', 'held')",
+            true,
+        ),
+        ("status <> 'cancelled'", "status = 'cancelled'", true),
+        ("status <> 'cancelled'", "status = 'delivered'", false),
+        ("status = 'cancelled'", "status = 'Cancelled'", false),
+        ("note >= 'b'", "note < 'a'", false),
+        // Nothing across types: a string is no date.
+        (
+            "placed < '2023-02-01'",
+            "placed >= date '2023-02-01'",
+            false,
+        ),
+        // Null.
+        ("shipped is not null", "shipped is null", true),
+        ("shipped is null", "shipped >= date '2023-02-01'", true),
+        ("shipped is not null", "shipped > date '2023-02-01'", false),
+        ("shipped is null", "shipped is null", false),
+        (
+            "shipped is null or shipped < date '2023-01-01'",
+            "shipped >= date '2023-01-01'",
+            true,
+        ),
+        // An `or`: every branch of the condition, or one column in the filter.
+        (
+            "placed >= date '2023-01-01' and placed < date '2023-02-01'",
+            "placed < date '2023-01-01' or placed >= date '2023-03-01'",
+            true,
+        ),
+        (
+            "placed >= date '2023-01-01' and placed < date '2023-02-01'",
+            "placed < date '2023-01-01' or status = 'cancelled'",
+            false,
+        ),
+        (
+            "placed < date '2023-01-01' or placed >= date '2023-03-01'",
+            "placed >= date '2023-01-01' and placed < date '2023-02-01'",
+            true,
+        ),
+        (
+            "placed < date '2024-06-01' or priority = 'high'",
+            "placed >= date '2024-06-01'",
+            false,
+        ),
+        // A function is one opaque value, the same where it is written the same.
+        (
+            "date_part('month', placed) = 1",
+            "date_part('month', placed) = 2",
+            true,
+        ),
+        (
+            "date_part('year', placed) = 2024",
+            "date_part('quarter', placed) = 1",
+            false,
+        ),
+        (
+            "lower(status) = 'cancelled'",
+            "lower(status) = 'delivered'",
+            true,
+        ),
+        (
+            "placed < date '2023-02-01'",
+            "date_part('month', placed) = 2",
+            false,
+        ),
+        ("amount > 100", "cast(amount as text) = '50'", false),
+        // One json path read as a number and as text: two types, no proof.
+        ("doc.amount > 5", "doc ->> 'amount' = '3'", false),
+        ("doc.kind = 'refund'", "doc.kind = 'sale'", true),
+        ("doc ->> 'kind' = 'refund'", "doc.kind = 'sale'", true),
+        ("doc.kind = 'refund'", "doc.amount > 50", false),
+    ] {
+        let src = format!("ord | filter {filter} | group cust_id : n = count() where {cond}");
+        let out = on_shop(&src);
+        assert_eq!(
+            probe(&out, "where_never_true").is_some(),
+            disjoint,
+            "{src}: {:#?}",
+            out.probes
+        );
+    }
+    for (src, disjoint) in [
+        // A derived column is its expression.
+        ("ord | derive total = amount + cast(doc.amount as num) | filter total > 150 | group cust_id : n = count() where amount < 100", false),
+        ("ord | derive m = date_part('month', placed) | filter m = 1 | group cust_id : n = count() where date_part('month', placed) = 2", true),
+        ("ord | derive a = placed | derive b = a | filter placed < date '2023-02-01' | group cust_id : n = count() where b >= date '2023-02-01'", true),
+        ("ord | derive a = shipped ?? placed | derive b = a | filter placed < date '2023-02-01' | group cust_id : n = count() where b >= date '2023-02-01'", false),
+        // Through the join a filter made, a relationship's column is that column.
+        ("ord | filter cust.segment = 'smb' | group cust_id : n = count() where cust.segment = 'ent'", true),
+        ("ord | join cust | filter cust.segment = 'smb' | group ord.cust_id : n = count() where cust.segment = 'ent'", true),
+        // Two rows of one table are two columns.
+        ("ord as a | join ord as b on b.id = a.id | filter a.placed < date '2023-02-01' | group a.cust_id : n = count() where b.placed >= date '2023-02-01'", false),
+        ("ord as a | join ord as b on b.id = a.id | filter a.placed < date '2023-02-01' | group a.cust_id : n = count() where a.placed >= date '2023-02-01'", true),
+    ] {
+        let out = on_shop(src);
+        assert_eq!(probe(&out, "where_never_true").is_some(), disjoint, "{src}: {:#?}", out.probes);
+    }
+}
+
+#[test]
+fn a_where_probe_reads_no_sub_query_in_its_condition() {
+    for src in [
+        "ord | filter placed >= date '2024-01-01' | group cust_id : p = count() where placed in (promo | keep day)",
+        "ord | filter placed in (promo | keep day) | group cust_id : n = count() where placed >= date '2024-01-01'",
+        "ord | derive onpromo = placed in (promo | keep day) | filter placed >= date '2024-01-01' | group cust_id : p = count() where onpromo",
+        "let ent = cust | filter segment = 'ent'\nord | filter cust_id in (2, 4, 6) | group status : from_ent = count() where cust_id in (ent | keep id)",
+        // A contradiction, but the condition reads a sub-query.
+        "ord | filter placed >= date '2024-01-01' | group cust_id : p = count() where placed not in (promo | keep day) and placed < date '2024-01-01'",
+        "ord | filter placed < date '2023-02-01' | group cust_id : n = count() where placed >= date '2023-02-01' and has(item)",
+    ] {
+        let out = on_shop(src);
+        assert!(probe(&out, "where_never_true").is_none(), "{src}: {:#?}", out.probes);
+    }
+    // In the filter, a sub-query is kept for the count before it, as is a scalar.
+    let out = on_shop("ord | filter has(item | filter qty > 2) and placed < date '2023-02-01' | group cust_id : n = count() where placed >= date '2023-02-01'");
+    let b = before_branch(probe(&out, "where_never_true").expect("probe"));
+    assert!(
+        b.contains("EXISTS") && !b.contains("ord.placed < DATE"),
+        "{b}"
+    );
+    let out = on_shop("ord | filter amount > scalar(ord | group : m = min(amount)) and amount > 100 | group cust_id : n = count() where amount < 100");
+    let b = before_branch(probe(&out, "where_never_true").expect("probe"));
+    assert!(
+        b.contains("(SELECT") && !b.contains("ord.amount > 100"),
+        "{b}"
+    );
+}
+
+#[test]
+fn a_where_probe_says_what_contradicts_what() {
+    let out = on_shop("ord | filter placed >= date '2023-01-01' and placed < date '2023-02-01' | group cust_id : feb = count() where placed >= date '2023-02-01' and placed < date '2023-03-01'");
+    let p = probe(&out, "where_never_true").expect("probe");
+    assert!(
+        p.message.starts_with("the filter keeps `placed` in [2023-01-01, 2023-02-01) and the condition asks for `placed` in [2023-02-01, 2023-03-01), so `count() where placed >= date '2023-02-01' and placed < date '2023-03-01'` is 0 in every group; without that filter, {hint}"),
+        "{}",
+        p.message
+    );
+    // The aggregates, not the columns that hold them.
+    for (src, says) in [
+        ("ord | filter amount > 100 | group cust_id : a = count() where amount < 100, b = (sum(amount) where amount < 100) ?? 0", "so `count() where amount < 100` is 0 and `sum(amount) where amount < 100` is null in every group"),
+        ("ord | filter amount > 100 | group cust_id : a = count() where amount < 100, b = 100 - (count() where amount < 100)", "so `count() where amount < 100` is 0 in every group"),
+    ] {
+        let p = probe(&on_shop(src), "where_never_true").expect("probe").clone();
+        assert!(p.message.contains(says), "{src}: {}", p.message);
+        assert!(!p.message.contains("`b` is"), "{src}: {}", p.message);
+    }
+    // The column as the filter wrote it.
+    for (src, name) in [
+        ("ord | join cust | filter cust.id < 3 | group ord.status : n = count() where cust.id > 5", "`cust.id` < 3"),
+        ("ord | filter placed < date '2023-02-01' | keep cust_id, placed as p | group cust_id : n = count() where p >= date '2023-02-01'", "`placed` < 2023-02-01"),
+        ("ord | derive total = amount * 2 | filter total > 150 | group cust_id : n = count() where total < 100", "`total` > 150"),
+    ] {
+        let p = probe(&on_shop(src), "where_never_true").expect("probe").clone();
+        assert!(p.message.contains(&format!("the filter keeps {name}")), "{src}: {}", p.message);
+    }
+}
+
+#[test]
+fn a_where_probe_counts_returned_groups_with_rows_the_condition_meets() {
+    let out = on_shop("ord | filter amount > 100 | group cust_id : n = count() where amount < 100");
+    let p = probe(&out, "where_never_true").expect("probe");
+    assert!(p.optional, "{p:#?}");
+    // A returned group with a row the condition meets once the filter is
+    // lifted: no estimate of how many.
+    assert!(
+        p.sql.starts_with("SELECT pipette_expect.hit AS k"),
+        "{}",
+        p.sql
+    );
+    assert!(
+        p.sql.contains("COUNT(*) FILTER (WHERE r > 0) AS hit"),
+        "{}",
+        p.sql
+    );
+    assert!(!p.sql.contains("numeric"), "{}", p.sql);
+    // A json flag kept for the count before it is the filter's own condition.
+    for src in [
+        "evb | filter doc.flag and doc.n > 5 | group k : c = count() where doc.n < 3",
+        "evb | filter doc.n > 5 and doc.flag | group k : c = count() where doc.n < 3",
+    ] {
+        let out = on_shop(src);
+        let p = probe(&out, "where_never_true").expect("probe");
+        let main = out.sql.as_deref().unwrap_or("");
+        let flag = main
+            .split(" AND ")
+            .flat_map(|s| s.split('\n'))
+            .find(|s| s.contains("'flag'"))
+            .unwrap_or_else(|| panic!("{main}"))
+            .trim_start_matches("WHERE ")
+            .to_string();
+        assert!(
+            before_branch(p).contains(&flag),
+            "{src}: {flag} / {}",
+            before_branch(p)
+        );
+    }
+    // A key through a link whose column may be null: the read side's null group
+    // holds the rows with the link and no value, and the count before the
+    // filter keeps the group's own condition, so the rows without the link do
+    // not join it.
+    let out = on_shop("job | filter placed >= date '2025-01-01' and placed < date '2025-02-01' | group cust.tier : feb = count() where placed >= date '2025-02-01'");
+    let p = probe(&out, "where_never_true").expect("probe");
+    let main = out.sql.as_deref().unwrap_or("");
+    assert!(main.contains("IS NOT NULL"), "{main}");
+    let presence = main
+        .split(" AND ")
+        .flat_map(|s| s.split('\n'))
+        .find(|s| s.contains("IS NOT NULL"))
+        .unwrap()
+        .trim_start_matches("WHERE ")
+        .to_string();
+    assert!(
+        before_branch(p).contains(&presence),
+        "{presence} / {}",
+        before_branch(p)
+    );
 }
