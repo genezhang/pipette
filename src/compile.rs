@@ -314,9 +314,14 @@ fn compile_program(
         site_unit: "rows",
         answer: false,
         group_probes: Vec::new(),
-        wnt_pending: Vec::new(),
-        wnt_cols: Vec::new(),
-        read_cols: HashSet::new(),
+        where_probes: Vec::new(),
+        groups_info: Vec::new(),
+        reads: Vec::new(),
+        deps: Vec::new(),
+        roots: Vec::new(),
+        let_uses: Vec::new(),
+        ctx_name: String::new(),
+        pipe_level: 0,
         copies: Vec::new(),
         lacked: Vec::new(),
         fraction_cols: HashSet::new(),
@@ -339,7 +344,9 @@ fn compile_program(
             continue;
         }
         cx.last_chasm = None;
+        cx.ctx_name = name.clone();
         let rel = cx.pipeline(&l.pipeline, None);
+        cx.ctx_name = String::new();
         if let Some(j) = cx.last_chasm.take() {
             cx.chasm_lets.insert(name.clone(), j);
         }
@@ -380,8 +387,8 @@ fn compile_program(
             nullable: c.nullable,
         })
         .collect();
+    cx.where_probes_answered(&rel);
     let mut probes = std::mem::take(&mut cx.probes);
-    where_answered(&mut probes, &cx, &rel);
     group_probes_answered(&mut probes, &cx);
     fallback_answers(&mut probes, &cx, &rel, &names, src);
     for p in &mut probes {
@@ -408,32 +415,6 @@ fn compile_program(
     }
 }
 
-/// The `where_never_true` probes of aggregates whose column nothing reads (not
-/// the answer, not a later filter, sort, derive or group) go: what such an
-/// aggregate holds changes no answer.
-fn where_answered(probes: &mut Vec<Probe>, cx: &Cx, rel: &Rel) {
-    // Read where it is, or where a binding holding it is used (a later copy
-    // is of an earlier one's columns).
-    let mut used: HashSet<u32> = cx.read_cols.clone();
-    used.extend(rel.cols.iter().map(|c| c.id));
-    for (from, to) in cx.copies.iter().rev() {
-        if used.contains(to) {
-            used.insert(*from);
-        }
-    }
-    probes.retain(|p| {
-        if p.kind != "where_never_true" {
-            return true;
-        }
-        let mut cols = cx
-            .wnt_cols
-            .iter()
-            .filter(|(sql, _)| *sql == p.sql)
-            .peekable();
-        cols.peek().is_none() || cols.any(|(_, id)| used.contains(id))
-    });
-}
-
 /// A group's null probes count every group. Where a stage after the group
 /// changes which rows there are (a `filter` is SQL's HAVING), or the group is
 /// not in the answer's own pipeline, the groups counted are not the ones
@@ -450,9 +431,10 @@ fn group_probes_answered(probes: &mut [Probe], cx: &Cx) {
         p.all_null = None;
         if p.on_hit == "fail" {
             p.on_hit = "observe".to_string();
-            p.message.push_str(
-                " (counted over every group, before the stages after the `group` choose the rows returned)",
-            );
+            p.message.push_str(match after {
+                Some(_) => " (counted over every group, before the stages after the `group` choose the rows returned: a note)",
+                None => " (counted over every group of a binding, or of a pipeline inside the program, which the answer may not return in full: a note)",
+            });
         }
     }
 }
@@ -495,18 +477,24 @@ fn fallback_answers(probes: &mut Vec<Probe>, cx: &Cx, rel: &Rel, names: &[String
         };
         let name = name_text(&name);
         // `round(x ?? 0, 2)` is 0 too, but `(x ?? 0) + 1` is not.
-        let write = if whole {
-            format!("`derive {name} = {given}`")
+        let value_of = if whole {
+            given.to_string()
         } else {
-            format!("`derive {name} = <what it comes to with {given}>`")
+            format!("<what it comes to with {given}>")
+        };
+        // A group's column is written in the group.
+        let write = if unit == "groups" {
+            format!("`{name} = {value_of}` in the group, in place of the aggregate")
+        } else {
+            format!("`derive {name} = {value_of}`")
         };
         p.span = [span.0, span.1];
         p.message = format!(
-            "`{value}` reaches no related row from any of the {{hint}} {unit} here, so every one took `{policy}` and the answer's column `{name}` is that one value: an aggregate whose path reaches nothing from every row is usually reading the wrong rows"
+            "`{value}` reaches no related row from any of the {{hint}} {unit} here, so every one took `{policy}` and the answer's column `{name}` is that one value (a note: right when these {unit} have none, as a filter that keeps the ones without may mean; if they should have some, the path reads the wrong rows, as a parent's rows reached only through its children)"
         );
         p.fixes = vec![
             "check the path: from these rows it reaches no related row at all (they may be reached another way, as a parent's rows through its children), or a filter before it may have kept only rows that have none".to_string(),
-            format!("if none of these rows has any and {given} is the answer for every one, write that value itself instead of the aggregate: {write}"),
+            format!("if none of these rows has any and {given} is the answer for every one, the value itself says so: {write}"),
         ];
         true
     });
@@ -957,6 +945,174 @@ fn read_as_text(c: &mut CExpr) {
     }
 }
 
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
+/// The qualified column references (`alias.column`, either part quoted or not)
+/// in SQL text, string literals left out: what a condition or a filter reads.
+/// Derived columns are their expressions there, and a relationship's columns
+/// are its join's, so the same column reads the same wherever it is used.
+fn sql_columns(sql: &str) -> BTreeSet<String> {
+    let b = sql.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    // An identifier at `i`: its text and where it ends.
+    let ident = |i: usize| -> Option<(String, usize)> {
+        match b.get(i)? {
+            b'"' => {
+                let mut j = i + 1;
+                while j < b.len() {
+                    if b[j] == b'"' {
+                        if b.get(j + 1) == Some(&b'"') {
+                            j += 2;
+                            continue;
+                        }
+                        return Some((sql[i..=j].to_string(), j + 1));
+                    }
+                    j += 1;
+                }
+                None
+            }
+            c if c.is_ascii_alphabetic() || *c == b'_' => {
+                if i > 0 && word(b[i - 1]) {
+                    return None;
+                }
+                let mut j = i;
+                while j < b.len() && word(b[j]) {
+                    j += 1;
+                }
+                Some((sql[i..j].to_string(), j))
+            }
+            _ => None,
+        }
+    };
+    let mut out = BTreeSet::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\'' {
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\'' {
+                    if b.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        match ident(i) {
+            Some((a, j)) => {
+                if b.get(j) == Some(&b'.') {
+                    if let Some((c, k)) = ident(j + 1) {
+                        out.insert(format!("{a}.{c}"));
+                        i = k;
+                        continue;
+                    }
+                }
+                i = j;
+            }
+            None => i += 1,
+        }
+    }
+    out
+}
+
+/// The column of `alias.column` as a program names it.
+fn column_name(qualified: &str) -> String {
+    let col = match qualified.rfind("\".") {
+        // `"a.b".col`: the alias is quoted and may hold a dot.
+        Some(i) if qualified.starts_with('"') => &qualified[i + 2..],
+        _ => qualified.rsplit_once('.').map_or(qualified, |(_, c)| c),
+    };
+    let col = col
+        .strip_prefix('"')
+        .and_then(|c| c.strip_suffix('"'))
+        .map_or(col.to_string(), |c| c.replace("\"\"", "\""));
+    col
+}
+
+/// The conjuncts of a condition's SQL: split at the top-level `AND`s (outside
+/// parentheses and quotes), after one pair of parentheses around the whole.
+/// Kept whole where an `OR` is at the top level, or a `BETWEEN` or a `CASE`
+/// holds an `AND` of its own.
+fn sql_conjuncts(sql: &str) -> Vec<String> {
+    let mut s = sql.trim();
+    // One pair of parentheses around the whole.
+    if s.starts_with('(') && s.ends_with(')') && closing_paren(s, 0) == Some(s.len() - 1) {
+        s = s[1..s.len() - 1].trim();
+    }
+    let upper = s.to_ascii_uppercase();
+    if upper.contains("BETWEEN") || upper.contains("CASE") {
+        return vec![sql.to_string()];
+    }
+    let b = s.as_bytes();
+    let (mut depth, mut i, mut start) = (0i32, 0, 0);
+    let mut parts = Vec::new();
+    while i < b.len() {
+        match b[i] {
+            b'\'' | b'"' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += 1;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ if depth == 0 && upper.as_bytes()[i..].starts_with(b" OR ") => {
+                return vec![sql.to_string()]
+            }
+            _ if depth == 0 && upper.as_bytes()[i..].starts_with(b" AND ") => {
+                parts.push(s[start..i].trim().to_string());
+                start = i + 5;
+                i += 5;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(s[start..].trim().to_string());
+    parts
+}
+
+/// The index of the parenthesis closing the one at `open`.
+fn closing_paren(s: &str, open: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut depth = 0;
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            b'\'' | b'"' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += 1;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// A name as a program writes it: quoted when it is not a plain word.
 fn name_text(n: &str) -> String {
     let plain = n
@@ -1139,12 +1295,26 @@ struct Cx<'a> {
     /// is elsewhere, the groups counted may not be those returned: a failure
     /// becomes a note ([`group_probes_answered`]).
     group_probes: Vec<(String, Option<usize>)>,
-    /// `where_never_true` probes made for the aggregate being compiled (their
-    /// SQL), and then with the column it makes.
-    wnt_pending: Vec<String>,
-    wnt_cols: Vec<(String, u32)>,
-    /// Columns an expression read (a filter, sort, derive, group or join).
-    read_cols: HashSet<u32>,
+    /// The aggregates whose `where` a filter before their group may have left
+    /// no row to be true on ([`Cx::where_never_true`]); probed, once the answer
+    /// is known, where the answer reaches their column ([`Cx::where_probes_answered`]).
+    where_probes: Vec<WhereProbe>,
+    /// Each `group` compiled, by [`GroupScope::gid`].
+    groups_info: Vec<GroupInfo>,
+    /// The columns expressions read, in order, until a stage or a column takes
+    /// them: a column made by `derive` or `group` depends on what its value
+    /// read (`deps`); what a stage of a binding's or the answer's own pipeline
+    /// reads otherwise (a filter, a sort, a take, a group key, a join) shapes
+    /// that pipeline's rows (`roots`, by binding name, "" for the answer).
+    reads: Vec<u32>,
+    deps: Vec<(u32, Vec<u32>)>,
+    roots: Vec<(String, Vec<u32>)>,
+    /// Bindings used (by name), and by which binding ("" the answer).
+    let_uses: Vec<(String, String)>,
+    /// The binding being compiled, "" for the answer.
+    ctx_name: String,
+    /// Pipelines open: 1 in a binding's or the answer's own.
+    pipe_level: usize,
     /// A binding's columns and the columns of each place it is used, in order.
     copies: Vec<(u32, u32)>,
     /// Relationship paths an earlier filter of the answer's pipeline keeps the
@@ -1183,6 +1353,38 @@ struct GroupScope {
     /// those the group adds for its keys (a link that must be there, `nulls:
     /// drop`): the first this many of its `wheres`.
     user_wheres: usize,
+    /// The group's index in [`Cx::groups_info`].
+    gid: usize,
+}
+
+/// An aggregate with a `where` among a group's ([`Cx::where_never_true`]).
+#[derive(Debug, Clone)]
+struct WhereProbe {
+    gid: usize,
+    span: Span,
+    text: String,
+    /// What it is on no row: "0" for a count, "null" otherwise.
+    empty: &'static str,
+    cond: String,
+    keys: Vec<String>,
+    /// The rows the aggregate reads (before the group).
+    rows: Block,
+    /// Their conditions without the filters on a column the condition reads.
+    kept: Vec<String>,
+    /// Those columns' names.
+    tests: Vec<String>,
+    /// The column it makes, and its name.
+    col: Option<(u32, String)>,
+}
+
+/// A `group`: its block when made (keys, joins and the program's and its own
+/// conditions), the filters on its groups after it (SQL's HAVING), and
+/// [`Cx::row_changes`] after it in the answer's pipeline.
+#[derive(Debug, Clone, Default)]
+struct GroupInfo {
+    block: Option<Block>,
+    havings: Vec<String>,
+    after: Option<usize>,
 }
 
 const RESERVED: [&str; 102] = [
@@ -3359,6 +3561,8 @@ impl<'a> Cx<'a> {
     }
 
     fn instantiate(&mut self, name: &str, qual: &str) -> Rel {
+        self.let_uses
+            .push((self.ctx_name.clone(), name.to_string()));
         let mut r = self.lets[name].clone();
         // What a binding's last `keep` dropped lived in its own block, not here.
         r.hidden.clear();
@@ -4921,7 +5125,7 @@ impl<'a> Cx<'a> {
         let id = self.fallback_probes.len() - 1;
         self.probe(
             "all_fallback",
-            "fail",
+            "observe",
             span,
             id.to_string(),
             Vec::new(),
@@ -4971,7 +5175,9 @@ impl<'a> Cx<'a> {
         );
         let answer = std::mem::replace(&mut self.answer, top);
         let lacked = std::mem::take(&mut self.lacked);
+        self.pipe_level += 1;
         let rel = self.pipeline_stages(p, encl, top);
+        self.pipe_level -= 1;
         (self.window_ok, self.saw_window) = (ok, saw);
         self.answer = answer;
         self.lacked = lacked;
@@ -5114,8 +5320,9 @@ impl<'a> Cx<'a> {
         rel
     }
 
-    fn stage(&mut self, mut rel: Rel, st: &Stage) -> Rel {
-        if self.answer && self.depth == 0 {
+    fn stage(&mut self, rel: Rel, st: &Stage) -> Rel {
+        let top = self.answer && self.depth == 0;
+        if top {
             if matches!(
                 st.kind,
                 StageKind::Distinct
@@ -5126,12 +5333,52 @@ impl<'a> Cx<'a> {
             ) {
                 self.row_changes += 1;
             }
-            match &st.kind {
-                StageKind::Filter(e) => lacked_paths(e, &rel, &mut self.lacked),
-                StageKind::Group { .. } | StageKind::Join(_) => self.lacked.clear(),
-                _ => {}
+            if let StageKind::Filter(e) = &st.kind {
+                lacked_paths(e, &rel, &mut self.lacked);
             }
         }
+        // A filter on a group's groups: its HAVING.
+        let grouped = (rel.block.phase == Phase::Grouped).then(|| {
+            (
+                rel.block.from.clone(),
+                rel.block.group_by.clone(),
+                rel.block.havings.len(),
+            )
+        });
+        let mark = self.reads.len();
+        let out = self.stage_body(rel, st);
+        // A group's one-row aggregates read the rows the filters kept; after
+        // the group or a join, the paths are another relation's.
+        if top && matches!(st.kind, StageKind::Group { .. } | StageKind::Join(_)) {
+            self.lacked.clear();
+        }
+        if let (StageKind::Filter(_), Some((from, by, n))) = (&st.kind, grouped) {
+            if out.block.phase == Phase::Grouped
+                && out.block.from == from
+                && out.block.group_by == by
+                && out.block.havings.len() == n + 1
+            {
+                let found = self.groups_info.iter().rposition(|g| {
+                    g.block
+                        .as_ref()
+                        .is_some_and(|b| b.from == from && b.group_by == by)
+                });
+                if let Some(i) = found {
+                    self.groups_info[i]
+                        .havings
+                        .push(out.block.havings[n].clone());
+                }
+            }
+        }
+        // What this stage of the pipeline read and no column took shapes its rows.
+        if self.pipe_level == 1 {
+            let read = self.reads.split_off(mark.min(self.reads.len()));
+            self.roots.push((self.ctx_name.clone(), read));
+        }
+        out
+    }
+
+    fn stage_body(&mut self, mut rel: Rel, st: &Stage) -> Rel {
         // `keep text | sort date desc`: the order may use what the keep dropped.
         let hidden = std::mem::take(&mut rel.hidden);
         let hidden_keys = std::mem::take(&mut rel.hidden_keys);
@@ -5387,6 +5634,7 @@ impl<'a> Cx<'a> {
                     }
                     let mut ctx = Ctx::row("make the comparison unknown");
                     self.window_ok = !in_place;
+                    let mark = self.reads.len();
                     self.percent_fraction(name, e, &rel);
                     let fraction = self.fraction(e, &rel);
                     let c = self.hosting(&rel, |cx| cx.expr(&rel, e, &mut ctx));
@@ -5424,6 +5672,8 @@ impl<'a> Cx<'a> {
                     if let Some(ops) = self.int_divs.get(&e.span).cloned() {
                         self.int_div_cols.insert(id, ops);
                     }
+                    let read = self.reads.split_off(mark.min(self.reads.len()));
+                    self.deps.push((id, read));
                     self.aggregate_value(id, e, &c);
                     // The count itself, or a linear function of it (`n + 0`,
                     // `n * 2`), of a per-row parent aggregate or of a column made
@@ -6070,6 +6320,8 @@ impl<'a> Cx<'a> {
         }
         // The program's filters; the group adds conditions of its own below.
         let user_wheres = rel.block.wheres.len();
+        let gid = self.groups_info.len();
+        self.groups_info.push(GroupInfo::default());
         let mut new_cols: Vec<Col> = Vec::new();
         let mut group_by = Vec::new();
         let mut group_ids = HashSet::new();
@@ -6282,6 +6534,7 @@ impl<'a> Cx<'a> {
             keys_sql: group_by.clone(),
             one_row,
             user_wheres,
+            gid,
         };
         // `group k | group k : n = count()`: the first group left one row per `k`,
         // so every group here is one row and every count is 1.
@@ -6302,9 +6555,10 @@ impl<'a> Cx<'a> {
         ctx.no_keys = keys.is_empty();
         for (name, e) in aggs {
             let before = self.diags.len();
+            let mark = self.reads.len();
             self.percent_fraction(name, e, &rel);
             let fraction = self.fraction(e, &rel);
-            let pending = self.wnt_pending.len();
+            let pending = self.where_probes.len();
             let c = self.expr(&rel, e, &mut ctx);
             if !c.has_agg && self.diags.len() == before {
                 self.err(
@@ -6318,16 +6572,18 @@ impl<'a> Cx<'a> {
                     name.span,
                     format!("a column '{}' already exists", name.name),
                 ));
-                self.wnt_pending.truncate(pending);
+                self.where_probes.truncate(pending);
                 continue;
             }
             let id = self.col_id();
             if fraction {
                 self.fraction_cols.insert(id);
             }
-            for sql in self.wnt_pending.split_off(pending) {
-                self.wnt_cols.push((sql, id));
+            for w in &mut self.where_probes[pending..] {
+                w.col = Some((id, name.name.clone()));
             }
+            let read = self.reads.split_off(mark.min(self.reads.len()));
+            self.deps.push((id, read));
             self.aggregate_value(id, e, &c);
             new_cols.push(Col {
                 id,
@@ -6396,6 +6652,8 @@ impl<'a> Cx<'a> {
         }
         rel.block.group_by = Some(group_by);
         rel.block.phase = Phase::Grouped;
+        self.groups_info[gid].block = Some(rel.block.clone());
+        self.groups_info[gid].after = (self.answer && self.depth == 0).then_some(self.row_changes);
         rel.cols = new_cols;
         rel.keys = vec![key_ids];
         for i in 0..rel.ents.len() {
@@ -6575,85 +6833,259 @@ impl<'a> Cx<'a> {
 
     /// `filter jan | group product_id : feb = count() where feb`: the filter left
     /// the aggregate's `where` no row to be true on, so every group gets 0 (a
-    /// `sum` null). The probe counts the rows the aggregate reads (`rows`, with
-    /// the group's keys `keys`) and the rows its condition is true on; when that
-    /// is none, it counts the rows of the same tables before the program's
-    /// filters (with the conditions the group adds for its keys), and those the
-    /// condition is true on. It fails, with the rows read, when the condition is
-    /// true on none of them while it would be true on at least
-    /// [`WHERE_NEVER_TRUE_EXPECTED`] of them if the filters had kept rows
-    /// whatever the condition. A condition true on no row at all, or on too few
-    /// to expect one among the rows read, says what the data holds (a year with
-    /// no rows, a rare event), which an answer of zeros may well be meant to
-    /// say. Not made: with no filter written before the group; where the
-    /// condition reads a per-row aggregate's join, which holds only the rows
-    /// the filters keep (the others would read 0 or null there); inside a
-    /// sub-pipeline. `optional`: a condition that raises on a row the filters
-    /// removed, or a count past the short limit, skips it.
+    /// `sum` null). Made only where a filter written before the group tests a
+    /// column the condition reads (`placed` in both), the mark of that mistake:
+    /// with no column in common, a rule of the data may well tie the two
+    /// (delivered orders have a delivery date), and a count of none is the
+    /// answer. Recorded here and probed once the answer is known
+    /// ([`Cx::where_probes_answered`]). Not made: inside a sub-pipeline; where
+    /// the condition, a key or a filter reads a per-row aggregate's join, which
+    /// holds only the rows the filters keep (the others would read null there).
     fn where_never_true(&mut self, f: &str, e: &Expr, cond: &str, rows: &Block, keys: &[String]) {
         let written = self.group.user_wheres.min(rows.wheres.len());
-        let reads_agg = self
-            .agg_aliases
-            .iter()
-            .any(|a| cond.contains(&format!("{}.", qi(a))));
-        if self.depth > 0 || written == 0 || reads_agg {
+        let reads_agg = |sql: &str| {
+            self.agg_aliases
+                .iter()
+                .any(|a| sql.contains(&format!("{}.", qi(a))))
+        };
+        if self.depth > 0
+            || written == 0
+            || reads_agg(cond)
+            || keys.iter().any(|k| reads_agg(k))
+            || rows.wheres[..written].iter().any(|w| reads_agg(w))
+        {
             return;
         }
-        let mut items: Vec<String> = keys
-            .iter()
-            .enumerate()
-            .map(|(i, k)| format!("{k} AS g{i}"))
-            .collect();
-        items.push(format!("({cond}) AS p"));
-        let g: Vec<String> = (0..keys.len()).map(|i| format!("g{i}")).collect();
-        // The same tables before the filters, with the group's own conditions,
-        // in the groups the rows read are in (a filter that keeps whole groups
-        // removes no row of theirs), counted only when the condition is true on
-        // none of the rows read (the gate is one-time: no scan otherwise).
-        let mut before = Block::new(rows.from.clone());
-        before.joins = rows.joins.clone();
-        before.wheres = rows.wheres[written..].to_vec();
-        before.wheres.push("pipette_read.m = 0".to_string());
-        before.wheres.push("pipette_read.n > 0".to_string());
-        let kept: Vec<String> = keys
-            .iter()
-            .enumerate()
-            .map(|(i, k)| format!("{k} AS g{i}"))
-            .collect();
-        before.wheres.push(format!(
-            "({}) IN (SELECT {} FROM ({}) pipette_kept)",
-            keys.join(", "),
-            g.join(", "),
-            rows.render(&kept.join(", "), " ")
-        ));
-        let sql = format!(
-            "SELECT CASE WHEN pipette_before.r > 0 AND pipette_before.r * pipette_read.n >= {WHERE_NEVER_TRUE_EXPECTED} * pipette_before.t \
-             THEN pipette_read.n ELSE 0 END AS k, pipette_read.n AS n, \
-             concat(CASE WHEN pipette_read.g = 1 THEN 'its one group' ELSE concat('every one of the ', pipette_read.g, ' groups') END, \
-             '; the filters before the `group` removed every row it is true on (', pipette_before.r, ' of the ', pipette_before.t, ' rows of those groups they were given)') AS hint \
-             FROM (SELECT COALESCE(SUM(m), 0) AS m, COALESCE(SUM(c), 0) AS n, COUNT(*) AS g FROM (\
-             SELECT COUNT(*) FILTER (WHERE p) AS m, COUNT(*) AS c FROM ({}) q GROUP BY {}) x) pipette_read \
-             CROSS JOIN LATERAL ({}) pipette_before",
-            rows.render(&items.join(", "), " "),
-            g.join(", "),
-            before.render(&format!("COUNT(*) FILTER (WHERE {cond}) AS r, COUNT(*) AS t"), " ")
-        );
+        let reads = sql_columns(cond);
+        let mut kept = Vec::new();
+        let mut tests = BTreeSet::new();
+        for w in &rows.wheres[..written] {
+            for part in sql_conjuncts(w) {
+                let common: Vec<String> =
+                    sql_columns(&part).intersection(&reads).cloned().collect();
+                if common.is_empty() {
+                    kept.push(part);
+                } else {
+                    tests.extend(common.iter().map(|c| column_name(c)));
+                }
+            }
+        }
+        if tests.is_empty() {
+            return;
+        }
+        kept.extend(rows.wheres[written..].iter().cloned());
         let text = self
             .src
             .get(e.span.0..e.span.1)
             .unwrap_or(f)
             .trim()
             .to_string();
-        let empty = if f == "count" { "0" } else { "null" };
-        // Kept only where the aggregate's column is read ([`where_answered`]).
-        self.wnt_pending.push(sql.clone());
+        self.where_probes.push(WhereProbe {
+            gid: self.group.gid,
+            span: e.span,
+            text,
+            empty: if f == "count" { "0" } else { "null" },
+            cond: cond.to_string(),
+            keys: keys.to_vec(),
+            rows: rows.clone(),
+            kept,
+            tests: tests.into_iter().collect(),
+            col: None,
+        });
+    }
+
+    /// An alias of a probe's own that no table, binding or alias of `sqls` is.
+    fn fresh_alias(&self, base: &str, sqls: &[&str]) -> String {
+        let mut name = base.to_string();
+        let mut n = 0;
+        while self.cat.table(&name).is_some()
+            || self.lets.contains_key(&name)
+            || sqls.iter().any(|s| s.contains(&name))
+        {
+            n += 1;
+            name = format!("{base}_{n}");
+        }
+        name
+    }
+
+    /// The columns the answer reaches: its own, and those a column it reaches
+    /// or a stage that shapes its rows (or a used binding's) was computed from.
+    fn used_cols(&self, rel: &Rel) -> HashSet<u32> {
+        let mut live: HashSet<&str> = HashSet::from([""]);
+        loop {
+            let before = live.len();
+            for (by, name) in &self.let_uses {
+                if live.contains(by.as_str()) {
+                    live.insert(name.as_str());
+                }
+            }
+            if live.len() == before {
+                break;
+            }
+        }
+        let mut from: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (id, read) in &self.deps {
+            from.entry(*id).or_default().extend(read);
+        }
+        for (old, new) in &self.copies {
+            from.entry(*new).or_default().push(*old);
+        }
+        let mut stack: Vec<u32> = rel.cols.iter().map(|c| c.id).collect();
+        stack.extend(&self.reads);
+        for (ctx, read) in &self.roots {
+            if live.contains(ctx.as_str()) {
+                stack.extend(read);
+            }
+        }
+        let mut used = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if used.insert(id) {
+                if let Some(next) = from.get(&id) {
+                    stack.extend(next);
+                }
+            }
+        }
+        used
+    }
+
+    /// The `where_never_true` probes, once the answer is known: one for each
+    /// group and condition, for the aggregates whose column the answer reaches.
+    /// The probe counts, in the groups the answer returns (the group's, with
+    /// the filters on its groups after it, SQL's HAVING), the rows read and
+    /// those the condition is true on; when that is none, it counts per group
+    /// the rows of the same tables without the filters on what the condition
+    /// reads (keeping the others and the group's own conditions) and those the
+    /// condition is true on. It fails, with the rows read, when the rows read
+    /// would meet the condition at least [`WHERE_NEVER_TRUE_EXPECTED`] times
+    /// had those filters kept rows whatever the condition: the sum over the
+    /// groups of their rows read times the share of their rows it is true on.
+    /// A condition true on no row of the groups (a year with no rows), or on
+    /// too few to expect one among the rows read (a rare event), says what the
+    /// data holds. The groups read and their rows before the filters are
+    /// matched by one GROUP BY over both, so the group of no key is one too.
+    /// After any other stage that changes which rows there are (a `take`, a
+    /// `join`), or in a binding, the groups returned are not known: a note.
+    /// `optional`: a condition that raises on a row the filters removed, or a
+    /// count past the short limit, skips it.
+    fn where_probes_answered(&mut self, rel: &Rel) {
+        let used = self.used_cols(rel);
+        let mut sets: Vec<Vec<WhereProbe>> = Vec::new();
+        for w in std::mem::take(&mut self.where_probes) {
+            if !w.col.as_ref().is_some_and(|(id, _)| used.contains(id)) {
+                continue;
+            }
+            match sets
+                .iter_mut()
+                .find(|s| s[0].gid == w.gid && s[0].cond == w.cond)
+            {
+                Some(s) => s.push(w),
+                None => sets.push(vec![w]),
+            }
+        }
+        for set in sets {
+            self.where_probe(set);
+        }
+    }
+
+    fn where_probe(&mut self, set: Vec<WhereProbe>) {
+        let first = &set[0];
+        let Some(info) = self.groups_info.get(first.gid).cloned() else {
+            return;
+        };
+        let Some(mut read) = info.block.clone() else {
+            return;
+        };
+        read.havings.extend(info.havings.iter().cloned());
+        let cond = &first.cond;
+        let g: Vec<String> = (0..first.keys.len()).map(|i| format!("g{i}")).collect();
+        let keyed: Vec<String> = first
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| format!("{k} AS g{i}"))
+            .collect();
+        let texts = [read.render("1", " "), first.rows.render("1", " ")];
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let rd = self.fresh_alias("pipette_read", &texts);
+        let ex = self.fresh_alias("pipette_expect", &texts);
+        // Counted only when the condition is true on none of the rows read:
+        // the gate is one-time, no scan otherwise.
+        let gate = [format!("{rd}.m = 0"), format!("{rd}.n > 0")];
+        let totals = read.render(
+            &format!("COUNT(*) FILTER (WHERE {cond}) AS m, COUNT(*) AS c"),
+            " ",
+        );
+        let mut returned = read.clone();
+        returned.wheres.extend(gate.iter().cloned());
+        let mut before = Block::new(first.rows.from.clone());
+        before.joins = first.rows.joins.clone();
+        before.wheres = first.kept.clone();
+        before.wheres.extend(gate.iter().cloned());
+        before.group_by = Some(first.keys.clone());
+        before.phase = Phase::Grouped;
+        // Inside the hint's SQL string.
+        let tests: Vec<String> = first
+            .tests
+            .iter()
+            .map(|t| format!("`{}`", t.replace('\'', "''")))
+            .collect();
+        let sql = format!(
+            "SELECT CASE WHEN {ex}.v >= {WHERE_NEVER_TRUE_EXPECTED} THEN {rd}.n ELSE 0 END AS k, {rd}.n AS n, \
+             concat(CASE WHEN {rd}.g = 1 THEN 'its one group' ELSE concat('every one of the ', {rd}.g, ' groups') END, \
+             '; the filters before the `group` that test {tests} removed every row it is true on (', {ex}.r, ' of the ', {ex}.t, \
+             ' rows of those groups they were given, where about ', round({ex}.v, 1), ' of the rows read would meet it)') AS hint \
+             FROM (SELECT COALESCE(SUM(m), 0) AS m, COALESCE(SUM(c), 0) AS n, COUNT(*) AS g FROM ({totals}) x) {rd} \
+             CROSS JOIN LATERAL (SELECT COALESCE(SUM(c * r / CAST(NULLIF(t, 0) AS numeric)), 0) AS v, \
+             COALESCE(SUM(r), 0) AS r, COALESCE(SUM(t), 0) AS t FROM (SELECT SUM(c) AS c, SUM(r) AS r, SUM(t) AS t FROM (\
+             {} UNION ALL {}) u GROUP BY {} HAVING SUM(c) > 0) v) {ex}",
+            returned.render(&format!("{}, COUNT(*) AS c, 0 AS r, 0 AS t", keyed.join(", ")), " "),
+            before.render(
+                &format!(
+                    "{}, 0 AS c, COUNT(*) FILTER (WHERE {cond}) AS r, COUNT(*) AS t",
+                    keyed.join(", ")
+                ),
+                " "
+            ),
+            g.join(", "),
+            tests = tests.join(", "),
+        );
+        let mut message = match set.as_slice() {
+            [one] => format!(
+                "k rows reach `{}`, and its condition is true on none of them, so it is {} in {{hint}}",
+                one.text, one.empty
+            ),
+            _ => {
+                let texts: Vec<String> = set.iter().map(|w| format!("`{}`", w.text)).collect();
+                let values: Vec<String> = set
+                    .iter()
+                    .map(|w| {
+                        let name = w.col.as_ref().map_or("it", |(_, n)| n.as_str());
+                        format!("`{}` is {}", name_text(name), w.empty)
+                    })
+                    .collect();
+                format!(
+                    "k rows reach {}, and their condition is true on none of them, so {} in {{hint}}",
+                    and_list(&texts),
+                    and_list(&values)
+                )
+            }
+        };
+        let fail = info
+            .after
+            .is_some_and(|a| a + info.havings.len() == self.row_changes);
+        if !fail {
+            message.push_str(match info.after {
+                Some(_) => " (counted over every group the `group` makes, before the stages after it choose the rows returned: a note)",
+                None => " (counted over every group of a binding, or of a pipeline inside the program, which the answer may not return in full: a note)",
+            });
+        }
+        let empties: BTreeSet<&str> = set.iter().map(|w| w.empty).collect();
+        let empty = empties.into_iter().collect::<Vec<_>>().join(" or ");
         self.probe(
             "where_never_true",
-            "fail",
-            e.span,
-            format!(
-                "k rows reach `{text}`, and its condition is true on none of them, so it is {empty} in {{hint}}"
-            ),
+            if fail { "fail" } else { "observe" },
+            first.span,
+            message,
             vec![
                 "a filter before the `group` removes rows from every aggregate: to count rows it removes, give its condition to the aggregates that need it as their own `where` instead (`group k : a = count() where <that filter>, b = count() where <this condition>`)".to_string(),
                 "or ask it of each row's related rows with `has(...)` and `lacks(...)`, which no earlier filter narrows (`<table> | filter has(<rows> | filter ...) and lacks(<rows> | filter <this condition>)`)".to_string(),
@@ -7539,7 +7971,7 @@ impl<'a> Cx<'a> {
             }
             ExprKind::Path(path) => match self.lookup(rel, path) {
                 Found::Col(c, outer) => {
-                    self.read_cols.insert(c.id);
+                    self.reads.push(c.id);
                     if let Some(keys) = &ctx.group_cols {
                         if !ctx.in_agg && (outer || !keys.contains(&c.id)) {
                             self.err(
