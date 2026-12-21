@@ -1798,3 +1798,127 @@ fn a_groups_default_is_reported_in_groups_and_one_where_probe_serves_equal_ones(
         .count();
     assert_eq!(n, 1, "{:#?}", out.probes);
 }
+
+#[test]
+fn a_groups_null_probe_counts_groups_and_is_a_note_where_a_later_stage_picks_them() {
+    let src =
+        "sale | group store_id : big = (max(amount) where lap = 'x') > 5 | keep store_id, big";
+    let out = no_error(src);
+    let p = probe(&out, "null_effect").expect("null_effect probe");
+    assert_eq!(p.on_hit, "fail", "{p:#?}");
+    // Over the groups, one value per group.
+    assert!(p.sql.contains("GROUP BY sale.store_id"), "{}", p.sql);
+    // A value that raises on a group skips the check, never the run.
+    assert!(p.optional, "{p:#?}");
+    // A later stage that changes which rows there are counts groups the answer
+    // may not return (`filter` here is SQL's HAVING): a note.
+    for src in [
+        "sale | group store_id : big = (max(amount) where lap = 'x') > 5 | filter store_id > 3 | keep store_id, big",
+        "sale | group store_id : big = (max(amount) where lap = 'x') > 5 | take 3 by store_id ties: break(store_id) | keep store_id, big",
+        "sale | group store_id : big = (max(amount) where lap = 'x') > 5 | join store | keep store_id, big",
+        "sale | group store_id : big = (max(amount) where lap = 'x') > 5 | keep big | distinct",
+        // Or groups not in the answer's own pipeline.
+        "let g = sale | group store_id : big = (max(amount) where lap = 'x') > 5\ng | keep store_id, big",
+    ] {
+        let out = no_error(src);
+        let p = probe(&out, "null_effect").expect("null_effect probe");
+        assert_eq!(p.on_hit, "observe", "{src}: {p:#?}");
+        assert!(p.optional, "{src}: {p:#?}");
+    }
+    // A probe that raises: skipped with a note, and the answer returned.
+    let (out, _) = go(
+        src,
+        vec![
+            ("COUNT(*) - COUNT(p) AS k", Err("division by zero")),
+            ("SELECT sale.store_id", Ok(vec![vec![Some("1"), Some("t")]])),
+            // The lookups of 'x'.
+            ("AS k", Ok(vec![vec![Some("0"), Some("0")]])),
+        ],
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(
+        out.observations.iter().any(|o| o.kind == "probe_skipped"),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn a_default_off_the_answers_own_pipeline_is_not_checked() {
+    for src in [
+        // A join's right side: the answer's rows are the left side's pairs.
+        "store | join (region | derive s = sum(store.size) ?? 0) via region | keep city, s",
+        // A binding.
+        "let r = region | derive s = sum(store.size) ?? 0\nr | keep name, s",
+        // A stage after it that changes which rows there are.
+        "region | derive s = sum(store.size) ?? 0 | keep s | distinct",
+        "region | derive s = sum(store.size) ?? 0 | join store | keep name, s",
+    ] {
+        let out = no_error(src);
+        assert!(fallback_on(&out).is_empty(), "{src}: {:#?}", out.probes);
+    }
+    // A fork's branch is a program of its own: checked where its stages keep the rows.
+    let out = no_error(
+        "region | derive s = sum(store.size) ?? 0 | fork a = (keep name, s), b = (filter population > 5 | keep name, s)",
+    );
+    let fork = out.fork.as_ref().expect("fork");
+    let n = |i: usize| {
+        fork.branches[i]
+            .probes
+            .iter()
+            .filter(|p| p.kind == "all_fallback")
+            .count()
+    };
+    assert_eq!((n(0), n(1)), (1, 0), "{:#?}", fork.branches);
+}
+
+#[test]
+fn a_where_probe_is_made_only_for_an_aggregate_something_reads() {
+    let head =
+        "sale | filter amount > 5 | group store_id : n = count(), x = count() where lap = 'x'";
+    for src in [
+        format!("{head} | keep store_id, n"),
+        format!("let g = {head}\nstore | filter has(g | filter store_id = store.id) | keep id"),
+    ] {
+        let out = no_error(&src);
+        assert!(
+            probe(&out, "where_never_true").is_none(),
+            "{src}: {:#?}",
+            out.probes
+        );
+    }
+    for src in [
+        format!("{head} | keep store_id, x"),
+        head.to_string(),
+        format!("{head} | sort x | keep store_id, n"),
+        format!("{head} | derive y = x + 1 | keep store_id, y"),
+        format!("{head} | filter x = 0 | keep store_id"),
+        format!("let g = {head}\ng | keep store_id, x"),
+    ] {
+        let out = no_error(&src);
+        assert!(
+            probe(&out, "where_never_true").is_some(),
+            "{src}: {:#?}",
+            out.probes
+        );
+    }
+}
+
+#[test]
+fn a_default_after_a_filter_that_keeps_only_rows_without_the_path_is_not_checked() {
+    for src in [
+        "region | filter lacks(store) | derive s = sum(store.size) ?? 0 | keep name, s",
+        "region | filter population > 5 and lacks(store) | derive s = sum(store.sale.amount) ?? 0 | keep name, s",
+        "region | filter not has(store) | derive s = sum(store.size) ?? 0 | keep name, s",
+    ] {
+        let out = no_error(src);
+        assert!(fallback_on(&out).is_empty(), "{src}: {:#?}", out.probes);
+    }
+    // Rows that lack only some of the path's rows, or may have them: checked.
+    for src in [
+        "region | filter lacks(store | filter city = 'Lyon') | derive s = sum(store.size) ?? 0 | keep name, s",
+        "region | filter lacks(store) or population > 5 | derive s = sum(store.size) ?? 0 | keep name, s",
+    ] {
+        let out = no_error(src);
+        assert_eq!(fallback_on(&out).len(), 1, "{src}: {:#?}", out.probes);
+    }
+}

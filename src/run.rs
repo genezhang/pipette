@@ -729,17 +729,6 @@ fn execute(
             });
         }
     }
-    // An aggregate whose `where` is true on no row it reads also takes its
-    // default on every row: the condition is the one error to fix.
-    let never: Vec<[usize; 2]> = result
-        .failures
-        .iter()
-        .filter(|f| f.kind == "where_never_true")
-        .map(|f| f.span)
-        .collect();
-    result.failures.retain(|f| {
-        f.kind != "all_fallback" || !never.iter().any(|s| s[0] < f.span[1] && f.span[0] < s[1])
-    });
     if !result.failures.is_empty() {
         result.status = "failed".to_string();
         result.observations.clear();

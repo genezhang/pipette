@@ -417,23 +417,27 @@ These checks exist because of answers that were silently wrong in evaluation run
   February ones among them: there are none, so every count is 0 and the answer is every
   product ordered in January. A probe counts, in the same snapshot, the rows a `group`'s
   aggregate reads and those its `where` is true on; when that is none, it also counts the
-  rows of the same tables before the filters written ahead of the `group` (keeping the
-  conditions the group adds itself: a key's link that must be there, `nulls: drop`), and
-  those the condition is true on. It fails when, had the filters kept rows whatever the
-  condition, at least 5 of the rows read would be expected to meet it (rows read times the
-  share of the tables' rows it is true on): "329 rows reach `count() where ...`, and its
-  condition is true on none of them, so it is 0 in every one of the 103 groups; the filters
-  before the `group` removed every row it is true on (243 of the 7754 rows they were
-  given)". The fixes: give the filter's condition to the aggregates that need it as their
+  rows of the same tables before the filters written ahead of the `group`, in the groups
+  the rows read are in (keeping the conditions the group adds itself: a key's link that
+  must be there, `nulls: drop`), and those the condition is true on. A filter that keeps
+  whole groups (`filter product_id in (...)`) so removes none of their rows. It fails when,
+  had the filters kept rows whatever the condition, at least 5 of the rows read would be
+  expected to meet it (rows read times the share of those groups' rows it is true on):
+  "329 rows reach `count() where ...`, and its condition is true on none of them, so it is
+  0 in every one of the 103 groups; the filters before the `group` removed every row it is
+  true on (237 of the 7445 rows of those groups they were given)". The fixes: give the filter's condition to the aggregates that need it as their
   own `where` (`group product_id : jan = count() where <January>, feb = count() where
   <February> | filter jan > 0 and feb = 0`), or ask it of each row with `has(...)` and
   `lacks(...)` (`products | filter has(order_items | filter <January>) and
   lacks(order_items | filter <February>)`); when no row the filters keep can meet it and
   the 0 (or null) is the answer, write that value instead of the aggregate. Aggregates with
-  the same `where` over the same rows share one probe. The probe is `optional`: a condition
-  that raises on a row the filters removed (`100 / discount` where a filter drops the zero
-  discounts), or a count past the short probe limit, skips it with a `probe_skipped` note
-  and the answer is returned. Not checked: a condition true on no row of the tables (a year
+  the same `where` over the same rows share one probe. It is made only for an aggregate
+  whose column something reads: the answer, or a later filter, sort, derive or group (an
+  aggregate that nothing reads, as one a `keep` drops or one of a `let` that is used only
+  by `has(...)`, changes no answer). The probe is `optional`: a condition that raises on a
+  row the filters removed (`100 / discount` where a filter drops the zero discounts and
+  the groups kept hold some), or a count past the short probe limit, skips it with a
+  `probe_skipped` note and the answer is returned. Not checked: a condition true on no row of the tables (a year
   with no rows), or on too few to expect one among the rows read (a rare event), which is
   what the data holds and what an answer of zeros may well be meant to say; a `group`
   without keys (its answer is the value itself, reported as an answer of zeros or nulls);
@@ -465,14 +469,29 @@ These checks exist because of answers that were silently wrong in evaluation run
   three); one that is one part of the answer's value (`own + below`, where `own` may well
   be 0 everywhere), or read only by a filter or a sort; a later stage that changes which
   rows are returned (a `filter`, `join`, `group`, `distinct` or `take` after it); a default
-  of a group's aggregate (its group has rows; a `where` true on none is `where_never_true`'s
+  outside the pipeline whose rows are the answer: on a join's right side, in a
+  sub-pipeline, or a derive held in a `let` (a fork's branch is a program of its own and is
+  checked as one); a default after a filter that keeps only rows without the path, or
+  without its first steps (`area | filter lacks(shop) | derive revenue =
+  sum(shop.purchase.amount) ?? 0`, or `not has(shop)`, alone or among `and`s, until a
+  `join` or a `group`: the zeros are the rows the program chose); a default of a group's
+  plain aggregate (its group has rows; a `where` true on none is `where_never_true`'s
   question), of a window's, of a `scalar(...)` (a count there is never null), of a column
   that holds an aggregate (`derive t = sum(...) | derive u = t ?? 0`), or of a plain column
-  (`manager ?? 'none'`). Its `null_policy` note is as before, with two changes: for a
-  group's aggregate (`group k : s = sum(x) ?? 0`) the note, and the null check of an
-  aggregate compared among a group's aggregates, count the groups and say so (they counted
-  one total over all rows before), and `coalesce(<aggregate>, d)` is reported like `?? d`.
-  The probe is `optional`, as `where_never_true`'s is.
+  (`manager ?? 'none'`). A path aggregate among a group's aggregates where each group is
+  one row (`group id : s = sum(shop.purchase.amount) ?? 0`, by the table's key) reads each
+  row's related rows, and is checked like a `derive`'s, counted in groups. Its
+  `null_policy` note is as before, with two changes: for a group's aggregate (`group k : s
+  = sum(x) ?? 0`) the note, and the null check of an aggregate compared among a group's
+  aggregates, count the groups and say so (they counted one total over all rows before),
+  and `coalesce(<aggregate>, d)` is reported like `?? d`. Those group probes count every
+  group, and a later stage may return fewer: a `filter` after the group (SQL's HAVING) may
+  drop the very groups whose value is null or raises (a division by a count of 0). So they
+  are `optional` (one that raises is skipped with a `probe_skipped` note, never the end of
+  the run), and where a stage after the group changes which rows are returned, or the group
+  is not in the answer's own pipeline, a null found there is a note, not a failure, and
+  `all_null` does not withhold the answer for it. The `all_fallback` probe is `optional`,
+  as `where_never_true`'s is.
 - **Nulls in a descending sort go last** unless `nulls: first` is written. SQL's default
   puts them first, so `take 1 by total desc` would return a row with no total.
 

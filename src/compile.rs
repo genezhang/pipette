@@ -312,6 +312,13 @@ fn compile_program(
         fallback_probes: Vec::new(),
         row_changes: 0,
         site_unit: "rows",
+        answer: false,
+        group_probes: Vec::new(),
+        wnt_pending: Vec::new(),
+        wnt_cols: Vec::new(),
+        read_cols: HashSet::new(),
+        copies: Vec::new(),
+        lacked: Vec::new(),
         fraction_cols: HashSet::new(),
         chasm_lets: HashMap::new(),
         last_chasm: None,
@@ -374,6 +381,8 @@ fn compile_program(
         })
         .collect();
     let mut probes = std::mem::take(&mut cx.probes);
+    where_answered(&mut probes, &cx, &rel);
+    group_probes_answered(&mut probes, &cx);
     fallback_answers(&mut probes, &cx, &rel, &names, src);
     for p in &mut probes {
         p.sql = format!("{with}{}", p.sql);
@@ -399,6 +408,55 @@ fn compile_program(
     }
 }
 
+/// The `where_never_true` probes of aggregates whose column nothing reads (not
+/// the answer, not a later filter, sort, derive or group) go: what such an
+/// aggregate holds changes no answer.
+fn where_answered(probes: &mut Vec<Probe>, cx: &Cx, rel: &Rel) {
+    // Read where it is, or where a binding holding it is used (a later copy
+    // is of an earlier one's columns).
+    let mut used: HashSet<u32> = cx.read_cols.clone();
+    used.extend(rel.cols.iter().map(|c| c.id));
+    for (from, to) in cx.copies.iter().rev() {
+        if used.contains(to) {
+            used.insert(*from);
+        }
+    }
+    probes.retain(|p| {
+        if p.kind != "where_never_true" {
+            return true;
+        }
+        let mut cols = cx
+            .wnt_cols
+            .iter()
+            .filter(|(sql, _)| *sql == p.sql)
+            .peekable();
+        cols.peek().is_none() || cols.any(|(_, id)| used.contains(id))
+    });
+}
+
+/// A group's null probes count every group. Where a stage after the group
+/// changes which rows there are (a `filter` is SQL's HAVING), or the group is
+/// not in the answer's own pipeline, the groups counted are not the ones
+/// returned: a failure there is a note, and a value null on every group
+/// counted no reason to withhold the answer.
+fn group_probes_answered(probes: &mut [Probe], cx: &Cx) {
+    for p in probes.iter_mut() {
+        let Some((_, after)) = cx.group_probes.iter().find(|(sql, _)| *sql == p.sql) else {
+            continue;
+        };
+        if *after == Some(cx.row_changes) {
+            continue;
+        }
+        p.all_null = None;
+        if p.on_hit == "fail" {
+            p.on_hit = "observe".to_string();
+            p.message.push_str(
+                " (counted over every group, before the stages after the `group` choose the rows returned)",
+            );
+        }
+    }
+}
+
 /// The `all_fallback` probes, once the answer's columns are known: a probe
 /// stays where a default it counts is the value of an answer column (alone or
 /// with literals) and no stage after it changed which rows there are; it then
@@ -417,7 +475,7 @@ fn fallback_answers(probes: &mut Vec<Probe>, cx: &Cx, rel: &Rel, names: &[String
         if p.kind != "all_fallback" {
             return true;
         }
-        let Some((spans, unit)) = p
+        let Some(&(span, unit)) = p
             .message
             .parse::<usize>()
             .ok()
@@ -425,10 +483,7 @@ fn fallback_answers(probes: &mut Vec<Probe>, cx: &Cx, rel: &Rel, names: &[String
         else {
             return false;
         };
-        let Some((span, (name, r, whole))) = spans
-            .iter()
-            .find_map(|s| defaults.get(s).map(|d| (*s, d.clone())))
-        else {
+        let Some((name, r, whole)) = defaults.get(&span).cloned() else {
             return false;
         };
         let value = src.get(span.0..span.1).unwrap_or("").trim();
@@ -1064,16 +1119,37 @@ struct Cx<'a> {
     /// the default's two operands, whether the default is the whole value, and
     /// [`Cx::row_changes`] when it was computed.
     fallback_cols: HashMap<u32, (Span, Span, bool, usize)>,
-    /// The `all_fallback` probes made so far: the spans of the defaults each
+    /// The `all_fallback` probes made so far: the span of the default each
     /// counts, and whether it counts rows or groups. A probe's message names
     /// its entry until the answer's columns are known.
-    fallback_probes: Vec<(Vec<Span>, &'static str)>,
-    /// Stages of the program's own pipelines (not sub-pipelines) that change
-    /// which rows there are: a filter, a join, a group, a distinct, a take.
-    /// A default probed before one of them is not checked on the answer.
+    fallback_probes: Vec<(Span, &'static str)>,
+    /// Stages of the answer's own pipeline ([`Cx::answer`]) that change which
+    /// rows there are: a filter, a join, a group, a distinct, a take. A default
+    /// probed before one of them is not checked on the answer.
     row_changes: usize,
     /// What a null probe's rows are called: "groups" for a group's aggregates.
     site_unit: &'static str,
+    /// Compiling the stages of the pipeline whose rows are the answer: the
+    /// program's body (a fork's branch is a program of its own), not a
+    /// binding, a join's right side or any other sub-pipeline.
+    answer: bool,
+    /// The null probes of a group's aggregates, which count every group: their
+    /// SQL, and [`Cx::row_changes`] after the group when it is in the answer's
+    /// pipeline. Where a later stage changes which rows there are, or the group
+    /// is elsewhere, the groups counted may not be those returned: a failure
+    /// becomes a note ([`group_probes_answered`]).
+    group_probes: Vec<(String, Option<usize>)>,
+    /// `where_never_true` probes made for the aggregate being compiled (their
+    /// SQL), and then with the column it makes.
+    wnt_pending: Vec<String>,
+    wnt_cols: Vec<(String, u32)>,
+    /// Columns an expression read (a filter, sort, derive, group or join).
+    read_cols: HashSet<u32>,
+    /// A binding's columns and the columns of each place it is used, in order.
+    copies: Vec<(u32, u32)>,
+    /// Relationship paths an earlier filter of the answer's pipeline keeps the
+    /// rows without (`lacks(shop)`), until a join or a group.
+    lacked: Vec<Vec<String>>,
     /// Columns computed as a fraction: a division and no 100.
     fraction_cols: HashSet<u32>,
     /// Bindings whose rows are the unreduced pairs of a `many_to_many` join:
@@ -3297,6 +3373,7 @@ impl<'a> Cx<'a> {
         for c in &mut r.cols {
             let id = self.col_id();
             map.insert(c.id, id);
+            self.copies.push((c.id, id));
             c.id = id;
             c.sql = format!("{}.{}", qi(&alias), qi(&c.sql));
             c.qual = Some(qual.to_string());
@@ -4832,25 +4909,15 @@ impl<'a> Cx<'a> {
     /// counts the rows (or groups, `groups`) and those the path reaches a row
     /// from (`present`); it fails, with the rows, when there are at least
     /// [`ALL_FALLBACK_ROWS`] and the path reaches nothing from any. Kept only
-    /// where the default is an answer column ([`fallback_answers`]); one probe
-    /// serves the defaults written the same way over the same rows.
+    /// where the default is an answer column ([`fallback_answers`]).
     fn fallback_probe(&mut self, block: &Block, span: Span, present: &str, groups: bool) {
         let sql = format!(
             "SELECT CASE WHEN COUNT(*) >= {ALL_FALLBACK_ROWS} AND COUNT(*) FILTER (WHERE p) = 0 THEN COUNT(*) ELSE 0 END AS k, \
              COUNT(*) AS n, CAST(COUNT(*) AS text) AS hint FROM ({}) q",
             block.render(&format!("{present} AS p"), " ")
         );
-        let same = self
-            .probes
-            .iter()
-            .find(|p| p.kind == "all_fallback" && p.sql == sql)
-            .and_then(|p| p.message.parse::<usize>().ok());
-        if let Some(i) = same {
-            self.fallback_probes[i].0.push(span);
-            return;
-        }
         let unit = if groups { "groups" } else { "rows" };
-        self.fallback_probes.push((vec![span], unit));
+        self.fallback_probes.push((span, unit));
         let id = self.fallback_probes.len() - 1;
         self.probe(
             "all_fallback",
@@ -4902,8 +4969,12 @@ impl<'a> Cx<'a> {
             std::mem::take(&mut self.window_ok),
             std::mem::take(&mut self.saw_window),
         );
+        let answer = std::mem::replace(&mut self.answer, top);
+        let lacked = std::mem::take(&mut self.lacked);
         let rel = self.pipeline_stages(p, encl, top);
         (self.window_ok, self.saw_window) = (ok, saw);
+        self.answer = answer;
+        self.lacked = lacked;
         rel
     }
 
@@ -5044,17 +5115,22 @@ impl<'a> Cx<'a> {
     }
 
     fn stage(&mut self, mut rel: Rel, st: &Stage) -> Rel {
-        if self.depth == 0
-            && matches!(
+        if self.answer && self.depth == 0 {
+            if matches!(
                 st.kind,
                 StageKind::Distinct
                     | StageKind::Filter(_)
                     | StageKind::Group { .. }
                     | StageKind::Join(_)
                     | StageKind::Take(_)
-            )
-        {
-            self.row_changes += 1;
+            ) {
+                self.row_changes += 1;
+            }
+            match &st.kind {
+                StageKind::Filter(e) => lacked_paths(e, &rel, &mut self.lacked),
+                StageKind::Group { .. } | StageKind::Join(_) => self.lacked.clear(),
+                _ => {}
+            }
         }
         // `keep text | sort date desc`: the order may use what the keep dropped.
         let hidden = std::mem::take(&mut rel.hidden);
@@ -6228,6 +6304,7 @@ impl<'a> Cx<'a> {
             let before = self.diags.len();
             self.percent_fraction(name, e, &rel);
             let fraction = self.fraction(e, &rel);
+            let pending = self.wnt_pending.len();
             let c = self.expr(&rel, e, &mut ctx);
             if !c.has_agg && self.diags.len() == before {
                 self.err(
@@ -6241,11 +6318,15 @@ impl<'a> Cx<'a> {
                     name.span,
                     format!("a column '{}' already exists", name.name),
                 ));
+                self.wnt_pending.truncate(pending);
                 continue;
             }
             let id = self.col_id();
             if fraction {
                 self.fraction_cols.insert(id);
+            }
+            for sql in self.wnt_pending.split_off(pending) {
+                self.wnt_cols.push((sql, id));
             }
             self.aggregate_value(id, e, &c);
             new_cols.push(Col {
@@ -6272,8 +6353,18 @@ impl<'a> Cx<'a> {
         groups.group_by = Some(group_by.clone());
         groups.phase = Phase::Grouped;
         let unit = std::mem::replace(&mut self.site_unit, "groups");
+        let first = self.probes.len();
         self.flush_sites(&groups, per_group);
         self.site_unit = unit;
+        // A value that raises on some group skips its probe, never the run: a
+        // later `filter` (SQL's HAVING) may drop the groups it raises on.
+        let after = (self.answer && self.depth == 0).then_some(self.row_changes);
+        for p in &mut self.probes[first..] {
+            if p.kind != "all_fallback" {
+                p.optional = true;
+                self.group_probes.push((p.sql.clone(), after));
+            }
+        }
         if let (Some(first), true) = (&regrouped, self.group_row_aggs > aggs_before) {
             let what = if written { "group" } else { "distinct" };
             let keys_text = self.group.keys_text.join(", ");
@@ -6465,6 +6556,10 @@ impl<'a> Cx<'a> {
         if c.nullable && c.agg_null {
             self.agg_null_cols.insert(id);
         }
+        // Only a column of the answer's own pipeline can be the answer's.
+        if !self.answer || self.depth > 0 {
+            return;
+        }
         if let Some((l, r)) = fallback_only(e).filter(|(l, _)| self.agg_defaults.contains(l)) {
             let whole = matches!(&e.kind, ExprKind::Binary(BinOp::Default, ..))
                 || matches!(&e.kind, ExprKind::Call { name, .. } if name.name == "coalesce");
@@ -6512,18 +6607,30 @@ impl<'a> Cx<'a> {
         items.push(format!("({cond}) AS p"));
         let g: Vec<String> = (0..keys.len()).map(|i| format!("g{i}")).collect();
         // The same tables before the filters, with the group's own conditions,
-        // counted only when the condition is true on none of the rows read (the
-        // gate is one-time: no scan otherwise).
+        // in the groups the rows read are in (a filter that keeps whole groups
+        // removes no row of theirs), counted only when the condition is true on
+        // none of the rows read (the gate is one-time: no scan otherwise).
         let mut before = Block::new(rows.from.clone());
         before.joins = rows.joins.clone();
         before.wheres = rows.wheres[written..].to_vec();
         before.wheres.push("pipette_read.m = 0".to_string());
         before.wheres.push("pipette_read.n > 0".to_string());
+        let kept: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| format!("{k} AS g{i}"))
+            .collect();
+        before.wheres.push(format!(
+            "({}) IN (SELECT {} FROM ({}) pipette_kept)",
+            keys.join(", "),
+            g.join(", "),
+            rows.render(&kept.join(", "), " ")
+        ));
         let sql = format!(
             "SELECT CASE WHEN pipette_before.r > 0 AND pipette_before.r * pipette_read.n >= {WHERE_NEVER_TRUE_EXPECTED} * pipette_before.t \
              THEN pipette_read.n ELSE 0 END AS k, pipette_read.n AS n, \
              concat(CASE WHEN pipette_read.g = 1 THEN 'its one group' ELSE concat('every one of the ', pipette_read.g, ' groups') END, \
-             '; the filters before the `group` removed every row it is true on (', pipette_before.r, ' of the ', pipette_before.t, ' rows they were given)') AS hint \
+             '; the filters before the `group` removed every row it is true on (', pipette_before.r, ' of the ', pipette_before.t, ' rows of those groups they were given)') AS hint \
              FROM (SELECT COALESCE(SUM(m), 0) AS m, COALESCE(SUM(c), 0) AS n, COUNT(*) AS g FROM (\
              SELECT COUNT(*) FILTER (WHERE p) AS m, COUNT(*) AS c FROM ({}) q GROUP BY {}) x) pipette_read \
              CROSS JOIN LATERAL ({}) pipette_before",
@@ -6538,6 +6645,8 @@ impl<'a> Cx<'a> {
             .trim()
             .to_string();
         let empty = if f == "count" { "0" } else { "null" };
+        // Kept only where the aggregate's column is read ([`where_answered`]).
+        self.wnt_pending.push(sql.clone());
         self.probe(
             "where_never_true",
             "fail",
@@ -7430,6 +7539,7 @@ impl<'a> Cx<'a> {
             }
             ExprKind::Path(path) => match self.lookup(rel, path) {
                 Found::Col(c, outer) => {
+                    self.read_cols.insert(c.id);
                     if let Some(keys) = &ctx.group_cols {
                         if !ctx.in_agg && (outer || !keys.contains(&c.id)) {
                             self.err(
@@ -10384,7 +10494,20 @@ impl<'a> Cx<'a> {
                 // or one the `where` passes over, is the data's).
                 // With no `where`, the grouped pass has a row for exactly the
                 // rows the path reaches a row from: its key says so at no cost.
-                c.present = match (&joined_as, filter, rel_path.is_some() && !ties.is_empty()) {
+                // After `filter lacks(shop)`, `sum(shop.purchase.amount) ?? 0` is
+                // the default by the program's own choice of rows: not counted.
+                let lacked = rel_path.as_ref().is_some_and(|(_, hops, _)| {
+                    self.lacked.iter().any(|l| {
+                        !l.is_empty()
+                            && l.len() <= hops.len()
+                            && l.iter().zip(hops.iter()).all(|(a, h)| *a == h.name)
+                    })
+                });
+                c.present = match (
+                    &joined_as,
+                    filter,
+                    rel_path.is_some() && !ties.is_empty() && !lacked,
+                ) {
                     (_, _, false) => None,
                     (Some(a), None, true) => Some(format!("{}.k0 IS NOT NULL", qi(a))),
                     _ => {
@@ -10645,6 +10768,43 @@ impl<'a> Cx<'a> {
             out.agg_null = true;
         }
         out
+    }
+}
+
+/// The relationship paths a filter keeps only the rows without: `lacks(shop)`
+/// or `not has(shop)`, alone or among `and`s, with no stage inside (a row
+/// that lacks some of its shops may have others). A leading name of the
+/// relation's rows (`lacks(area.shop)`) is left out.
+fn lacked_paths(e: &Expr, rel: &Rel, out: &mut Vec<Vec<String>>) {
+    let bare = |p: &Pipeline| match (&p.source.kind, p.stages.is_empty()) {
+        (SourceKind::Path(path), true) => {
+            let mut names: Vec<String> = path.iter().map(|i| i.name.clone()).collect();
+            if names.len() > 1 && rel.ents.iter().any(|en| en.qual == names[0]) {
+                names.remove(0);
+            }
+            Some(names)
+        }
+        _ => None,
+    };
+    match &e.kind {
+        ExprKind::Binary(BinOp::And, a, b) => {
+            lacked_paths(a, rel, out);
+            lacked_paths(b, rel, out);
+        }
+        ExprKind::Exists {
+            negated: true,
+            pipeline,
+        } => out.extend(bare(pipeline)),
+        ExprKind::Not(x) => {
+            if let ExprKind::Exists {
+                negated: false,
+                pipeline,
+            } = &x.kind
+            {
+                out.extend(bare(pipeline));
+            }
+        }
+        _ => {}
     }
 }
 
