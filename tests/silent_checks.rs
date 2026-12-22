@@ -1585,10 +1585,10 @@ fn a_where_true_on_no_row_withholds_the_answer() {
         JAN_FEB,
         vec![
             (
-                "pipette_read.n AS n",
+                "pipette_read.g AS n",
                 Ok(vec![vec![
                     Some("3"),
-                    Some("40"),
+                    Some("8"),
                     Some("3 of the 8 groups have 30 rows the condition is true on"),
                 ]]),
             ),
@@ -1598,6 +1598,8 @@ fn a_where_true_on_no_row_withholds_the_answer() {
     assert_eq!(out.status, "failed", "{out:#?}");
     let f = &out.failures[0];
     assert_eq!(f.kind, "where_never_true", "{f:#?}");
+    // Groups of groups: those with rows the condition is true on, of those returned.
+    assert_eq!((f.rows, f.of), (3, Some(8)), "{f:#?}");
     assert!(
         f.message.starts_with("the filter keeps `sold_on` in [2025-01-01, 2025-02-01) and the condition asks for `sold_on` in [2025-02-01, 2025-03-01), so `count() where sold_on >= date '2025-02-01' and sold_on < date '2025-03-01'` is 0 in every group; without that filter, 3 of the 8 groups have 30 rows the condition is true on"),
         "{}",
@@ -1613,8 +1615,8 @@ fn a_where_true_on_no_row_withholds_the_answer() {
         JAN_FEB,
         vec![
             (
-                "pipette_read.n AS n",
-                Ok(vec![vec![Some("0"), Some("40"), Some("8")]]),
+                "pipette_read.g AS n",
+                Ok(vec![vec![Some("0"), Some("8"), Some("8")]]),
             ),
             ("SELECT sale.store_id", Ok(vec![vec![Some("1")]])),
         ],
@@ -2419,7 +2421,23 @@ const SHOP: &str = r#"{"tables": [
     {"name": "k", "type": "int", "nullable": false},
     {"name": "doc", "type": "jsonb", "nullable": false, "json": {"sampled": 500, "paths": [
       {"path": ["flag"], "types": ["boolean"]},
-      {"path": ["n"], "types": ["number"]}]}}]}
+      {"path": ["n"], "types": ["number"]}]}}]},
+  {"name": "ev", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int", "nullable": false},
+    {"name": "k", "type": "int", "nullable": false},
+    {"name": "ts", "type": "timestamp with time zone"},
+    {"name": "t", "type": "timestamp without time zone"},
+    {"name": "t2", "type": "timestamp"},
+    {"name": "d", "type": "date"},
+    {"name": "code", "type": "text", "deterministic": false},
+    {"name": "code2", "type": "text"},
+    {"name": "r", "type": "real"},
+    {"name": "b", "type": "bigint"},
+    {"name": "i", "type": "integer"},
+    {"name": "doc", "type": "jsonb", "json": {"sampled": 100, "paths": [
+      {"path": ["items"], "types": ["array"]},
+      {"path": ["o"], "types": ["object"]},
+      {"path": ["v"], "types": ["number"]}]}}]}
 ]}"#;
 
 fn on_shop(src: &str) -> Output {
@@ -2727,4 +2745,215 @@ fn a_where_probe_counts_returned_groups_with_rows_the_condition_meets() {
         "{presence} / {}",
         before_branch(p)
     );
+}
+
+#[test]
+fn the_prover_reads_values_as_postgresql_compares_them() {
+    let mut wrong = Vec::new();
+    for (filter, cond, disjoint) in [
+        // A local time beside a column with a time zone is converted in the
+        // session's: in the hour a spring change skips (Los Angeles), 02:30 is
+        // 10:30 UTC, after 03:00's 10:00. No time of day is read there (the
+        // autumn's repeated hour keeps its order, but that is the zone's
+        // choice); midnights keep theirs. A `timestamp` that does not say
+        // `without time zone` may have one, and so may a function's value
+        // (`date_trunc` of a date is a `timestamptz`).
+        (
+            "ts < timestamp '2024-03-10 02:30'",
+            "ts >= timestamp '2024-03-10 03:00'",
+            false,
+        ),
+        (
+            "ts < timestamp '2024-11-03 01:30'",
+            "ts >= timestamp '2024-11-03 01:45'",
+            false,
+        ),
+        (
+            "t2 < timestamp '2024-03-10 02:30'",
+            "t2 >= timestamp '2024-03-10 03:00'",
+            false,
+        ),
+        (
+            "date_trunc('day', d) < timestamp '2024-03-10 02:30'",
+            "date_trunc('day', d) >= timestamp '2024-03-10 03:00'",
+            false,
+        ),
+        (
+            "date_trunc('hour', t) < timestamp '2024-03-10 02:30'",
+            "date_trunc('hour', t) >= timestamp '2024-03-10 03:00'",
+            false,
+        ),
+        ("ts < date '2024-03-10'", "ts >= date '2024-03-10'", true),
+        (
+            "ts < timestamp '2024-03-10 00:00'",
+            "ts >= date '2024-03-10'",
+            true,
+        ),
+        (
+            "ts + 1d < date '2024-03-10'",
+            "ts + 1d >= date '2024-03-10'",
+            true,
+        ),
+        ("t2 < date '2024-03-10'", "t2 >= date '2024-03-10'", true),
+        // Without a time zone a local time is the value; a date beside one too.
+        (
+            "t < timestamp '2024-03-10 02:30'",
+            "t >= timestamp '2024-03-10 03:00'",
+            true,
+        ),
+        (
+            "t + 1d < timestamp '2024-03-10 02:30'",
+            "t + 1d >= timestamp '2024-03-10 03:00'",
+            true,
+        ),
+        (
+            "d < timestamp '2024-03-10 02:30'",
+            "d >= timestamp '2024-03-10 03:00'",
+            true,
+        ),
+        // Only a literal PostgreSQL reads one way: '04-01-24' is 2024-04-01.
+        ("d < date '04-01-24'", "d >= date '2024-01-01'", false),
+        ("d < date '2024-1-5'", "d >= date '2024-01-05'", false),
+        (
+            "t < timestamp '2024-03-10 2:30'",
+            "t >= timestamp '2024-03-10 03:00'",
+            false,
+        ),
+        ("d < date '2024-01-05'", "d >= date '2024-01-05'", true),
+        // A `real` column: a comparison reads its literal as a `real`, a
+        // `between` as a double, so 0.1 is two values. One that is exactly a
+        // `real` is one.
+        ("r not between 0 and 0.1", "r in (0.05, 0.1)", false),
+        ("r between 0 and 0.1", "r > 0.1", false),
+        ("r = 0.1", "r = 0.2", false),
+        ("r between 0 and 0.1", "r > 0.5", true),
+        ("r > 0.5", "r <= 0.5", true),
+        ("r = 0.25", "r in (0.5, 2)", true),
+        // A json object or array is compared as json, where 7 is 7.0 and keys
+        // have no order.
+        (
+            "doc.items in ('[{\"p\":2}]', '[{\"p\":7}]')",
+            "doc.items in ('[{\"p\":1}]', '[{\"p\":7.0}]')",
+            false,
+        ),
+        (
+            "doc.o = '{\"a\":1,\"b\":2}'",
+            "doc.o = '{\"b\":2,\"a\":1}'",
+            false,
+        ),
+        ("doc.v = 1", "doc.v = 2", true),
+        // A nondeterministic collation may make any two texts one value.
+        ("code in ('1', '2')", "code in ('01', '3')", false),
+        ("code = 'a'", "code = 'b'", false),
+        ("lower(code) = 'a'", "lower(code) = 'b'", false),
+        ("code2 in ('1', '2')", "code2 in ('01', '3')", true),
+        // `floor` of an integer is a double: 2^53 + 1 is 2^53 there.
+        (
+            "floor(b) >= 9007199254740993",
+            "floor(b) <= 9007199254740992",
+            false,
+        ),
+        ("b >= 9007199254740993", "b <= 9007199254740992", true),
+        ("round(i) = 1", "round(i) = 2", true),
+    ] {
+        let src = format!("ev | filter {filter} | group k : n = count() where {cond}");
+        let out = on_shop(&src);
+        if probe(&out, "where_never_true").is_some() != disjoint {
+            wrong.push(format!("{src} (disjoint: {disjoint})"));
+        }
+    }
+    // A column named again is read as its own.
+    for (src, disjoint) in [
+        ("ev | derive rr = r | filter rr not between 0 and 0.1 | group k : n = count() where r in (0.05, 0.1)", false),
+        ("ev | derive rr = r | filter rr > 0.5 | group k : n = count() where r <= 0.5", true),
+        ("ev | derive w = ts | filter w < timestamp '2024-03-10 02:30' | group k : n = count() where ts >= timestamp '2024-03-10 03:00'", false),
+        ("ev | derive w = t | filter w < timestamp '2024-03-10 02:30' | group k : n = count() where t >= timestamp '2024-03-10 03:00'", true),
+        ("ev | derive fb = floor(b) | filter fb >= 9007199254740993 | group k : n = count() where fb <= 9007199254740992", false),
+        ("ev | derive c = lower(code) | filter c = 'a' | group k : n = count() where c = 'b'", false),
+        ("ev | derive c = lower(code2) | filter c = 'a' | group k : n = count() where c = 'b'", true),
+        // What a function makes of several columns is all of theirs: `coalesce`
+        // of a date and a `timestamptz` is a `timestamptz`, of an integer and a
+        // double a double.
+        ("ev | filter coalesce(d, ts) < timestamp '2024-03-10 02:30' | group k : n = count() where coalesce(d, ts) >= timestamp '2024-03-10 03:00'", false),
+        ("ev | filter coalesce(d, t) < timestamp '2024-03-10 02:30' | group k : n = count() where coalesce(d, t) >= timestamp '2024-03-10 03:00'", true),
+        ("ev | filter coalesce(b, r) >= 9007199254740993 | group k : n = count() where coalesce(b, r) <= 9007199254740992", false),
+        ("ev | filter coalesce(b, i) >= 9007199254740993 | group k : n = count() where coalesce(b, i) <= 9007199254740992", true),
+        // A column of a joined binding whose table column is not known:
+        // none of what is safe is assumed.
+        ("let e2 = ev | group kk = k : m = max(ts)\nev | join e2 as x on k = x.kk expect many_to_one | filter x.m < timestamp '2024-03-10 02:30' | group k : n = count() where x.m >= timestamp '2024-03-10 03:00'", false),
+        ("let e2 = ev | group kk = k : m = max(ts)\nev | join e2 as x on k = x.kk expect many_to_one | filter x.m < date '2024-03-10' | group k : n = count() where x.m >= date '2024-03-10'", true),
+        ("let e2 = ev | group kk = k : m = max(b)\nev | join e2 as x on k = x.kk expect many_to_one | filter x.m >= 9007199254740993 | group k : n = count() where x.m <= 9007199254740992", false),
+        ("let e2 = ev | group kk = k : m = max(b)\nev | join e2 as x on k = x.kk expect many_to_one | filter x.m >= 5 | group k : n = count() where x.m < 5", true),
+        ("let e2 = ev | group kk = k : m = min(code2)\nev | join e2 as x on k = x.kk expect many_to_one | filter x.m = 'a' | group k : n = count() where x.m = 'b'", false),
+    ] {
+        let out = on_shop(src);
+        if probe(&out, "where_never_true").is_some() != disjoint {
+            wrong.push(format!("{src} (disjoint: {disjoint})"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_long_list_compiles_in_time_linear_in_its_length() {
+    let list = |from: i64, n: i64| -> String {
+        (from..from + n)
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let cat = Catalog::from_json(SHOP).expect("catalog");
+    for src in [
+        // No aggregate's `where`: nothing to prove.
+        format!("ev | filter i not in ({}) | keep id", list(0, 10_000)),
+        // A `where` to prove against, either way round.
+        format!(
+            "ev | filter i not in ({}) | group k : n = count() where i in (1, 2, 3)",
+            list(0, 10_000)
+        ),
+        format!(
+            "ev | filter i in ({}) | group k : n = count() where i in ({})",
+            list(0, 10_000),
+            list(20_000, 10_000)
+        ),
+    ] {
+        let t = std::time::Instant::now();
+        let out = compile(&src, &cat, &Options::default());
+        let took = t.elapsed();
+        assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+        assert!(took.as_secs_f64() < 5.0, "{took:?} for {}", &src[..80]);
+        if let Some(p) = probe(&out, "where_never_true") {
+            // The sets are said briefly.
+            assert!(p.message.len() < 1500, "{}", p.message.len());
+        }
+    }
+}
+
+#[test]
+fn a_where_probe_reports_groups_with_rows_of_groups_read() {
+    let out = on_shop("ord | filter amount > 100 | group cust_id : n = count() where amount < 100");
+    let p = probe(&out, "where_never_true").expect("probe");
+    assert!(p.sql.contains("pipette_read.g AS n"), "{}", p.sql);
+}
+
+#[test]
+fn a_fallback_note_claims_a_value_only_where_the_column_is_the_default() {
+    let msg = |src: &str| fallback_on(&no_error(src))[0].message.clone();
+    let m = msg("region | derive s = sum(store.size) ?? 0 | keep name, s");
+    assert!(
+        m.contains("the answer's column `s` is 0 on every one"),
+        "{m}"
+    );
+    for src in [
+        "region | derive s = (sum(store.size) ?? 0) + 1 | keep name, s",
+        "region | derive s = coalesce(sum(store.size), 0) + 1 | keep name, s",
+    ] {
+        let m = msg(src);
+        assert!(
+            m.contains(
+                "the answer's column `s` is the same on every one: what its expression makes of 0"
+            ) && !m.contains("that one value"),
+            "{src}: {m}"
+        );
+    }
 }

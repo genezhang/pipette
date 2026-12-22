@@ -430,15 +430,38 @@ These checks exist because of answers that were silently wrong in evaluation run
     between a and b`, `x [not] in (literals)` and `x is [not] null`. An `and` meets its
     sides' sets; an `or` joins the sets of an expression both branches constrain. A
     condition that is an `or` needs every branch disproved.
-  - Numbers are compared exactly. On a column that is not an integer, a literal may have
-    at most 6 significant digits and 2 decimals, because a `real` or `money` column rounds
-    one with more and two such literals could round to one value. Dates and timestamps are
-    compared as times (a date is its midnight). Texts are compared for equality only, since
-    a range of texts depends on the collation, and two literals that a case- or
-    accent-insensitive collation, `char(n)` padding or a uuid's spelling could make one value
-    are taken as equal.
+  - A literal is read only as PostgreSQL compares it:
+    - Numbers are compared exactly. On a value that is not an integer, a literal may have
+      at most 6 significant digits and 2 decimals, because a `real` or `money` column
+      rounds one with more and two such literals could round to one value. `floor`,
+      `ceil`, `round` and `trunc` of an integer are doubles in PostgreSQL, which round
+      above 2^53, so any function's value but `abs`, `length`, `mod`, `coalesce`,
+      `nullif`, `greatest` and `least` counts as not an integer, as does a column whose
+      table column is not known (one of a joined pipeline).
+    - Beside a `real` column a comparison or a list reads a decimal literal as a `real`
+      (`CAST(0.1 AS real)`) but `between` reads it as a double, so 0.1 is two values: a
+      literal read as a `real` is taken only where it is one exactly (0.5, 2.25, 1000).
+    - Dates and timestamps are compared as times (a date is its midnight). Only the
+      full-width ISO form is read (`date '2024-04-01'`, `timestamp '2024-04-01 10:30[:00[.5]]'`);
+      PostgreSQL reads `date '04-01-24'` as 2024-04-01 under its default `DateStyle`.
+      Beside a `timestamp with time zone` (or a `timestamp` the catalog does not say is
+      `without time zone`, or a function's time: `date_trunc` of a date is one), a local
+      time is converted in the session's zone, and in the hour a spring change skips,
+      02:30 comes after 03:00 (Los Angeles, 2024-03-10: 10:30 and 10:00 UTC). There only
+      midnights are read, which keep their order; a time of day proves nothing. `pipette
+      catalog` writes the type PostgreSQL reports, so a catalog it made says which.
+    - Texts are compared for equality only, since a range of texts depends on the
+      collation, and two literals that a case- or accent-insensitive collation, `char(n)`
+      padding or a uuid's spelling could make one value are taken as equal. A column whose
+      collation is nondeterministic (ICU, `deterministic = false`: under numeric ordering
+      '01' is '1') may make any two texts one value: `pipette catalog` marks one
+      `"deterministic": false`, and no text is read beside a value made from it (`lower(code)`
+      too), nor, while the catalog has one, beside a value whose columns are not known. A
+      catalog without the field (all made before it) reads as deterministic, as
+      PostgreSQL's collations are unless declared otherwise.
   - Nothing is compared across types: a date with a string, or a json path read as a number
-    with the same path read as text.
+    with the same path read as text. A json object or array is compared as `jsonb`, where
+    `[7]` is `[7.0]` and an object's keys have no order: such a literal proves nothing.
   - An expression is the compiler's, compared as a tree, not as SQL text. A derived column is
     its expression, and a relationship's column read through the join a filter made is that
     column (`order.placed_at` in both). Each json path is its own value (`doc ->> 'kind'` is
@@ -500,7 +523,9 @@ These checks exist because of answers that were silently wrong in evaluation run
   - a per-row aggregate over a relationship (`count(orders where status = 'open')` reads each
     row's related rows whatever the filters before it);
   - a window;
-  - anything inside a sub-pipeline (`scalar(...)`, `has(...)`).
+  - anything inside a sub-pipeline (`scalar(...)`, `has(...)`);
+  - a contradiction whose groups a filter after the `group` removes (`... | filter feb >
+    0`): the answer is then empty, and the probe reads only the groups it returns.
 - **An answer column that is a path's default on every row** (`all_fallback`, a note).
   `categories | filter parent_category_id is null | derive units =
   sum(products.order_items.quantity) ?? 0` when products sit only in the sub-categories:
@@ -510,7 +535,7 @@ These checks exist because of answers that were silently wrong in evaluation run
   (`round(x ?? 0, 2)`; renamed by `keep`, or copied by `derive t = s`), and from none of at
   least 5 rows does the path reach a related row, the answer is returned with a note:
   "`sum(products.order_items.quantity)` reaches no related row from any of the 6 rows here,
-  so every one took `?? 0` and the answer's column `units` is that one value (a note: right
+  so every one took `?? 0` and the answer's column `units` is 0 on every one (a note: right
   when these rows have none, ...; if they should have some, the path reads the wrong rows,
   ...)". It is a note, not a failure, because the data cannot tell the wrong path from a
   filter that picks rows with none: `employees | filter department = 'support' | derive

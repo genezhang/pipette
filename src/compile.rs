@@ -67,7 +67,7 @@ pub struct Probe {
 pub const ALL_NULL_ROWS: u64 = 5;
 
 /// The fewest rows an answer column must have for an aggregate's default taken
-/// on every one, its path reaching no related row from any, to fail the answer
+/// on every one, its path reaching no related row from any, to be noted
 /// (`all_fallback`).
 pub const ALL_FALLBACK_ROWS: u64 = 5;
 
@@ -319,6 +319,15 @@ fn compile_program(
         nav_leaf: None,
         key_ids: HashMap::new(),
         col_keys: HashMap::new(),
+        key_flags: Vec::new(),
+        path_flags: HashMap::new(),
+        real_lits: HashSet::new(),
+        json_lits: HashSet::new(),
+        nondet_cat: cat
+            .tables
+            .iter()
+            .any(|t| t.columns.iter().any(|c| !c.deterministic)),
+        wheres_ahead: false,
         groups_info: Vec::new(),
         reads: Vec::new(),
         deps: Vec::new(),
@@ -486,6 +495,11 @@ fn fallback_answers(probes: &mut Vec<Probe>, cx: &Cx, rel: &Rel, names: &[String
         } else {
             format!("<what it comes to with {given}>")
         };
+        let same = if whole {
+            format!("is {given} on every one")
+        } else {
+            format!("is the same on every one: what its expression makes of {given}")
+        };
         // A group's column is written in the group.
         let write = if unit == "groups" {
             format!("`{name} = {value_of}` in the group, in place of the aggregate")
@@ -494,7 +508,7 @@ fn fallback_answers(probes: &mut Vec<Probe>, cx: &Cx, rel: &Rel, names: &[String
         };
         p.span = [span.0, span.1];
         p.message = format!(
-            "`{value}` reaches no related row from any of the {{hint}} {unit} here, so every one took `{policy}` and the answer's column `{name}` is that one value (a note: right when these {unit} have none, as a filter that keeps the ones without may mean; if they should have some, the path reads the wrong rows, as a parent's rows reached only through its children)"
+            "`{value}` reaches no related row from any of the {{hint}} {unit} here, so every one took `{policy}` and the answer's column `{name}` {same} (a note: right when these {unit} have none, as a filter that keeps the ones without may mean; if they should have some, the path reads the wrong rows, as a parent's rows reached only through its children)"
         );
         p.fixes = vec![
             "check the path: from these rows it reaches no related row at all (they may be reached another way, as a parent's rows through its children), or a filter before it may have kept only rows that have none".to_string(),
@@ -1179,6 +1193,20 @@ struct Cx<'a> {
     key_ids: HashMap<String, u32>,
     /// A derived column's key, its expression's (`None`: it has none).
     col_keys: HashMap<u32, Option<u32>>,
+    /// What each key's values are, by key ([`KeyFlags`]).
+    key_flags: Vec<KeyFlags>,
+    /// What each path's value is, by its span: its key's flags.
+    path_flags: HashMap<Span, KeyFlags>,
+    /// Literals read as a `real` (`CAST(0.1 AS real)`) beside a `real` column.
+    real_lits: HashSet<Span>,
+    /// Literals compared as json (`CAST('[1]' AS jsonb)`).
+    json_lits: HashSet<Span>,
+    /// The catalog has a text column whose collation is nondeterministic.
+    nondet_cat: bool,
+    /// A `group` after the stage being compiled has an aggregate with a
+    /// `where`, which the filter's conjuncts may contradict: only then are
+    /// their values worked out ([`Cx::where_never_true`]).
+    wheres_ahead: bool,
     /// Each `group` compiled, by [`GroupScope::gid`].
     groups_info: Vec<GroupInfo>,
     /// The columns expressions read, in order, until a stage or a column takes
@@ -1324,12 +1352,46 @@ fn dedup_atoms(atoms: &[Atom]) -> Vec<Atom> {
 type Cons = BTreeMap<u32, (VSet, String)>;
 
 /// A filter's top-level conjunct: its SQL, what it reads besides the row's
-/// columns, and the values it allows.
+/// columns, and the values it allows (worked out only where a `group` after
+/// it has an aggregate with a `where`, [`Cx::wheres_ahead`]).
 #[derive(Debug, Clone)]
 struct Part {
     sql: String,
     atoms: Vec<Atom>,
     cons: Option<Cons>,
+}
+
+/// What an expression's values are, beyond its type, as far as comparing
+/// them with a literal goes ([`Cx::lit`]). Each says what is safe; unknown is
+/// unsafe.
+#[derive(Debug, Clone, Copy)]
+struct KeyFlags {
+    /// A time compared without a zone: a date, a `timestamp without time
+    /// zone`, or one of them plus or minus a duration. Otherwise a local time
+    /// compared with it may be read in the session's zone, where the hour a
+    /// daylight-saving change skips or repeats does not keep its order.
+    plain: bool,
+    /// Text under a collation that may make different texts equal.
+    nondet: bool,
+    /// An integer PostgreSQL may compute as a double (`floor(i)`), or a value
+    /// of unknown origin.
+    inexact: bool,
+}
+
+impl KeyFlags {
+    const LITERAL: KeyFlags = KeyFlags {
+        plain: true,
+        nondet: false,
+        inexact: false,
+    };
+
+    fn and(self, o: KeyFlags) -> KeyFlags {
+        KeyFlags {
+            plain: self.plain && o.plain,
+            nondet: self.nondet || o.nondet,
+            inexact: self.inexact || o.inexact,
+        }
+    }
 }
 
 /// What a path compiled to, for its key ([`Cx::expr_key`]).
@@ -1980,6 +2042,17 @@ fn wrapped(src: &str, span: Span) -> bool {
         }
     }
     false
+}
+
+/// An aggregate with a `where` in `e` (outside sub-pipelines).
+fn has_agg_where(e: &Expr) -> bool {
+    matches!(
+        &e.kind,
+        ExprKind::Agg {
+            filter: Some(_),
+            ..
+        }
+    ) || sub_exprs(e).into_iter().any(has_agg_where)
 }
 
 /// The expressions directly inside `e`, aggregate arguments and conditions
@@ -5102,9 +5175,10 @@ impl<'a> Cx<'a> {
     /// `sum(products.order_items.quantity) ?? 0` on rows from none of which the
     /// path reaches a related row: every row takes the default. The probe
     /// counts the rows (or groups, `groups`) and those the path reaches a row
-    /// from (`present`); it fails, with the rows, when there are at least
-    /// [`ALL_FALLBACK_ROWS`] and the path reaches nothing from any. Kept only
-    /// where the default is an answer column ([`fallback_answers`]).
+    /// from (`present`); it is noted, with the rows, when there are at least
+    /// [`ALL_FALLBACK_ROWS`] and the path reaches nothing from any (a note, not
+    /// a failure: a filter that keeps rows with none gives the same numbers).
+    /// Kept only where the default is an answer column ([`fallback_answers`]).
     fn fallback_probe(&mut self, block: &Block, span: Span, present: &str, groups: bool) {
         let sql = format!(
             "SELECT CASE WHEN COUNT(*) >= {ALL_FALLBACK_ROWS} AND COUNT(*) FILTER (WHERE p) = 0 THEN COUNT(*) ELSE 0 END AS k, \
@@ -5167,7 +5241,9 @@ impl<'a> Cx<'a> {
         let answer = std::mem::replace(&mut self.answer, top);
         let lacked = std::mem::take(&mut self.lacked);
         self.pipe_level += 1;
+        let ahead = self.wheres_ahead;
         let rel = self.pipeline_stages(p, encl, top);
+        self.wheres_ahead = ahead;
         self.pipe_level -= 1;
         (self.window_ok, self.saw_window) = (ok, saw);
         self.answer = answer;
@@ -5271,6 +5347,9 @@ impl<'a> Cx<'a> {
                 }
             }
             let ents_before = rel.ents.len();
+            self.wheres_ahead = p.stages[i + 1..].iter().any(|s| {
+                matches!(&s.kind, StageKind::Group { aggs, .. } if aggs.iter().any(|(_, e)| has_agg_where(e)))
+            });
             rel = self.stage(rel, st);
             match &st.kind {
                 // The right side's rows: those of a table the join brought in.
@@ -5597,8 +5676,10 @@ impl<'a> Cx<'a> {
                     })
                     .collect();
                 let parts = parts.filter(|_| self.depth == 0).map(|mut ps| {
-                    for (p, l) in ps.iter_mut().zip(&leaves) {
-                        p.cons = self.constraints(l);
+                    if self.wheres_ahead {
+                        for (p, l) in ps.iter_mut().zip(&leaves) {
+                            p.cons = self.constraints(l);
+                        }
                     }
                     ps
                 });
@@ -6964,7 +7045,11 @@ impl<'a> Cx<'a> {
                 None => "other values in each of its branches".to_string(),
             }
         );
-        let text = unparen(self.src.get(e.span.0..e.span.1).unwrap_or(f).trim()).to_string();
+        let mut text = unparen(self.src.get(e.span.0..e.span.1).unwrap_or(f).trim()).to_string();
+        // A list of thousands is not quoted whole.
+        if text.chars().count() > 120 {
+            text = text.chars().take(100).collect::<String>() + " …";
+        }
         self.where_probes.push(WhereProbe {
             gid: self.group.gid,
             span: e.span,
@@ -7087,7 +7172,7 @@ impl<'a> Cx<'a> {
                     (b, a, flip(op))
                 };
                 let (k, dom, text) = self.keyed(x)?;
-                let set = VSet::compare(dom, sym, self.lit(dom, x, lit)?)?;
+                let set = VSet::compare(dom, sym, self.lit(dom, x, k, lit)?)?;
                 Some(BTreeMap::from([(k, (set, text))]))
             }
             ExprKind::Call { name, args }
@@ -7097,7 +7182,7 @@ impl<'a> Cx<'a> {
                     return None;
                 };
                 let (k, dom, text) = self.keyed(x)?;
-                let (lo, hi) = (self.lit(dom, x, lo)?, self.lit(dom, x, hi)?);
+                let (lo, hi) = (self.lit(dom, x, k, lo)?, self.lit(dom, x, k, hi)?);
                 let set = VSet::between(dom, lo, hi, name.name == "not between")?;
                 Some(BTreeMap::from([(k, (set, text))]))
             }
@@ -7107,7 +7192,8 @@ impl<'a> Cx<'a> {
                 negated,
             } => {
                 let (k, dom, text) = self.keyed(expr)?;
-                let lits: Option<Vec<Lit>> = list.iter().map(|l| self.lit(dom, expr, l)).collect();
+                let lits: Option<Vec<Lit>> =
+                    list.iter().map(|l| self.lit(dom, expr, k, l)).collect();
                 let set = VSet::one_of(dom, lits?, *negated)?;
                 Some(BTreeMap::from([(k, (set, text))]))
             }
@@ -7137,27 +7223,34 @@ impl<'a> Cx<'a> {
         Some((k, dom, text))
     }
 
-    /// A literal compared with `x`, in `x`'s domain: a number with a number, a
-    /// date or timestamp with a time, a string with a text; never across them.
-    fn lit(&self, dom: Dom, x: &Expr, l: &Expr) -> Option<Lit> {
+    /// A literal compared with `x` (key `k`), in `x`'s domain: a number with
+    /// a number, a date or timestamp with a time, a string with a text; never
+    /// across them. Only one PostgreSQL compares as it is read here: not one
+    /// compared as json; a decimal read as a `real` only where it is one
+    /// exactly (`between` reads it as a double); a time of day only beside a
+    /// time without a zone; a text only under a deterministic collation.
+    fn lit(&self, dom: Dom, x: &Expr, k: u32, l: &Expr) -> Option<Lit> {
+        if self.json_lits.contains(&l.span) {
+            return None;
+        }
+        let flags = self.key_flags[k as usize];
         let text = self.src.get(l.span.0..l.span.1)?.trim().to_string();
-        let exact = self.span_types.get(&x.span) == Some(&Type::Int);
+        let exact = self.span_types.get(&x.span) == Some(&Type::Int) && !flags.inexact;
+        let real = self.real_lits.contains(&l.span);
+        let num = |d: Dec| (!real || d.is_real()).then(|| Lit::Val(Val::Num(d), text.clone()));
         match (dom, literal(l)?) {
-            (Dom::Num, (neg, ExprKind::Int(v))) => Some(Lit::Val(
-                Val::Num(Dec::parse(
-                    neg != (*v < 0),
-                    &v.unsigned_abs().to_string(),
-                    exact,
-                )?),
-                text,
-            )),
-            (Dom::Num, (neg, ExprKind::Num(n))) => {
-                Some(Lit::Val(Val::Num(Dec::parse(neg, n, exact)?), text))
-            }
+            (Dom::Num, (neg, ExprKind::Int(v))) => num(Dec::parse(
+                neg != (*v < 0),
+                &v.unsigned_abs().to_string(),
+                exact,
+            )?),
+            (Dom::Num, (neg, ExprKind::Num(n))) => num(Dec::parse(neg, n, exact)?),
             (Dom::Time, (false, ExprKind::Typed(kind, t))) => {
-                Some(Lit::Val(Val::Time(parse_time(kind, t)?), t.clone()))
+                let v = parse_time(kind, t)?;
+                let midnight = v[3..].iter().all(|x| *x == 0);
+                (midnight || flags.plain).then(|| Lit::Val(Val::Time(v), t.clone()))
             }
-            (Dom::Text, (false, ExprKind::Str(s))) => Some(Lit::Text(s.clone())),
+            (Dom::Text, (false, ExprKind::Str(s))) if !flags.nondet => Some(Lit::Text(s.clone())),
             _ => None,
         }
     }
@@ -7167,40 +7260,61 @@ impl<'a> Cx<'a> {
     /// relationship's column as [`Cx::path_keys`] holds it, a literal, an
     /// operator or a function of keyed operands. `None` for what has no fixed
     /// value per row: an aggregate, a window, a sub-query, a volatile function.
+    /// What its values are ([`KeyFlags`]) is kept with it, from its paths up.
     fn expr_key(&mut self, e: &Expr) -> Option<u32> {
-        let text = match &e.kind {
-            ExprKind::Path(_) => match self.path_keys.get(&e.span)? {
-                PathKey::Col(id) => match self.col_keys.get(id) {
-                    Some(k) => return *k,
-                    None => format!("c{id}"),
-                },
-                PathKey::Leaf(l) => l.clone(),
-            },
-            ExprKind::Int(v) => format!("i{v}"),
-            ExprKind::Num(n) => format!("n{n}"),
-            ExprKind::Str(t) => format!("s{t:?}"),
-            ExprKind::Bool(b) => format!("b{b}"),
-            ExprKind::Null => "null".to_string(),
-            ExprKind::Duration(n, u) => format!("d{n}{u}"),
-            ExprKind::Typed(k, t) => format!("t{k}:{t:?}"),
-            ExprKind::Not(x) => format!("not({})", self.expr_key(x)?),
-            ExprKind::Neg(x) => format!("neg({})", self.expr_key(x)?),
+        let (text, flags) = match &e.kind {
+            ExprKind::Path(_) => {
+                let flags = self
+                    .path_flags
+                    .get(&e.span)
+                    .copied()
+                    .unwrap_or_else(|| self.unknown_flags());
+                match self.path_keys.get(&e.span)? {
+                    PathKey::Col(id) => match self.col_keys.get(id) {
+                        Some(k) => return *k,
+                        None => (format!("c{id}"), flags),
+                    },
+                    PathKey::Leaf(l) => (l.clone(), flags),
+                }
+            }
+            ExprKind::Int(v) => (format!("i{v}"), KeyFlags::LITERAL),
+            ExprKind::Num(n) => (format!("n{n}"), KeyFlags::LITERAL),
+            ExprKind::Str(t) => (format!("s{t:?}"), KeyFlags::LITERAL),
+            ExprKind::Bool(b) => (format!("b{b}"), KeyFlags::LITERAL),
+            ExprKind::Null => ("null".to_string(), KeyFlags::LITERAL),
+            ExprKind::Duration(n, u) => (format!("d{n}{u}"), KeyFlags::LITERAL),
+            ExprKind::Typed(k, t) => (format!("t{k}:{t:?}"), KeyFlags::LITERAL),
+            ExprKind::Not(x) => {
+                let k = self.expr_key(x)?;
+                (format!("not({k})"), self.key_flags[k as usize])
+            }
+            ExprKind::Neg(x) => {
+                let k = self.expr_key(x)?;
+                (format!("neg({k})"), self.key_flags[k as usize])
+            }
             ExprKind::Binary(op, a, b) => {
-                format!("{op:?}({},{})", self.expr_key(a)?, self.expr_key(b)?)
+                let (a, b) = (self.expr_key(a)?, self.expr_key(b)?);
+                let f = self.key_flags[a as usize].and(self.key_flags[b as usize]);
+                (format!("{op:?}({a},{b})"), f)
             }
             ExprKind::IsNull { expr, negated } => {
-                format!("isnull{negated}({})", self.expr_key(expr)?)
+                let k = self.expr_key(expr)?;
+                (format!("isnull{negated}({k})"), self.key_flags[k as usize])
             }
             ExprKind::InList {
                 expr,
                 list,
                 negated,
             } => {
-                let mut t = format!("in{negated}({}", self.expr_key(expr)?);
+                let k = self.expr_key(expr)?;
+                let mut f = self.key_flags[k as usize];
+                let mut t = format!("in{negated}({k}");
                 for l in list {
-                    t.push_str(&format!(",{}", self.expr_key(l)?));
+                    let k = self.expr_key(l)?;
+                    f = f.and(self.key_flags[k as usize]);
+                    t.push_str(&format!(",{k}"));
                 }
-                t + ")"
+                (t + ")", f)
             }
             ExprKind::Call { name, args } => {
                 if (name.name == "->" || name.name == "->>") && self.path_keys.contains_key(&e.span)
@@ -7208,28 +7322,56 @@ impl<'a> Cx<'a> {
                     let PathKey::Leaf(l) = &self.path_keys[&e.span] else {
                         return None;
                     };
-                    l.clone()
+                    let flags = self
+                        .path_flags
+                        .get(&e.span)
+                        .copied()
+                        .unwrap_or_else(|| self.unknown_flags());
+                    (l.clone(), flags)
                 } else {
                     let f = name.name.to_ascii_lowercase();
                     if VOLATILE.iter().any(|v| f.contains(v)) {
                         return None;
                     }
+                    let mut flags = KeyFlags::LITERAL;
                     let mut t = format!("f{f}(");
                     for a in args {
-                        t.push_str(&format!("{},", self.expr_key(a)?));
+                        let k = self.expr_key(a)?;
+                        flags = flags.and(self.key_flags[k as usize]);
+                        t.push_str(&format!("{k},"));
                     }
-                    t + ")"
+                    // A function's time may have a zone of its own (`date_trunc`
+                    // of a date is a `timestamptz`); a few keep their arguments'.
+                    if !matches!(f.as_str(), "coalesce" | "nullif" | "greatest" | "least") {
+                        flags.plain = false;
+                    }
+                    // `floor(i)` of an integer is a double, rounded past 2^53;
+                    // only these keep an integer an integer.
+                    if !matches!(
+                        f.as_str(),
+                        "coalesce" | "nullif" | "greatest" | "least" | "abs" | "length" | "mod"
+                    ) {
+                        flags.inexact = true;
+                    }
+                    (t + ")", flags)
                 }
             }
             ExprKind::Case { arms, otherwise } => {
+                let mut flags = KeyFlags::LITERAL;
                 let mut t = "case(".to_string();
                 for (w, v) in arms {
-                    t.push_str(&format!("{},{};", self.expr_key(w)?, self.expr_key(v)?));
+                    let (w, v) = (self.expr_key(w)?, self.expr_key(v)?);
+                    flags = flags
+                        .and(self.key_flags[w as usize])
+                        .and(self.key_flags[v as usize]);
+                    t.push_str(&format!("{w},{v};"));
                 }
                 if let Some(o) = otherwise {
-                    t.push_str(&format!("else {}", self.expr_key(o)?));
+                    let o = self.expr_key(o)?;
+                    flags = flags.and(self.key_flags[o as usize]);
+                    t.push_str(&format!("else {o}"));
                 }
-                t + ")"
+                (t + ")", flags)
             }
             ExprKind::InLast { .. }
             | ExprKind::Agg { .. }
@@ -7238,7 +7380,15 @@ impl<'a> Cx<'a> {
             | ExprKind::Scalar(_) => return None,
         };
         let n = self.key_ids.len() as u32;
-        Some(*self.key_ids.entry(text).or_insert(n))
+        let k = *self.key_ids.entry(text).or_insert(n);
+        if k == n {
+            self.key_flags.push(flags);
+        } else {
+            // The same tree: what is unsafe in either reading stays unsafe.
+            let f = &mut self.key_flags[k as usize];
+            *f = f.and(flags);
+        }
+        Some(k)
     }
 
     /// An alias of a probe's own that no table, binding or alias of `sqls` is.
@@ -7372,7 +7522,7 @@ impl<'a> Cx<'a> {
         // value, i.e. whether a group returned has rows the condition is true
         // on once the conjuncts that contradict it are lifted.
         let sql = format!(
-            "SELECT {ex}.hit AS k, {rd}.n AS n, \
+            "SELECT {ex}.hit AS k, {rd}.g AS n, \
              concat(CASE WHEN {rd}.g = 1 THEN 'its one group has ' \
              ELSE concat({ex}.hit, ' of the ', {rd}.g, CASE WHEN {ex}.hit = 1 THEN ' groups has ' ELSE ' groups have ' END) END, \
              {ex}.r, CASE WHEN {ex}.r = 1 THEN ' row' ELSE ' rows' END, ' the condition is true on') AS hint \
@@ -8060,19 +8210,46 @@ impl<'a> Cx<'a> {
         );
     }
 
+    /// The table column `c` is the value of, if it is one.
+    fn column_of(&self, rel: &Rel, c: &CExpr) -> Option<&crate::catalog::Column> {
+        let (t, col) = match (&c.base, &c.origin) {
+            (Some((t, col)), _) => (t.as_str(), col.as_str()),
+            (None, Some((e, col))) => (rel.ents.get(*e)?.table.as_str(), col.as_str()),
+            _ => return None,
+        };
+        self.cat.table(t)?.columns.iter().find(|x| x.name == col)
+    }
+
     /// The value of a column declared `real`.
     fn single(&self, rel: &Rel, c: &CExpr) -> bool {
-        let at = match (&c.base, &c.origin) {
-            (Some((t, col)), _) => Some((t.as_str(), col.as_str())),
-            (None, Some((e, col))) => rel.ents.get(*e).map(|en| (en.table.as_str(), col.as_str())),
-            _ => None,
-        };
-        at.is_some_and(|(t, col)| {
-            self.cat
-                .table(t)
-                .and_then(|t| t.columns.iter().find(|x| x.name == col))
-                .is_some_and(|x| x.single)
-        })
+        self.column_of(rel, c).is_some_and(|x| x.single)
+    }
+
+    /// What a value of unknown origin is: none of what [`KeyFlags`] says is safe.
+    fn unknown_flags(&self) -> KeyFlags {
+        KeyFlags {
+            plain: false,
+            nondet: self.nondet_cat,
+            inexact: true,
+        }
+    }
+
+    /// What a path's value `c` is: its table column's, else unknown. A json
+    /// field read as text has the database's collation.
+    fn path_flags_of(&self, rel: &Rel, c: &CExpr, json: bool) -> KeyFlags {
+        match self.column_of(rel, c) {
+            // `coalesce(i, f)` is a double if `f` is one, whatever its type here.
+            Some(x) => KeyFlags {
+                plain: !x.zoned,
+                nondet: !x.deterministic,
+                inexact: x.ty != Type::Int,
+            },
+            None if json => KeyFlags {
+                nondet: false,
+                ..self.unknown_flags()
+            },
+            None => self.unknown_flags(),
+        }
     }
 
     fn comparable(&mut self, a: &CExpr, b: &CExpr, span: Span) {
@@ -8211,6 +8388,7 @@ impl<'a> Cx<'a> {
         }
         // What this compile finds, not an earlier one of the same span.
         self.path_keys.remove(&e.span);
+        self.path_flags.remove(&e.span);
         let c = self.expr_at(rel, e, ctx);
         // A json path read as a typed field compiles its `->>` chain first,
         // under the same span: the outermost expression, compiled last, is the
@@ -8222,7 +8400,16 @@ impl<'a> Cx<'a> {
                 if let Some(id) = json_field_id(rel, e) {
                     self.path_keys
                         .insert(e.span, PathKey::Leaf(format!("j{id}")));
+                    let f = self.path_flags_of(rel, &c, true);
+                    self.path_flags.insert(e.span, f);
                 }
+            }
+        }
+        if let Some(k) = self.path_keys.get(&e.span) {
+            if matches!(e.kind, ExprKind::Path(_)) {
+                let json = matches!(k, PathKey::Leaf(l) if l.starts_with('j'));
+                let f = self.path_flags_of(rel, &c, json);
+                self.path_flags.insert(e.span, f);
             }
         }
         if self
@@ -8528,13 +8715,19 @@ impl<'a> Cx<'a> {
                     if self.single(rel, &a) && real_lit(r) {
                         b.sql = format!("CAST({} AS real)", b.sql);
                         b.prec = 7;
+                        self.real_lits.insert(r.span);
                     } else if self.single(rel, &b) && real_lit(l) {
                         a.sql = format!("CAST({} AS real)", a.sql);
                         a.prec = 7;
+                        self.real_lits.insert(l.span);
                     }
                 }
                 let json_pair = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Same)
                     && (as_json_pair(&mut a, &mut b) || as_json_pair(&mut b, &mut a));
+                if json_pair {
+                    // Compared as json, where 1 is 1.0 and keys have no order.
+                    self.json_lits.extend([l.span, r.span]);
+                }
                 if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Same) && !json_pair {
                     let o = match op {
                         BinOp::Eq => "=",
@@ -8893,10 +9086,12 @@ impl<'a> Cx<'a> {
                         v.prec = 7;
                         v.ty = Type::Json;
                         v.is_str_lit = None;
+                        self.json_lits.insert(item.span);
                     }
                     if self.single(rel, &c) && real_lit(item) {
                         v.sql = format!("CAST({} AS real)", v.sql);
                         v.prec = 7;
+                        self.real_lits.insert(item.span);
                     }
                     if !json_items {
                         self.comparable(&c, &v, item.span);
@@ -11633,7 +11828,8 @@ fn lacked_paths(e: &Expr, rel: &Rel, out: &mut Vec<Vec<String>>) {
 
 /// The `??` default of a literal (or `coalesce(x, <literal>)`) that, with
 /// literals only, makes `e`: the spans of its value and of its default. Where
-/// every row takes the default, such a column is that one value.
+/// every row takes the default, such a column is the same on every row: the
+/// default, or what `e` makes of it.
 fn fallback_only(e: &Expr) -> Option<(Span, Span)> {
     let literal = |x: &Expr| {
         matches!(

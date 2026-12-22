@@ -1280,8 +1280,8 @@ fn an_aggregates_where_that_no_row_it_reads_meets_is_an_error() {
     assert_eq!(out.status, "failed", "{out:#?}");
     let f = &out.failures[0];
     assert_eq!(f.kind, "where_never_true", "{f:#?}");
-    // The groups returned that have rows the condition is true on.
-    assert_eq!(f.rows, 3, "{f:#?}");
+    // The groups returned that have rows the condition is true on, of those returned.
+    assert_eq!((f.rows, f.of), (3, Some(12)), "{f:#?}");
     assert!(
         f.message.ends_with(
             "without that filter, 3 of the 12 groups have 15 rows the condition is true on"
@@ -1746,4 +1746,97 @@ fn where_never_true_reads_the_rows_of_each_group_returned() {
         "skew | filter v < 10 | group k : n = count(), big = count() where v >= 10 | filter k = 'a' | keep k, n, big",
     );
     assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+#[test]
+fn a_where_probe_reads_times_and_texts_as_the_server_compares_them() {
+    let Some(live) = Live::new("zonecoll", 1) else {
+        return;
+    };
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    let icu = db
+        .query("SELECT 1 FROM pg_catalog.pg_collation WHERE collprovider = 'i' LIMIT 1")
+        .is_ok_and(|r| !r.rows.is_empty());
+    let coll = if icu {
+        "CREATE COLLATION num_nd (provider = icu, locale = 'und-u-kn-true', deterministic = false);"
+    } else {
+        eprintln!("no ICU collation: the text half of zonecoll did not run");
+        ""
+    };
+    let code = if icu { "text COLLATE num_nd" } else { "text" };
+    live.exec(&format!(
+        "{coll} CREATE TABLE ev (id int PRIMARY KEY, k int NOT NULL, ts timestamptz NOT NULL, \
+         t timestamp NOT NULL, code {code} NOT NULL, code2 text NOT NULL); \
+         INSERT INTO ev VALUES (1, 0, '2024-03-10 10:15+00', '2024-03-10 02:15', '1', '1'), \
+         (2, 1, '2024-03-10 09:00+00', '2024-03-10 01:00', '2', '2'), \
+         (3, 0, '2024-03-10 12:00+00', '2024-03-10 04:00', '3', '3'), \
+         (4, 1, '2024-03-10 13:00+00', '2024-03-10 05:00', '3', '3'); \
+         INSERT INTO ev SELECT g, g % 2, timestamptz '2024-03-11 12:00+00', timestamp '2024-03-11 04:00', '3', '3' \
+         FROM generate_series(5, 16) g"
+    ));
+    let def = introspect(&mut db, &live.schema, 20).expect("introspect");
+    let col = |n: &str| {
+        def.tables
+            .iter()
+            .find(|t| t.name == "ev")
+            .and_then(|t| t.columns.iter().find(|c| c.name == n))
+            .cloned()
+            .expect("column")
+    };
+    // The catalog says what the server compares by.
+    assert_eq!(col("ts").ty, "timestamp with time zone");
+    assert_eq!(col("t").ty, "timestamp without time zone");
+    assert_eq!(col("code").deterministic, !icu);
+    assert!(col("code2").deterministic);
+    // Its values are not listed either: a literal spelled unlike them may match.
+    assert_eq!(col("code").values.is_none(), icu, "{:?}", col("code"));
+    assert!(col("code2").values.is_some(), "{:?}", col("code2"));
+    let catalog = Catalog::from_def(def.clone()).expect("catalog");
+    let ev = catalog.table("ev").expect("ev");
+    assert!(ev.column("ts").is_some_and(|c| c.zoned));
+    assert!(ev.column("t").is_some_and(|c| !c.zoned));
+    let run_in = |src: &str| {
+        let mut db = PgDatabase::connect(&live.conn).expect("connect");
+        // Where 02:30 on 2024-03-10 does not exist and is read as 10:30 UTC.
+        db.query("SET TimeZone = 'America/Los_Angeles'")
+            .expect("time zone");
+        let opts = RunOptions {
+            schema: Some(live.schema.clone()),
+            ..RunOptions::default()
+        };
+        run(&mut db, src, &catalog, &opts)
+    };
+    // 10:15 UTC is before 02:30 there and after 03:00: one row is both.
+    let out = run_in(
+        "ev | filter ts < timestamp '2024-03-10 02:30' | group k : late = count() where ts >= timestamp '2024-03-10 03:00' | sort k",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [
+            [Some("0".to_string()), Some("1".to_string())],
+            [Some("1".to_string()), Some("0".to_string())]
+        ]
+    );
+    // Without a zone the times are what they say: none is both.
+    let out = run_in(
+        "ev | filter t < timestamp '2024-03-10 02:30' | group k : late = count() where t >= timestamp '2024-03-10 03:00'",
+    );
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    // Under a numeric collation '01' is '1'.
+    if icu {
+        let out = run_in(
+            "ev | filter code in ('1', '2') | group k : n = count() where code in ('01', '3') | sort k",
+        );
+        assert_eq!(out.status, "ok", "{out:#?}");
+        assert_eq!(
+            out.rows,
+            [
+                [Some("0".to_string()), Some("1".to_string())],
+                [Some("1".to_string()), Some("0".to_string())]
+            ]
+        );
+    }
+    let out = run_in("ev | filter code2 in ('1', '2') | group k : n = count() where code2 = '3'");
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
 }

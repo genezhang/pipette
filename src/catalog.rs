@@ -100,10 +100,20 @@ pub struct ColumnDef {
     /// A json / jsonb column's key paths, as a sample of its values showed them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json: Option<JsonShape>,
+    /// `false`: a text column whose collation is nondeterministic (an ICU
+    /// collation declared `deterministic = false`), under which texts that
+    /// differ can be equal ('01' and '1' with numeric ordering). Left out, as
+    /// PostgreSQL's collations are unless one is declared so: deterministic.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub deterministic: bool,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 /// The most values of a json column `pipette catalog` samples by default.
@@ -280,6 +290,13 @@ pub struct Column {
     /// Declared `real`: a single-precision value, which a decimal literal
     /// equals only when the literal is read at the same precision.
     pub single: bool,
+    /// A timestamp column that may hold instants (`timestamp with time zone`,
+    /// or a type that does not say `without time zone`): a local time compared
+    /// with it is converted in the session's zone, where a time skipped or
+    /// repeated by a daylight-saving change does not keep its order.
+    pub zoned: bool,
+    /// Its collation compares texts by their characters ([`ColumnDef::deterministic`]).
+    pub deterministic: bool,
     /// A json column's sampled key paths; `None` when the catalog has none.
     pub json: Option<JsonShape>,
 }
@@ -357,6 +374,9 @@ impl Catalog {
                         c.ty.to_lowercase().split('(').next().unwrap_or("").trim(),
                         "real" | "float4"
                     ),
+                    zoned: Type::parse(&c.ty) == Type::Timestamp
+                        && !c.ty.to_lowercase().contains("without time zone"),
+                    deterministic: c.deterministic,
                     // Structure only means something on a json column.
                     json: c.json.clone().filter(|_| Type::parse(&c.ty) == Type::Json),
                 })

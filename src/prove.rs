@@ -6,7 +6,7 @@
 //! less, so an empty intersection is a proof.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// What the values of an expression are compared as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +57,33 @@ impl Dec {
             frac,
         })
     }
+
+    /// Exactly a `real` (single precision): an integer or a quarter whose
+    /// odd part has at most 24 bits, so `CAST(<it> AS real)` and the double
+    /// a `between` reads are the same value.
+    pub(crate) fn is_real(&self) -> bool {
+        let quarters = match self.frac.as_str() {
+            "" => 0,
+            "25" => 1,
+            "5" => 2,
+            "75" => 3,
+            _ => return false,
+        };
+        if self.int.len() > 30 {
+            return false;
+        }
+        let Ok(int) = (if self.int.is_empty() { "0" } else { &self.int }).parse::<u128>() else {
+            return false;
+        };
+        let mut q = int * 4 + quarters;
+        if q == 0 {
+            return true;
+        }
+        while q % 2 == 0 {
+            q /= 2;
+        }
+        q < 1 << 24
+    }
 }
 
 impl Ord for Dec {
@@ -85,22 +112,24 @@ impl PartialOrd for Dec {
 
 /// A date (`date '2025-01-31'`, its midnight) or a timestamp (`timestamp
 /// '2025-01-31 10:30[:00[.123456]]'`): year, month, day, hour, minute, second,
-/// microsecond.
+/// microsecond. Only that form, every field of its full width, which
+/// PostgreSQL reads one way whatever its `DateStyle` ('04-01-24' is
+/// 2024-04-01 there, not the year 4).
 pub(crate) fn parse_time(kind: &str, text: &str) -> Option<[i64; 7]> {
     let (day, time) = match text.find([' ', 'T']) {
         Some(i) => (&text[..i], Some(&text[i + 1..])),
         None => (text, None),
     };
     let ymd: Vec<&str> = day.split('-').collect();
-    let num = |s: &str| -> Option<i64> {
-        (!s.is_empty() && s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit()))
+    let field = |s: &str, width: usize| -> Option<i64> {
+        (s.len() == width && s.bytes().all(|b| b.is_ascii_digit()))
             .then(|| s.parse().ok())
             .flatten()
     };
     let [y, m, d] = ymd.as_slice() else {
         return None;
     };
-    let (y, m, d) = (num(y)?, num(m)?, num(d)?);
+    let (y, m, d) = (field(y, 4)?, field(m, 2)?, field(d, 2)?);
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
@@ -110,11 +139,16 @@ pub(crate) fn parse_time(kind: &str, text: &str) -> Option<[i64; 7]> {
         ("timestamp", Some(t)) => {
             let (hms, micro) = t.split_once('.').unwrap_or((t, ""));
             let parts: Vec<&str> = hms.split(':').collect();
-            if !(2..=3).contains(&parts.len()) || micro.len() > 6 {
+            // A fraction is of seconds: '10:30.5' is 00:10:30.5 there.
+            let fraction = t.contains('.');
+            if !(2..=3).contains(&parts.len())
+                || micro.len() > 6
+                || (fraction && (micro.is_empty() || parts.len() != 3))
+            {
                 return None;
             }
             for (i, p) in parts.iter().enumerate() {
-                out[3 + i] = num(p)?;
+                out[3 + i] = field(p, 2)?;
             }
             if !micro.is_empty() {
                 if !micro.bytes().all(|b| b.is_ascii_digit()) {
@@ -216,6 +250,92 @@ impl Run {
     }
 }
 
+/// Lower bounds in order: none first; at one value, an included one first.
+fn lo_cmp(a: &Option<Lim>, b: &Option<Lim>) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, _) => Ordering::Less,
+        (_, None) => Ordering::Greater,
+        (Some(a), Some(b)) => a.v.cmp(&b.v).then(b.incl.cmp(&a.incl)),
+    }
+}
+
+/// Upper bounds in order: none last; at one value, an excluded one first.
+fn hi_cmp(a: &Option<Lim>, b: &Option<Lim>) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, _) => Ordering::Greater,
+        (_, None) => Ordering::Less,
+        (Some(a), Some(b)) => a.v.cmp(&b.v).then(a.incl.cmp(&b.incl)),
+    }
+}
+
+/// The same values as disjoint intervals in order, those that meet or touch
+/// merged: what [`VSet::intersect`] walks in step.
+fn normalize(mut runs: Vec<Run>) -> Vec<Run> {
+    runs.retain(|r| !r.is_empty());
+    runs.sort_by(|a, b| lo_cmp(&a.lo, &b.lo));
+    let mut out: Vec<Run> = Vec::with_capacity(runs.len());
+    for r in runs {
+        if let Some(cur) = out.last_mut() {
+            let meets = match (&cur.hi, &r.lo) {
+                (None, _) | (_, None) => true,
+                (Some(h), Some(l)) => match l.v.cmp(&h.v) {
+                    Ordering::Less => true,
+                    Ordering::Equal => h.incl || l.incl,
+                    Ordering::Greater => false,
+                },
+            };
+            if meets {
+                if hi_cmp(&r.hi, &cur.hi) == Ordering::Greater {
+                    cur.hi = r.hi;
+                }
+                continue;
+            }
+        }
+        out.push(r);
+    }
+    out
+}
+
+/// What may equal some text of a set. Texts that may be equal: a case- or
+/// accent-insensitive collation, `char(n)`'s padding, a uuid's or a
+/// `citext`'s spelling may make two different literals one value. Compared by
+/// their ASCII letters and digits, lower case; any other letter may be equal
+/// to anything. (A nondeterministic collation may make any two texts equal: no
+/// text compared under one is read, `Cx::lit`.) Looked up in constant time.
+struct Fuzzy {
+    any: bool,
+    wild: bool,
+    keys: HashSet<String>,
+}
+
+fn letters(s: &str) -> String {
+    s.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+impl Fuzzy {
+    fn of(set: &BTreeSet<String>) -> Fuzzy {
+        Fuzzy {
+            any: !set.is_empty(),
+            wild: set.iter().any(|t| !t.is_ascii()),
+            keys: set
+                .iter()
+                .filter(|t| t.is_ascii())
+                .map(|t| letters(t))
+                .collect(),
+        }
+    }
+
+    /// Some text of the set may equal `t`.
+    fn meets(&self, t: &str) -> bool {
+        self.any && (self.wild || !t.is_ascii() || self.keys.contains(&letters(t)))
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Vals {
     /// A union of intervals.
@@ -232,25 +352,31 @@ pub(crate) struct VSet {
     vals: Vals,
 }
 
-/// Texts that may be equal: a case- or accent-insensitive collation,
-/// `char(n)`'s padding, a uuid's or a `citext`'s spelling may make two
-/// different literals one value. Compared by their ASCII letters and digits,
-/// lower case; any other letter may be equal to anything.
+/// Two texts that may be equal ([`Fuzzy`]), one pair at a time.
+#[cfg(test)]
 fn may_equal(a: &str, b: &str) -> bool {
-    if !a.is_ascii() || !b.is_ascii() {
-        return true;
-    }
-    let n = |s: &str| -> String {
-        s.chars()
-            .filter(char::is_ascii_alphanumeric)
-            .map(|c| c.to_ascii_lowercase())
-            .collect()
-    };
-    n(a) == n(b)
+    !a.is_ascii() || !b.is_ascii() || letters(a) == letters(b)
 }
 
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Items for a message: six, and how many more.
+fn listed(items: impl Iterator<Item = String>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut more = 0;
+    for t in items {
+        if out.len() < 6 {
+            out.push(t);
+        } else {
+            more += 1;
+        }
+    }
+    if more > 0 {
+        out.push(format!("… and {more} more"));
+    }
+    out.join(", ")
 }
 
 impl VSet {
@@ -344,18 +470,72 @@ impl VSet {
         }
     }
 
-    /// `x in (lits)` (`not in`: none of them).
+    /// `x in (lits)` (`not in`: none of them). Sorted once, not met one by
+    /// one: a list of thousands costs its sort.
     pub(crate) fn one_of(dom: Dom, lits: Vec<Lit>, negated: bool) -> Option<VSet> {
-        let mut out: Option<VSet> = None;
-        for l in lits {
-            let s = VSet::compare(dom, if negated { "<>" } else { "=" }, l)?;
-            out = Some(match out {
-                None => s,
-                Some(o) if negated => o.intersect(&s)?,
-                Some(o) => o.union(&s)?,
-            });
+        if lits.is_empty() {
+            return None;
         }
-        out
+        let vals = match dom {
+            Dom::Text => {
+                let set: Option<BTreeSet<String>> = lits
+                    .into_iter()
+                    .map(|l| match l {
+                        Lit::Text(s) => Some(s),
+                        Lit::Val(..) => None,
+                    })
+                    .collect();
+                Vals::Text {
+                    but: negated,
+                    set: set?,
+                }
+            }
+            Dom::Num | Dom::Time => {
+                let mut pts: Vec<(Val, String)> = Vec::with_capacity(lits.len());
+                for l in lits {
+                    match (dom, l) {
+                        (Dom::Num, Lit::Val(v @ Val::Num(_), t))
+                        | (Dom::Time, Lit::Val(v @ Val::Time(_), t)) => pts.push((v, t)),
+                        _ => return None,
+                    }
+                }
+                pts.sort_by(|a, b| a.0.cmp(&b.0));
+                pts.dedup_by(|a, b| a.0 == b.0);
+                let lim = |(v, text): &(Val, String), incl| {
+                    Some(Lim {
+                        v: v.clone(),
+                        incl,
+                        text: text.clone(),
+                    })
+                };
+                Vals::Runs(if negated {
+                    let mut runs = Vec::with_capacity(pts.len() + 1);
+                    let mut lo = None;
+                    for p in &pts {
+                        runs.push(Run {
+                            lo,
+                            hi: lim(p, false),
+                        });
+                        lo = lim(p, false);
+                    }
+                    runs.push(Run { lo, hi: None });
+                    runs
+                } else {
+                    pts.iter()
+                        .map(|p| Run {
+                            lo: lim(p, true),
+                            hi: lim(p, true),
+                        })
+                        .collect()
+                })
+            }
+            Dom::Any => return None,
+        };
+        Some(VSet {
+            dom,
+            null: false,
+            vals,
+        })
     }
 
     /// The values both allow; `None` across domains.
@@ -364,20 +544,31 @@ impl VSet {
             return None;
         }
         let vals = match (&self.vals, &o.vals) {
-            (Vals::Runs(a), Vals::Runs(b)) => Vals::Runs(
-                a.iter()
-                    .flat_map(|x| b.iter().map(move |y| x.intersect(y)))
-                    .filter(|r| !r.is_empty())
-                    .collect(),
-            ),
-            (Vals::Text { but: false, set: a }, Vals::Text { but: false, set: b }) => Vals::Text {
-                but: false,
-                set: a
-                    .iter()
-                    .filter(|x| b.iter().any(|y| may_equal(x, y)))
-                    .cloned()
-                    .collect(),
-            },
+            // In step along both, each in order: linear, not every pair.
+            (Vals::Runs(a), Vals::Runs(b)) => {
+                let (a, b) = (normalize(a.clone()), normalize(b.clone()));
+                let (mut i, mut j) = (0, 0);
+                let mut out = Vec::new();
+                while i < a.len() && j < b.len() {
+                    let x = a[i].intersect(&b[j]);
+                    if !x.is_empty() {
+                        out.push(x);
+                    }
+                    if hi_cmp(&a[i].hi, &b[j].hi) == Ordering::Less {
+                        i += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                Vals::Runs(out)
+            }
+            (Vals::Text { but: false, set: a }, Vals::Text { but: false, set: b }) => {
+                let b = Fuzzy::of(b);
+                Vals::Text {
+                    but: false,
+                    set: a.iter().filter(|x| b.meets(x)).cloned().collect(),
+                }
+            }
             (Vals::Text { but: false, set: a }, Vals::Text { but: true, set: x })
             | (Vals::Text { but: true, set: x }, Vals::Text { but: false, set: a }) => Vals::Text {
                 but: false,
@@ -402,7 +593,9 @@ impl VSet {
             return None;
         }
         let vals = match (&self.vals, &o.vals) {
-            (Vals::Runs(a), Vals::Runs(b)) => Vals::Runs(a.iter().chain(b).cloned().collect()),
+            (Vals::Runs(a), Vals::Runs(b)) => {
+                Vals::Runs(normalize(a.iter().chain(b).cloned().collect()))
+            }
             (Vals::Text { but: false, set: a }, Vals::Text { but: false, set: b }) => Vals::Text {
                 but: false,
                 set: a.union(b).cloned().collect(),
@@ -410,14 +603,13 @@ impl VSet {
             // Every text but those `x` holds, and `a`'s: what may equal one of
             // `a`'s is allowed.
             (Vals::Text { but: false, set: a }, Vals::Text { but: true, set: x })
-            | (Vals::Text { but: true, set: x }, Vals::Text { but: false, set: a }) => Vals::Text {
-                but: true,
-                set: x
-                    .iter()
-                    .filter(|t| !a.iter().any(|y| may_equal(t, y)))
-                    .cloned()
-                    .collect(),
-            },
+            | (Vals::Text { but: true, set: x }, Vals::Text { but: false, set: a }) => {
+                let a = Fuzzy::of(a);
+                Vals::Text {
+                    but: true,
+                    set: x.iter().filter(|t| !a.meets(t)).cloned().collect(),
+                }
+            }
             (Vals::Text { but: true, set: a }, Vals::Text { but: true, set: b }) => Vals::Text {
                 but: true,
                 set: a.intersection(b).cloned().collect(),
@@ -447,22 +639,53 @@ impl VSet {
             Vals::Runs(r) if r.iter().any(|x| x.lo.is_none() && x.hi.is_none()) => {
                 vec![if self.null { "anything" } else { "not null" }.to_string()]
             }
-            Vals::Runs(r) => r
-                .iter()
-                .filter(|x| !x.is_empty())
-                .map(Run::phrase)
-                .collect(),
+            Vals::Runs(r) => {
+                let r: Vec<&Run> = r.iter().filter(|x| !x.is_empty()).collect();
+                let point = |x: &Run| matches!((&x.lo, &x.hi), (Some(l), Some(h)) if l.v == h.v);
+                // Every value but some: `(.., a) (a, b) .. (z, ..)`.
+                let holes: Option<Vec<String>> =
+                    (r.len() >= 2 && r[0].lo.is_none() && r[r.len() - 1].hi.is_none())
+                        .then(|| {
+                            r.windows(2)
+                                .map(|w| match (&w[0].hi, &w[1].lo) {
+                                    (Some(h), Some(l)) if h.v == l.v && !h.incl && !l.incl => {
+                                        Some(h.text.clone())
+                                    }
+                                    _ => None,
+                                })
+                                .collect()
+                        })
+                        .flatten();
+                if r.len() >= 2 && r.iter().all(|x| point(x)) {
+                    let items = r
+                        .iter()
+                        .filter_map(|x| x.lo.as_ref().map(|l| l.text.clone()));
+                    vec![format!("in ({})", listed(items))]
+                } else if let Some(h) = holes {
+                    vec![if h.len() == 1 {
+                        format!("<> {}", h[0])
+                    } else {
+                        format!("not in ({})", listed(h.into_iter()))
+                    }]
+                } else {
+                    let mut parts: Vec<String> = r.iter().take(6).map(|x| x.phrase()).collect();
+                    if r.len() > 6 {
+                        parts.push(format!("… {} more", r.len() - 6));
+                    }
+                    parts
+                }
+            }
             Vals::Text { but: true, set } if set.is_empty() => {
                 vec![if self.null { "anything" } else { "not null" }.to_string()]
             }
             Vals::Text { but, set } => {
-                let items: Vec<String> = set.iter().map(|s| quote(s)).collect();
-                match (but, items.as_slice()) {
-                    (_, []) => Vec::new(),
-                    (false, [one]) => vec![format!("= {one}")],
-                    (true, [one]) => vec![format!("<> {one}")],
-                    (false, _) => vec![format!("in ({})", items.join(", "))],
-                    (true, _) => vec![format!("not in ({})", items.join(", "))],
+                let items = || set.iter().map(|s| quote(s));
+                match (but, set.len()) {
+                    (_, 0) => Vec::new(),
+                    (false, 1) => vec![format!("= {}", listed(items()))],
+                    (true, 1) => vec![format!("<> {}", listed(items()))],
+                    (false, _) => vec![format!("in ({})", listed(items()))],
+                    (true, _) => vec![format!("not in ({})", listed(items()))],
                 }
             }
         };
@@ -517,9 +740,23 @@ mod tests {
 
     #[test]
     fn times_read_dates_as_midnight() {
+        // Only the full-width ISO form: PostgreSQL reads '04-01-24' as 2024-04-01.
+        for t in [
+            "2025-2-1",
+            "04-01-24",
+            "24-04-01",
+            "20240401",
+            "2024-04-01 2:30",
+        ] {
+            assert!(parse_time("timestamp", t).is_none(), "{t}");
+        }
+        // A fraction is of seconds ('10:30.5' is 00:10:30.5), and a zone is
+        // not read by a `timestamp`.
+        assert!(parse_time("timestamp", "2025-02-01 10:30.5").is_none());
+        assert!(parse_time("timestamp", "2025-02-01 10:30:00+05").is_none());
         assert_eq!(
-            parse_time("date", "2025-2-1"),
-            parse_time("date", "2025-02-01")
+            parse_time("timestamp", "2025-02-01T10:30"),
+            parse_time("timestamp", "2025-02-01 10:30:00")
         );
         assert_eq!(
             parse_time("timestamp", "2025-02-01 00:00"),
@@ -663,5 +900,81 @@ mod tests {
         assert!(n.union(&d).is_none());
         assert!(VSet::compare(Dom::Num, "=", Lit::Text("5".into())).is_none());
         assert!(VSet::compare(Dom::Time, "=", num("5")).is_none());
+    }
+
+    #[test]
+    fn a_text_set_meets_what_may_equal_one_of_its_texts() {
+        let texts = ["a", "A", "a ", "b", "x-1", "x1", "é", "e", "", "Delivered"];
+        for n in 0..texts.len() {
+            let set: BTreeSet<String> = texts[..n].iter().map(|t| t.to_string()).collect();
+            let f = Fuzzy::of(&set);
+            for t in texts {
+                assert_eq!(
+                    f.meets(t),
+                    set.iter().any(|y| may_equal(t, y)),
+                    "{t:?} against {set:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_lists_are_sorted_once() {
+        let n = |i: i64| num(&i.to_string());
+        let lits = |r: std::ops::Range<i64>| r.map(n).collect::<Vec<_>>();
+        let t = std::time::Instant::now();
+        let a = VSet::one_of(Dom::Num, lits(0..50_000), true).unwrap();
+        let b = VSet::one_of(Dom::Num, lits(25_000..75_000), false).unwrap();
+        let c = VSet::one_of(Dom::Num, lits(0..50_000), false).unwrap();
+        assert!(!a.intersect(&b).unwrap().is_empty());
+        assert!(a.intersect(&c).unwrap().is_empty());
+        assert!(!b.union(&c).unwrap().intersect(&a).unwrap().is_empty());
+        assert!(t.elapsed().as_secs_f64() < 5.0, "{:?}", t.elapsed());
+        assert_eq!(c.phrase(), "in (0, 1, 2, 3, 4, 5, … and 49994 more)");
+        assert_eq!(
+            VSet::one_of(Dom::Num, lits(3..5), true).unwrap().phrase(),
+            "not in (3, 4)"
+        );
+        assert_eq!(cmp(Dom::Num, "<>", n(3)).phrase(), "<> 3");
+    }
+
+    #[test]
+    fn intervals_merge_where_they_meet() {
+        let n = |s: &str| num(s);
+        // [1, 2) and [2, 3] meet at 2; (1, 2) and (2, 3) leave it out.
+        let a = cmp(Dom::Num, ">=", n("1"))
+            .intersect(&cmp(Dom::Num, "<", n("2")))
+            .unwrap();
+        let b = cmp(Dom::Num, ">=", n("2"))
+            .intersect(&cmp(Dom::Num, "<=", n("3")))
+            .unwrap();
+        assert_eq!(a.union(&b).unwrap().phrase(), "in [1, 3]");
+        let two = cmp(Dom::Num, "=", n("2"));
+        assert!(a
+            .union(&b)
+            .unwrap()
+            .intersect(&two)
+            .is_some_and(|x| !x.is_empty()));
+        let c = cmp(Dom::Num, ">", n("1"))
+            .intersect(&cmp(Dom::Num, "<", n("2")))
+            .unwrap();
+        let d = cmp(Dom::Num, ">", n("2"))
+            .intersect(&cmp(Dom::Num, "<", n("3")))
+            .unwrap();
+        assert!(c
+            .union(&d)
+            .unwrap()
+            .intersect(&two)
+            .is_some_and(|x| x.is_empty()));
+        // Overlapping runs, in any order, are one.
+        let e = VSet::one_of(Dom::Num, vec![n("5"), n("1"), n("5"), n("3")], false).unwrap();
+        assert_eq!(e.phrase(), "in (1, 3, 5)");
+    }
+
+    #[test]
+    fn a_real_is_a_short_binary_fraction() {
+        let real = |s: &str| Dec::parse(false, s, true).unwrap().is_real();
+        assert!(real("0.5") && real("2.25") && real("1000") && real("16777216") && real("0"));
+        assert!(!real("0.1") && !real("0.05") && !real("16777217") && !real("0.3"));
     }
 }
