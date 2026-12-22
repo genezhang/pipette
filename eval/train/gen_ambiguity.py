@@ -2,7 +2,8 @@
 """The ambiguity set: questions with two readings that give different answers, and clear controls.
 
     eval "$(python3 bird/setup_bird.py env ROOT)"
-    [PIPETTE_EVAL_DB_USER=pipette_reader] python3 train/gen_ambiguity.py --schemas bird/train/schemas --prefix bt_ --out bird/ambiguity \\
+    python3 bird/setup_bird.py reader ROOT      # once: the role the queries run as
+    python3 train/gen_ambiguity.py --schemas bird/train/schemas --prefix bt_ --out bird/ambiguity \\
         --backend openai-compat --model qwen4-35b --openai-base-url http://HOST:PORT/v1 \\
         [--per-call 6] [--calls 1] [--only db1,db2] [--concurrency 2]
 
@@ -11,7 +12,7 @@ told about Pipette or `readings`) is asked for questions an analyst might really
 reasonable readings, each reading with a reference PostgreSQL query, and for as many clear questions
 with one reference query. Training databases only: never BIRD dev, Mini-Dev or LiveSQLBench.
 
-An ambiguous question is kept only when both reference queries run (as the read-only role, with the
+An ambiguous question is kept only when both reference queries run (as `pipette_reader`, or $PIPETTE_EVAL_DB_USER, with the
 statement timeout), each returns 1 to 200 rows that are not all NULL (nor a lone 0), and the two answers DIFFER on
 the data under the rule that scores them (sets of rows, numbers by value). Any question whose query
 rounds without the question saying so is dropped, and so is a tie at the top whose readings are not
@@ -148,7 +149,7 @@ def audit(backend, schema_text, rec):
 
 def parse(text):
     """The well-formed items of a reply, and how many lines looked like an item and were not one.
-    An item has either `sql` (a clear question) or two `readings`, whatever its `kind` says."""
+    An item is a "clear" question with `sql`, or one of another kind with two `readings`."""
     def filled(d, *keys):
         return isinstance(d, dict) and all(isinstance(d.get(k), str) and d[k].strip() for k in keys)
     out, bad = [], 0
@@ -158,6 +159,7 @@ def parse(text):
             continue
         try:
             d = json.loads(line)
+            json.dumps(d, ensure_ascii=False).encode()      # an unpaired surrogate cannot be run or written
         except ValueError:
             bad += line[0] in "{[}]\""
             continue
@@ -174,8 +176,10 @@ def parse(text):
 
 def rounds_unasked(question, sql):
     """The query rounds and the question does not say so: a right, unrounded answer would not match."""
-    return (re.search(r"\b(round|trunc)\s*\(", sql, re.I) is not None
-            and re.search(r"round|decimal|nearest|whole (number|percent)|truncat", question, re.I) is None)
+    scale = r"(numeric|decimal)\s*\(\s*\d+\s*,\s*\d+\s*\)"      # ::numeric(10,2), cast(x as decimal(5,1))
+    return (re.search(r"\b(round|trunc|ceil|ceiling|floor)\s*\(|(::|\bas)\s*" + scale, sql, re.I) is not None
+            and re.search(r"\brounded\b|\b(round|rounding) (it |them |each |the \w+ )?(to|up|down|off)\b|\bdecimals?\b"
+                          r"|\bnearest\b|\bwhole (number|percent|year|dollar)|\btruncat", question, re.I) is None)
 
 
 def tie_readings_ok(readings):
@@ -233,6 +237,11 @@ def main():
     base_env["PGUSER"] = os.environ.get("PIPETTE_EVAL_DB_USER") or "pipette_reader"
     only = set(filter(None, a.only.split(",")))
     dbs = sorted(f[:-5] for f in os.listdir(a.schemas) if f.endswith(".json") and (not only or f[:-5] in only))
+    if dbs:
+        check = run_eval.run_executor(gold_cmd, "select 1", dict(base_env, PGDATABASE=a.prefix + dbs[0]))
+        if check.get("status") != "ok":
+            sys.exit("cannot query %s%s as %s: %s\n(create the role with: python3 bird/setup_bird.py reader ROOT)"
+                     % (a.prefix, dbs[0], base_env["PGUSER"], check.get("diagnostic", "")[:300]))
     rnd = random.Random(a.seed)
     jobs = []
     for db in dbs:
@@ -286,24 +295,26 @@ def main():
         base = {"set": db, "schema": os.path.relpath(spath, HARNESS), "dbname": a.prefix + db,
                 "ordered": False, "compare": "set", "float_tolerance": 1e-05}
         n_amb = n_clear = 0
-        for k, d in enumerate(items):
+
+        def one(k, d):
+            nonlocal n_amb, n_clear
             q = d["question"].strip()
-            if "readings" not in d:
+            if d.get("readings") is None:
                 n_clear += 1
                 if rounds_unasked(q, d["sql"]):
                     drop("clear: rounds without saying so")
-                    continue
+                    return
                 rows, why = answer(d["sql"], env)
                 if why:
                     drop("clear: " + why)
-                    continue
+                    return
                 rec = dict(base, id="amb_%s_%d_c%d" % (db, c, k), category="clear", question=q,
                            ambiguous=False, gold_sql=d["sql"].strip().rstrip(";"), gold_rows=rows)
             else:
                 n_amb += 1
                 if any(rounds_unasked(q, rd["sql"]) for rd in d["readings"]):
                     drop("ambiguous: rounds without saying so")
-                    continue
+                    return
                 readings, used, bad = [], set(), None
                 for rd in d["readings"]:
                     rows, why = answer(rd["sql"], env)
@@ -314,7 +325,7 @@ def main():
                                      "sql": rd["sql"].strip().rstrip(";"), "gold_rows": rows})
                 if bad:
                     drop(bad)
-                    continue
+                    return
                 # The rule run_eval.py scores with: readings that differ only in repeated rows
                 # would both match either answer.
                 same, _ = scoring.compare(readings[0]["gold_rows"], readings[1]["gold_rows"], base["ordered"],
@@ -322,10 +333,10 @@ def main():
                                           float_tolerance=base["float_tolerance"])
                 if same:
                     drop("ambiguous: the readings agree on this data")
-                    continue
+                    return
                 if d.get("kind") == "ties_at_top" and not tie_readings_ok(readings):
                     drop("ambiguous: the tie readings are not N rows and N rows with ties")
-                    continue
+                    return
                 rec = dict(base, id="amb_%s_%d_a%d" % (db, c, k), category=str(d.get("kind", "?")), question=q,
                            ambiguous=True, readings=readings, gold_sql=readings[0]["sql"],
                            gold_rows=readings[0]["gold_rows"])
@@ -336,15 +347,22 @@ def main():
                     with lock:
                         report["audit_errors"] += 1
                     drop(("ambiguous" if rec["ambiguous"] else "clear") + ": the audit gave no verdict")
-                    continue
+                    return
                 if not ok:
                     drop(("ambiguous" if rec["ambiguous"] else "clear") + ": failed the audit")
                     with lock:
                         report.setdefault("audit_failed", []).append({"id": rec["id"], **verdict})
-                    continue
+                    return
             with lock:
                 kept.append(rec)
                 report["kept_ambiguous" if rec["ambiguous"] else "kept_clear"] += 1
+
+        for k, d in enumerate(items):
+            try:
+                one(k, d)
+            except Exception as e:      # noqa: BLE001 - one bad item must not lose the run
+                drop("item error: " + type(e).__name__)
+                print("item failed", db, c, k, repr(e)[:200], flush=True)
         with lock:
             report["proposed_ambiguous"] += n_amb
             report["proposed_clear"] += n_clear

@@ -168,13 +168,17 @@ def t_gen_ambiguity(env, tmp):
     good = [{"kind": "clear", "question": "q", "sql": "select 1"}, {"kind": "period", "question": "q", "readings": two}]
     bad = [{"kind": "clear", "question": "q", "readings": two}, {"kind": "clear", "question": ["q"], "sql": "s"},
            {"kind": "clear", "question": "q", "sql": ["s"]}, {"kind": "period", "question": "q", "readings": two[:1]},
-           {"kind": "period", "question": "q", "readings": [{"name": "a", "sql": 1}, two[1]]}, ["x"]]
+           {"kind": "period", "question": "q", "readings": [{"name": "a", "sql": 1}, two[1]]}, ["x"],
+           {"kind": "clear", "question": "q \ud83d", "sql": "select 1"}]
     text = "```\n" + "\n".join(json.dumps(x) for x in good + bad) + '\n{"kind": "clear", "quest\n```\nDone.'
     items, malformed = g.parse(text)
     assert items == good and malformed == len(bad) + 1, (items, malformed)
     assert g.rounds_unasked("What share were late?", "select round(avg(x), 2) from t")
     assert not g.rounds_unasked("What share were late, to 2 decimals?", "select round(avg(x), 2) from t")
     assert not g.rounds_unasked("How many rounds?", "select count(*) from ground")
+    assert g.rounds_unasked("What was the average in the first round?", "select round(avg(x), 1) from t")
+    assert g.rounds_unasked("What is the average?", "select avg(x)::numeric(10, 2) from t")
+    assert not g.rounds_unasked("What is the average, rounded to the nearest euro?", "select round(avg(x)) from t")
     exact = {"sql": "select x from t order by n desc, x limit 2", "gold_rows": [["a"], ["b"]]}
     tied = {"sql": "select x from t where n >= (select n from t order by n desc offset 1 limit 1)",
             "gold_rows": [["a"], ["b"], ["c"]]}
