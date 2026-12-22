@@ -3,7 +3,8 @@
 
     python sft.py --data train.jsonl --model ~/models/qwen35-4b --out runs/p1-4b [--epochs 2] [--full]
     python sft.py --data train.jsonl --model ... --check-only     # tokenise and report, no GPU work
-    python sft.py --data train.jsonl --model Qwen/Qwen4-35B-A3B-FP8 --out runs/p1-35b --limit 2000
+    python sft.py --data train.jsonl --model Qwen/Qwen4-35B-A3B-FP8 --tokenizer <snapshot>/tokenizer-compat \\
+        --out runs/p1-35b --limit 2000
 
 A mixture-of-experts model (Qwen4-35B-A3B) gets LoRA on attention and on each layer's shared expert,
 not on the routed experts; an FP8 checkpoint is loaded through transformers' fine-grained FP8

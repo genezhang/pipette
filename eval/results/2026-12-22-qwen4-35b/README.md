@@ -4,36 +4,48 @@ A mixture-of-experts model of about 3B active parameters per token, LoRA-trained
 machine (Ryzen AI Max+ 395, 128 GB unified memory). Thinking off, temperature 0, at most 3 turns.
 "Correct" counts answers right on the first try or after a repair turn; "wrong, silent" is an answer
 that ran and was wrong; "failed" is no answer. p is an exact two-sided sign test on the questions
-where the two runs differ; 76 tests are reported here, so a single p just under 0.05 is weak
+where the two runs differ; 80 tests are reported here, so a single p just under 0.05 is weak
 evidence. The 4B runs are in `../2026-12-16-small-model/`.
 
 ## What the runs show
 
 1. **On ordinary questions, trained SQL is better than trained Pipette.** On BIRD dev it is right on
    72.5% against 66.3% (p < 0.001) and silently wrong less often (27.4% against 31.8%, p < 0.001).
-   The clean suite says the same. The two were trained on the same questions, and training improved
-   SQL there (p = 0.007) but not measurably Pipette against its own untrained score with the
-   reference in the prompt (p = 0.13). At 4B the two languages had tied.
+   The clean suite says the same. At 4B the two languages had tied on BIRD dev. Pipette did gain from
+   training: P1 beats the untrained model with the reference, on the same compiler (67.1% against
+   64.5%, p = 0.029).
 2. **On the same questions over JSON columns, the order changes.** Moving some columns of BIRD dev's
    tables into JSON cost trained SQL 7.6 points and trained Pipette 1.1. Pipette is then silently
-   wrong less often (28.3% against 33.0%, p < 0.001); its lead in correct answers, 68.3% against
-   66.6%, is not significant (p = 0.22).
-3. **The JSON training data worked where the JSON looks like the training data.** P3 beats P1, the
-   same model without that data, on the JSON questions (p = 0.013). It does not on LiveSQLBench
-   (p = 0.65), whose JSON was not made by our tool.
+   wrong less often (28.3% against 33.0%, p < 0.001) and fails more often (3.3% against 0.4%,
+   p < 0.001); its lead in correct answers, 68.3% against 66.6%, is not significant (p = 0.22).
+3. **The JSON training data probably helped where the JSON looks like the training data.** P3 beats
+   P1, the same model without that data, on the JSON-column set (p = 0.040; p = 0.013 on the questions
+   that need a JSON path). It does not on LiveSQLBench (p = 0.65), whose JSON was not made by our tool.
 4. **On LiveSQLBench, Pipette is silently wrong less often and fails more.** 50.0% silent against
    71.2% for trained SQL (p < 0.001), with 23.1% failed against 4.8%; correct answers do not differ
-   significantly. Training made SQL worse there (24.0% against 31.7% untrained, p = 0.009). About a
+   significantly. The gap remains when SQL gets the strict checks (64.4% silent, p < 0.001). About a
    quarter correct is not usable accuracy in either language.
 5. **Failing on every unstated null policy does not pay for SQL.** Strict checks lowered BIRD
-   accuracy (70.8% against 72.5%, p = 0.002) without fewer silent errors. On LiveSQLBench they turned
-   some silent errors into failures (64.4% against 71.2% silent, p = 0.038).
+   accuracy (70.8% against 72.5%, p = 0.002) without fewer silent errors. On LiveSQLBench there is weak
+   evidence that they turned some silent errors into failures (64.4% against 71.2% silent, p = 0.038).
+
+What these runs cannot say:
+
+- **How much training changed SQL.** The untrained runs' prompts carry the benchmark's answer
+  conventions (which columns to return, one row on ties, follow the hint exactly) and the trained
+  runs' prompts do not. So S3's 72.5% against 69.5% on BIRD dev and 24.0% against 31.7% on
+  LiveSQLBench mix training with the prompt. Pipette's comparisons with the untrained model have the
+  same difference. P3 against S3 does not: their prompts differ only in the language's name and in
+  how the schema is written.
+- **Whether the language or its checks make the difference on JSON columns.** P3's programs pass
+  Pipette's checks and get their messages; S3 sees only database errors. SQL with checks was not run
+  on that set.
 
 ## Runs
 
 | Name | Language | Trained on | Examples |
 |---|---|---|---|
-| Untrained | both | nothing; the Pipette prompt carries the language reference | |
+| Untrained | both | nothing; both prompts carry the benchmark's answer conventions, and the Pipette prompt the language reference | |
 | P1 | Pipette | 3,600 of the questions the 4B models trained on (BIRD train and coverage questions) | 4,011 |
 | P3 | Pipette | P1's data, and 1,584 BIRD train questions on databases with JSON columns | 5,739 |
 | S3 | SQL | the same questions as P3 | 5,390 |
@@ -56,8 +68,8 @@ except the strict checks.
 | Build | Differs by | Pipette runs |
 |---|---|---|
 | A (12-13) | before the silent-error checks of #9 | untrained and P1 on the clean suite and BIRD dev; LiveSQLBench rows marked A |
-| B (12-18) | JSON structure and typed paths (#10) | LiveSQLBench rows marked B |
-| C (12-19) | more silent-error checks (#12) | every P3 run; every run on JSON columns; LiveSQLBench rows marked C |
+| B (12-18) | JSON structure and typed paths (#10), with catalogs regenerated to list JSON keys | LiveSQLBench rows marked B |
+| C (12-19) | more silent-error checks (#12), catalogs regenerated | every P3 run; every run on JSON columns; LiveSQLBench rows marked C |
 | D (12-21) | `where_never_true`, `all_fallback` (#14) | the strict checks on SQL only |
 
 So P3 against P1 or the untrained model, on the clean suite and BIRD dev, mixes training with a newer
@@ -83,6 +95,9 @@ compiler. The comparisons on JSON columns and in LiveSQLBench's C rows do not.
 | P3 | Untrained Pipette | 8 / 9 | 1.000 | 10 / 6 | 0.454 |
 | S3 + strict checks | S3 | 1 / 3 | 0.625 | 2 / 1 | 1.000 |
 
+P3's 144 output tokens come from one question that ran to the token limit three times; the other 121
+average 46.
+
 ## BIRD dev without Mini-Dev (977)
 
 | Run | n | First try | Correct | Wrong, silent | Failed | Prompt tokens | Output tokens |
@@ -101,11 +116,12 @@ compiler. The comparisons on JSON columns and in LiveSQLBench's C rows do not.
 | S3 | Untrained SQL | 69 / 40 | 0.007 | 42 / 69 | 0.013 |
 | P3 | P1 | 39 / 47 | 0.451 | 58 / 36 | 0.030 |
 | P3 | Untrained Pipette | 71 / 53 | 0.127 | 73 / 60 | 0.298 |
+| P1 | Untrained Pipette | 79 / 53 | 0.029 | 54 / 63 | 0.460 |
 | S3 + strict checks | S3 | 5 / 21 | 0.002 | 19 / 10 | 0.136 |
 
 ## BIRD dev with JSON columns (748)
 
-`train/json_repack.py` applied to BIRD dev's 11 databases, which no training saw. It keeps a question
+`train/json_repack.py` applied to BIRD dev's databases, which no training saw (10 of the 11; `toxicology` was skipped). It keeps a question
 only when its gold answer is verified on the changed database, which leaves 748 of 977; 553 of them
 need a JSON path. Both prompts describe each JSON column in the same words, and every key a question
 needs is in both.
@@ -168,8 +184,8 @@ What moving the columns into JSON did to each run:
 | P3 | 23 / 15 | 0.256 | 26 / 19 | 0.371 |
 | S3 | 67 / 10 | <0.001 | 11 / 66 | <0.001 |
 
-S3 lost 67 questions it had right on the original columns; P3 was right on 39 of those. In 22 of the
-67, S3's SQL reads no JSON field at all. In the 14 we read, the usual mistake was using a similar
+S3 lost 67 questions it had right on the original columns; P3 was right on 39 of those. Of the
+62 that need a JSON path, S3's SQL reads no JSON field in 18. In the 14 we read, the usual mistake was using a similar
 plain column or key in place of the one that had moved (`asciiname` for the card's name).
 
 **Limits.** The same tool made this test and the JSON training data, so it measures databases the
@@ -201,6 +217,7 @@ gained nothing measurable.
 | P3 | P1 (C) | 11 / 8 | 0.648 | 29 / 21 | 0.322 |
 | P3 | Untrained Pipette (C) | 12 / 16 | 0.572 | 37 / 21 | 0.048 |
 | S3 + strict checks | S3 | 7 / 11 | 0.481 | 13 / 27 | 0.038 |
+| S3 + strict checks | P3 | 12 / 22 | 0.121 | 51 / 21 | <0.001 |
 | Untrained Pipette (B) | Untrained Pipette (A) | 16 / 3 | 0.004 | 44 / 9 | <0.001 |
 | Untrained Pipette (C) | Untrained Pipette (B) | 11 / 5 | 0.210 | 13 / 29 | 0.020 |
 | P1 (B) | P1 (A) | 15 / 2 | 0.002 | 40 / 11 | <0.001 |
