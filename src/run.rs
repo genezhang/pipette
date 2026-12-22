@@ -192,10 +192,29 @@ fn fill(message: &str, k: u64, n: Option<u64>) -> String {
 
 pub fn run(db: &mut dyn Database, src: &str, catalog: &Catalog, opts: &RunOptions) -> RunOutput {
     let out = compile(src, catalog, &opts.compile);
-    if out.fork.is_some() {
-        return run_fork(db, out, opts);
+    // A path read with skipped json keys filled in, or unchecked below a cut-off
+    // sample: said beside the answer.
+    let read_as: Vec<Observation> = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == "json_path" || d.kind == "json_unchecked")
+        .map(|d| Observation {
+            kind: d.kind.clone(),
+            span: d.span,
+            message: d.message.clone(),
+            rows: 0,
+            of: None,
+        })
+        .collect();
+    let mut result = if out.fork.is_some() {
+        run_fork(db, out, opts)
+    } else {
+        run_output(db, out, opts, false)
+    };
+    if !matches!(result.status.as_str(), "rejected" | "error") {
+        result.observations.extend(read_as);
     }
-    run_output(db, out, opts, false)
+    result
 }
 
 fn empty(status: &str, out: &crate::compile::Output) -> RunOutput {
@@ -661,13 +680,74 @@ fn execute(
                 }
             }
         };
+        if p.on_hit != "fail" && p.on_hit != "observe" {
+            return Err(format!("probe {}: unknown outcome '{}'", p.kind, p.on_hit));
+        }
+        // Several findings of one query: a row for each case found.
+        if !p.cases.is_empty() {
+            for row in &r.rows {
+                let (Some(k), Some(j)) = (count(row.first()), count(row.get(3))) else {
+                    return Err(format!(
+                        "probe {} did not return a count and a case",
+                        p.kind
+                    ));
+                };
+                let Some(case) = (j as usize).checked_sub(1).and_then(|j| p.cases.get(j)) else {
+                    return Err(format!(
+                        "probe {} returned case {j} of {}",
+                        p.kind,
+                        p.cases.len()
+                    ));
+                };
+                if k == 0 {
+                    continue;
+                }
+                let n = count(row.get(1));
+                let message = with_hint(fill(&case.message, k, n), Some(row));
+                if p.on_hit == "fail" {
+                    result.failures.push(Failure {
+                        kind: p.kind.clone(),
+                        span: case.span,
+                        message,
+                        rows: k,
+                        of: n,
+                        fixes: p.fixes.clone(),
+                    });
+                } else {
+                    result.observations.push(Observation {
+                        kind: p.kind.clone(),
+                        span: case.span,
+                        message,
+                        rows: k,
+                        of: n,
+                    });
+                }
+            }
+            continue;
+        }
         let row = r.rows.first();
         let Some(k) = count(row.and_then(|r| r.first())) else {
             return Err(format!("probe {} did not return a count", p.kind));
         };
         let n = count(row.and_then(|r| r.get(1)));
-        if p.on_hit != "fail" && p.on_hit != "observe" {
-            return Err(format!("probe {}: unknown outcome '{}'", p.kind, p.on_hit));
+        // A value null on every row that reaches it: withheld whatever the
+        // stated policy, observed or not.
+        if let (Some(message), Some(n)) = (&p.all_null, n) {
+            if n >= crate::compile::ALL_NULL_ROWS && k == n {
+                result.failures.push(Failure {
+                    kind: "all_null".to_string(),
+                    span: p.span,
+                    message: message.replace("all n rows", &format!("all {n} rows")),
+                    rows: k,
+                    of: Some(n),
+                    fixes: vec![
+                        "read the value from the column or json path that holds it (the catalog lists a json column's key paths)".to_string(),
+                        "if no row has a value here and that is the answer, test it with `is null` instead".to_string(),
+                        "or give the null rows the value meant for them: `(x ?? 0) > 5`".to_string(),
+                    ],
+                });
+                continue;
+            }
         }
         if p.on_hit == "fail" {
             if k > 0 {

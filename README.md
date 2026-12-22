@@ -37,6 +37,7 @@ Library: `pipette::compile(text, &catalog, &Options::default())`.
 ```
 pipette run --conn "host=127.0.0.1 port=5432 user=postgres dbname=shop" program.pipette
 pipette catalog --conn "..." > catalog.json      # the server's schema as a catalog file
+pipette catalog --conn "..." --merge catalog.json > enriched.json   # add json structure to a file
 ```
 
 `run` translates the program, then, inside one read-only snapshot, runs its probes and
@@ -80,10 +81,57 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   There a foreign-key name used on two tables cannot be attributed and is left out.
 - A foreign key to another schema is left out, and so are the keys of an inheritance
   parent, which its children's rows do not obey.
+- Each column's type is the one PostgreSQL reports (`timestamp with time zone`, `real`),
+  and a text column whose collation is nondeterministic (an ICU collation declared
+  `deterministic = false`, under which texts that differ can be equal) is marked
+  `"deterministic": false`: `where_never_true` reads a literal only as the server
+  compares it.
 - A text column with few distinct values over many rows gets its values listed
-  (`--values N`, default 12), so a mistyped literal is caught. `char(n)`, `uuid` and
-  `citext` columns get none. In a saved catalog file the list is a snapshot: a value
-  inserted later is rejected as unknown until the file is refreshed.
+  (`--values N`, default 20), so a mistyped literal is caught. `char(n)`, `uuid` and
+  `citext` columns get none. The list is every distinct value at the time it is read,
+  whatever N is; in a saved catalog file it is a snapshot, and a value inserted later is
+  rejected as unknown until the file is refreshed. The error's fix compares without the
+  list, naming the value and the comparison as the program wrote them
+  (`cast(customer.status as text) = 'returned'`, `!=`, the whole list of an `in` or
+  `not in`): a cast is not checked against the list,
+  though the data is still asked whether the literal is a misspelling of a stored value
+  (`value_spelling`). A literal that is a listed value in another letter case or with
+  spaces around it is offered that value instead (`'east'` → `'East'`).
+- A json or jsonb column gets its structure (`json` on the column): from at most
+  `--json-rows N` of its non-null values (default 2000; 0: none), every key path below
+  the top-level object with the JSON types seen there (`number`, `string`, `boolean`,
+  `object`, `array`) and whether a JSON null or a missing key occurs. Arrays are a type
+  and are not entered. The rows are a random sample spread over the whole table and its
+  partitions (`TABLESAMPLE BERNOULLI ... REPEATABLE`, then a fixed pseudo-random order, so
+  the same data gives the same file), not the first ones stored, so a shape that changed
+  over time shows up. This too is a sample: a key only unsampled rows hold is unknown. A
+  sample cut off (keys more than 8 levels down, more than 200,000 nodes, or more than 2000
+  distinct paths, as when keys are data such as dates) records `listed_depth`, the levels
+  it lists whole (keys are walked a level at a time). A key at such a level is checked as
+  usual (and nothing is read below a listed key whose values were never objects); one
+  below them that the sample does not list is read as written, untyped, with an
+  observation that it is unchecked. Keys that skip levels in a cut-off sample are not
+  completed (the error offers what is listed). Each column's query may take 5 s and the
+  whole sampling 60 s (a column's queries share what is left of it); a spread sample that
+  takes too long is replaced by the first rows stored, and a column not read in time gets
+  no structure, each with a note on stderr. The sample is drawn for non-null values, using
+  the planner's null fraction.
+  Only `pipette catalog` samples; `run` and `describe` without `--catalog` do with
+  `--json-rows N`.
+- A json key path whose sampled values are all strings gets its values listed
+  (`values` on the path) the way a text column does: read from the whole table, not
+  the sample, when it holds at most `--values N` distinct strings and at most half as
+  many as the values that hold one there. One query per json column (at most 64 such
+  paths each), under the same limits as the sampling (5 s a column, 60 s in all); a
+  column whose query does not finish gets no lists, with a note, since a partial list
+  would refuse correct literals.
+  `pipette catalog --conn ... --merge <file>` prints `<file>` refreshed from the server,
+  tables and columns matched by name, and everything else kept, so a catalog with
+  descriptions can be enriched: the structure put into its json columns, a column's
+  `"deterministic": false` written (or removed) as its collation now is, and its type
+  replaced where the server's reads otherwise (a `timestamp without time zone` that is now
+  `timestamp with time zone`, a `numeric` now `real`; `int` for `integer` is kept). What it
+  changes or cannot match goes to stderr. A catalog without structure reads as before.
 
 Limits: the catalog is read just before the snapshot opens, not inside it; `--max-rows`
 limits what is printed, not what the server sends. Library:
@@ -110,11 +158,12 @@ by stages after `|`. `--` starts a comment.
 | `distinct` | One row per distinct combination of the current columns (`keep a, b \| distinct`). A null counts as one value. |
 
 Expressions: `and or not`, `= != < <= > >=`, `same` (null-safe equality), `is [not] null`,
-`[not] in (...)`, `[not] like` / `ilike`, `in last(90d)`, `cast(x as int|num|text|date|timestamp|time|bool)`, `+ - * / %`, `x ?? default`, `case when .. then .. else ..`,
+`[not] in (...)`, `[not] like` / `ilike`, `in last(90d)`, `cast(x as int|num|text|date|timestamp|time|bool)`
+(also written `x::int`), `+ - * / %`, `a ^ b` (power), `x ?? default`, `case when .. then .. else ..`,
 `div(a, b)`,
 functions (`lower upper length char_length trim ltrim rtrim btrim lpad rpad initcap replace
 translate regexp_replace substr substring split_part left right strpos concat concat_ws abs round
-trunc floor ceil sign mod power sqrt ln exp log log10 date_trunc date_part to_char to_date
+trunc floor ceil sign mod power pow sqrt ln exp log log10 date_trunc date_part to_char to_date
 to_number make_date date age now coalesce nullif greatest least`), PostgreSQL's meaning in each.
 `round(x, n)` and `trunc(x, n)` compute in `numeric`, since PostgreSQL has no
 `round(double precision, int)`. `/` keeps the fraction: `7 / 2` is 3.5 even for two
@@ -122,11 +171,92 @@ integers, where PostgreSQL's integer division gives 3 (the integers are cast to
 `numeric`). `div(a, b)` is the integer quotient, truncated toward zero.
 `scalar(<pipeline>)`, `has(<pipeline>)` / `lacks(<pipeline>)`.
 A `json` or `jsonb` column is read with PostgreSQL's operators: `specs -> 'panel'` is json,
-`specs -> 'panel' ->> 'watts'` is text (cast it for arithmetic: `cast(x ->> 'watts' as num)`),
+`specs -> 'panel' ->> 'watts'` is text (cast it for arithmetic: `cast(x ->> 'watts' as num)`;
+compared or computed with a number, such a field gets that fix in the program's own words),
 and `->> 0` takes an array element. A dotted path past a json column reads the same field:
-`specs.panel.watts` is `specs -> 'panel' ->> 'watts'` (keys are case-sensitive). `jsonb_extract_path_text(specs, 'panel', 'watts')`,
+`specs.panel.watts` is `specs -> 'panel' ->> 'watts'` (keys are case-sensitive), and so are
+`specs['panel']['watts']` and `specs['panel'].watts`; any other subscript reads json
+(`specs.tags[0]` is `specs -> 'tags' -> 0`). `jsonb_extract_path_text(specs, 'panel', 'watts')`,
 `jsonb_extract_path`, `jsonb_array_length` and `jsonb_typeof` (and their `json_` forms) are
 there too. A field is nullable even in a `not null` column, since a missing key reads as null.
+
+When the catalog has the column's structure (above), a dotted path uses it:
+
+- A field every sampled value holds as a number reads as one (`CAST(specs -> 'panel' ->>
+  'watts' AS numeric)`), and one of booleans as a boolean; a value of another type then
+  fails the cast when the query runs, never silently. It behaves as a column of that
+  type: compared with text (`= '5'`, `between '1' and '9'`, `?? ''`) it is the same
+  error, with the fixes `= 5` and `cast(specs.panel.watts as text)`. Only where text is
+  the one reading (a text function's text argument such as `left` or `lower`, `||`,
+  `like`) is it the text it is stored as. Cast to int, a whole number converts (3, 3.0)
+  and a fraction fails rather than rounding; cast to another type, its text is cast, as
+  `cast(x ->> 'k' as t)` is. (jsonb stores a number as written but normalises an exponent:
+  `1e2` reads as `100`.) Strings, mixed types, objects and arrays stay text. Explicit
+  `->>` stays text, as in PostgreSQL.
+- A path whose keys skip levels reads the one key path that ends with them, and an
+  observation names it: `specs.watts` is `specs.panel.watts`. The column may be skipped
+  too: `watts`, `plants.watts` (a relation's name or alias), or `site.watts` through a
+  to-one relationship, when the json columns of those rows hold exactly one such path.
+  Several: an `unknown_column` error lists them. A path no sampled value holds is an
+  `unknown_column` error with the nearest keys; a key the sample missed is read with
+  `jsonb_extract_path_text(specs, 'panel', 'watts')`, which is not checked. A name that means something else is never completed: a
+  column (one of the source table's, even after `keep` dropped it), a relationship, the
+  name or alias of a row in scope, a `let` binding, or a
+  column, derived name or row of an enclosing pipeline (inside `has(...)` a bare `name`
+  that is the enclosing row's column stays the error that asks to qualify it, which also
+  names the json path).
+- `keep specs.panel.watts` keeps the field as a column named `watts`.
+- Explicit `->` / `->>` chains and subscripts (`specs -> 'panel' ->> 'watts'`,
+  `specs['panel'] ->> 'watts'`) are checked the same way, with the same levels
+  (`listed_depth`): an unknown key is an `unknown_column` error with the nearest keys,
+  in the operators the program used. They are read exactly as written, so keys that
+  skip a level are not completed: `specs ->> 'watts'` is an error whose fixes are the
+  one full path, `specs -> 'panel' ->> 'watts'`, and the unchecked
+  `jsonb_extract_path_text(specs, 'watts')` for a value outside the sample. An element (`-> 0`) of a path no sampled
+  value holds as an array is an error (`json_not_an_array`).
+- A path that every sampled value holds as an object or an array, used as one value
+  (compared, in `in`, `between`, arithmetic or a cast to a non-text type, also through
+  `??`, `lower` and the like), is an error (`json_not_a_value`): read as text it is
+  the object's json text, which equals no plain value. The error lists the single
+  values below it (`specs.panel.watts`). Testing it with `is [not] null`, keeping it,
+  passing it to a json function or matching it with `like` is not an error. Compared
+  (`=`, `!=`, `in`) with a literal that is json text (`specs.tags = '["a","b"]'`,
+  `specs.panel != '{}'`, `specs -> 'tags' = '[]'`) the field itself is compared as
+  jsonb (`specs -> 'tags'`, not its text read back), so the literal's spacing and key
+  order do not matter, a row holding a plain string there neither matches nor fails,
+  and a `json` column works too; a json `null` there is SQL's null (as `is null` reads
+  it), so it equals nothing, is not unequal either, and takes a `??` default; `?? '[]'`
+  keeps it json. A path sampled with objects or arrays in some rows and plain values
+  in others is read as text everywhere (kept, derived, grouped, sorted, `??` with any
+  default), so a string reads `red`, not `"red"`. Comparing the dotted path, or
+  something that returns its text as it is (`??`, `coalesce`, `greatest`, `least`,
+  `nullif`'s first argument, a `case` branch, `lower`/`upper`/`trim`/`initcap`, a
+  derived, kept, grouped or `scalar(...)` column), with a literal that looks like a
+  json object or array (`doc.label = '{"color":"red"}'`, in an `in` list too) is an
+  error (`json_mixed_path`): the literal is ambiguous. New text made from it (`left`,
+  `substring`, `split_part`, `replace`, `||`, `concat`) is compared as the text it is.
+  The fixes are the program's own comparison with only the path rewritten (so a path
+  inside a `scalar(...)` is still read there): `doc -> 'label' = '...'` for the json
+  value (`doc -> 'a' -> 'b'` deeper; a list of json and plain items becomes `(doc ->
+  'label' in ('[1]') or doc ->> 'label' in ('red'))`, under `not (...)` for `not
+  in`), and `doc ->> 'label' = '...'` for the stored text, which also reaches a string
+  such as `"[1]"`. Where the path is inside a function, the json fix says to compare
+  `doc -> 'label'` itself; where it was derived or grouped, both fixes are where it is
+  read. An explicit `->>` is never refused: it says the text is meant. Compared with a plain value (`doc.label = 'red'`) it is text, as before. Known
+  limitation: a `json` (not `jsonb`) column keeps each value as it was written, so an
+  object read from it as text (kept, derived, grouped by a derived column) keeps the
+  row's spacing, key order and repeated keys, and two rows holding the same object
+  can group apart; a comparison with json text, and a group key that is the path
+  itself, compare as jsonb and do not depend on it. An object or array used as a group
+  key is grouped as json (by value, and a string `"[]"` apart from the array), and the
+  key then compares with json text as jsonb (`group o = doc.o : n = count() | filter o
+  = '{"a":1}'`). A literal that is not json
+  text, a text function (`lower(specs.tags)`), another default, and a column derived or
+  grouped from the path (`derive t = specs.tags | filter t = ...`) are the error above.
+- A literal compared with a path that lists its values (above) and is not one of
+  them is an `unknown_value` error that lists them; a string path with no list gets
+  the `value_spelling` probe, as a text column does (optional there, since it reads
+  every document).
 Strings are single-quoted; a double-quoted word is always an identifier. Dates are
 `date '2026-01-31'` and `timestamp '2026-01-31 10:00:00'` (no time zone offset; a
 quoted string compared with a date column is also read as a date). A time of day is
@@ -210,7 +340,11 @@ sub-query in SQL would read it: `scalar(orders | group : m = max(total))` is the
 total of all orders. `x not in (<pipeline>)` ignores nulls among the pipeline's values,
 where SQL's `NOT IN` would then match nothing.
 
-More SQL spellings are accepted with SQL's meaning: `<>`, `||`, `current_date`,
+More SQL spellings are accepted with SQL's meaning: `<>`, `||`, `current_date`, `x::type`
+(binding as in SQL, tighter than any operator; `x ->> 'k'::int`, which casts the key, is
+refused), `x['k']` and `x[0]` (above), `a ^ b` and `a ** b` for `power(a, b)` (tighter than
+`*`; `-a ^ b` and `a ^ b ^ c`, which SQL reads differently from arithmetic, are refused),
+`pow`, `count(*)` for `count()`,
 `count(orders where status = 'open')` (the condition inside the parentheses), a computed
 column in `keep` (`keep first || ' ' || last as name`), a relation's table name as its
 qualifier after a join by a differently named relationship, and `group name = <expr>`
@@ -218,14 +352,251 @@ reusing an existing column's name. `ties: break(<cols>)` with columns that are n
 to identify a row is accepted and checked on the data: the answer is withheld only when
 rows really tie at the cut on the sort keys and those columns together.
 
-Two checks exist because of answers that were silently wrong in evaluation runs:
+These checks exist because of answers that were silently wrong in evaluation runs:
 
 - **Spelling of a text literal** (`value_spelling`, fails). `race = 'human'` when the
   column holds `'Human'` matches nothing and returns an empty answer. For `=` and `in`
-  against a text column with no listed values (directly or through to-one
-  relationships), a probe asks the data: it fails only when no row has the literal and
-  some row has it in another letter case or with spaces around it, and names what is
-  stored. A value that is simply absent is not reported.
+  against a text column or json string path with no listed values (directly or through
+  to-one relationships), a probe asks the data: it fails only when no row has the
+  literal and some row has it in another letter case or with spaces around it, and
+  names what is stored. A value that is simply absent is not reported. It runs in a
+  filter's `and` chain, in an aggregate's `where` (`count() where status = 'open'`),
+  and in a sub-pipeline's filter wherever the sub-pipeline is (`lacks(...)`, under
+  `or`, `not in (...)`), since emptying its rows changes the answer there too; not
+  under `or` or `not` inside the same condition. In an aggregate's `where`, a
+  sub-pipeline and on a json path the lookup is optional (skipped if it runs too long).
+- **An operand null on every row** (`all_null`, fails, also with `--observe-nulls`).
+  A null site that states no policy (a nullable operand of a comparison: `=`, `<`,
+  `in`, `like`, `between`, `in last`; not an aggregate's argument, a group key or a
+  sort key) whose nulls are the data's (a nullable table column read
+  directly or through to-one relationships, a json field, `jsonb_extract_path_text`)
+  and that is null on all the rows that reach it, at least 5 of them, has nothing to
+  work with: usually a json key no value holds or the wrong column. A stated policy
+  (`??`, `nulls: skip`, `is null`) is the program's answer for those rows and is not
+  checked, nor are nulls the program makes (`nullif`, a `case` without `else`, an
+  aggregate) or that come from the optional side of an outer join. With
+  `--observe-nulls` other null counts stay observations; an answer column that is all
+  null is not checked by this rule.
+- **Rows sent to a `case`'s `else` by a null** (`case_null_else`, fails, also with
+  `--observe-nulls`). In a `case` with two or more `when`s (it sorts rows into groups), a
+  row on which no `when` is true and some `when` is unknown because a value it tests is
+  null gets the `else` (or the null a `case` without `else` gives). It fails only when
+  rows whose tested values are all there reach the `else` too, so the null rows are
+  mixed into a group of real values: `case when delay < 2 then 'on time' when delay <
+  24 then 'late' else 'very late' end` puts every row with no `delay` into 'very late'.
+  When the `when`s cover every value (`when d > 30 ... when d <= 30 ...`), only the
+  null rows reach the `else`, which was then written for them, and it passes. The fixes
+  are `when delay is null then ...`, `delay ?? <default>`, or filtering the nulls out
+  first; any of them, a `when` that tests the column for null, or a top-level conjunct
+  that compares the column or tests it `is not null` (`and`, not `or` or `not`) of the
+  same filter or of the aggregate's `where` the `case` is in (it drops those rows
+  anyway) lifts the rule. A filter's `x is null or ...` does not (the null rows may
+  still reach the `case`).
+  Only a column that two or more `when`s test counts: tested by one, the `else` means
+  "not that", which a null usually is meant to be (`case when x > 5 then 1 else 0 end`,
+  `case when status = 'open' then ... when total > 300 then ... else ... end` for
+  `total`). The rows counted are those the `case` decides: in a filter or `where`,
+  where the other side of an enclosing `and` holds (under `not`, or as a value, every
+  row), where the aggregate's `where` holds, and, for a column of the optional side of
+  an outer join, where the join found a row (a row with no match is "no match", the
+  `else` as written; a column `not null` in its table is not checked there; matched
+  rows are told by the side's key, a `not null` column or the column its relationship
+  joins on, and a side with none of them has its tests left out). In a filter's or
+  `where`'s `and` chain (not inside a `case`, a function's arguments or the value
+  tested by `in`), a `case` compared for
+  equality, or with `in`, with literals none of which is its `else` value
+  (`(case ... else 'hi' end) = 'lo'`, `in ('lo', 'mid')`; compared as values, so `3`
+  and `3.0` are one) is not checked: its `else` rows are dropped whichever group they
+  were meant for. Under `not` or as a value it is. An `or` whose other side is `x is
+  null` for the column tested (`total is null or (case ...) = 'low'`) lets those rows
+  through whatever the `case` gives, so it lifts the rule for the `case` inside it (an
+  `or` beside it in an `and` does not). A later filter stage that drops the null rows
+  does not lift the rule (state it in the `case` or filter the nulls first). Not yet
+  checked: a `case` inside a sub-pipeline (`has (...)`, `scalar (...)`, a related-rows
+  aggregate).
+- **A `group` of one-row groups** (`regroup_one_row`, error). After `group k` with no
+  aggregates (or `distinct`), the rows are one per `k`; a later `group` by the same
+  keys (in any order, filters between allowed) that counts, sums or averages its rows
+  gets 1, or the row's own value, in every group. The fix is to aggregate in the first
+  group (`group k : n = count()`).
+- **An aggregate's `where` that the filters before its group contradict**
+  (`where_never_true`, fails, also with `--observe-nulls`). `order_items | filter <January>
+  | group product_id : feb = count() where <February> | filter feb = 0` keeps January's
+  lines and then counts the February ones among them: there are none, so every count is 0
+  and the answer is every product ordered in January. A probe is made only where the
+  compiler proves that no row can meet both the filters written before the `group` and the
+  aggregate's `where`, on any database: for some expression that both compare with literals,
+  the values the filters allow it and those the condition asks for share none
+  (`order.placed_at` in [2025-01-01, 2025-02-01) and in [2025-02-01, 2025-03-01)). Where they
+  only overlap (`filter amount > 100 | group c : small = count() where amount < 150`, or a
+  gap in the data: `filter placed >= <2024> | group c : q1 = count() where placed <
+  <April 2024>`), or read different expressions, there is no probe: a rule of the data often
+  ties the two (`orders | filter status = 'delivered' | group rep_id : missing = count() where
+  delivered_at is null` counts what should be none, and 0 is the answer). What it reasons
+  about:
+  - Atoms are `x <op> literal` (`=`, `<>`, `<`, `<=`, `>`, `>=`, either way round), `x [not]
+    between a and b`, `x [not] in (literals)` and `x is [not] null`. An `and` meets its
+    sides' sets; an `or` joins the sets of an expression both branches constrain. A
+    condition that is an `or` needs every branch disproved.
+  - A literal is read only as PostgreSQL compares it:
+    - Numbers are compared exactly. On a value that is not an integer, a literal may have
+      at most 6 significant digits and 2 decimals, because a `real` or `money` column
+      rounds one with more and two such literals could round to one value. `floor`,
+      `ceil`, `round` and `trunc` of an integer are doubles in PostgreSQL, which round
+      above 2^53, so any function's value but `abs`, `length`, `mod`, `coalesce`,
+      `nullif`, `greatest` and `least` counts as not an integer, as does a column whose
+      table column is not known (one of a joined pipeline).
+    - Beside a `real` column a comparison reads a decimal literal as a `real` (the compiler
+      writes `CAST(0.1 AS real)`) but `between` reads it as a double, so 0.1 is two values.
+      A list of two or more items reads every item at the type it shares with the left
+      side, which is `real` beside any value that may be one: the column, a column derived
+      from it (`derive p = r`), what a function, an operator, a `case` or `??` makes of it
+      (`coalesce(r, 0)`, `abs(r)`, `-r`, `r + r`), or a value whose columns are not known;
+      integers too (`r in (0.5, 1000150000)` reads 1000150016). A literal read as a `real`
+      is taken only where it is one exactly (0.5, 2.25, 1000). A list of one is `=`, which
+      reads a double, and a cast is never a `real` (`cast(x as real)` is a double).
+    - Dates and timestamps are compared as times (a date is its midnight). Only the
+      full-width ISO form is read (`date '2024-04-01'`, `timestamp '2024-04-01 10:30[:00[.5]]'`);
+      PostgreSQL reads `date '04-01-24'` as 2024-04-01 under its default `DateStyle`.
+      Beside a `timestamp with time zone` (or a `timestamp` the catalog does not say is
+      `without time zone`, or a function's time: `date_trunc` of a date is one), a local
+      time is converted in the session's zone, and in the hour a spring change skips,
+      02:30 comes after 03:00 (Los Angeles, 2024-03-10: 10:30 and 10:00 UTC). There only
+      midnights are read, which keep their order; a time of day proves nothing. `pipette
+      catalog` writes the type PostgreSQL reports, so a catalog it made says which. Two
+      gaps remain, where a proof can be wrong and a correct answer refused: a zone that
+      skips a whole day, whose midnight is then the next one's instant (Pacific/Apia skipped
+      2011-12-30, so `ts <= date '2011-12-30'` and `ts >= date '2011-12-31'` meet there),
+      and a POSIX zone a session may set (`SET TimeZone = 'AAA+23BBB-23,M3.2.0,M11.1.0'`)
+      whose change moves the clock by more than a day, where two midnights cross.
+    - Texts are compared for equality only, since a range of texts depends on the
+      collation, and two literals that a case- or accent-insensitive collation, `char(n)`
+      padding or a uuid's spelling could make one value are taken as equal. A column whose
+      collation is nondeterministic (ICU, `deterministic = false`: under numeric ordering
+      '01' is '1') may make any two texts one value: `pipette catalog` marks one
+      `"deterministic": false`, and no text is read beside a value made from it (`lower(code)`
+      too), nor, while the catalog has one, beside a value whose columns are not known. A
+      catalog without the field (all made before it) reads as deterministic, as
+      PostgreSQL's collations are unless declared otherwise.
+  - Nothing is compared across types: a date with a string, or a json path read as a number
+    with the same path read as text. A json object or array is compared as `jsonb`, where
+    `[7]` is `[7.0]` and an object's keys have no order: such a literal proves nothing.
+  - An expression is the compiler's, compared as a tree, not as SQL text. A derived column is
+    its expression, and a relationship's column read through the join a filter made is that
+    column (`order.placed_at` in both). Each json path is its own value (`doc ->> 'kind'` is
+    `doc.kind`). A function call is opaque and equal only to the same call:
+    `date_part('month', placed) = 1` and `= 2` contradict, but `date_part('year', placed) =
+    2024` and `date_part('quarter', placed) = 1` do not, nor do `placed < <February>` and
+    `date_part('month', placed) = 2`.
+  - A condition that reads a sub-query (`has`, `lacks`, `scalar`, `in (pipeline)`, or a
+    to-one lookup it makes for itself) is not proven.
+  - A filter is split at its own top-level `and`s; `between ... and ...`, a `case`, a
+    literal and a quoted name each stay inside one conjunct. Each conjunct is the SQL the
+    compiler made of it, json casts included.
+
+  The data then says whether the empty value could be other than the answer. In the same
+  snapshot, over the groups the answer returns (a filter on the groups after the `group`,
+  SQL's HAVING, is applied), the probe first checks that the condition is true on none of
+  the rows the aggregate reads. If so, it counts each group's rows of the same tables
+  without the conjuncts that contradict the condition, keeping the other filters and the
+  conditions the group adds itself (a key's link that must be there, `nulls: drop`). It
+  fails when a returned group has a row the condition is true on: "the filter keeps
+  `order.placed_at` in [2025-01-01, 2025-02-01) and the condition asks for `order.placed_at`
+  in [2025-02-01, 2025-03-01), so `count() where ...` is 0 in every group; without that
+  filter, 94 of the 103 groups have 237 rows the condition is true on". A contradicted condition that no row meets
+  even then (no line is from June) gives the zero the data holds, and the answer is returned.
+  The groups read and their rows before the filters are matched by one GROUP BY over both,
+  so the group of no key (`nulls: group`) is counted like the others.
+
+  The fixes: give the filter's condition to the aggregates that need it as their own `where`
+  (`group product_id : jan = count() where <January>, feb = count() where <February> |
+  filter jan > 0 and feb = 0`), or ask it of each row with `has(...)` and `lacks(...)`
+  (`products | filter has(order_items | filter <January>) and lacks(order_items | filter
+  <February>)`); where the 0 (or null) is the answer, write that value instead of the
+  aggregate. The conditions of one group that contradict the same filter conjuncts are read
+  by one probe query, in which the filters (a list of thousands too) are written once, with
+  a finding for each condition the data shows. Aggregates with the same `where` share a
+  finding, which names each aggregate the answer reaches and its empty value (0 for a
+  count, null for a sum).
+
+  A probe is made only for an aggregate whose column the answer reaches: an answer column,
+  or a filter, sort, take, join or group key that shapes the answer's rows, along what the
+  answer uses (an aggregate dropped by a `keep`, read only by a `derive` that is dropped, or
+  held in a `let` that the answer does not use, changes no answer). After a stage other than
+  a filter on the groups that changes which rows are returned (a `take`, a `join`, a
+  `distinct`, or a filter after a sub-query, which is what a filter on a column derived after
+  the `group` is: `group ... | derive y = x + 1 | filter y = 1` reads the group as a
+  sub-query), or for a group in a `let`, the groups counted are not known to be those
+  returned. The finding is then a note, which says whether the filters on the groups were
+  applied. The probe is `optional`: a condition that raises on a row the filters removed
+  (`discount = 0 and 100 / discount > 1000` where a filter drops the zero discounts), or a
+  count past the short probe limit, skips it with a `probe_skipped` note and the answer is
+  returned. Its own aliases are chosen to be none of the program's tables.
+
+  Not checked:
+  - a `group` without keys (its answer is the value itself, reported as an answer of zeros
+    or nulls);
+  - a `group` with no filter written before it on the same rows (a filter held in a `let`,
+    or put behind a `sort | take`, a window `derive` or a `distinct`, counts as none: the
+    group then reads a sub-query);
+  - a condition, a key or a filter that reads a window or a per-row aggregate computed for
+    the filtered rows (`derive n = count(sale) | group k : idle = count() where n = 0`, `group
+    n = count(ord) : ...`, whose join holds only the rows the filters keep);
+  - a per-row aggregate over a relationship (`count(orders where status = 'open')` reads each
+    row's related rows whatever the filters before it);
+  - a window;
+  - anything inside a sub-pipeline (`scalar(...)`, `has(...)`);
+  - a contradiction whose groups a filter after the `group` removes (`... | filter feb >
+    0`): the answer is then empty, and the probe reads only the groups it returns;
+  - past 8 different sets of contradicted conjuncts in one group (aggregates that each
+    contradict another part of the filters), the further sets.
+- **An answer column that is a path's default on every row** (`all_fallback`, a note).
+  `categories | filter parent_category_id is null | derive units =
+  sum(products.order_items.quantity) ?? 0` when products sit only in the sub-categories:
+  from no top-level category does the path reach a product, so every row gets 0. When a
+  column of the answer is a `??` default of a literal (or `coalesce(<aggregate>,
+  <literal>)`) of an aggregate over a relationship path, alone or with literals
+  (`round(x ?? 0, 2)`; renamed by `keep`, or copied by `derive t = s`), and from none of at
+  least 5 rows does the path reach a related row, the answer is returned with a note:
+  "`sum(products.order_items.quantity)` reaches no related row from any of the 6 rows here,
+  so every one took `?? 0` and the answer's column `units` is 0 on every one (a note: right
+  when these rows have none, ...; if they should have some, the path reads the wrong rows,
+  ...)". It is a note, not a failure, because the data cannot tell the wrong path from a
+  filter that picks rows with none: `employees | filter department = 'support' | derive
+  sold = sum(orders.shipping_fee) ?? 0` is 16 correct zeros and looks the same. The probe
+  counts the related rows whatever the aggregate's `where`: rows that are there but that
+  the `where` passes over, or whose values are null, are the data's (a sum of `discount`
+  null on every row of the right rows is the stated policy's case, as `all_null` has it).
+  Fewer rows are not noted. Not noted either: a default that is not a literal (`?? opened`,
+  `coalesce(max(a), max(b))`, a `coalesce` of three); one that is one part of the answer's
+  value (`own + below`, where `own` may well be 0 everywhere), or read only by a filter or
+  a sort; a later stage that changes which rows are returned (a `filter`, `join`, `group`,
+  `distinct` or `take` after it); a default outside the pipeline whose rows are the answer:
+  on a join's right side, in a sub-pipeline, or a derive held in a `let` (a fork's branch
+  is a program of its own and is checked as one); a default after a filter that keeps only
+  rows without the path, or without its first steps (`area | filter lacks(shop) | derive
+  revenue = sum(shop.purchase.amount) ?? 0`, or `not has(shop)`, alone or among `and`s,
+  until a `join` or a `group`, the group's own one-row aggregates included: the zeros are
+  the rows the program chose). That exemption reads the filter's form only: a filter that
+  says the same another way (`filter count(shop) = 0`, `filter (sum(shop.purchase.amount)
+  ?? 0) = 0`) still gets the note. A default of a group's plain aggregate (its group has
+  rows; a `where` true on none is `where_never_true`'s question), of a window's, of a
+  `scalar(...)` (a count there is never null), of a column that holds an aggregate (`derive
+  t = sum(...) | derive u = t ?? 0`), or of a plain column (`manager ?? 'none'`) is not
+  noted. A path aggregate among a group's aggregates where each group is one row (`group
+  id : s = sum(shop.purchase.amount) ?? 0`, by the table's key) reads each row's related
+  rows, and is noted like a `derive`'s, counted in groups. Its `null_policy` note is as
+  before, with two changes: for a group's aggregate (`group k : s = sum(x) ?? 0`) the note,
+  and the null check of an aggregate compared among a group's aggregates, count the groups
+  and say so (they counted one total over all rows before), and `coalesce(<aggregate>, d)`
+  is reported like `?? d`. Those group probes count every group, and a later stage may
+  return fewer: a `filter` after the group (SQL's HAVING) may drop the very groups whose
+  value is null or raises (a division by a count of 0). So they are `optional` (one that
+  raises is skipped with a `probe_skipped` note, never the end of the run), and where a
+  stage after the group changes which rows are returned, or the group is not in the
+  answer's own pipeline, a null found there is a note, not a failure, and `all_null` does
+  not withhold the answer for it. The `all_fallback` probe is `optional`, as
+  `where_never_true`'s is.
 - **Nulls in a descending sort go last** unless `nulls: first` is written. SQL's default
   puts them first, so `take 1 by total desc` would return a row with no total.
 
@@ -383,7 +754,9 @@ customer | readings
 | Take | `orders \| take 3`, `orders \| take 3 by total desc` | no order, or ties not decided |
 | Order | `orders \| sort total \| filter ...` | nothing keeps the order |
 | Join | `a \| join b on a.x = b.y` when no key proves the cardinality | add `expect many_to_one` (checked) |
-| Values | `filter status = 'Shipped'` when the catalog lists the column's values | candidates are returned |
+| Values | `filter status = 'Shipped'` when the catalog lists the column's (or a json path's) values | candidates are returned; for a json path the values are listed |
+| Regroup | `orders \| group customer_id \| group customer_id : n = count()` | the first group left one row per key, so every count is 1 (`regroup_one_row`): aggregate in the first group |
+| Json | `filter specs.panel = 'x'`, `specs ->> 'watts'` when `watts` is under `panel` | an object used as one value (`json_not_a_value`), an explicit key path the sample does not hold (`unknown_column`, with the full path) |
 | Names | unknown table, column, relationship, function | nearest names are returned |
 | Percent | `group : pct = (count() where x) * 1.0 / count()` | named as a percentage (`pct`, `percent`), computed as a fraction: a `/` and no `100` where they make the value, aggregate arguments and `case` results included, but not in a condition (an aggregate's `where`, a `case`'s `when`), which only chooses rows (`percent_fraction`). Also a `keep ... as pct` of such an expression or of a column computed as one. Write `100.0 * (...)`, or name it `share` |
 | Identifiers | `group : s = sum(id)`, `avg(account_id)` | the sum or average of a key, a foreign key, or a column named `id` / `..._id` (`aggregate_of_id`): count the rows instead |
@@ -405,6 +778,8 @@ skipped (`probe_skipped`) instead of stopping the run.
 | `null_effect` (fail) | a nullable operand in a comparison, aggregate, group key or sort key states no policy. Policies: `x ?? d`, `is [not] null` in the same condition, `same`, `nulls: skip`, `nulls: group \| drop`, `nulls: first \| last` |
 | `value_elsewhere` (observe) | a text literal compared with `=` or `in` that no row of its column holds, but which is like values of that column or held by another column (above) |
 | `value_absent`, `value_range` (explain) | run only after an answer that looks like nothing matched (above). `value_range` finds the column inside `x ?? d` and `cast(x as ...)` |
+| `all_null` (fail) | carried by a `null_effect` or `null_policy` probe (`all_null` holds its message): the operand is null on all `n` (at least 5) rows that reach it; fails also with `--observe-nulls` |
+| `case_null_else` (fail) | a `case` with two or more `when`s whose tests a null makes unknown: rows that match no `when` only because of a null; fails also with `--observe-nulls` |
 | `null_policy` (observe) | how many rows a `??` or `nulls:` policy applied to, an inner `join` left out because their link was null (`join keep_left` keeps them), or a group key through a relationship left out because the related row was missing (`nulls: group` keeps them) |
 | `tie_at_cut` | rows tie at a `take` cut: observe for `keep` and `break`, fail for `error` |
 | `tie_changes_answer` (fail) | a `take ... ties: break(...)` whose sort keys alone can tie, anywhere in the program (a sub-pipeline's too): does the answer depend on which tied rows `break` takes? Where the answer is the taken rows themselves (only `keep`, `sort` and row-wise `derive` follow the take), the program is run again with `ties: keep` there and the check fails when that adds distinct answer rows (tied rows that print the same pass). Where more rows would change the answer by themselves (an aggregate after the take, a take in a sub-pipeline), it is run again with the tie-break reversed (each `break` column's direction flipped, and its nulls moved to the other end: the other tied rows) and the check fails when the answer differs, so a sum of the sort key over tied rows passes. Up to 5 differing rows are shown. The first fix follows the program's shape: for one row or an aggregate, sort by the column that decides; for a listing of several rows, `ties: keep`. Tied rows that give the same answer pass with the `tie_at_cut` note; a server that refuses or cancels the comparison skips it (`probe_skipped`) |
@@ -527,6 +902,9 @@ the same output.
   sub-pipeline is refused by the server (`FETCH FIRST ... WITH TIES requires the
   iterator executor`). Other `ties: keep` programs ran.
 - An aggregate over a parenthesized pipeline with a column.
+- Arrays: `array_agg`, `string_agg` and other values that hold a list are refused (the
+  checker could neither compare nor check one); return a row per value. PostgreSQL's
+  `#>` and `#>>` path operators (write the dotted path).
 
 Differences from design draft 0.4, to settle there:
 

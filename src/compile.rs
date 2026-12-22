@@ -6,14 +6,16 @@
 //! per stage, the columns in scope, the entities they came from, the keys
 //! (grain) and whether a to-many join multiplied an entity's rows.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use serde::Serialize;
 
 use crate::ast::*;
-use crate::catalog::{Catalog, Relationship, Type};
+use crate::catalog::{Catalog, JsonPathDef, JsonShape, Relationship, Type};
 use crate::diag::{near, nearest, Diagnostic, Severity, Span};
 use crate::parser::{parse, AGGS};
+use crate::prove::{parse_time, Dec, Dom, Lit, VSet, Val};
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -54,7 +56,35 @@ pub struct Probe {
     /// program in another form, which costs as much as the program itself.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub optional: bool,
+    /// A null probe (`k` nulls of `n` rows): when every one of at least
+    /// [`ALL_NULL_ROWS`] rows is null, the answer is withheld with this message,
+    /// whatever `on_hit` says. A value null on every row it reaches is a wrong
+    /// path or column far more often than a stated choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_null: Option<String>,
+    /// Several findings one query reads (`where_never_true`: a group's
+    /// aggregates whose conditions the same filter conjuncts contradict). The
+    /// query then returns a row for each case found, in order, its fourth
+    /// column the case's number (from 1), and the row's finding has that
+    /// case's span and message; no row, none found.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<ProbeCase>,
 }
+
+/// One finding of a probe with [`Probe::cases`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProbeCase {
+    pub span: [usize; 2],
+    pub message: String,
+}
+
+/// The fewest rows on which a value null everywhere fails the answer (`all_null`).
+pub const ALL_NULL_ROWS: u64 = 5;
+
+/// The fewest rows an answer column must have for an aggregate's default taken
+/// on every one, its path reaching no related row from any, to be noted
+/// (`all_fallback`).
+pub const ALL_FALLBACK_ROWS: u64 = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Output {
@@ -285,9 +315,53 @@ fn compile_program(
         reversed_at,
         parent_aggs: Vec::new(),
         parent_agg_cols: HashMap::new(),
+        agg_null_cols: HashSet::new(),
+        agg_defaults: HashSet::new(),
+        fallback_cols: HashMap::new(),
+        fallback_probes: Vec::new(),
+        row_changes: 0,
+        site_unit: "rows",
+        answer: false,
+        group_probes: Vec::new(),
+        where_probes: Vec::new(),
+        atoms: Vec::new(),
+        col_atoms: HashMap::new(),
+        conj_spans: None,
+        conj_parts: Vec::new(),
+        filter_parts: HashMap::new(),
+        span_types: HashMap::new(),
+        path_keys: HashMap::new(),
+        nav_leaf: None,
+        key_ids: HashMap::new(),
+        col_keys: HashMap::new(),
+        key_flags: Vec::new(),
+        path_flags: HashMap::new(),
+        real_lits: HashSet::new(),
+        json_lits: HashSet::new(),
+        nondet_cat: cat
+            .tables
+            .iter()
+            .any(|t| t.columns.iter().any(|c| !c.deterministic)),
+        wheres_ahead: false,
+        source_ahead: false,
+        where_group: None,
+        groups_info: Vec::new(),
+        reads: Vec::new(),
+        deps: Vec::new(),
+        roots: Vec::new(),
+        let_uses: Vec::new(),
+        ctx_name: String::new(),
+        pipe_level: 0,
+        copies: Vec::new(),
+        lacked: Vec::new(),
         fraction_cols: HashSet::new(),
         chasm_lets: HashMap::new(),
         last_chasm: None,
+        bare_groups: Vec::new(),
+        group_row_aggs: 0,
+        json_exact: false,
+        agg_cond: false,
+        filter_rejects: BTreeSet::new(),
     };
     for l in &program.lets {
         let name = &l.name.name;
@@ -300,7 +374,9 @@ fn compile_program(
             continue;
         }
         cx.last_chasm = None;
+        cx.ctx_name = name.clone();
         let rel = cx.pipeline(&l.pipeline, None);
+        cx.ctx_name = String::new();
         if let Some(j) = cx.last_chasm.take() {
             cx.chasm_lets.insert(name.clone(), j);
         }
@@ -341,7 +417,10 @@ fn compile_program(
             nullable: c.nullable,
         })
         .collect();
-    let mut probes = cx.probes;
+    cx.where_probes_answered(&rel);
+    let mut probes = std::mem::take(&mut cx.probes);
+    group_probes_answered(&mut probes, &cx);
+    fallback_answers(&mut probes, &cx, &rel, &names, src);
     for p in &mut probes {
         p.sql = format!("{with}{}", p.sql);
     }
@@ -364,6 +443,96 @@ fn compile_program(
         diagnostics: cx.diags,
         fork: None,
     }
+}
+
+/// A group's null probes count every group. Where a stage after the group
+/// changes which rows there are (a `filter` is SQL's HAVING), or the group is
+/// not in the answer's own pipeline, the groups counted are not the ones
+/// returned: a failure there is a note, and a value null on every group
+/// counted no reason to withhold the answer.
+fn group_probes_answered(probes: &mut [Probe], cx: &Cx) {
+    for p in probes.iter_mut() {
+        let Some((_, after)) = cx.group_probes.iter().find(|(sql, _)| *sql == p.sql) else {
+            continue;
+        };
+        if *after == Some(cx.row_changes) {
+            continue;
+        }
+        p.all_null = None;
+        if p.on_hit == "fail" {
+            p.on_hit = "observe".to_string();
+            p.message.push_str(match after {
+                Some(_) => " (counted over every group, before the stages after the `group` choose the rows returned: a note)",
+                None => " (counted over every group of a binding, or of a pipeline inside the program, which the answer may not return in full: a note)",
+            });
+        }
+    }
+}
+
+/// The `all_fallback` probes, once the answer's columns are known: a probe
+/// stays where a default it counts is the value of an answer column (alone or
+/// with literals) and no stage after it changed which rows there are; it then
+/// says which column. The others go.
+fn fallback_answers(probes: &mut Vec<Probe>, cx: &Cx, rel: &Rel, names: &[String], src: &str) {
+    let defaults: HashMap<Span, (String, Span, bool)> = rel
+        .cols
+        .iter()
+        .zip(names)
+        .filter_map(|(c, n)| {
+            let (l, r, whole, at) = cx.fallback_cols.get(&c.id)?;
+            (*at == cx.row_changes).then(|| (*l, (n.clone(), *r, *whole)))
+        })
+        .collect();
+    probes.retain_mut(|p| {
+        if p.kind != "all_fallback" {
+            return true;
+        }
+        let Some(&(span, unit)) = p
+            .message
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| cx.fallback_probes.get(i))
+        else {
+            return false;
+        };
+        let Some((name, r, whole)) = defaults.get(&span).cloned() else {
+            return false;
+        };
+        let value = src.get(span.0..span.1).unwrap_or("").trim();
+        let given = src.get(r.0..r.1).unwrap_or("").trim();
+        let policy = if src.get(span.1..r.0).is_some_and(|t| t.contains("??")) {
+            format!("?? {given}")
+        } else {
+            format!("coalesce(..., {given})")
+        };
+        let name = name_text(&name);
+        // `round(x ?? 0, 2)` is 0 too, but `(x ?? 0) + 1` is not.
+        let value_of = if whole {
+            given.to_string()
+        } else {
+            format!("<what it comes to with {given}>")
+        };
+        let same = if whole {
+            format!("is {given} on every one")
+        } else {
+            format!("is the same on every one: what its expression makes of {given}")
+        };
+        // A group's column is written in the group.
+        let write = if unit == "groups" {
+            format!("`{name} = {value_of}` in the group, in place of the aggregate")
+        } else {
+            format!("`derive {name} = {value_of}`")
+        };
+        p.span = [span.0, span.1];
+        p.message = format!(
+            "`{value}` reaches no related row from any of the {{hint}} {unit} here, so every one took `{policy}` and the answer's column `{name}` {same} (a note: right when these {unit} have none, as a filter that keeps the ones without may mean; if they should have some, the path reads the wrong rows, as a parent's rows reached only through its children)"
+        );
+        p.fixes = vec![
+            "check the path: from these rows it reaches no related row at all (they may be reached another way, as a parent's rows through its children), or a filter before it may have kept only rows that have none".to_string(),
+            format!("if none of these rows has any and {given} is the answer for every one, the value itself says so: {write}"),
+        ];
+        true
+    });
 }
 
 /// `take n by k ties: break(id)` where rows tie on `k` at the cut: does the
@@ -512,6 +681,8 @@ fn tie_variant_probe(
         fixes,
         sql: probe_sql,
         optional: true,
+        all_null: None,
+        cases: Vec::new(),
     })
 }
 
@@ -600,6 +771,12 @@ struct Col {
     /// Entities whose rows this value ranges over.
     ranges: BTreeSet<usize>,
     values: Option<Vec<String>>,
+    /// A derived or grouped value that is a json object or array (see
+    /// [`CExpr::json_composite`]): still not one value where it is read.
+    json_composite: Option<Box<(String, Vec<String>)>>,
+    /// A derived or grouped value read from a json path of objects and plain
+    /// values (see [`CExpr::json_mixed`]).
+    json_mixed: Option<Box<JsonMixed>>,
 }
 
 #[derive(Debug, Clone)]
@@ -656,6 +833,86 @@ struct CExpr {
     has_agg: bool,
     is_str_lit: Option<String>,
     is_null_lit: bool,
+    /// A json field read as text (`x ->> 'k'`, or a dotted path to a field that
+    /// is not a number): the span of what the program wrote, for the cast that
+    /// reads it as a number.
+    json_text: Option<Span>,
+    /// A json field typed by its sampled values (`CAST(x ->> 'k' AS numeric)`):
+    /// the field as text, which a use that wants text reads instead.
+    json_raw: Option<Box<CExpr>>,
+    /// A json field read as text, where its column is a table's: for the checks
+    /// that look a literal up in the data.
+    json_at: Option<Box<JsonAt>>,
+    /// A json field that every sampled value holds as an object or an array, as
+    /// the program wrote it, and the paths of single values below it. Used as one
+    /// value (compared, computed with), it is an error.
+    json_composite: Option<(String, Vec<String>)>,
+    /// Its nulls are the data's: a nullable table column read directly (not from
+    /// the optional side of an outer join), or a json field. Not a null the
+    /// program made (`nullif`, a `case` without `else`, an aggregate).
+    null_src: bool,
+    /// `cast(x as text)` of a text value `x`: the value read, for the lookup of
+    /// a compared literal in the data (`value_spelling`) only.
+    cast_of: Option<Box<CExpr>>,
+    /// A json field read as text (`x ->> 'k'`): the same field as json
+    /// (`x -> 'k'`, its json null as SQL's), which a comparison with json text
+    /// compares.
+    json_value: Option<String>,
+    /// A json path whose sampled values are objects or arrays in some rows and
+    /// plain values in others, read as text: the path as written and the same
+    /// field as json (`doc -> 'label'`), for the error when it is compared with
+    /// json text, whose spelling its text need not share.
+    json_mixed: Option<JsonMixed>,
+    /// Null where an aggregate found no value: a group's or a window's
+    /// aggregate other than `count`, one over a relationship path or a
+    /// sub-pipeline, a `scalar(...)` of one, or a column holding one (and,
+    /// while nullable, what is computed from them): `coalesce(<it>, d)` is
+    /// then a stated default, noted like `?? d`.
+    agg_null: bool,
+    /// An aggregate over a relationship path: SQL true where the path reaches
+    /// a related row from this row (see [`Site::present`]).
+    present: Option<String>,
+}
+
+/// A json path whose sampled values are objects or arrays in some rows and plain
+/// values in others, read as text (see [`CExpr::json_mixed`]).
+#[derive(Debug, Clone)]
+struct JsonMixed {
+    /// The path as written (`doc.label`).
+    written: String,
+    /// The same field as json (`doc -> 'label'`) and as its stored text
+    /// (`doc ->> 'label'`).
+    json: String,
+    text: String,
+    /// Where the program wrote the path, for a fix that rewrites only it.
+    span: Span,
+}
+
+/// Where a json field read as text lives: `table.column`, and the keys.
+#[derive(Debug, Clone)]
+struct JsonAt {
+    table: String,
+    column: String,
+    keys: Vec<String>,
+}
+
+impl JsonAt {
+    /// The field as text in SQL over the table's own rows (a json or jsonb column).
+    fn sql(&self) -> String {
+        let keys: Vec<String> = self.keys.iter().map(|k| str_lit(k)).collect();
+        format!(
+            "json_extract_path_text(CAST({} AS json), {})",
+            qi(&self.column),
+            keys.join(", ")
+        )
+    }
+
+    /// `column.key.key`, each name quoted where a dotted path needs it.
+    fn text(&self) -> String {
+        let mut parts = vec![name_text(&self.column)];
+        parts.extend(self.keys.iter().map(|k| name_text(k)));
+        parts.join(".")
+    }
 }
 
 impl CExpr {
@@ -674,6 +931,16 @@ impl CExpr {
             has_agg: false,
             is_str_lit: None,
             is_null_lit: false,
+            json_text: None,
+            json_raw: None,
+            json_at: None,
+            json_composite: None,
+            null_src: false,
+            cast_of: None,
+            json_value: None,
+            json_mixed: None,
+            agg_null: false,
+            present: None,
         }
     }
 
@@ -688,6 +955,7 @@ impl CExpr {
             self.has_agg |= p.has_agg;
             if p.nullable {
                 self.nullable = true;
+                self.agg_null |= p.agg_null;
                 self.ncols = match (self.ncols.take(), &p.ncols) {
                     (Some(mut a), Some(b)) => {
                         a.extend(b.iter().copied());
@@ -698,6 +966,52 @@ impl CExpr {
             }
         }
         self
+    }
+}
+
+/// A typed json field used where text is unambiguously wanted (a text function's
+/// text argument, `||`, `like`) is read as the text it is stored as. Everywhere
+/// else (comparisons, `??`, sorting, aggregates) it is the number or boolean it
+/// was typed as, and text beside it is the same error as beside such a column.
+fn read_as_text(c: &mut CExpr) {
+    if let Some(raw) = c.json_raw.take() {
+        let ncols = c.ncols.take();
+        *c = *raw;
+        c.ncols = ncols;
+    }
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
+/// The top-level `and` conjuncts of a condition, in order.
+fn and_leaves<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match &e.kind {
+        ExprKind::Binary(BinOp::And, a, b) => {
+            and_leaves(a, out);
+            and_leaves(b, out);
+        }
+        _ => out.push(e),
+    }
+}
+
+/// A name as a program writes it: quoted when it is not a plain word.
+fn name_text(n: &str) -> String {
+    let plain = n
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if plain {
+        n.to_string()
+    } else {
+        format!("\"{}\"", n.replace('"', "\"\""))
     }
 }
 
@@ -717,6 +1031,22 @@ struct Site {
     fixes: Vec<String>,
     /// `Some(policy)`: the program stated a policy; report how often it applied.
     observe: Option<String>,
+    /// A `case` whose tests a null makes unknown, so that the row matches no
+    /// `when` and gets the `else` value (written here) or null. `sql` is null
+    /// exactly on such rows. Withheld even when nulls are only observed.
+    case_else: Option<String>,
+    /// Its operand's nulls are the data's (`CExpr::null_src`) and no policy is
+    /// stated for them: a value null on every row there is checked (`all_null`).
+    data: bool,
+    /// Its operand holds an aggregate of a group's rows: counted over the
+    /// groups, not the rows.
+    agg: bool,
+    /// A `??` default (or `coalesce`).
+    default: bool,
+    /// For a default of an aggregate over a relationship path: SQL true where
+    /// the path reaches a related row (whatever the aggregate's `where`).
+    /// Such a default is checked (`all_fallback`) when it is an answer column.
+    present: Option<String>,
 }
 
 struct Ctx {
@@ -824,6 +1154,106 @@ struct Cx<'a> {
     parent_aggs: Vec<(Span, String)>,
     /// Columns a `derive` made of one of those.
     parent_agg_cols: HashMap<u32, String>,
+    /// Columns holding an aggregate's value that can be null (`CExpr::agg_null`).
+    agg_null_cols: HashSet<u32>,
+    /// The left operands of `??` (and first arguments of a two-argument
+    /// `coalesce`) that are an aggregate over a relationship path.
+    agg_defaults: HashSet<Span>,
+    /// Columns whose value is such a default (of a literal) and literals only:
+    /// the default's two operands, whether the default is the whole value, and
+    /// [`Cx::row_changes`] when it was computed.
+    fallback_cols: HashMap<u32, (Span, Span, bool, usize)>,
+    /// The `all_fallback` probes made so far: the span of the default each
+    /// counts, and whether it counts rows or groups. A probe's message names
+    /// its entry until the answer's columns are known.
+    fallback_probes: Vec<(Span, &'static str)>,
+    /// Stages of the answer's own pipeline ([`Cx::answer`]) that change which
+    /// rows there are: a filter, a join, a group, a distinct, a take. A default
+    /// probed before one of them is not checked on the answer.
+    row_changes: usize,
+    /// What a null probe's rows are called: "groups" for a group's aggregates.
+    site_unit: &'static str,
+    /// Compiling the stages of the pipeline whose rows are the answer: the
+    /// program's body (a fork's branch is a program of its own), not a
+    /// binding, a join's right side or any other sub-pipeline.
+    answer: bool,
+    /// The null probes of a group's aggregates, which count every group: their
+    /// SQL, and [`Cx::row_changes`] after the group when it is in the answer's
+    /// pipeline. Where a later stage changes which rows there are, or the group
+    /// is elsewhere, the groups counted may not be those returned: a failure
+    /// becomes a note ([`group_probes_answered`]).
+    group_probes: Vec<(String, Option<usize>)>,
+    /// The aggregates whose `where` a filter before their group may have left
+    /// no row to be true on ([`Cx::where_never_true`]); probed, once the answer
+    /// is known, where the answer reaches their column ([`Cx::where_probes_answered`]).
+    where_probes: Vec<WhereProbe>,
+    /// What each expression compiled so far reads, in order: an expression
+    /// reads the atoms pushed while it was compiled ([`Atom`]).
+    atoms: Vec<Atom>,
+    /// What a derived column's expression read, which reading it reads.
+    col_atoms: HashMap<u32, Vec<Atom>>,
+    /// The spans of the top-level `and` conjuncts of the filter being compiled,
+    /// and each one's SQL and atoms once compiled.
+    conj_spans: Option<Vec<Span>>,
+    conj_parts: Vec<(Span, String, Vec<Atom>)>,
+    /// A filter's `wheres` entry (at the top level): its conjuncts.
+    filter_parts: HashMap<String, Vec<Part>>,
+    /// The type each expression compiled to, by its span: the outermost
+    /// expression of a span, compiled last, is the one.
+    span_types: HashMap<Span, Type>,
+    /// What each path compiled to, by its span.
+    path_keys: HashMap<Span, PathKey>,
+    /// A relationship's column read through a join the block holds, as
+    /// [`Cx::navigate`] found it.
+    nav_leaf: Option<String>,
+    /// Expression keys: equal trees, their columns resolved, get one number
+    /// ([`Cx::expr_key`]).
+    key_ids: HashMap<String, u32>,
+    /// A derived column's key, its expression's (`None`: it has none).
+    col_keys: HashMap<u32, Option<u32>>,
+    /// What each key's values are, by key ([`KeyFlags`]).
+    key_flags: Vec<KeyFlags>,
+    /// What each path's value is, by its span: its key's flags.
+    path_flags: HashMap<Span, KeyFlags>,
+    /// Literals read as a `real` (`CAST(0.1 AS real)`) beside a `real` column.
+    real_lits: HashSet<Span>,
+    /// Literals compared as json (`CAST('[1]' AS jsonb)`).
+    json_lits: HashSet<Span>,
+    /// The catalog has a text column whose collation is nondeterministic.
+    nondet_cat: bool,
+    /// A `group` after the stage being compiled has an aggregate with a
+    /// `where`, which the filter's conjuncts may contradict: only then are
+    /// their values worked out ([`Cx::where_never_true`]).
+    wheres_ahead: bool,
+    /// The pipeline about to be compiled is the source of one with such a
+    /// `group` (`(t | filter ...) | group ...`), whose rows are its own: set
+    /// just before the source, taken as its pipeline begins.
+    source_ahead: bool,
+    /// The last group's filters as [`Cx::where_group`] worked them out: its
+    /// [`GroupScope::gid`], the conditions read, and what they allow (`None`:
+    /// nothing a probe can read).
+    where_group: Option<(usize, Vec<String>, Option<Rc<WhereGroup>>)>,
+    /// Each `group` compiled, by [`GroupScope::gid`].
+    groups_info: Vec<GroupInfo>,
+    /// The columns expressions read, in order, until a stage or a column takes
+    /// them: a column made by `derive` or `group` depends on what its value
+    /// read (`deps`); what a stage of a binding's or the answer's own pipeline
+    /// reads otherwise (a filter, a sort, a take, a group key, a join) shapes
+    /// that pipeline's rows (`roots`, by binding name, "" for the answer).
+    reads: Vec<u32>,
+    deps: Vec<(u32, Vec<u32>)>,
+    roots: Vec<(String, Vec<u32>)>,
+    /// Bindings used (by name), and by which binding ("" the answer).
+    let_uses: Vec<(String, String)>,
+    /// The binding being compiled, "" for the answer.
+    ctx_name: String,
+    /// Pipelines open: 1 in a binding's or the answer's own.
+    pipe_level: usize,
+    /// A binding's columns and the columns of each place it is used, in order.
+    copies: Vec<(u32, u32)>,
+    /// Relationship paths an earlier filter of the answer's pipeline keeps the
+    /// rows without (`lacks(shop)`), until a join or a group.
+    lacked: Vec<Vec<String>>,
     /// Columns computed as a fraction: a division and no 100.
     fraction_cols: HashSet<u32>,
     /// Bindings whose rows are the unreduced pairs of a `many_to_many` join:
@@ -831,6 +1261,18 @@ struct Cx<'a> {
     chasm_lets: HashMap<String, String>,
     /// The unreduced `many_to_many` join at the end of the last pipeline.
     last_chasm: Option<String>,
+    /// Key sets of `group`s with no aggregates (or `distinct`s): the rows are one
+    /// per key there, and the keys as written.
+    bare_groups: Vec<(BTreeSet<u32>, String)>,
+    /// Aggregates compiled over a group's own rows (not over related rows).
+    group_row_aggs: usize,
+    /// Compiling a `->` chain whose keys were checked already.
+    json_exact: bool,
+    /// Compiling an aggregate's `where`.
+    agg_cond: bool,
+    /// Compiling a filter: the columns its top-level conjuncts compare, whose
+    /// null rows it drops whatever else it says.
+    filter_rejects: BTreeSet<u32>,
 }
 
 #[derive(Default, Clone)]
@@ -841,6 +1283,235 @@ struct GroupScope {
     keys_sql: Vec<String>,
     /// The keys include a key of the rows: each group is one row.
     one_row: bool,
+    /// The conditions of the block the program wrote (its filters), before
+    /// those the group adds for its keys (a link that must be there, `nulls:
+    /// drop`): the first this many of its `wheres`.
+    user_wheres: usize,
+    /// The group's index in [`Cx::groups_info`].
+    gid: usize,
+    /// A key reads a value over other rows (a per-row aggregate, a window).
+    keys_agg: bool,
+}
+
+/// What an expression reads besides the row's own columns, as the compiler
+/// resolved it (see [`Cx::atoms`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Atom {
+    /// A sub-query of its own (`has`, `lacks`, `scalar`, `in (pipeline)`, a
+    /// to-one lookup made for this expression): its columns are not the row's.
+    Sub,
+    /// A value over other rows (an aggregate, a window), whose rows may be
+    /// those the filters keep.
+    Agg,
+}
+
+/// Functions whose value is not fixed by their arguments: two calls with
+/// the same arguments are two values (by part of the name).
+const VOLATILE: [&str; 8] = [
+    "random",
+    "clock_",
+    "timeofday",
+    "statement_timestamp",
+    "nextval",
+    "setval",
+    "uuid",
+    "now",
+];
+
+/// A literal operand: a number, a string, a typed date or timestamp, and
+/// whether it is negated (`-5`).
+fn literal(e: &Expr) -> Option<(bool, &ExprKind)> {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Num(_) | ExprKind::Str(_) | ExprKind::Typed(..) => {
+            Some((false, &e.kind))
+        }
+        ExprKind::Neg(x) => match &x.kind {
+            ExprKind::Int(_) | ExprKind::Num(_) => Some((true, &x.kind)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `(x)` as `x`, where the parentheses hold all of it.
+fn unparen(t: &str) -> &str {
+    let Some(inner) = t.strip_prefix('(').and_then(|t| t.strip_suffix(')')) else {
+        return t;
+    };
+    // Every `(` inside closes inside, in order: `(a) + (b)` is not wrapped.
+    let mut depth = 0i32;
+    let mut quote = false;
+    for c in inner.chars() {
+        match c {
+            '\'' => quote = !quote,
+            '(' if !quote => depth += 1,
+            ')' if !quote => {
+                depth -= 1;
+                if depth < 0 {
+                    return t;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        unparen(inner.trim())
+    } else {
+        t
+    }
+}
+
+/// Each atom once.
+fn dedup_atoms(atoms: &[Atom]) -> Vec<Atom> {
+    let mut out = Vec::new();
+    for a in atoms {
+        if !out.contains(a) {
+            out.push(*a);
+        }
+    }
+    out
+}
+
+/// The values a condition lets each expression it compares take: by the
+/// expression's key ([`Cx::expr_key`]), the set and the expression as the
+/// program wrote it.
+type Cons = BTreeMap<u32, (VSet, String)>;
+
+/// A filter's top-level conjunct: its SQL, what it reads besides the row's
+/// columns, and the values it allows (worked out only where a `group` after
+/// it has an aggregate with a `where`, [`Cx::wheres_ahead`]).
+#[derive(Debug, Clone)]
+struct Part {
+    sql: String,
+    atoms: Vec<Atom>,
+    cons: Option<Cons>,
+}
+
+/// What an expression's values are, beyond its type, as far as comparing
+/// them with a literal goes ([`Cx::lit`]). Each says what is safe; unknown is
+/// unsafe.
+#[derive(Debug, Clone, Copy)]
+struct KeyFlags {
+    /// A time compared without a zone: a date, a `timestamp without time
+    /// zone`, or one of them plus or minus a duration. Otherwise a local time
+    /// compared with it may be read in the session's zone, where the hour a
+    /// daylight-saving change skips or repeats does not keep its order.
+    plain: bool,
+    /// Text under a collation that may make different texts equal.
+    nondet: bool,
+    /// An integer PostgreSQL may compute as a double (`floor(i)`), or a value
+    /// of unknown origin.
+    inexact: bool,
+    /// May be a `real`: made from a `real` column (`p` of `derive p = r`,
+    /// `coalesce(r, 0)`, `-r`), or of unknown origin. A list of two or more
+    /// items reads every one at the type it shares with the left side, a
+    /// `real` here (`r in (0.5, 1000150000)` reads 1000150016), where a
+    /// comparison and `between` read a double.
+    real: bool,
+}
+
+impl KeyFlags {
+    const LITERAL: KeyFlags = KeyFlags {
+        plain: true,
+        nondet: false,
+        inexact: false,
+        real: false,
+    };
+
+    fn and(self, o: KeyFlags) -> KeyFlags {
+        KeyFlags {
+            plain: self.plain && o.plain,
+            nondet: self.nondet || o.nondet,
+            inexact: self.inexact || o.inexact,
+            real: self.real || o.real,
+        }
+    }
+}
+
+/// What a path compiled to, for its key ([`Cx::expr_key`]).
+#[derive(Debug, Clone)]
+enum PathKey {
+    /// A column of the row, by id: a derived one is its expression.
+    Col(u32),
+    /// A json path's or a relationship column's own name.
+    Leaf(String),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The longest list of atoms a derived column was given.
+    static LONGEST_ATOMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// An aggregate with a `where` among a group's ([`Cx::where_never_true`]).
+#[derive(Debug, Clone)]
+struct WhereProbe {
+    gid: usize,
+    span: Span,
+    text: String,
+    /// What it is on no row: "0" for a count, "null" otherwise.
+    empty: &'static str,
+    cond: String,
+    keys: Vec<String>,
+    /// The group's rows and filters.
+    group: Rc<WhereGroup>,
+    /// The filter conjuncts that contradict the condition (by index in
+    /// [`WhereGroup::parts`], in order), lifted for the probe.
+    lifted: Vec<usize>,
+    /// What those conjuncts allow and what the condition asks for.
+    contra: String,
+    /// The column it makes, and its name.
+    col: Option<(u32, String)>,
+}
+
+/// What a group's filters allow, worked out once for all its aggregates
+/// ([`Cx::where_group`]).
+#[derive(Debug)]
+struct WhereGroup {
+    /// The rows the aggregates read (before the group).
+    rows: Block,
+    /// The conjuncts of the filters written before the group: the first
+    /// `written` of `rows.wheres`, split.
+    parts: Vec<Part>,
+    written: usize,
+    /// The values the conjuncts allow each expression, by key: their sets
+    /// met, its text, and which conjuncts gave it.
+    allowed: BTreeMap<u32, (VSet, String, Vec<usize>)>,
+    /// What each says of them, for a message ("`i` in (0, 2, … and 5994
+    /// more)"): said once, not for each aggregate.
+    phrases: std::cell::RefCell<HashMap<u32, String>>,
+}
+
+impl WhereGroup {
+    /// The rows' conditions without the conjuncts `lifted`.
+    fn kept(&self, lifted: &[usize]) -> Vec<String> {
+        let mut kept: Vec<String> = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| lifted.binary_search(i).is_err())
+            .map(|(_, p)| p.sql.clone())
+            .collect();
+        kept.extend(self.rows.wheres[self.written..].iter().cloned());
+        kept
+    }
+}
+
+/// The most probes `where_never_true` makes for one group: one for each set
+/// of filter conjuncts its aggregates' conditions contradict, the
+/// conditions that contradict the same ones read by one query. A group whose
+/// aggregates contradict more sets than this, each a different part of its
+/// filters, is a program written to be one, and its further sets are not read.
+const WHERE_PROBE_SETS: usize = 8;
+
+/// A `group`: its block when made (keys, joins and the program's and its own
+/// conditions), the filters on its groups after it (SQL's HAVING), and
+/// [`Cx::row_changes`] after it in the answer's pipeline.
+#[derive(Debug, Clone, Default)]
+struct GroupInfo {
+    block: Option<Block>,
+    havings: Vec<String>,
+    after: Option<usize>,
 }
 
 const RESERVED: [&str; 102] = [
@@ -1118,12 +1789,21 @@ fn nav_id(p: &[Ident]) -> u32 {
 /// The column a null test names: one of the relation's, or a navigated path.
 /// `path[..k]` is a json column and the rest of `path` are keys into it.
 fn json_chain(path: &[Ident], k: usize) -> Expr {
+    json_chain_ops(path, k, true)
+}
+
+/// As [`json_chain`]; with `text_last` false every step is `->` (the field as json).
+fn json_chain_ops(path: &[Ident], k: usize, text_last: bool) -> Expr {
     let mut cur = Expr {
         kind: ExprKind::Path(path[..k].to_vec()),
         span: (path[0].span.0, path[k - 1].span.1),
     };
     for (i, key) in path[k..].iter().enumerate() {
-        let op = if k + i + 1 == path.len() { "->>" } else { "->" };
+        let op = if k + i + 1 == path.len() && text_last {
+            "->>"
+        } else {
+            "->"
+        };
         let span = (path[0].span.0, key.span.1);
         cur = Expr {
             kind: ExprKind::Call {
@@ -1153,6 +1833,18 @@ fn json_path_of(rel: &Rel, p: &[Ident]) -> Option<Expr> {
         .map(|k| json_chain(p, k))
 }
 
+fn ends_with(path: &[String], keys: &[&str]) -> bool {
+    path.len() >= keys.len()
+        && path[path.len() - keys.len()..]
+            .iter()
+            .zip(keys)
+            .all(|(a, b)| a == b)
+}
+
+fn starts_with(path: &[String], keys: &[&str]) -> bool {
+    path.len() >= keys.len() && path.iter().zip(keys).all(|(a, b)| a == b)
+}
+
 fn tested_col(rel: &Rel, p: &[Ident]) -> Option<u32> {
     if find(&rel.cols, p).is_empty() {
         if let Some(x) = json_path_of(rel, p) {
@@ -1161,7 +1853,8 @@ fn tested_col(rel: &Rel, p: &[Ident]) -> Option<u32> {
     }
     match find(&rel.cols, p).as_slice() {
         [c] => Some(c.id),
-        [] if p.len() >= 2 => Some(nav_id(p)),
+        // A navigated path, or one a json key path completes (`risk_level`).
+        [] => Some(nav_id(p)),
         _ => None,
     }
 }
@@ -1425,6 +2118,17 @@ fn wrapped(src: &str, span: Span) -> bool {
     false
 }
 
+/// An aggregate with a `where` in `e` (outside sub-pipelines).
+fn has_agg_where(e: &Expr) -> bool {
+    matches!(
+        &e.kind,
+        ExprKind::Agg {
+            filter: Some(_),
+            ..
+        }
+    ) || sub_exprs(e).into_iter().any(has_agg_where)
+}
+
 /// The expressions directly inside `e`, aggregate arguments and conditions
 /// included, sub-pipelines not.
 fn sub_exprs(e: &Expr) -> Vec<&Expr> {
@@ -1455,6 +2159,112 @@ fn sub_exprs(e: &Expr) -> Vec<&Expr> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// `doc.tags = '["a","b"]'`: an object or array compared with a literal that is
+/// json text compares as json (`CAST(x AS jsonb) = CAST('...' AS jsonb)`), so the
+/// literal's spacing and key order do not decide it. True when it did.
+fn as_json_pair(x: &mut CExpr, lit: &mut CExpr) -> bool {
+    let Some(value) = json_value_of(x) else {
+        return false;
+    };
+    if !lit.is_str_lit.as_deref().is_some_and(json_text_lit) {
+        return false;
+    }
+    x.sql = value;
+    lit.sql = format!("CAST({} AS jsonb)", lit.sql);
+    for c in [&mut *x, &mut *lit] {
+        c.prec = 7;
+        c.ty = Type::Json;
+        c.json_composite = None;
+        c.is_str_lit = None;
+        c.values = None;
+        c.json_at = None;
+    }
+    true
+}
+
+/// `(case ... else e end) = v` or `in (v, ...)`, every `v` a literal that is not
+/// the `else` literal `e` (or there is no `else`): rows that reach the `else` do
+/// not match. A literal is compared as a value (`3` and `3.0` are the same); one
+/// that cannot be compared with it leaves the `case` checked.
+fn case_else_misses(side: &Expr, items: &[Expr]) -> bool {
+    let ExprKind::Case { otherwise, .. } = &side.kind else {
+        return false;
+    };
+    let same = |a: &Expr, b: &Expr| -> Option<bool> {
+        let num = |e: &Expr| match &e.kind {
+            ExprKind::Int(i) => Some(*i as f64),
+            ExprKind::Num(n) => n.parse::<f64>().ok(),
+            _ => None,
+        };
+        match (&a.kind, &b.kind) {
+            (ExprKind::Str(x), ExprKind::Str(y)) => Some(x == y),
+            (ExprKind::Bool(x), ExprKind::Bool(y)) => Some(x == y),
+            _ => Some(num(a)? == num(b)?),
+        }
+    };
+    !items.is_empty()
+        && items.iter().all(|v| {
+            is_literal(v)
+                && !matches!(v.kind, ExprKind::Null)
+                && otherwise.as_ref().is_none_or(|o| same(o, v) == Some(false))
+        })
+}
+
+/// Removes the `case_null_else` site of the `case` at `span` from `range`.
+fn drop_case_site(sites: &mut Vec<Site>, range: std::ops::Range<usize>, span: Span) {
+    let mut i = range.start;
+    let mut end = range.end;
+    while i < end {
+        if sites[i].case_else.is_some() && sites[i].span == span {
+            sites.remove(i);
+            end -= 1;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// The json value compared when `x` meets json text: a field read as text
+/// compares the field itself (`doc -> 'tags'`), never its text cast back to json
+/// (which fails on a row whose field is a plain string). A json value (`doc ->
+/// 'tags'`) is itself, and so is a group key grouped by an object's json value.
+/// `None` for an object or array read as text that has been through something
+/// else (a text function, `??` with no json default, a derived column).
+fn json_value_of(x: &CExpr) -> Option<String> {
+    if let (Some(_), Some(v)) = (&x.json_composite, &x.json_value) {
+        Some(v.clone())
+    } else if x.ty == Type::Json {
+        // Already that (a key grouped by it): as it is.
+        if x.sql.starts_with("NULLIF(CAST(") && x.sql.ends_with(", CAST('null' AS jsonb))") {
+            return Some(x.sql.clone());
+        }
+        Some(json_or_null(&x.sql))
+    } else {
+        None
+    }
+}
+
+/// A json value as jsonb, its json `null` read as SQL's null (as `->>` and `is
+/// null` read it), so that it equals nothing and falls to a `??` default.
+fn json_or_null(sql: &str) -> String {
+    format!("NULLIF(CAST({sql} AS jsonb), CAST('null' AS jsonb))")
+}
+
+/// A string that is a json object or array as written (`'{}'`, `'["a"]'`).
+fn json_text_lit(s: &str) -> bool {
+    let t = s.trim_start();
+    (t.starts_with('{') || t.starts_with('['))
+        && serde_json::from_str::<serde_json::Value>(s).is_ok_and(|v| v.is_object() || v.is_array())
+}
+
+/// The first column path `e` reads, outside sub-pipelines (for a fix's text).
+fn first_path(e: &Expr) -> Option<&Expr> {
+    if matches!(e.kind, ExprKind::Path(_)) {
+        return Some(e);
+    }
+    sub_exprs(e).into_iter().find_map(first_path)
 }
 
 /// Does `e`, or any expression inside it (outside sub-pipelines), satisfy `f`?
@@ -1541,6 +2351,15 @@ fn listed_holders(cat: &Catalog, got: &str) -> Vec<String> {
                 .is_some_and(|vs| vs.iter().any(|v| v.trim().to_lowercase() == lower));
             if holds {
                 out.push(format!("{}.{}", t.name, c.name));
+            }
+            for p in c.json.iter().flat_map(|j| &j.paths) {
+                let holds = p
+                    .values
+                    .as_ref()
+                    .is_some_and(|vs| vs.iter().any(|v| v.trim().to_lowercase() == lower));
+                if holds {
+                    out.push(format!("{}.{}.{}", t.name, c.name, p.path.join(".")));
+                }
             }
         }
     }
@@ -1639,10 +2458,380 @@ impl<'a> Cx<'a> {
 
     /// `doc.panel.watts` past a json column `doc` reads the field, as
     /// `doc -> 'panel' ->> 'watts'`: the longest prefix that names a json column is the
-    /// column, and the rest are keys, the last read as text.
-    /// `Some(Err(()))`: the path is ambiguous, and that has been reported.
-    fn json_path(&mut self, rel: &Rel, path: &[Ident]) -> Option<Result<Expr, ()>> {
-        let k = (1..path.len())
+    /// column, and the rest are keys, the last read as text. A field every sampled
+    /// value holds as a number is cast to one (`CAST(... AS numeric)`), a boolean
+    /// field to boolean, so a value of another type fails the cast when the query
+    /// runs; where text is wanted, the field is read as text (see [`read_as_text`]).
+    /// `None`: not a json path. Unknown: the path is wrong, and that has been reported.
+    fn json_field(&mut self, rel: &Rel, path: &[Ident], ctx: &mut Ctx) -> Option<CExpr> {
+        let Ok((full, k, def)) = self.json_resolve(rel, path)? else {
+            return Some(CExpr::unknown());
+        };
+        let mut t = self.expr_exact(rel, &json_chain(&full, k), ctx);
+        if let Some(def) = def {
+            self.json_meta(rel, &full[..k], def, None, &mut t);
+        }
+        if let Some(m) = &mut t.json_mixed {
+            m.span = path_span(path);
+        }
+        let (sql_ty, ty) = match def.and_then(|d| d.scalar()) {
+            Some("number") => ("numeric", Type::Num),
+            Some("boolean") => ("boolean", Type::Bool),
+            _ => return Some(t),
+        };
+        let mut c = CExpr::new(format!("CAST({} AS {sql_ty})", t.sql), 7, ty).with_parts(&[&t]);
+        c.null_src = t.null_src;
+        c.json_raw = Some(Box::new(t));
+        Some(c)
+    }
+
+    /// Compile `e` with the keys of its `->` chains taken as already checked.
+    fn expr_exact(&mut self, rel: &Rel, e: &Expr, ctx: &mut Ctx) -> CExpr {
+        let saved = std::mem::replace(&mut self.json_exact, true);
+        let c = self.expr(rel, e, ctx);
+        self.json_exact = saved;
+        c
+    }
+
+    /// What the sampled structure says about a field read as text (`c`): where
+    /// it lives and its listed values, for the checks of a literal against it, and
+    /// whether every sampled value there is an object or an array. `explicit`: the
+    /// operator the program read it with, for paths written in its own form.
+    fn json_meta(
+        &mut self,
+        rel: &Rel,
+        col: &[Ident],
+        def: &JsonPathDef,
+        explicit: Option<&str>,
+        c: &mut CExpr,
+    ) {
+        if c.ty != Type::Text {
+            return;
+        }
+        let col_written: Vec<String> = col.iter().map(|i| name_text(&i.name)).collect();
+        let col_written = col_written.join(".");
+        let written = |p: &[String]| match explicit {
+            Some(op) => {
+                let n = p.len();
+                let steps: Vec<String> = p
+                    .iter()
+                    .enumerate()
+                    .map(|(i, key)| {
+                        let o = if i + 1 == n { op } else { "->" };
+                        format!("{o} {}", str_lit(key))
+                    })
+                    .collect();
+                format!("{col_written} {}", steps.join(" "))
+            }
+            None => format!("{}.{}", path_text(col), p.join(".")),
+        };
+        if let Some((table, column)) = self.json_column(rel, col) {
+            c.json_at = Some(Box::new(JsonAt {
+                table,
+                column,
+                keys: def.path.clone(),
+            }));
+        }
+        if def.scalar() == Some("string") {
+            c.values = def.values.clone();
+        }
+        let some_composite = def.types.iter().any(|t| t == "object" || t == "array");
+        let all_composite =
+            !def.types.is_empty() && def.types.iter().all(|t| t == "object" || t == "array");
+        // A dotted path only: `doc ->> 'label'` says the text is meant.
+        if some_composite && !all_composite && explicit.is_none() {
+            let mut json = col_written.clone();
+            let mut text = col_written.clone();
+            for (i, k) in def.path.iter().enumerate() {
+                json.push_str(&format!(" -> {}", str_lit(k)));
+                let op = if i + 1 == def.path.len() { "->>" } else { "->" };
+                text.push_str(&format!(" {op} {}", str_lit(k)));
+            }
+            c.json_mixed = Some(JsonMixed {
+                written: written(&def.path),
+                json,
+                text,
+                span: path_span(col),
+            });
+        }
+        let composite =
+            !def.types.is_empty() && def.types.iter().all(|t| t == "object" || t == "array");
+        if composite {
+            let leaves: Vec<String> = self
+                .json_shape(rel, col)
+                .map(|shape| {
+                    shape
+                        .paths
+                        .iter()
+                        .filter(|p| {
+                            p.path.len() > def.path.len()
+                                && starts_with(
+                                    &p.path,
+                                    &def.path.iter().map(String::as_str).collect::<Vec<_>>(),
+                                )
+                                && p.scalar().is_some()
+                        })
+                        .map(|p| written(&p.path))
+                        .take(12)
+                        .collect()
+                })
+                .unwrap_or_default();
+            c.json_composite = Some((written(&def.path), leaves));
+        }
+    }
+
+    /// `doc.label = '{"color":"red"}'` where `label` is an object in some rows and
+    /// a plain value in others: its text is the object as PostgreSQL prints it,
+    /// which json text written otherwise does not equal. Refused, with the
+    /// comparison as json (`doc -> 'label' = ...`), which does not depend on it,
+    /// and as the stored text (`doc ->> 'label'`). A fix is the program's own
+    /// comparison with only the path rewritten, so that it reads the same rows
+    /// (the path may be inside a `scalar(...)`, a `case`, a `coalesce`).
+    /// `x_span`: the operand `x` as written; `list`: the items of an `in` list.
+    fn json_mixed_cmp(
+        &mut self,
+        x: &CExpr,
+        x_span: Span,
+        others: &[&CExpr],
+        op: &str,
+        list: Option<&[Expr]>,
+        span: Span,
+    ) {
+        let Some(m) = &x.json_mixed else {
+            return;
+        };
+        if !others
+            .iter()
+            .filter_map(|o| o.is_str_lit.as_deref())
+            .any(json_text_lit)
+        {
+            return;
+        }
+        let src = |s: Span| self.src.get(s.0..s.1).unwrap_or("").to_string();
+        let inside = span.0 <= m.span.0 && m.span.1 <= span.1;
+        let rewrite = |form: &str| {
+            format!(
+                "{}{form}{}",
+                src((span.0, m.span.0)),
+                src((m.span.1, span.1))
+            )
+        };
+        let (json_fix, text_fix) = if !inside {
+            // Read where it was derived or grouped: the fix is there.
+            (
+                format!(
+                    "to compare the json value, read the field as json where `{}` is read: `{}`",
+                    m.written, m.json
+                ),
+                format!(
+                    "to compare the stored text (which also reaches a string such as '[1]'), read it as text where `{}` is read: `{}`",
+                    m.written, m.text
+                ),
+            )
+        } else {
+            let text_fix = format!(
+                "to compare the stored text (which also reaches a string such as '[1]'): `{}`",
+                rewrite(&m.text)
+            );
+            let json_fix = if x_span != m.span {
+                // Inside a function or a sub-pipeline: json there is not text.
+                format!(
+                    "to compare the json value, compare the field as json (`{}`) with the json text, outside the expression that reads it as text",
+                    m.json
+                )
+            } else if let Some(items) = list {
+                let (json, plain): (Vec<&Expr>, Vec<&Expr>) = items
+                    .iter()
+                    .partition(|i| matches!(&i.kind, ExprKind::Str(t) if json_text_lit(t)));
+                let join =
+                    |v: &[&Expr]| v.iter().map(|i| src(i.span)).collect::<Vec<_>>().join(", ");
+                if plain.is_empty() {
+                    format!("to compare the json value: `{}`", rewrite(&m.json))
+                } else {
+                    let both = format!(
+                        "{} in ({}) or {} in ({})",
+                        m.json,
+                        join(&json),
+                        m.text,
+                        join(&plain)
+                    );
+                    if op == "not in" {
+                        format!(
+                            "to compare the json value (the json items as json, the others as text): `not ({both})`"
+                        )
+                    } else {
+                        format!(
+                            "to compare the json value (the json items as json, the others as text): `({both})`"
+                        )
+                    }
+                }
+            } else {
+                format!("to compare the json value: `{}`", rewrite(&m.json))
+            };
+            (json_fix, text_fix)
+        };
+        let text = m.written.clone();
+        self.err(
+            Diagnostic::error(
+                "json_mixed_path",
+                span,
+                format!(
+                    "`{text}` holds an object or an array in some sampled values and a plain value in others, so a literal that looks like json is ambiguous here: it can mean the json value, or the text stored there"
+                ),
+            )
+            .fix_strings(vec![json_fix, text_fix]),
+        );
+    }
+
+    /// `a` compared with `b`, either one an object or array used as one value.
+    /// (Beside a literal that is json text, [`as_json_pair`] has made both json.)
+    fn scalar_cmp(&mut self, a: &CExpr, b: &CExpr, a_span: Span, b_span: Span) {
+        self.scalar_use(a, a_span);
+        self.scalar_use(b, b_span);
+    }
+
+    /// A json object or array used as one value: compared, computed with, cast.
+    fn scalar_use(&mut self, c: &CExpr, span: Span) {
+        let Some((text, leaves)) = &c.json_composite else {
+            return;
+        };
+        let below = if leaves.is_empty() {
+            String::new()
+        } else {
+            format!("; the single values are below it: {}", leaves.join(", "))
+        };
+        let mut fixes = Vec::new();
+        if let Some(first) = leaves.first() {
+            fixes.push(format!(
+                "compare or compute with one of the values inside it, such as `{first}`"
+            ));
+        }
+        fixes.push("to test that it is there, write `is not null`".to_string());
+        fixes.push(format!(
+            "to compare it with an object or array, compare the field where it is read with json text: `{text} = '[...]'`"
+        ));
+        self.err(
+            Diagnostic::error(
+                "json_not_a_value",
+                span,
+                format!(
+                    "`{text}` is an object or an array in every sampled value, not one value: read as text it is that object's json text ('{{\"key\": ...}}'), which equals no plain value{below}"
+                ),
+            )
+            .candidates(leaves.clone())
+            .fix_strings(fixes),
+        );
+    }
+
+    /// `doc -> 'a' ->> 'b'`, `doc['a'][0]`: the keys of an explicit chain into a
+    /// json column are checked against its sampled structure as a dotted path's
+    /// are, but read exactly as written (no level is filled in). `None`: not such a
+    /// chain, or the column has no structure; compiled as before.
+    fn json_explicit(&mut self, rel: &Rel, e: &Expr, ctx: &mut Ctx) -> Option<CExpr> {
+        // The chain, innermost step first.
+        let mut steps: Vec<(&str, &Expr)> = Vec::new();
+        let mut cur = e;
+        while let ExprKind::Call { name, args } = &cur.kind {
+            match (name.name.as_str(), args.as_slice()) {
+                (op @ ("->" | "->>"), [a, k]) => {
+                    steps.push((op, k));
+                    cur = a;
+                }
+                _ => break,
+            }
+        }
+        steps.reverse();
+        let ExprKind::Path(p) = &cur.kind else {
+            return None;
+        };
+        // The column, and keys a dotted part of the base already names.
+        let (base, k): (Vec<Ident>, usize) = match self.lookup(rel, p) {
+            Found::Col(c, false) if c.ty == Type::Json => (p.clone(), p.len()),
+            Found::None if self.json_prefix(rel, p).is_some() => match self.json_resolve(rel, p)? {
+                Ok((full, k, _)) => (full, k),
+                Err(()) => return Some(CExpr::unknown()),
+            },
+            Found::None if self.navigates_to_json(rel, p) => (p.clone(), p.len()),
+            _ => return None,
+        };
+        // The string keys read before the first `->>` (after it the value is text).
+        let mut keys: Vec<Ident> = Vec::new();
+        let mut last_op = "->";
+        for (op, key) in &steps {
+            let ExprKind::Str(name) = &key.kind else {
+                break;
+            };
+            keys.push(Ident {
+                name: name.clone(),
+                span: key.span,
+            });
+            last_op = op;
+            if *op == "->>" {
+                break;
+            }
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        let shape = self.json_shape(rel, &base[..k])?;
+        let mut full: Vec<Ident> = base.clone();
+        full.extend(keys.iter().cloned());
+        let (checked, k, def) = match self.json_keys(&full, k, shape, Some(last_op)) {
+            Ok(x) => x,
+            Err(()) => return Some(CExpr::unknown()),
+        };
+        // `-> 0` on a field that no sampled value holds as an array reads nothing.
+        if let (Some(def), Some((_, idx))) = (def, steps.get(keys.len())) {
+            let indexed = matches!(idx.kind, ExprKind::Int(_)) && last_op == "->";
+            if indexed && !def.types.is_empty() && !def.types.iter().any(|t| t == "array") {
+                let text = self
+                    .src
+                    .get(cur.span.0..idx.span.1)
+                    .unwrap_or("this")
+                    .to_string();
+                self.err(
+                    Diagnostic::error(
+                        "json_not_an_array",
+                        idx.span,
+                        format!(
+                            "`{text}` takes an array element, but every sampled value of '{}.{}' is {}, so it reads null",
+                            path_text(&checked[..k]),
+                            def.path.join("."),
+                            def.types.join(" or ")
+                        ),
+                    )
+                    .fixes(&["name a key of the object instead (`-> 'key'`)"]),
+                );
+                return Some(CExpr::unknown());
+            }
+        }
+        // The checked chain, with the steps after it as written.
+        let mut chain = json_chain_ops(&checked, k, last_op == "->>");
+        for (op, key) in &steps[keys.len()..] {
+            chain = Expr {
+                span: (chain.span.0, key.span.1),
+                kind: ExprKind::Call {
+                    name: Ident {
+                        name: op.to_string(),
+                        span: key.span,
+                    },
+                    args: vec![chain, (*key).clone()],
+                },
+            };
+        }
+        let mut c = self.expr_exact(rel, &chain, ctx);
+        if c.nullable {
+            c.ncols = json_field_id(rel, e).map(|id| BTreeSet::from([id]));
+        }
+        if let (Some(def), true) = (def, steps.len() == keys.len()) {
+            self.json_meta(rel, &checked[..k], def, Some(last_op), &mut c);
+        }
+        Some(c)
+    }
+
+    /// The longest prefix of `path` that names a json column (`k`).
+    fn json_prefix(&self, rel: &Rel, path: &[Ident]) -> Option<usize> {
+        (1..path.len())
             .rev()
             .find(|&k| match self.lookup(rel, &path[..k]) {
                 // Only a column of this row: a derived json column of an enclosing row
@@ -1651,7 +2840,19 @@ impl<'a> Cx<'a> {
                 // Through to-one relationships: `shipment.monitoring.metrics.temp`.
                 Found::None => self.navigates_to_json(rel, &path[..k]),
                 _ => false,
-            })?;
+            })
+    }
+
+    /// A dotted path into a json column: the path to read (`path` itself, or with
+    /// skipped keys filled in from the column's structure), where its keys start,
+    /// and the structure's entry for the field. `Some(Err(()))`: the path is wrong,
+    /// and that has been reported.
+    fn json_resolve(
+        &mut self,
+        rel: &Rel,
+        path: &[Ident],
+    ) -> Option<Result<(Vec<Ident>, usize, Option<&'a JsonPathDef>), ()>> {
+        let k = self.json_prefix(rel, path)?;
         // A json column named like a relation in scope or a relationship: `customer.region`
         // could read the json or the related row. Say so rather than pick one.
         let as_col = matches!(self.lookup(rel, &path[..k]), Found::Col(..));
@@ -1677,7 +2878,506 @@ impl<'a> Cx<'a> {
             );
             return Some(Err(()));
         }
-        Some(Ok(json_chain(path, k)))
+        // Without structure, the keys are read as written.
+        let Some(shape) = self.json_shape(rel, &path[..k]) else {
+            return Some(Ok((path.to_vec(), k, None)));
+        };
+        Some(self.json_keys(path, k, shape, None))
+    }
+
+    /// The keys `path[k..]` of the json column `path[..k]`, checked against the
+    /// column's sampled structure (see [`Self::json_resolve`]). `explicit`: the
+    /// keys were written with `->` / `->>` (the operator of the last one), so
+    /// they are read exactly as written: a path that skips levels is an error
+    /// that offers the full path, not a completion.
+    fn json_keys(
+        &mut self,
+        path: &[Ident],
+        k: usize,
+        shape: &'a JsonShape,
+        explicit: Option<&str>,
+    ) -> Result<(Vec<Ident>, usize, Option<&'a JsonPathDef>), ()> {
+        let keys: Vec<&str> = path[k..].iter().map(|i| i.name.as_str()).collect();
+        if let Some(def) = shape.path(&keys) {
+            return Ok((path.to_vec(), k, Some(def)));
+        }
+        let col_written: Vec<String> = path[..k].iter().map(|i| name_text(&i.name)).collect();
+        let col_written = col_written.join(".");
+        // A path as the program writes it: dotted, or in the operators it used.
+        let written = |p: &[String]| match explicit {
+            Some(op) => {
+                let n = p.len();
+                let steps: Vec<String> = p
+                    .iter()
+                    .enumerate()
+                    .map(|(i, key)| {
+                        let o = if i + 1 == n { op } else { "->" };
+                        format!("{o} {}", str_lit(key))
+                    })
+                    .collect();
+                format!("{col_written} {}", steps.join(" "))
+            }
+            None => format!("{}.{}", path_text(&path[..k]), p.join(".")),
+        };
+        // A sample cut off (by depth or size) lists every key only down to some
+        // level. A key below that level that it does not list is read as written,
+        // untyped, and said to be unchecked; one at a fully listed level is checked.
+        // The longest prefix of the keys the sample lists, and whether a key can be
+        // below it: not when it is a level the sample walked whole and no value
+        // there was an object.
+        let have = (0..=keys.len())
+            .rev()
+            .find(|&n| n == 0 || shape.path(&keys[..n]).is_some())
+            .unwrap_or(0);
+        let scalar_prefix = have > 0
+            && shape.listed_depth.is_none_or(|d| have <= d)
+            && shape
+                .path(&keys[..have])
+                .is_some_and(|p| !p.types.iter().any(|t| t == "object"));
+        if let Some(depth) = shape.listed_depth {
+            if have + 1 > depth && !scalar_prefix {
+                self.err(Diagnostic::warning(
+                    "json_unchecked",
+                    path_span(path),
+                    format!(
+                        "'{}' is read as written and not checked: the catalog's sample of '{}' lists keys only {depth} level(s) down",
+                        path_text(path),
+                        path_text(&path[..k])
+                    ),
+                ));
+                return Ok((path.to_vec(), k, None));
+            }
+        }
+        // Keys that skip levels: `doc.risk_level` for `doc.risk.risk_level`, when one
+        // path of the column ends with them.
+        let ends: Vec<&JsonPathDef> = shape
+            .paths
+            .iter()
+            .filter(|p| p.path.len() > keys.len() && ends_with(&p.path, &keys))
+            .collect();
+        let col_text = path_text(&path[..k]);
+        let span = path_span(path);
+        match ends.as_slice() {
+            // A cut-off sample may hold other paths that end with the keys.
+            [def] if shape.truncated() => {
+                self.err(
+                    Diagnostic::error(
+                        "unknown_column",
+                        span,
+                        format!(
+                            "'{}' is not a key path of '{col_text}'; the sample was cut off, so more than '{col_text}.{}' may end with it: write the one meant",
+                            keys.join("."),
+                            def.path.join(".")
+                        ),
+                    )
+                    .candidates(vec![written(&def.path)]),
+                );
+                Err(())
+            }
+            // Written with `->`: the keys are what was meant, so a level they skip is
+            // not filled in; the one path that ends with them is offered.
+            [def] if explicit.is_some() => {
+                self.err(
+                    Diagnostic::error(
+                        "unknown_column",
+                        span,
+                        format!(
+                            "'{col_text}' has no key path '{}': none of the {} sampled values holds '{}' at that level; the one path that ends with it is '{col_text}.{}'",
+                            keys.join("."),
+                            shape.sampled,
+                            keys[keys.len() - 1],
+                            def.path.join(".")
+                        ),
+                    )
+                    .candidates(vec![written(&def.path)])
+                    .fix_strings(vec![
+                        format!("write the full path: `{}`", written(&def.path)),
+                        format!(
+                            "if values outside the sample hold it at that level, read it unchecked: `jsonb_extract_path_text({col_written}, {})`",
+                            keys.iter().map(|k| str_lit(k)).collect::<Vec<_>>().join(", ")
+                        ),
+                    ]),
+                );
+                Err(())
+            }
+            [def] => {
+                let mut full = path[..k].to_vec();
+                full.extend(def.path.iter().map(|n| Ident {
+                    name: n.clone(),
+                    span,
+                }));
+                self.json_completed(path, &full, shape.sampled);
+                Ok((full, k, Some(def)))
+            }
+            [] => {
+                let all: Vec<String> = shape.paths.iter().map(|p| written(&p.path)).collect();
+                let last = keys[keys.len() - 1];
+                let mut candidates: Vec<String> = {
+                    let dotted: Vec<String> = shape
+                        .paths
+                        .iter()
+                        .map(|p| format!("{col_text}.{}", p.path.join(".")))
+                        .collect();
+                    near(last, &dotted)
+                        .into_iter()
+                        .filter_map(|c| dotted.iter().position(|d| *d == c).map(|i| all[i].clone()))
+                        .collect()
+                };
+                if candidates.is_empty() {
+                    // The keys under the deepest part of the path that exists.
+                    let have = (0..keys.len())
+                        .rev()
+                        .find(|&n| n == 0 || shape.path(&keys[..n]).is_some())
+                        .unwrap_or(0);
+                    candidates = shape
+                        .paths
+                        .iter()
+                        .filter(|p| p.path.len() == have + 1 && starts_with(&p.path, &keys[..have]))
+                        .map(|p| written(&p.path))
+                        .take(10)
+                        .collect();
+                }
+                // In a cut-off sample the keys may be a path that skips levels into
+                // the part not walked.
+                let message = match shape.listed_depth {
+                    Some(d) if !scalar_prefix => format!(
+                        "'{col_text}' has no key path '{}' in the {d} level(s) its sample of {} values lists whole; the sample was cut off below that, so it may be deeper: write its full path",
+                        keys.join("."),
+                        shape.sampled
+                    ),
+                    _ => format!(
+                        "'{col_text}' has no key path '{}' in a sample of {} of its values",
+                        keys.join("."),
+                        shape.sampled
+                    ),
+                };
+                let quoted: Vec<String> = keys.iter().map(|k| str_lit(k)).collect();
+                // `->>` is checked as a dotted path is; this function is not.
+                let escape = format!(
+                    "if values outside the sample hold it, read it unchecked: `jsonb_extract_path_text({col_written}, {})`",
+                    quoted.join(", ")
+                );
+                self.err(
+                    Diagnostic::error("unknown_column", span, message)
+                        .candidates(candidates)
+                        .fix_strings(vec![escape]),
+                );
+                Err(())
+            }
+            many => {
+                let c: Vec<String> = many.iter().map(|p| written(&p.path)).collect();
+                self.err(
+                    Diagnostic::error(
+                        "unknown_column",
+                        span,
+                        format!(
+                            "'{}' is not a key path of '{col_text}', and {} of its paths end with it: write the one meant",
+                            keys.join("."),
+                            c.len()
+                        ),
+                    )
+                    .candidates(c),
+                );
+                Err(())
+            }
+        }
+    }
+
+    /// Paths into json columns, with the column (and keys) a path skipped filled in,
+    /// for a path that names nothing: `risk_level` or `shipments.risk_level` for
+    /// `shipments.incident_record.risk.risk_level`. The rows it may skip to are this
+    /// row's (each json column of it, or of the relation the first name gives) and
+    /// those of to-one relationships (`store.phone`). Only sampled structure counts.
+    fn json_candidates(&self, rel: &Rel, path: &[Ident]) -> Vec<(Vec<Ident>, u64)> {
+        if self.completion_blocked(rel, path) {
+            return Vec::new();
+        }
+        self.json_candidates_all(rel, path)
+    }
+
+    /// A name that means something in some scope is never read as a json key: a
+    /// column, derived name, row name or relation of an enclosing pipeline, a
+    /// binding, the name of a relation in scope (bare), or a relationship.
+    fn completion_blocked(&self, rel: &Rel, path: &[Ident]) -> bool {
+        let first = path[0].name.as_str();
+        let outer = self
+            .outer
+            .iter()
+            .flatten()
+            .any(|c| c.name == first || c.qual.as_deref() == Some(first))
+            || self.outer_tables.iter().flatten().any(|t| t == first);
+        if outer || self.lets.contains_key(first) {
+            return true;
+        }
+        // A column of a source table, even one a `keep` dropped: the name is that
+        // column's, and its absence here is the error to report.
+        let table_col = |e: &Ent, n: &str| {
+            self.cat
+                .table(&e.table)
+                .is_some_and(|t| t.column(n).is_some())
+        };
+        if path.len() == 1 && rel.ents.iter().any(|e| table_col(e, first)) {
+            return true;
+        }
+        if let [q, n] = path {
+            if rel
+                .ents
+                .iter()
+                .any(|e| (e.qual == q.name || e.table == q.name) && table_col(e, &n.name))
+            {
+                return true;
+            }
+        }
+        if path.len() == 1 {
+            rel.ents.iter().any(|e| e.qual == first || e.table == first)
+                || rel.cols.iter().any(|c| c.qual.as_deref() == Some(first))
+                || !matches!(self.resolve_rel_path(rel, path), RelPath::NotRel)
+        } else {
+            matches!(
+                self.resolve_rel_path(rel, path),
+                RelPath::Found { column: None, .. }
+            )
+        }
+    }
+
+    /// [`Self::json_candidates`] without the names it must not take, each with the
+    /// number of values its column's sample held.
+    fn json_candidates_all(&self, rel: &Rel, path: &[Ident]) -> Vec<(Vec<Ident>, u64)> {
+        fn add(
+            out: &mut Vec<(Vec<Ident>, u64)>,
+            col: Vec<Ident>,
+            shape: &JsonShape,
+            keys: &[Ident],
+        ) {
+            let k: Vec<&str> = keys.iter().map(|i| i.name.as_str()).collect();
+            let span = path_span(keys);
+            for p in shape.paths.iter().filter(|p| ends_with(&p.path, &k)) {
+                let mut full = col.clone();
+                full.extend(p.path.iter().map(|n| Ident {
+                    name: n.clone(),
+                    span,
+                }));
+                if !out.iter().any(|(o, _)| path_text(o) == path_text(&full)) {
+                    out.push((full, shape.sampled));
+                }
+            }
+        }
+        let cat: &'a Catalog = self.cat;
+        let span = path_span(path);
+        let id = |n: &str| Ident {
+            name: n.to_string(),
+            span,
+        };
+        let shape_of = |c: &Col| -> Option<&'a JsonShape> {
+            let (e, name) = c.origin.as_ref()?;
+            cat.table(&rel.ents.get(*e)?.table)?
+                .column(name)?
+                .json
+                .as_ref()
+                // A cut-off sample cannot say that one path is the only one.
+                .filter(|s| s.known() && !s.truncated())
+        };
+        let mut out = Vec::new();
+        // This row's json columns (a bare name, or keys from below the column).
+        for c in rel.cols.iter().filter(|c| c.ty == Type::Json) {
+            let Some(shape) = shape_of(c) else { continue };
+            let col = if rel.cols.iter().filter(|o| o.name == c.name).count() > 1 {
+                match &c.qual {
+                    Some(q) => vec![id(q), id(&c.name)],
+                    None => continue,
+                }
+            } else {
+                vec![id(&c.name)]
+            };
+            add(&mut out, col, shape, path);
+        }
+        if path.len() < 2 {
+            return out;
+        }
+        // The json columns of a relation in scope, by its name or (when one relation
+        // reads it) its table's.
+        let first = &path[0].name;
+        let mut ents: Vec<usize> = (0..rel.ents.len())
+            .filter(|&i| &rel.ents[i].qual == first)
+            .collect();
+        if ents.is_empty() {
+            let by_table: Vec<usize> = (0..rel.ents.len())
+                .filter(|&i| &rel.ents[i].table == first)
+                .collect();
+            if by_table.len() == 1 {
+                ents = by_table;
+            }
+        }
+        for e in ents {
+            for c in rel
+                .cols
+                .iter()
+                .filter(|c| c.ty == Type::Json && c.origin.as_ref().is_some_and(|(x, _)| *x == e))
+            {
+                if let Some(shape) = shape_of(c) {
+                    add(
+                        &mut out,
+                        vec![path[0].clone(), id(&c.name)],
+                        shape,
+                        &path[1..],
+                    );
+                }
+            }
+        }
+        // The json columns of a row reached through to-one relationships.
+        for n in 1..path.len() {
+            let RelPath::Found {
+                ent,
+                hops,
+                column: None,
+            } = self.resolve_rel_path(rel, &path[..n])
+            else {
+                continue;
+            };
+            if !hops.iter().all(|h| h.to_one) {
+                continue;
+            }
+            let table = hops
+                .last()
+                .map_or_else(|| rel.ents[ent].table.clone(), |h| h.to.clone());
+            for c in cat.table(&table).iter().flat_map(|t| &t.columns) {
+                if let Some(shape) = c.json.as_ref().filter(|s| s.known() && !s.truncated()) {
+                    let mut col = path[..n].to_vec();
+                    col.push(id(&c.name));
+                    add(&mut out, col, shape, &path[n..]);
+                }
+            }
+        }
+        out
+    }
+
+    /// A path that names nothing, read as the one json key path that ends with it
+    /// (see [`Self::json_candidates`]). `None` when none does; an error when several do.
+    fn json_complete(&mut self, rel: &Rel, path: &[Ident], ctx: &mut Ctx) -> Option<CExpr> {
+        let found = self.json_candidates(rel, path);
+        match found.as_slice() {
+            [] => None,
+            [(full, sampled)] => {
+                self.json_completed(path, full, *sampled);
+                let before = self.diags.len();
+                let mut c = self.json_field(rel, full, ctx)?;
+                if let Some(m) = &mut c.json_mixed {
+                    m.span = path_span(path);
+                }
+                // What the program wrote is what a diagnostic about the field names.
+                let (written, read) = (path_text(path), path_text(full));
+                for d in &mut self.diags[before..] {
+                    if d.kind == "not_grouped" {
+                        d.message = format!(
+                            "'{written}' (the json field {read}) is neither a group key nor inside an aggregate"
+                        );
+                    }
+                }
+
+                if c.nullable {
+                    c.ncols = tested_col(rel, path).map(|id| BTreeSet::from([id]));
+                }
+                Some(c)
+            }
+            many => {
+                let c: Vec<String> = many.iter().map(|(p, _)| path_text(p)).collect();
+                self.err(
+                    Diagnostic::error(
+                        "unknown_column",
+                        path_span(path),
+                        format!(
+                            "no column '{}' at this stage, and {} json key paths end with it: write the one meant",
+                            path_text(path),
+                            c.len()
+                        ),
+                    )
+                    .candidates(c),
+                );
+                Some(CExpr::unknown())
+            }
+        }
+    }
+
+    /// Every sampled key path of this row's json columns, as `col.a.b`.
+    fn json_fields(&self, rel: &Rel) -> Vec<String> {
+        let cat: &'a Catalog = self.cat;
+        rel.cols
+            .iter()
+            .filter(|c| c.ty == Type::Json)
+            .filter_map(|c| {
+                let (e, name) = c.origin.as_ref()?;
+                let shape = cat
+                    .table(&rel.ents.get(*e)?.table)?
+                    .column(name)?
+                    .json
+                    .as_ref()?;
+                Some(
+                    shape
+                        .paths
+                        .iter()
+                        .map(|p| format!("{}.{}", c.name, p.path.join(".")))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// `keep doc.power.watts`: a path that is no column but reads a json field, as
+    /// written or with skipped keys filled in. It is kept as a computed column.
+    fn json_readable(&self, rel: &Rel, path: &[Ident]) -> bool {
+        matches!(self.lookup(rel, path), Found::None)
+            && (self.json_prefix(rel, path).is_some()
+                || !self.json_candidates(rel, path).is_empty())
+    }
+
+    /// Say which path a path with skipped keys was read as: an observation when run.
+    fn json_completed(&mut self, written: &[Ident], full: &[Ident], sampled: u64) {
+        self.err(Diagnostic::warning(
+            "json_path",
+            path_span(written),
+            format!(
+                "'{}' is read as '{}', the one json key path here that ends with it in a sample of {sampled} values",
+                path_text(written),
+                path_text(full)
+            ),
+        ));
+    }
+
+    /// The sampled structure of the json column `col` names: a column of this row,
+    /// or one reached through to-one relationships. `None` when the catalog has
+    /// none, or its sample held no value.
+    fn json_shape(&self, rel: &Rel, col: &[Ident]) -> Option<&'a JsonShape> {
+        let cat: &'a Catalog = self.cat;
+        let (table, column) = self.json_column(rel, col)?;
+        cat.table(&table)?
+            .column(&column)?
+            .json
+            .as_ref()
+            .filter(|s| s.known())
+    }
+
+    /// The table and column of the json column `col` names (see [`Self::json_shape`]).
+    fn json_column(&self, rel: &Rel, col: &[Ident]) -> Option<(String, String)> {
+        Some(match self.lookup(rel, col) {
+            Found::Col(c, false) => {
+                let (e, name) = c.origin.clone()?;
+                (rel.ents.get(e)?.table.clone(), name)
+            }
+            Found::None => match self.resolve_rel_path(rel, col) {
+                RelPath::Found {
+                    ent,
+                    hops,
+                    column: Some(column),
+                } => (
+                    hops.last()
+                        .map_or_else(|| rel.ents[ent].table.clone(), |h| h.to.clone()),
+                    column,
+                ),
+                _ => return None,
+            },
+            _ => return None,
+        })
     }
 
     /// The path follows relationships to a json column (navigation then reports a
@@ -1835,6 +3535,28 @@ impl<'a> Cx<'a> {
                 candidates.push(c);
             }
         }
+        // Fields of the row's json columns spelled like it (`temp_value` for `Temp_Value`);
+        // not a one- or two-letter key that any name contains.
+        for c in near(last, &self.json_fields(rel)) {
+            let tail = c.rsplit('.').next().unwrap_or(&c);
+            let close = tail.chars().count().min(last.chars().count()) >= 3
+                || tail.eq_ignore_ascii_case(last);
+            if close && !candidates.contains(&c) {
+                candidates.push(c);
+            }
+        }
+        // `keep except watts`, `sort watts` where a column is wanted: the name is a
+        // json field here, which a column-only position does not read.
+        if let [(full, _)] = self.json_candidates(rel, path).as_slice() {
+            let full = path_text(full);
+            fixes.push(format!(
+                "'{text}' is the json field `{full}` here, not a column: an expression reads it (`derive {} = {full}`), a column-only position does not",
+                path[path.len() - 1].name
+            ));
+            if !candidates.contains(&full) {
+                candidates.insert(0, full);
+            }
+        }
         let mut d = Diagnostic::error(
             "unknown_column",
             path_span(path),
@@ -1859,9 +3581,25 @@ impl<'a> Cx<'a> {
                 .filter_map(|c| c.qual.as_ref().map(|q| format!("{q}.{}", c.name)))
                 .collect();
             if let Some(q) = outer.first() {
-                d = d.fix_strings(vec![format!(
+                let mut fixes = vec![format!(
                     "a column of the enclosing row must be qualified: `{q}`"
-                )]);
+                )];
+                // The name is also a key of this row's json: never taken silently.
+                let json: Vec<String> = self
+                    .json_candidates_all(rel, path)
+                    .iter()
+                    .map(|(p, _)| path_text(p))
+                    .collect();
+                if !json.is_empty() {
+                    fixes.push(format!(
+                        "or, for the json field of this row, write its path: {}",
+                        json.iter()
+                            .map(|p| format!("`{p}`"))
+                            .collect::<Vec<_>>()
+                            .join(" or ")
+                    ));
+                }
+                d = d.fix_strings(fixes);
             }
         }
         self.err(d);
@@ -1929,6 +3667,8 @@ impl<'a> Cx<'a> {
                 origin: Some((0, c.name.clone())),
                 ranges: BTreeSet::from([0]),
                 values: c.values.clone(),
+                json_composite: None,
+                json_mixed: None,
             });
         }
         let keys = t
@@ -1959,6 +3699,8 @@ impl<'a> Cx<'a> {
     }
 
     fn instantiate(&mut self, name: &str, qual: &str) -> Rel {
+        self.let_uses
+            .push((self.ctx_name.clone(), name.to_string()));
         let mut r = self.lets[name].clone();
         // What a binding's last `keep` dropped lived in its own block, not here.
         r.hidden.clear();
@@ -1973,6 +3715,7 @@ impl<'a> Cx<'a> {
         for c in &mut r.cols {
             let id = self.col_id();
             map.insert(c.id, id);
+            self.copies.push((c.id, id));
             c.id = id;
             c.sql = format!("{}.{}", qi(&alias), qi(&c.sql));
             c.qual = Some(qual.to_string());
@@ -2059,6 +3802,8 @@ impl<'a> Cx<'a> {
                 origin: None,
                 ranges: BTreeSet::from([0]),
                 values: None,
+                json_composite: None,
+                json_mixed: None,
             });
         }
         let keys = if key {
@@ -3008,6 +4753,11 @@ impl<'a> Cx<'a> {
                     // An inner join says that rows without a match go; the
                     // count is reported, and `keep_left` is how to keep them.
                     observe: Some("join: rows with no match are left out".into()),
+                    case_else: None,
+                    data: false,
+                    agg: false,
+                    default: false,
+                    present: None,
                 };
                 self.flush_sites(&left.block, vec![site]);
             }
@@ -3359,7 +5109,9 @@ impl<'a> Cx<'a> {
             }
             return;
         }
-        if table_only && self.probes.iter().any(|p| p.kind == kind && p.sql == sql) {
+        // One probe of each: two `where`s alike over the same rows ask one question.
+        let once = table_only || kind == "where_never_true";
+        if once && self.probes.iter().any(|p| p.kind == kind && p.sql == sql) {
             return;
         }
         self.probes.push(Probe {
@@ -3371,10 +5123,19 @@ impl<'a> Cx<'a> {
             sql,
             // Lookups of where a value occurs and reruns in another form:
             // a refusal or a timeout skips them instead of stopping the run.
+            // And the aggregate checks, which count rows the query does not
+            // read (a condition may raise there) or many more than it does.
             optional: matches!(
                 kind,
-                "value_elsewhere" | "value_absent" | "value_range" | "parent_over_children"
+                "value_elsewhere"
+                    | "value_absent"
+                    | "value_range"
+                    | "parent_over_children"
+                    | "where_never_true"
+                    | "all_fallback"
             ),
+            all_null: None,
+            cases: Vec::new(),
         });
     }
 
@@ -3394,18 +5155,40 @@ impl<'a> Cx<'a> {
     fn flush_sites(&mut self, block: &Block, sites: Vec<Site>) {
         let mut seen: Vec<(String, bool)> = Vec::new();
         for s in sites {
+            // Each default of an aggregate over a path, also one written the
+            // same way twice (whose null probe is the first one's).
+            if let (0, true, Some(present)) = (self.depth, s.default, &s.present) {
+                self.fallback_probe(block, s.span, present, s.agg);
+            }
             let key = (s.sql.clone(), s.observe.is_some());
             if seen.contains(&key) {
                 continue;
             }
             seen.push(key);
             if self.depth > 0 {
+                // Its tests' own operands are reported as sites already.
+                if s.case_else.is_some() {
+                    continue;
+                }
                 self.null_site_unprobed(&s);
                 continue;
             }
             let mut s = s;
+            if let Some(otherwise) = s.case_else.clone() {
+                // Not a policy that observing nulls can state: the rows were put
+                // into a branch that was written for other values.
+                if !self.opts.static_nulls {
+                    self.case_else_probe(block, &s, &otherwise);
+                }
+                continue;
+            }
+            // Only where no policy is stated, and the nulls are the data's.
+            let check_all_null = s.data && s.observe.is_none();
             if self.opts.observe_nulls && s.observe.is_none() {
-                s.observe = Some(format!("no policy stated: those rows {}", s.effect));
+                s.observe = Some(format!(
+                    "no policy stated: those {} {}",
+                    self.site_unit, s.effect
+                ));
             }
             if self.opts.static_nulls && s.observe.is_none() {
                 let d = Diagnostic::error(
@@ -3424,12 +5207,22 @@ impl<'a> Cx<'a> {
                 "SELECT COUNT(*) - COUNT(p) AS k, COUNT(*) AS n FROM ({}) q",
                 block.render(&format!("{} AS p", s.sql), " ")
             );
+            let all_null = check_all_null.then(|| {
+                    let text = self.src.get(s.span.0..s.span.1).unwrap_or("this").trim();
+                    format!(
+                        "`{text}` is null on all n rows that reach it here, so what it is used for has no value to work with; check the column or json path (a key that no value holds reads as null on every row)"
+                    )
+                });
+            let before = self.probes.len();
             match &s.observe {
                 Some(policy) => self.probe(
                     "null_policy",
                     "observe",
                     s.span,
-                    format!("k of n rows were null here and took the stated policy `{policy}`"),
+                    format!(
+                        "k of n {} were null here and took the stated policy `{policy}`",
+                        self.site_unit
+                    ),
                     vec![],
                     sql,
                 ),
@@ -3438,14 +5231,74 @@ impl<'a> Cx<'a> {
                     "fail",
                     s.span,
                     format!(
-                        "k of n rows are null here and no policy is stated; those rows {}",
-                        s.effect
+                        "k of n {unit} are null here and no policy is stated; those {unit} {}",
+                        s.effect,
+                        unit = self.site_unit
                     ),
                     s.fixes.clone(),
                     sql,
                 ),
             }
+            if self.probes.len() > before {
+                if let Some(p) = self.probes.last_mut() {
+                    p.all_null = all_null;
+                }
+            }
         }
+    }
+
+    /// `sum(products.order_items.quantity) ?? 0` on rows from none of which the
+    /// path reaches a related row: every row takes the default. The probe
+    /// counts the rows (or groups, `groups`) and those the path reaches a row
+    /// from (`present`); it is noted, with the rows, when there are at least
+    /// [`ALL_FALLBACK_ROWS`] and the path reaches nothing from any (a note, not
+    /// a failure: a filter that keeps rows with none gives the same numbers).
+    /// Kept only where the default is an answer column ([`fallback_answers`]).
+    fn fallback_probe(&mut self, block: &Block, span: Span, present: &str, groups: bool) {
+        let sql = format!(
+            "SELECT CASE WHEN COUNT(*) >= {ALL_FALLBACK_ROWS} AND COUNT(*) FILTER (WHERE p) = 0 THEN COUNT(*) ELSE 0 END AS k, \
+             COUNT(*) AS n, CAST(COUNT(*) AS text) AS hint FROM ({}) q",
+            block.render(&format!("{present} AS p"), " ")
+        );
+        let unit = if groups { "groups" } else { "rows" };
+        self.fallback_probes.push((span, unit));
+        let id = self.fallback_probes.len() - 1;
+        self.probe(
+            "all_fallback",
+            "observe",
+            span,
+            id.to_string(),
+            Vec::new(),
+            sql,
+        );
+    }
+
+    /// `case when x > 5 then 'high' else 'low' end` over rows where `x` is null:
+    /// no `when` is true, so they get the `else` value (or null), which was
+    /// written for other values. The probe counts those rows; `s.sql` is null
+    /// exactly on them.
+    /// It fails only when rows with every tested value present reach the `else`
+    /// too: an `else` that only the null rows reach is where the program put them.
+    fn case_else_probe(&mut self, block: &Block, s: &Site, otherwise: &str) {
+        let sql = format!(
+            "SELECT CASE WHEN COUNT(*) FILTER (WHERE p = 2) > 0 THEN COUNT(*) FILTER (WHERE p = 1) ELSE 0 END AS k, COUNT(*) AS n FROM ({}) q",
+            block.render(&format!("{} AS p", s.sql), " ")
+        );
+        let goes = if otherwise.is_empty() {
+            "the null a `case` without `else` gives".to_string()
+        } else {
+            format!("the `else` value {otherwise}")
+        };
+        self.probe(
+            "case_null_else",
+            "fail",
+            s.span,
+            format!(
+                "k of n rows match no `when` of this `case` only because a value it tests is null, so they get {goes}, which rows with their own values there also get: the two are mixed"
+            ),
+            s.fixes.clone(),
+            sql,
+        );
     }
 
     // ---- pipelines and stages ---------------------------------------------
@@ -3460,13 +5313,32 @@ impl<'a> Cx<'a> {
             std::mem::take(&mut self.window_ok),
             std::mem::take(&mut self.saw_window),
         );
+        let answer = std::mem::replace(&mut self.answer, top);
+        let lacked = std::mem::take(&mut self.lacked);
+        self.pipe_level += 1;
+        let ahead = self.wheres_ahead;
         let rel = self.pipeline_stages(p, encl, top);
+        self.wheres_ahead = ahead;
+        self.pipe_level -= 1;
         (self.window_ok, self.saw_window) = (ok, saw);
+        self.answer = answer;
+        self.lacked = lacked;
         rel
     }
 
     fn pipeline_stages(&mut self, p: &Pipeline, encl: Option<&Rel>, top: bool) -> Rel {
+        // A `group` with an aggregate's `where` after stage `i`, here or, for a
+        // source in parentheses, in the pipeline it is the source of.
+        let outer = std::mem::take(&mut self.source_ahead);
+        let ahead = |i: usize| {
+            outer
+                || p.stages[i..].iter().any(|s| {
+                    matches!(&s.kind, StageKind::Group { aggs, .. } if aggs.iter().any(|(_, e)| has_agg_where(e)))
+                })
+        };
+        self.source_ahead = ahead(0);
         let mut rel = self.source(&p.source, encl);
+        self.source_ahead = false;
         // A join stated `many_to_many` (its text), until a `group` or a
         // `distinct` reduces its pairs; a binding made of such pairs carries it.
         // With it, what identifies each side's rows (`sides`), when known: a
@@ -3561,6 +5433,7 @@ impl<'a> Cx<'a> {
                 }
             }
             let ents_before = rel.ents.len();
+            self.wheres_ahead = ahead(i + 1);
             rel = self.stage(rel, st);
             match &st.kind {
                 // The right side's rows: those of a table the join brought in.
@@ -3601,7 +5474,65 @@ impl<'a> Cx<'a> {
         rel
     }
 
-    fn stage(&mut self, mut rel: Rel, st: &Stage) -> Rel {
+    fn stage(&mut self, rel: Rel, st: &Stage) -> Rel {
+        let top = self.answer && self.depth == 0;
+        if top {
+            if matches!(
+                st.kind,
+                StageKind::Distinct
+                    | StageKind::Filter(_)
+                    | StageKind::Group { .. }
+                    | StageKind::Join(_)
+                    | StageKind::Take(_)
+            ) {
+                self.row_changes += 1;
+            }
+            if let StageKind::Filter(e) = &st.kind {
+                lacked_paths(e, &rel, &mut self.lacked);
+            }
+        }
+        // A filter on a group's groups: its HAVING.
+        let grouped = (rel.block.phase == Phase::Grouped).then(|| {
+            (
+                rel.block.from.clone(),
+                rel.block.group_by.clone(),
+                rel.block.havings.len(),
+            )
+        });
+        let mark = self.reads.len();
+        let out = self.stage_body(rel, st);
+        // A group's one-row aggregates read the rows the filters kept; after
+        // the group or a join, the paths are another relation's.
+        if top && matches!(st.kind, StageKind::Group { .. } | StageKind::Join(_)) {
+            self.lacked.clear();
+        }
+        if let (StageKind::Filter(_), Some((from, by, n))) = (&st.kind, grouped) {
+            if out.block.phase == Phase::Grouped
+                && out.block.from == from
+                && out.block.group_by == by
+                && out.block.havings.len() == n + 1
+            {
+                let found = self.groups_info.iter().rposition(|g| {
+                    g.block
+                        .as_ref()
+                        .is_some_and(|b| b.from == from && b.group_by == by)
+                });
+                if let Some(i) = found {
+                    self.groups_info[i]
+                        .havings
+                        .push(out.block.havings[n].clone());
+                }
+            }
+        }
+        // What this stage of the pipeline read and no column took shapes its rows.
+        if self.pipe_level == 1 {
+            let read = self.reads.split_off(mark.min(self.reads.len()));
+            self.roots.push((self.ctx_name.clone(), read));
+        }
+        out
+    }
+
+    fn stage_body(&mut self, mut rel: Rel, st: &Stage) -> Rel {
         // `keep text | sort date desc`: the order may use what the keep dropped.
         let hidden = std::mem::take(&mut rel.hidden);
         let hidden_keys = std::mem::take(&mut rel.hidden_keys);
@@ -3773,7 +5704,18 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn stage_inner(&mut self, mut rel: Rel, st: &Stage) -> Rel {
+    /// A stage's expressions are values (a derived column, a sort or group key, an
+    /// aggregate), not a filter's condition, wherever the pipeline is (a
+    /// sub-pipeline in a filter's `has (...)` included): the filter stage and an
+    /// aggregate's `where` say otherwise for their own conditions.
+    fn stage_inner(&mut self, rel: Rel, st: &Stage) -> Rel {
+        let positive = std::mem::replace(&mut self.positive, false);
+        let out = self.stage_at(rel, st);
+        self.positive = positive;
+        out
+    }
+
+    fn stage_at(&mut self, mut rel: Rel, st: &Stage) -> Rel {
         match &st.kind {
             StageKind::Filter(e) => {
                 let sub = has_sub(e);
@@ -3782,18 +5724,52 @@ impl<'a> Cx<'a> {
                 }
                 let mut ctx = Ctx::row("get an unknown comparison, so the filter drops them");
                 null_tests(e, &rel, &mut ctx.ack);
+                // A row the filter drops for a null anyway never shows what a
+                // `case` in another conjunct gave it.
+                let mut rejected = BTreeSet::new();
+                null_rejecting_conjuncts(e, &rel, &mut rejected);
+                not_null_conjuncts_b(e, &rel, &mut rejected);
+                let saved_rejected = std::mem::replace(&mut self.filter_rejects, rejected);
                 // At the top level a conjunct that matches nothing empties the
-                // answer. In a sub-pipeline that is so only where the enclosing
-                // expression says it is (`has` in an `and` chain, not `lacks`).
+                // answer. In a sub-pipeline it empties the sub-pipeline's rows,
+                // which changes the answer wherever the sub-pipeline is (`has`,
+                // `lacks`, `scalar`, an aggregate): a literal no row holds is as
+                // wrong there.
                 let outer = self.positive;
-                self.positive = if self.depth > 0 {
-                    outer
-                } else {
-                    rel.block.phase == Phase::Rows || rel.block.phase == Phase::Grouped
-                };
+                self.positive = rel.block.phase == Phase::Rows || rel.block.phase == Phase::Grouped;
+                // Its conjuncts, as the program wrote them: each one's SQL and atoms.
+                let mut leaves = Vec::new();
+                and_leaves(e, &mut leaves);
+                let spans: Vec<Span> = leaves.iter().map(|l| l.span).collect();
+                let saved_spans = self.conj_spans.replace(spans);
+                let saved_parts = std::mem::take(&mut self.conj_parts);
                 let c = self.hosting(&rel, |cx| cx.expr(&rel, e, &mut ctx));
+                let parts = std::mem::replace(&mut self.conj_parts, saved_parts);
+                self.conj_spans = saved_spans;
+                // Each conjunct compiled, in order, with the values it allows
+                // (only at the top level, where they are read).
+                let parts: Option<Vec<Part>> = leaves
+                    .iter()
+                    .map(|l| {
+                        let (_, sql, atoms) = parts.iter().find(|(s, ..)| *s == l.span)?;
+                        Some(Part {
+                            sql: sql.clone(),
+                            atoms: atoms.clone(),
+                            cons: None,
+                        })
+                    })
+                    .collect();
+                let parts = parts.filter(|_| self.depth == 0).map(|mut ps| {
+                    if self.wheres_ahead {
+                        for (p, l) in ps.iter_mut().zip(&leaves) {
+                            p.cons = self.constraints(l);
+                        }
+                    }
+                    ps
+                });
                 self.take_joins(&mut rel.block);
                 self.positive = outer;
+                self.filter_rejects = saved_rejected;
                 if c.ty != Type::Bool && c.ty != Type::Unknown {
                     self.err(Diagnostic::error(
                         "type_mismatch",
@@ -3804,6 +5780,17 @@ impl<'a> Cx<'a> {
                 self.bool_site(&mut ctx, e, &c);
                 self.flush_sites(&rel.block, std::mem::take(&mut ctx.sites));
                 let piece = paren(&c, 1);
+                // Else the filter is one part that allows anything.
+                if self.depth == 0 {
+                    let parts = parts.unwrap_or_else(|| {
+                        vec![Part {
+                            sql: piece.clone(),
+                            atoms: vec![Atom::Sub],
+                            cons: None,
+                        }]
+                    });
+                    self.filter_parts.insert(piece.clone(), parts);
+                }
                 if rel.block.phase == Phase::Grouped {
                     rel.block.havings.push(piece);
                 } else {
@@ -3841,6 +5828,8 @@ impl<'a> Cx<'a> {
                     }
                     let mut ctx = Ctx::row("make the comparison unknown");
                     self.window_ok = !in_place;
+                    let mark = self.reads.len();
+                    let atoms_mark = self.atoms.len();
                     self.percent_fraction(name, e, &rel);
                     let fraction = self.fraction(e, &rel);
                     let c = self.hosting(&rel, |cx| cx.expr(&rel, e, &mut ctx));
@@ -3878,6 +5867,15 @@ impl<'a> Cx<'a> {
                     if let Some(ops) = self.int_divs.get(&e.span).cloned() {
                         self.int_div_cols.insert(id, ops);
                     }
+                    let read = self.reads.split_off(mark.min(self.reads.len()));
+                    self.deps.push((id, read));
+                    let atoms = dedup_atoms(&self.atoms[atoms_mark.min(self.atoms.len())..]);
+                    #[cfg(test)]
+                    LONGEST_ATOMS.with(|l| l.set(l.get().max(atoms.len())));
+                    self.col_atoms.insert(id, atoms);
+                    let key = self.expr_key(e);
+                    self.col_keys.insert(id, key);
+                    self.aggregate_value(id, e, &c);
                     // The count itself, or a linear function of it (`n + 0`,
                     // `n * 2`), of a per-row parent aggregate or of a column made
                     // of one; not a flag computed from it.
@@ -3914,6 +5912,8 @@ impl<'a> Cx<'a> {
                         origin: None,
                         ranges: c.ranges.clone(),
                         values: None,
+                        json_composite: c.json_composite.clone().map(Box::new),
+                        json_mixed: c.json_mixed.clone().map(Box::new),
                     });
                     if std::mem::take(&mut self.saw_window) {
                         fresh.push(name.name.clone());
@@ -3932,13 +5932,13 @@ impl<'a> Cx<'a> {
                     && items.iter().any(|it| {
                         it.expr.is_some()
                             || find(&rel.cols, &it.path).is_empty()
-                                && matches!(
+                                && (matches!(
                                     self.resolve_rel_path(&rel, &it.path),
                                     RelPath::Found {
                                         column: Some(_),
                                         ..
                                     }
-                                )
+                                ) || self.json_readable(&rel, &it.path))
                     }) =>
             {
                 // `keep id, customer.region`: a navigated column is derived
@@ -3974,7 +5974,7 @@ impl<'a> Cx<'a> {
                                 column: Some(_),
                                 ..
                             }
-                        )
+                        ) && !self.json_readable(&rel, &it.path)
                     {
                         kept.push(it.clone());
                         continue;
@@ -4248,6 +6248,11 @@ impl<'a> Cx<'a> {
                         }
                         .into(),
                     ),
+                    case_else: None,
+                    data: false,
+                    agg: false,
+                    default: false,
+                    present: None,
                 });
             }
             if c.nullable && k.nulls.is_none() {
@@ -4265,6 +6270,11 @@ impl<'a> Cx<'a> {
                         },
                         fixes: vec!["add `nulls: first` or `nulls: last` to the sort key".into()],
                         observe: None,
+                        case_else: None,
+                        data: false,
+                        agg: false,
+                        default: false,
+                        present: None,
                     });
                 }
             }
@@ -4509,6 +6519,10 @@ impl<'a> Cx<'a> {
             ));
             return rel;
         }
+        // The program's filters; the group adds conditions of its own below.
+        let user_wheres = rel.block.wheres.len();
+        let gid = self.groups_info.len();
+        self.groups_info.push(GroupInfo::default());
         let mut new_cols: Vec<Col> = Vec::new();
         let mut group_by = Vec::new();
         let mut group_ids = HashSet::new();
@@ -4520,10 +6534,13 @@ impl<'a> Cx<'a> {
         let mut link_probes: Vec<(Span, String, String)> = Vec::new();
         // Keys that divide two ints: (span, operands).
         let mut fractional: Vec<(Span, String, String)> = Vec::new();
+        let mut keys_agg = false;
         for k in keys {
             let mut ctx = Ctx::row("make the comparison unknown");
             let errs_before = self.diags.len();
+            let atoms_mark = self.atoms.len();
             let c = self.hosting(&rel, |cx| cx.expr(&rel, &k.expr, &mut ctx));
+            keys_agg |= self.atoms[atoms_mark..].contains(&Atom::Agg);
             self.take_joins(&mut rel.block);
             let key_failed = self.diags[errs_before..]
                 .iter()
@@ -4607,6 +6624,11 @@ impl<'a> Cx<'a> {
                             "`nulls: drop` leaves those rows out".into(),
                         ],
                         observe: None,
+                        case_else: None,
+                        data: false,
+                        agg: false,
+                        default: false,
+                        present: None,
                     }),
                     Some(GroupNulls::Group) => sites.push(Site {
                         span: k.expr.span,
@@ -4615,6 +6637,11 @@ impl<'a> Cx<'a> {
                         effect: String::new(),
                         fixes: vec![],
                         observe: Some("nulls: group".into()),
+                        case_else: None,
+                        data: false,
+                        agg: false,
+                        default: false,
+                        present: None,
                     }),
                     Some(GroupNulls::Same) => {}
                     Some(GroupNulls::Drop) => {
@@ -4625,6 +6652,11 @@ impl<'a> Cx<'a> {
                             effect: String::new(),
                             fixes: vec![],
                             observe: Some("nulls: drop".into()),
+                            case_else: None,
+                            data: false,
+                            agg: false,
+                            default: false,
+                            present: None,
                         });
                         drops.push(format!("{} IS NOT NULL", paren(&c, 4)));
                         nullable = false;
@@ -4633,6 +6665,15 @@ impl<'a> Cx<'a> {
             }
             if let Some(id) = c.col {
                 group_ids.insert(id);
+            }
+            // An object or array is grouped as json: by value, not by how its text
+            // is spelled, and a string "[]" apart from the array `[]`.
+            if c.json_composite.is_some() {
+                if let Some(v) = json_value_of(&c) {
+                    c.sql = v;
+                    c.ty = Type::Json;
+                    c.prec = 7;
+                }
             }
             group_by.push(paren(&c, 4));
             let id = self.col_id();
@@ -4646,6 +6687,8 @@ impl<'a> Cx<'a> {
                 origin: c.origin.clone(),
                 ranges: c.ranges.clone(),
                 values: c.values.clone(),
+                json_composite: c.json_composite.clone().map(Box::new),
+                json_mixed: c.json_mixed.clone().map(Box::new),
             });
         }
         // `group h = qty / 2`: `/` keeps the fraction, so this makes a group per
@@ -4694,15 +6737,33 @@ impl<'a> Cx<'a> {
                 .collect(),
             keys_sql: group_by.clone(),
             one_row,
+            user_wheres,
+            gid,
+            keys_agg,
         };
+        // `group k | group k : n = count()`: the first group left one row per `k`,
+        // so every group here is one row and every count is 1.
+        let regrouped = rel
+            .keys
+            .iter()
+            .filter(|k| !k.is_empty() && k.iter().all(|id| group_ids.contains(id)))
+            .find_map(|k| {
+                self.bare_groups
+                    .iter()
+                    .find(|(s, _)| s == k)
+                    .map(|(_, t)| t.clone())
+            });
+        let aggs_before = self.group_row_aggs;
         let saved_scope = std::mem::replace(&mut self.group, scope);
         let mut ctx = Ctx::row("make the comparison unknown");
         ctx.group_cols = Some(group_ids);
         ctx.no_keys = keys.is_empty();
         for (name, e) in aggs {
             let before = self.diags.len();
+            let mark = self.reads.len();
             self.percent_fraction(name, e, &rel);
             let fraction = self.fraction(e, &rel);
+            let pending = self.where_probes.len();
             let c = self.expr(&rel, e, &mut ctx);
             if !c.has_agg && self.diags.len() == before {
                 self.err(
@@ -4716,12 +6777,19 @@ impl<'a> Cx<'a> {
                     name.span,
                     format!("a column '{}' already exists", name.name),
                 ));
+                self.where_probes.truncate(pending);
                 continue;
             }
             let id = self.col_id();
             if fraction {
                 self.fraction_cols.insert(id);
             }
+            for w in &mut self.where_probes[pending..] {
+                w.col = Some((id, name.name.clone()));
+            }
+            let read = self.reads.split_off(mark.min(self.reads.len()));
+            self.deps.push((id, read));
+            self.aggregate_value(id, e, &c);
             new_cols.push(Col {
                 id,
                 qual: None,
@@ -4732,12 +6800,65 @@ impl<'a> Cx<'a> {
                 origin: None,
                 ranges: BTreeSet::new(),
                 values: None,
+                json_composite: None,
+                json_mixed: None,
             });
         }
-        self.flush_sites(&rel.block, std::mem::take(&mut ctx.sites));
+        // A null of an aggregate (`sum(x) ?? 0`) is one per group: counted over
+        // the groups. Its argument's are counted over the rows.
+        let (per_group, per_row): (Vec<Site>, Vec<Site>) = std::mem::take(&mut ctx.sites)
+            .into_iter()
+            .partition(|s| s.agg);
+        self.flush_sites(&rel.block, per_row);
+        let mut groups = rel.block.clone();
+        groups.group_by = Some(group_by.clone());
+        groups.phase = Phase::Grouped;
+        let unit = std::mem::replace(&mut self.site_unit, "groups");
+        let first = self.probes.len();
+        self.flush_sites(&groups, per_group);
+        self.site_unit = unit;
+        // A value that raises on some group skips its probe, never the run: a
+        // later `filter` (SQL's HAVING) may drop the groups it raises on.
+        let after = (self.answer && self.depth == 0).then_some(self.row_changes);
+        for p in &mut self.probes[first..] {
+            if p.kind != "all_fallback" {
+                p.optional = true;
+                self.group_probes.push((p.sql.clone(), after));
+            }
+        }
+        if let (Some(first), true) = (&regrouped, self.group_row_aggs > aggs_before) {
+            let what = if written { "group" } else { "distinct" };
+            let keys_text = self.group.keys_text.join(", ");
+            let fix = if first.is_empty() {
+                format!("aggregate in the first group: `group {keys_text} : n = count()`")
+            } else {
+                format!("aggregate in the first group: `group {first} : n = count()`")
+            };
+            self.err(
+                Diagnostic::error(
+                    "regroup_one_row",
+                    span,
+                    format!(
+                        "an earlier `group` with no aggregates (or `distinct`) left one row per {}, and this {what} is by the same keys, so each of its groups is one row: every count is 1 and every sum or average is the row's own value",
+                        if first.is_empty() { "key" } else { first.as_str() }
+                    ),
+                )
+                .fix_strings(vec![
+                    fix,
+                    "or, to count the distinct values, group by fewer keys than the first group".to_string(),
+                ]),
+            );
+        }
         self.group = saved_scope;
+        if aggs.is_empty() && !keys.is_empty() {
+            let text = self.src.get(span.0..span.1).unwrap_or("").trim();
+            let text = text.strip_prefix("group").map_or("", str::trim).to_string();
+            self.bare_groups.push((key_ids.clone(), text));
+        }
         rel.block.group_by = Some(group_by);
         rel.block.phase = Phase::Grouped;
+        self.groups_info[gid].block = Some(rel.block.clone());
+        self.groups_info[gid].after = (self.answer && self.depth == 0).then_some(self.row_changes);
         rel.cols = new_cols;
         rel.keys = vec![key_ids];
         for i in 0..rel.ents.len() {
@@ -4890,6 +7011,763 @@ impl<'a> Cx<'a> {
         );
     }
 
+    /// A column made by `derive` or `group`: whether it holds an aggregate's
+    /// value that can be null, and whether it is a `??` default of one (with
+    /// literals only), which the `all_fallback` check reads when the column is
+    /// in the answer.
+    fn aggregate_value(&mut self, id: u32, e: &Expr, c: &CExpr) {
+        if c.nullable && c.agg_null {
+            self.agg_null_cols.insert(id);
+        }
+        // Only a column of the answer's own pipeline can be the answer's.
+        if !self.answer || self.depth > 0 {
+            return;
+        }
+        if let Some((l, r)) = fallback_only(e).filter(|(l, _)| self.agg_defaults.contains(l)) {
+            let whole = matches!(&e.kind, ExprKind::Binary(BinOp::Default, ..))
+                || matches!(&e.kind, ExprKind::Call { name, .. } if name.name == "coalesce");
+            self.fallback_cols
+                .insert(id, (l, r, whole, self.row_changes));
+        } else if let (ExprKind::Path(_), Some(from)) = (&e.kind, c.col) {
+            // `derive t = s`: the same value, probed where `s` was.
+            if let Some(v) = self.fallback_cols.get(&from).copied() {
+                self.fallback_cols.insert(id, v);
+            }
+        }
+    }
+
+    /// `filter jan | group product_id : feb = count() where feb`: the filter left
+    /// the aggregate's `where` no row to be true on, so every group gets 0 (a
+    /// `sum` null). Made only where the conjuncts of the filters written before
+    /// the group provably contradict the condition: for some expression both
+    /// compare with literals, the values the filters allow it and those the
+    /// condition asks for share none, on every database ([`Cx::prove`]). Where
+    /// they only overlap (`amount > 100` and `amount < 150`), or read other
+    /// columns, a rule of the data may tie the two (delivered orders have a
+    /// delivery date), and a count of none is the answer. The conjuncts that
+    /// contradict it are lifted for the probe, the others kept. Recorded here
+    /// and probed once the answer is known ([`Cx::where_probes_answered`]). Not
+    /// made: inside a sub-pipeline; where the condition reads a sub-query;
+    /// where it, a key or a filter reads a value over other rows (a per-row
+    /// aggregate's join holds only the rows the filters keep, a window is
+    /// computed over them).
+    fn where_never_true(
+        &mut self,
+        f: &str,
+        e: &Expr,
+        (cond, cond_e): (&str, &Expr),
+        cond_atoms: &[Atom],
+        rows: &Block,
+        keys: &[String],
+    ) {
+        let written = self.group.user_wheres.min(rows.wheres.len());
+        if self.depth > 0 || written == 0 || self.group.keys_agg || !cond_atoms.is_empty() {
+            return;
+        }
+        let Some(group) = self.where_group(rows, written) else {
+            return;
+        };
+        let allowed = &group.allowed;
+        let Some(proof) = self.prove(cond_e, allowed) else {
+            return;
+        };
+        let mut lifted: Vec<usize> = proof
+            .iter()
+            .flat_map(|k| allowed[k].2.iter().copied())
+            .collect();
+        lifted.sort_unstable();
+        lifted.dedup();
+        let keeps: Vec<String> = proof
+            .iter()
+            .map(|k| {
+                let mut said = group.phrases.borrow_mut();
+                let phrase = said.entry(*k).or_insert_with(|| allowed[k].0.phrase());
+                format!("`{}` {phrase}", allowed[k].1)
+            })
+            .collect();
+        let asked = self.constraints(cond_e).unwrap_or_default();
+        let asks: Option<Vec<String>> = proof
+            .iter()
+            .map(|k| {
+                asked
+                    .get(k)
+                    .map(|(set, t)| format!("`{t}` {}", set.phrase()))
+            })
+            .collect();
+        let contra = format!(
+            "the filter keeps {}{} and the condition asks for {}",
+            and_list(&keeps),
+            if keeps.len() > 1 { "," } else { "" },
+            match asks {
+                Some(a) => and_list(&a),
+                None => "other values in each of its branches".to_string(),
+            }
+        );
+        let mut text = unparen(self.src.get(e.span.0..e.span.1).unwrap_or(f).trim()).to_string();
+        // A list of thousands is not quoted whole.
+        if text.chars().count() > 120 {
+            text = text.chars().take(100).collect::<String>() + " …";
+        }
+        self.where_probes.push(WhereProbe {
+            gid: self.group.gid,
+            span: e.span,
+            text,
+            empty: if f == "count" { "0" } else { "null" },
+            cond: cond.to_string(),
+            keys: keys.to_vec(),
+            group: Rc::clone(&group),
+            lifted,
+            contra,
+            col: None,
+        });
+    }
+
+    /// The current group's filters, conjunct by conjunct, and what they allow
+    /// each expression: worked out at its first aggregate with a `where` and
+    /// kept for the others (a group of a thousand aggregates against a list of
+    /// thousands reads the list once). `None` where a probe cannot read them:
+    /// a filter not split into conjuncts, or one that reads a value over other
+    /// rows (a per-row aggregate, a window).
+    fn where_group(&mut self, rows: &Block, written: usize) -> Option<Rc<WhereGroup>> {
+        let gid = self.group.gid;
+        if let Some((id, wheres, group)) = &self.where_group {
+            if *id == gid && wheres[..] == rows.wheres[..written] {
+                return group.clone();
+            }
+        }
+        let group = (|| {
+            let mut parts: Vec<Part> = Vec::new();
+            for w in &rows.wheres[..written] {
+                let ps = self.filter_parts.get(w)?;
+                if ps.iter().any(|p| p.atoms.contains(&Atom::Agg)) {
+                    return None;
+                }
+                parts.extend(ps.iter().cloned());
+            }
+            // What the filters allow each expression: the conjuncts' sets met,
+            // and which conjuncts gave it.
+            let mut allowed: BTreeMap<u32, (VSet, String, Vec<usize>)> = BTreeMap::new();
+            for (i, p) in parts.iter().enumerate() {
+                for (k, (set, text)) in p.cons.iter().flatten() {
+                    match allowed.get_mut(k) {
+                        None => {
+                            allowed.insert(*k, (set.clone(), text.clone(), vec![i]));
+                        }
+                        Some(a) => {
+                            // Read as another type: the first one stands.
+                            if let Some(x) = a.0.intersect(set) {
+                                a.0 = x;
+                                a.2.push(i);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(Rc::new(WhereGroup {
+                rows: rows.clone(),
+                parts,
+                written,
+                allowed,
+                phrases: Default::default(),
+            }))
+        })();
+        self.where_group = Some((gid, rows.wheres[..written].to_vec(), group.clone()));
+        group
+    }
+
+    /// The keys of the expressions whose allowed values (`allowed`, by
+    /// [`Cx::constraints`]) the condition `e` asks for none of: proof that no
+    /// row meets both, and every such expression. An `or` needs each branch
+    /// disproved, an `and` one of its sides (or the two together on one
+    /// expression). Anything else proves nothing.
+    fn prove(
+        &mut self,
+        e: &Expr,
+        allowed: &BTreeMap<u32, (VSet, String, Vec<usize>)>,
+    ) -> Option<Vec<u32>> {
+        if let ExprKind::Binary(BinOp::Or, a, b) = &e.kind {
+            let mut x = self.prove(a, allowed)?;
+            for k in self.prove(b, allowed)? {
+                if !x.contains(&k) {
+                    x.push(k);
+                }
+            }
+            return Some(x);
+        }
+        let mut keys: Vec<u32> = Vec::new();
+        for (k, (set, _)) in self.constraints(e).iter().flatten() {
+            if let Some((a, ..)) = allowed.get(k) {
+                if a.disjoint(set) == Some(true) {
+                    keys.push(*k);
+                }
+            }
+        }
+        if let ExprKind::Binary(BinOp::And, a, b) = &e.kind {
+            for k in [self.prove(a, allowed), self.prove(b, allowed)]
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+        (!keys.is_empty()).then_some(keys)
+    }
+
+    /// The values a condition lets each expression it compares with literals
+    /// take, where it is true: more than it lets, never fewer. An atom is
+    /// `x <op> literal` (either way round), `x between a and b`, `x in (a, b)`
+    /// and `x is [not] null`, `x` an expression with a key ([`Cx::expr_key`])
+    /// compiled already, and its type one the literal is of. An `and` meets
+    /// its sides' sets, an `or` joins those of an expression both constrain.
+    fn constraints(&mut self, e: &Expr) -> Option<Cons> {
+        match &e.kind {
+            ExprKind::Binary(BinOp::And, a, b) => {
+                match (self.constraints(a), self.constraints(b)) {
+                    (Some(mut x), Some(y)) => {
+                        for (k, (set, text)) in y {
+                            match x.get_mut(&k) {
+                                None => {
+                                    x.insert(k, (set, text));
+                                }
+                                Some(o) => {
+                                    if let Some(m) = o.0.intersect(&set) {
+                                        o.0 = m;
+                                    }
+                                }
+                            }
+                        }
+                        Some(x)
+                    }
+                    (x, None) | (None, x) => x,
+                }
+            }
+            ExprKind::Binary(BinOp::Or, a, b) => {
+                let x = self.constraints(a)?;
+                let y = self.constraints(b)?;
+                let out: Cons = x
+                    .into_iter()
+                    .filter_map(|(k, (set, text))| {
+                        let (o, _) = y.get(&k)?;
+                        set.union(o).map(|u| (k, (u, text)))
+                    })
+                    .collect();
+                (!out.is_empty()).then_some(out)
+            }
+            ExprKind::Binary(
+                op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
+                a,
+                b,
+            ) => {
+                let flip = |op: &BinOp| match op {
+                    BinOp::Lt => ">",
+                    BinOp::Le => ">=",
+                    BinOp::Gt => "<",
+                    BinOp::Ge => "<=",
+                    BinOp::Eq => "=",
+                    _ => "<>",
+                };
+                let sym = match op {
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                    BinOp::Eq => "=",
+                    _ => "<>",
+                };
+                let (x, lit, sym) = if literal(b).is_some() {
+                    (a, b, sym)
+                } else {
+                    (b, a, flip(op))
+                };
+                let (k, dom, text) = self.keyed(x)?;
+                let set = VSet::compare(dom, sym, self.lit(dom, x, k, lit, false)?)?;
+                Some(BTreeMap::from([(k, (set, text))]))
+            }
+            ExprKind::Call { name, args }
+                if name.name == "between" || name.name == "not between" =>
+            {
+                let [x, lo, hi] = args.as_slice() else {
+                    return None;
+                };
+                let (k, dom, text) = self.keyed(x)?;
+                let (lo, hi) = (
+                    self.lit(dom, x, k, lo, false)?,
+                    self.lit(dom, x, k, hi, false)?,
+                );
+                let set = VSet::between(dom, lo, hi, name.name == "not between")?;
+                Some(BTreeMap::from([(k, (set, text))]))
+            }
+            ExprKind::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let (k, dom, text) = self.keyed(expr)?;
+                // A list of one is `=`; of more, an array of the items' and the
+                // left side's common type.
+                let listed = list.len() >= 2;
+                let lits: Option<Vec<Lit>> = list
+                    .iter()
+                    .map(|l| self.lit(dom, expr, k, l, listed))
+                    .collect();
+                let set = VSet::one_of(dom, lits?, *negated)?;
+                Some(BTreeMap::from([(k, (set, text))]))
+            }
+            ExprKind::IsNull { expr, negated } => {
+                let (k, dom, text) = self.keyed(expr)?;
+                Some(BTreeMap::from([(k, (VSet::null(dom, !*negated), text))]))
+            }
+            _ => None,
+        }
+    }
+
+    /// An expression a constraint can be on: its key, the domain its type
+    /// compares in, and its text as written.
+    fn keyed(&mut self, x: &Expr) -> Option<(u32, Dom, String)> {
+        if literal(x).is_some() {
+            return None;
+        }
+        let dom = match self.span_types.get(&x.span)? {
+            Type::Int | Type::Num => Dom::Num,
+            Type::Date | Type::Timestamp => Dom::Time,
+            Type::Text => Dom::Text,
+            Type::Unknown => return None,
+            _ => Dom::Any,
+        };
+        let k = self.expr_key(x)?;
+        let text = self.src.get(x.span.0..x.span.1)?.trim().to_string();
+        Some((k, dom, text))
+    }
+
+    /// A literal compared with `x` (key `k`), in `x`'s domain: a number with
+    /// a number, a date or timestamp with a time, a string with a text; never
+    /// across them. Only one PostgreSQL compares as it is read here: not one
+    /// compared as json; a number read as a `real` only where it is one
+    /// exactly (`between` reads it as a double): a decimal cast to one, and
+    /// every item of a list of two or more (`listed`) beside a value that may
+    /// be one; a time of day only beside a time without a zone; a text only
+    /// under a deterministic collation.
+    fn lit(&self, dom: Dom, x: &Expr, k: u32, l: &Expr, listed: bool) -> Option<Lit> {
+        if self.json_lits.contains(&l.span) {
+            return None;
+        }
+        let flags = self.key_flags[k as usize];
+        let text = self.src.get(l.span.0..l.span.1)?.trim().to_string();
+        let exact = self.span_types.get(&x.span) == Some(&Type::Int) && !flags.inexact;
+        let real = self.real_lits.contains(&l.span) || (listed && flags.real);
+        let num = |d: Dec| (!real || d.is_real()).then(|| Lit::Val(Val::Num(d), text.clone()));
+        match (dom, literal(l)?) {
+            (Dom::Num, (neg, ExprKind::Int(v))) => num(Dec::parse(
+                neg != (*v < 0),
+                &v.unsigned_abs().to_string(),
+                exact,
+            )?),
+            (Dom::Num, (neg, ExprKind::Num(n))) => num(Dec::parse(neg, n, exact)?),
+            (Dom::Time, (false, ExprKind::Typed(kind, t))) => {
+                let v = parse_time(kind, t)?;
+                let midnight = v[3..].iter().all(|x| *x == 0);
+                (midnight || flags.plain).then(|| Lit::Val(Val::Time(v), t.clone()))
+            }
+            (Dom::Text, (false, ExprKind::Str(s))) if !flags.nondet => Some(Lit::Text(s.clone())),
+            _ => None,
+        }
+    }
+
+    /// A number for the expression `e`'s tree, the same for equal trees: a
+    /// column resolved (a derived one is its expression's), a json path or a
+    /// relationship's column as [`Cx::path_keys`] holds it, a literal, an
+    /// operator or a function of keyed operands. `None` for what has no fixed
+    /// value per row: an aggregate, a window, a sub-query, a volatile function.
+    /// What its values are ([`KeyFlags`]) is kept with it, from its paths up.
+    fn expr_key(&mut self, e: &Expr) -> Option<u32> {
+        let (text, flags) = match &e.kind {
+            ExprKind::Path(_) => {
+                let flags = self
+                    .path_flags
+                    .get(&e.span)
+                    .copied()
+                    .unwrap_or_else(|| self.unknown_flags());
+                match self.path_keys.get(&e.span)? {
+                    PathKey::Col(id) => match self.col_keys.get(id) {
+                        Some(k) => return *k,
+                        None => (format!("c{id}"), flags),
+                    },
+                    PathKey::Leaf(l) => (l.clone(), flags),
+                }
+            }
+            ExprKind::Int(v) => (format!("i{v}"), KeyFlags::LITERAL),
+            ExprKind::Num(n) => (format!("n{n}"), KeyFlags::LITERAL),
+            ExprKind::Str(t) => (format!("s{t:?}"), KeyFlags::LITERAL),
+            ExprKind::Bool(b) => (format!("b{b}"), KeyFlags::LITERAL),
+            ExprKind::Null => ("null".to_string(), KeyFlags::LITERAL),
+            ExprKind::Duration(n, u) => (format!("d{n}{u}"), KeyFlags::LITERAL),
+            ExprKind::Typed(k, t) => (format!("t{k}:{t:?}"), KeyFlags::LITERAL),
+            ExprKind::Not(x) => {
+                let k = self.expr_key(x)?;
+                (format!("not({k})"), self.key_flags[k as usize])
+            }
+            ExprKind::Neg(x) => {
+                let k = self.expr_key(x)?;
+                (format!("neg({k})"), self.key_flags[k as usize])
+            }
+            ExprKind::Binary(op, a, b) => {
+                let (a, b) = (self.expr_key(a)?, self.expr_key(b)?);
+                let f = self.key_flags[a as usize].and(self.key_flags[b as usize]);
+                (format!("{op:?}({a},{b})"), f)
+            }
+            ExprKind::IsNull { expr, negated } => {
+                let k = self.expr_key(expr)?;
+                (format!("isnull{negated}({k})"), self.key_flags[k as usize])
+            }
+            ExprKind::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let k = self.expr_key(expr)?;
+                let mut f = self.key_flags[k as usize];
+                let mut t = format!("in{negated}({k}");
+                for l in list {
+                    let k = self.expr_key(l)?;
+                    f = f.and(self.key_flags[k as usize]);
+                    t.push_str(&format!(",{k}"));
+                }
+                (t + ")", f)
+            }
+            ExprKind::Call { name, args } => {
+                if (name.name == "->" || name.name == "->>") && self.path_keys.contains_key(&e.span)
+                {
+                    let PathKey::Leaf(l) = &self.path_keys[&e.span] else {
+                        return None;
+                    };
+                    let flags = self
+                        .path_flags
+                        .get(&e.span)
+                        .copied()
+                        .unwrap_or_else(|| self.unknown_flags());
+                    (l.clone(), flags)
+                } else {
+                    let f = name.name.to_ascii_lowercase();
+                    if VOLATILE.iter().any(|v| f.contains(v)) {
+                        return None;
+                    }
+                    let mut flags = KeyFlags::LITERAL;
+                    let mut t = format!("f{f}(");
+                    for a in args {
+                        let k = self.expr_key(a)?;
+                        flags = flags.and(self.key_flags[k as usize]);
+                        t.push_str(&format!("{k},"));
+                    }
+                    // A function's time may have a zone of its own (`date_trunc`
+                    // of a date is a `timestamptz`); a few keep their arguments'.
+                    if !matches!(f.as_str(), "coalesce" | "nullif" | "greatest" | "least") {
+                        flags.plain = false;
+                    }
+                    // `floor(i)` of an integer is a double, rounded past 2^53;
+                    // only these keep an integer an integer.
+                    if !matches!(
+                        f.as_str(),
+                        "coalesce" | "nullif" | "greatest" | "least" | "abs" | "length" | "mod"
+                    ) {
+                        flags.inexact = true;
+                    }
+                    // A cast is to `bigint`, `numeric`, `double precision` or a
+                    // type that is no number; any other function of a `real`
+                    // may be one (`abs(r)`).
+                    if f.starts_with("cast ") {
+                        flags.real = false;
+                    }
+                    (t + ")", flags)
+                }
+            }
+            ExprKind::Case { arms, otherwise } => {
+                let mut flags = KeyFlags::LITERAL;
+                let mut t = "case(".to_string();
+                for (w, v) in arms {
+                    let (w, v) = (self.expr_key(w)?, self.expr_key(v)?);
+                    flags = flags
+                        .and(self.key_flags[w as usize])
+                        .and(self.key_flags[v as usize]);
+                    t.push_str(&format!("{w},{v};"));
+                }
+                if let Some(o) = otherwise {
+                    let o = self.expr_key(o)?;
+                    flags = flags.and(self.key_flags[o as usize]);
+                    t.push_str(&format!("else {o}"));
+                }
+                (t + ")", flags)
+            }
+            ExprKind::InLast { .. }
+            | ExprKind::Agg { .. }
+            | ExprKind::Window { .. }
+            | ExprKind::Exists { .. }
+            | ExprKind::Scalar(_) => return None,
+        };
+        let n = self.key_ids.len() as u32;
+        let k = *self.key_ids.entry(text).or_insert(n);
+        if k == n {
+            self.key_flags.push(flags);
+        } else {
+            // The same tree: what is unsafe in either reading stays unsafe.
+            let f = &mut self.key_flags[k as usize];
+            *f = f.and(flags);
+        }
+        Some(k)
+    }
+
+    /// An alias of a probe's own that no table, binding or alias of `sqls` is.
+    fn fresh_alias(&self, base: &str, sqls: &[&str]) -> String {
+        let mut name = base.to_string();
+        let mut n = 0;
+        while self.cat.table(&name).is_some()
+            || self.lets.contains_key(&name)
+            || sqls.iter().any(|s| s.contains(&name))
+        {
+            n += 1;
+            name = format!("{base}_{n}");
+        }
+        name
+    }
+
+    /// The columns the answer reaches: its own, and those a column it reaches
+    /// or a stage that shapes its rows (or a used binding's) was computed from.
+    fn used_cols(&self, rel: &Rel) -> HashSet<u32> {
+        let mut live: HashSet<&str> = HashSet::from([""]);
+        loop {
+            let before = live.len();
+            for (by, name) in &self.let_uses {
+                if live.contains(by.as_str()) {
+                    live.insert(name.as_str());
+                }
+            }
+            if live.len() == before {
+                break;
+            }
+        }
+        let mut from: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (id, read) in &self.deps {
+            from.entry(*id).or_default().extend(read);
+        }
+        for (old, new) in &self.copies {
+            from.entry(*new).or_default().push(*old);
+        }
+        let mut stack: Vec<u32> = rel.cols.iter().map(|c| c.id).collect();
+        stack.extend(&self.reads);
+        for (ctx, read) in &self.roots {
+            if live.contains(ctx.as_str()) {
+                stack.extend(read);
+            }
+        }
+        let mut used = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if used.insert(id) {
+                if let Some(next) = from.get(&id) {
+                    stack.extend(next);
+                }
+            }
+        }
+        used
+    }
+
+    /// The `where_never_true` probes, once the answer is known: one for each
+    /// group and condition, for the aggregates whose column the answer reaches.
+    /// The probe counts, in the groups the answer returns (the group's, with
+    /// the filters on its groups after it, SQL's HAVING), the rows read and
+    /// those the condition is true on; when that is none, it counts per group
+    /// the rows of the same tables without the filter conjuncts that contradict
+    /// the condition (keeping the others and the group's own conditions) and
+    /// those the condition is true on. It fails, with the groups that have one,
+    /// when a group returned has such a row. A condition true on no row of the
+    /// groups even then (a year with no rows) gives the zero the data holds.
+    /// The groups read and their rows before the filters are
+    /// matched by one GROUP BY over both, so the group of no key is one too.
+    /// After any other stage that changes which rows there are (a `take`, a
+    /// `join`), or in a binding, the groups returned are not known: a note.
+    /// `optional`: a condition that raises on a row the filters removed, or a
+    /// count past the short limit, skips it.
+    fn where_probes_answered(&mut self, rel: &Rel) {
+        let used = self.used_cols(rel);
+        // A probe for each group and set of conjuncts lifted, with a case for
+        // each condition, which its aggregates alike share.
+        let mut probes: Vec<Vec<Vec<WhereProbe>>> = Vec::new();
+        let mut sets: HashMap<usize, usize> = HashMap::new();
+        for w in std::mem::take(&mut self.where_probes) {
+            if !w.col.as_ref().is_some_and(|(id, _)| used.contains(id)) {
+                continue;
+            }
+            match probes
+                .iter_mut()
+                .find(|p| p[0][0].gid == w.gid && p[0][0].lifted == w.lifted)
+            {
+                Some(p) => match p.iter_mut().find(|c| c[0].cond == w.cond) {
+                    Some(c) => c.push(w),
+                    None => p.push(vec![w]),
+                },
+                None => {
+                    let n = sets.entry(w.gid).or_default();
+                    if *n < WHERE_PROBE_SETS {
+                        *n += 1;
+                        probes.push(vec![vec![w]]);
+                    }
+                }
+            }
+        }
+        for p in probes {
+            self.where_probe(p);
+        }
+    }
+
+    /// One probe for the conditions `cases` of a group that contradict the
+    /// same filter conjuncts: the rows are read once for all of them, and the
+    /// lists of thousands a filter may hold are written once.
+    fn where_probe(&mut self, cases: Vec<Vec<WhereProbe>>) {
+        let first = &cases[0][0];
+        let Some(info) = self.groups_info.get(first.gid).cloned() else {
+            return;
+        };
+        let Some(mut read) = info.block.clone() else {
+            return;
+        };
+        read.havings.extend(info.havings.iter().cloned());
+        let rows = &first.group.rows;
+        let g: Vec<String> = (0..first.keys.len()).map(|i| format!("g{i}")).collect();
+        let keyed: Vec<String> = first
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| format!("{k} AS g{i}"))
+            .collect();
+        let texts = [read.render("1", " "), rows.render("1", " ")];
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let rd = self.fresh_alias("pipette_read", &texts);
+        let ex = self.fresh_alias("pipette_expect", &texts);
+        let mut before = Block::new(rows.from.clone());
+        before.joins = rows.joins.clone();
+        before.wheres = first.group.kept(&first.lifted);
+        before.group_by = Some(first.keys.clone());
+        before.phase = Phase::Grouped;
+        let mut returned = read.clone();
+        let hint = format!(
+            "concat(CASE WHEN {rd}.g = 1 THEN 'its one group has ' \
+             ELSE concat({ex}.hit, ' of the ', {rd}.g, CASE WHEN {ex}.hit = 1 THEN ' groups has ' ELSE ' groups have ' END) END, \
+             {ex}.r, CASE WHEN {ex}.r = 1 THEN ' row' ELSE ' rows' END, ' the condition is true on') AS hint"
+        );
+        // Proof that no row meets the filters and the condition is static: the
+        // data only says whether the answer could be other than the empty
+        // value, i.e. whether a group returned has rows the condition is true
+        // on once the conjuncts that contradict it are lifted. Counted only
+        // when the condition is true on none of the rows read: the gate is
+        // one-time, no scan otherwise.
+        let sql = if let [case] = cases.as_slice() {
+            let cond = &case[0].cond;
+            let gate = [format!("{rd}.m = 0"), format!("{rd}.n > 0")];
+            let totals = read.render(
+                &format!("COUNT(*) FILTER (WHERE {cond}) AS m, COUNT(*) AS c"),
+                " ",
+            );
+            returned.wheres.extend(gate.iter().cloned());
+            before.wheres.extend(gate.iter().cloned());
+            format!(
+                "SELECT {ex}.hit AS k, {rd}.g AS n, {hint} \
+                 FROM (SELECT COALESCE(SUM(m), 0) AS m, COALESCE(SUM(c), 0) AS n, COUNT(*) AS g FROM ({totals}) x) {rd} \
+                 CROSS JOIN LATERAL (SELECT COUNT(*) FILTER (WHERE r > 0) AS hit, COALESCE(SUM(r), 0) AS r \
+                 FROM (SELECT SUM(r) AS r FROM ({} UNION ALL {}) u GROUP BY {} HAVING SUM(c) > 0) v) {ex}",
+                returned.render(&format!("{}, COUNT(*) AS c, 0 AS r", keyed.join(", ")), " "),
+                before.render(
+                    &format!("{}, 0 AS c, COUNT(*) FILTER (WHERE {cond}) AS r", keyed.join(", ")),
+                    " "
+                ),
+                g.join(", "),
+            )
+        } else {
+            // Each condition's counts in an array, in the cases' order: per
+            // condition `j`, the rows read it is true on (`ms[j]`), and over
+            // the groups returned, those its rows before the filters meet.
+            let counts = cases
+                .iter()
+                .map(|c| format!("COUNT(*) FILTER (WHERE {})", c[0].cond))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let gate = [format!("{rd}.n > 0"), format!("0 = ANY({rd}.ms)")];
+            let totals = read.render(&format!("ARRAY[{counts}] AS m, COUNT(*) AS c"), " ");
+            returned.wheres.extend(gate.iter().cloned());
+            before.wheres.extend(gate.iter().cloned());
+            format!(
+                "SELECT {ex}.hit AS k, {rd}.g AS n, {hint}, {ex}.j AS j \
+                 FROM (SELECT array_agg(m ORDER BY j) AS ms, MAX(n) AS n, MAX(g) AS g \
+                 FROM (SELECT t.j, SUM(t.m) AS m, SUM(x.c) AS n, COUNT(*) AS g FROM ({totals}) x \
+                 CROSS JOIN LATERAL unnest(x.m) WITH ORDINALITY AS t(m, j) GROUP BY t.j) s) {rd} \
+                 CROSS JOIN LATERAL (SELECT t.j, COUNT(*) FILTER (WHERE t.r > 0) AS hit, COALESCE(SUM(t.r), 0) AS r \
+                 FROM (SELECT MAX(r) AS r FROM ({} UNION ALL {}) u GROUP BY {} HAVING SUM(c) > 0) v \
+                 CROSS JOIN LATERAL unnest(v.r) WITH ORDINALITY AS t(r, j) \
+                 WHERE {rd}.ms[t.j] = 0 GROUP BY t.j) {ex} \
+                 WHERE {ex}.hit > 0 ORDER BY {ex}.j",
+                returned.render(
+                    &format!("{}, COUNT(*) AS c, CAST(NULL AS bigint[]) AS r", keyed.join(", ")),
+                    " "
+                ),
+                before.render(
+                    &format!("{}, 0 AS c, ARRAY[{counts}] AS r", keyed.join(", ")),
+                    " "
+                ),
+                g.join(", "),
+            )
+        };
+        let fail = info
+            .after
+            .is_some_and(|a| a + info.havings.len() == self.row_changes);
+        let note = match info.after {
+            _ if fail => "",
+            Some(_) if !info.havings.is_empty() => " (counted over the groups the filters after the `group` keep, before the later stages choose the rows returned: a note)",
+            Some(_) => " (counted over every group the `group` makes, before the stages after it choose the rows returned: a note)",
+            None => " (counted over every group of a binding, or of a pipeline inside the program, which the answer may not return in full: a note)",
+        };
+        let message = |case: &[WhereProbe]| {
+            let mut texts: Vec<String> = Vec::new();
+            for w in case {
+                let t = format!("`{}` is {}", w.text, w.empty);
+                if !texts.contains(&t) {
+                    texts.push(t);
+                }
+            }
+            format!(
+                "{}, so {} in every group; without that filter, {{hint}}{note}",
+                case[0].contra,
+                and_list(&texts)
+            )
+        };
+        let empties: BTreeSet<&str> = cases.iter().flatten().map(|w| w.empty).collect();
+        let empty = empties.into_iter().collect::<Vec<_>>().join(" or ");
+        let made = self.probes.len();
+        self.probe(
+            "where_never_true",
+            if fail { "fail" } else { "observe" },
+            first.span,
+            message(&cases[0]),
+            vec![
+                "a filter before the `group` removes rows from every aggregate: to count rows it removes, give its condition to the aggregates that need it as their own `where` instead (`group k : a = count() where <that filter>, b = count() where <this condition>`)".to_string(),
+                "or ask it of each row's related rows with `has(...)` and `lacks(...)`, which no earlier filter narrows (`<table> | filter has(<rows> | filter ...) and lacks(<rows> | filter <this condition>)`)".to_string(),
+                format!("if no row the filters keep can meet the condition and {empty} is the answer for every group, write that value itself (in a `derive` after the group), or leave the aggregate out"),
+            ],
+            sql,
+        );
+        if cases.len() > 1 && self.probes.len() > made {
+            let cases = cases
+                .iter()
+                .map(|c| ProbeCase {
+                    span: [c[0].span.0, c[0].span.1],
+                    message: message(c),
+                })
+                .collect();
+            if let Some(p) = self.probes.last_mut() {
+                p.cases = cases;
+            }
+        }
+    }
+
     /// `min(time)` / `max(time)` over a text column: per group (`keys`: the
     /// group's keys, or the link to the row a per-row aggregate is for), the
     /// probe reads each value as a number (digits with an optional fraction) or
@@ -4979,10 +7857,26 @@ impl<'a> Cx<'a> {
             effect: ctx.effect.to_string(),
             fixes: fixes.iter().map(|s| s.to_string()).collect(),
             observe: None,
+            case_else: None,
+            data: operand.null_src && !operand.has_agg,
+            agg: operand.has_agg,
+            default: false,
+            present: None,
         });
     }
 
-    fn ground(&mut self, col: &CExpr, lit: &CExpr, span: Span) {
+    /// `col_span`: the compared value as the program wrote it; `list`: the
+    /// literals of an `in (...)` it belongs to, as written.
+    /// `op`: the comparison as written (`=`, `!=`, `in`, `not in`).
+    fn ground(
+        &mut self,
+        col: &CExpr,
+        lit: &CExpr,
+        span: Span,
+        col_span: Span,
+        op: &str,
+        list: Option<&str>,
+    ) {
         let (Some(values), Some(got)) = (&col.values, &lit.is_str_lit) else {
             return;
         };
@@ -4990,7 +7884,11 @@ impl<'a> Cx<'a> {
             return;
         }
         // Another column may list it: the literal was looked up in the wrong one.
-        let here = col.base.as_ref().map(|(t, c)| format!("{t}.{c}"));
+        let here = match (&col.base, &col.json_at) {
+            (Some((t, c)), _) => Some(format!("{t}.{c}")),
+            (None, Some(at)) => Some(format!("{}.{}", at.table, at.text())),
+            (None, None) => None,
+        };
         let elsewhere: Vec<String> = listed_holders(self.cat, got)
             .into_iter()
             .filter(|w| Some(w) != here.as_ref())
@@ -5004,12 +7902,53 @@ impl<'a> Cx<'a> {
                 elsewhere.join(", ")
             )
         };
+        // A json field's list is all it holds: say what that is.
+        let (what, listing) = match &col.json_at {
+            Some(at) if col.base.is_none() => {
+                let all: Vec<String> = values.iter().map(|v| str_lit(v)).collect();
+                (
+                    format!("the known values of '{}' in '{}'", at.text(), at.table),
+                    format!(" (it holds {})", all.join(", ")),
+                )
+            }
+            _ => ("this column's known values".to_string(), String::new()),
+        };
+        let name = self
+            .src
+            .get(col_span.0..col_span.1)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("<column>")
+            .to_string();
+        let folded = |v: &str| v.trim().to_lowercase();
+        let fix = match values.iter().find(|v| folded(v) == folded(got)) {
+            // Written in another letter case or with spaces: the stored value.
+            Some(stored) => format!("use the value as it is stored: {}", str_lit(stored)),
+            // The list is the catalog's reading of the table: a value added since
+            // is compared without it (a cast is not checked against the list).
+            None => match list {
+                Some(items) => format!(
+                    "if rows added after the catalog was read hold it, compare without the list: `cast({name} as text) {op} ({items})`"
+                ),
+                None => format!(
+                    "if rows added after the catalog was read hold it, compare without the list: `cast({name} as text) {op} {}`",
+                    str_lit(got)
+                ),
+            },
+        };
+        let effect = match op {
+            "=" => "so the comparison would match nothing",
+            "in" => "so it matches no row",
+            "not in" => "so it leaves out no row",
+            _ => "so the comparison would be true on every row that has a value",
+        };
         let d = Diagnostic::error(
             "unknown_value",
             span,
-            format!("'{got}' is not one of this column's known values, so the comparison would match nothing{also}"),
+            format!("'{got}' is not one of {what}{listing}, {effect}{also}"),
         )
-        .candidates(nearest(got, values));
+        .candidates(nearest(got, values))
+        .fix_strings(vec![fix]);
         self.err(d);
     }
 
@@ -5019,30 +7958,46 @@ impl<'a> Cx<'a> {
     /// around it; a value that is simply absent is not reported.
     fn ground_on_data(&mut self, rel: &Rel, col: &CExpr, lit: &CExpr, span: Span) {
         let Some(got) = &lit.is_str_lit else { return };
-        if col.values.is_some() || col.ty != Type::Text {
+        // Under a cast to text the list no longer decides (`ground`): the data does.
+        let (col, cast) = match col.cast_of.as_deref() {
+            Some(x) => (x, true),
+            None => (col, false),
+        };
+        if (col.values.is_some() && !cast) || col.ty != Type::Text {
             return;
         }
         let base = col.base.clone().or_else(|| {
             let (ent, name) = col.origin.as_ref()?;
             Some((rel.ents.get(*ent)?.table.clone(), name.clone()))
         });
-        let Some((table, column)) = base else { return };
+        // The table, the column read, how to name the value, and the value as
+        // text over the table's rows.
+        let on_json = base.is_none();
+        let (table, read, column, value) = match (base, &col.json_at) {
+            (Some((table, column)), _) => {
+                let value = format!("CAST({} AS text)", qi(&column));
+                (table, column.clone(), column, value)
+            }
+            // A json field read as text (`doc.kind`, `doc ->> 'kind'`).
+            (None, Some(at)) => (at.table.clone(), at.column.clone(), at.text(), at.sql()),
+            (None, None) => return,
+        };
         if self
             .cat
             .table(&table)
-            .is_none_or(|t| t.column(&column).is_none())
+            .is_none_or(|t| t.column(&read).is_none())
         {
             return;
         }
         // Where else the value is: wherever the comparison is (an aggregate's
         // condition, a `case`), since it only reports.
-        self.locate_literal(&table, &column, got, span);
+        self.locate_literal(&table, &column, &value, got, span);
         if !self.positive {
             return;
         }
-        let (t, c, v) = (qi(&table), qi(&column), str_lit(got));
+        let (t, c, v) = (qi(&table), value, str_lit(got));
         let sql = format!(
-            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {t} WHERE CAST({c} AS text) = {v}) THEN 0 ELSE COUNT(*) END AS k, NULL AS n, string_agg(quote_literal(x.v), ', ') AS hint FROM (SELECT DISTINCT CAST({c} AS text) AS v FROM {t} WHERE lower(btrim(CAST({c} AS text))) = lower(btrim({v})) LIMIT 5) x"
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM {t} WHERE {c} = {v}) THEN 0 ELSE COUNT(*) END AS k, NULL AS n, string_agg(quote_literal(x.v), ', ') AS hint FROM (SELECT DISTINCT {c} AS v FROM {t} WHERE lower(btrim({c})) = lower(btrim({v})) LIMIT 5) x"
         );
         self.probe(
             "value_spelling",
@@ -5055,6 +8010,18 @@ impl<'a> Cx<'a> {
             ],
             sql,
         );
+        // Where the check was added later (a sub-pipeline, an aggregate's `where`,
+        // a json field, whose lookup reads every document), a lookup the server
+        // cannot finish in time is skipped, not a failure.
+        if self.depth > 0 || self.agg_cond || on_json {
+            if let Some(p) = self
+                .probes
+                .last_mut()
+                .filter(|p| p.kind == "value_spelling")
+            {
+                p.optional = true;
+            }
+        }
     }
 
     /// Where does a literal that the column may not hold occur instead? Two
@@ -5067,9 +8034,11 @@ impl<'a> Cx<'a> {
     /// are `optional`: they run under the runner's short limit.
     /// `value_absent` (`explain`: run only after an answer that is empty, zero
     /// or null) says that no row has it.
-    fn locate_literal(&mut self, table: &str, column: &str, got: &str, span: Span) {
-        let (t, c, v) = (qi(table), qi(column), str_lit(got));
-        let present = format!("EXISTS (SELECT 1 FROM {t} WHERE CAST({c} AS text) = {v})");
+    /// `value` is the column (or json field) as text in SQL over the table's rows,
+    /// `column` its name in messages.
+    fn locate_literal(&mut self, table: &str, column: &str, value: &str, got: &str, span: Span) {
+        let (t, c, v) = (qi(table), value, str_lit(got));
+        let present = format!("EXISTS (SELECT 1 FROM {t} WHERE {c} = {v})");
         self.probe(
             "value_absent",
             "explain",
@@ -5164,7 +8133,7 @@ impl<'a> Cx<'a> {
         // Values of the column that contain the literal or that it contains
         // (one scan, read once).
         let near = format!(
-            "SELECT DISTINCT s.v FROM (SELECT CAST({c} AS text) AS v FROM {t}) s \
+            "SELECT DISTINCT s.v FROM (SELECT {c} AS v FROM {t}) s \
              WHERE strpos(lower(s.v), lower({v})) > 0 \
              OR (length(btrim(s.v)) >= 4 AND strpos(lower({v}), lower(btrim(s.v))) > 0) LIMIT 3"
         );
@@ -5435,19 +8404,50 @@ impl<'a> Cx<'a> {
         );
     }
 
+    /// The table column `c` is the value of, if it is one.
+    fn column_of(&self, rel: &Rel, c: &CExpr) -> Option<&crate::catalog::Column> {
+        let (t, col) = match (&c.base, &c.origin) {
+            (Some((t, col)), _) => (t.as_str(), col.as_str()),
+            (None, Some((e, col))) => (rel.ents.get(*e)?.table.as_str(), col.as_str()),
+            _ => return None,
+        };
+        self.cat.table(t)?.columns.iter().find(|x| x.name == col)
+    }
+
     /// The value of a column declared `real`.
     fn single(&self, rel: &Rel, c: &CExpr) -> bool {
-        let at = match (&c.base, &c.origin) {
-            (Some((t, col)), _) => Some((t.as_str(), col.as_str())),
-            (None, Some((e, col))) => rel.ents.get(*e).map(|en| (en.table.as_str(), col.as_str())),
-            _ => None,
-        };
-        at.is_some_and(|(t, col)| {
-            self.cat
-                .table(t)
-                .and_then(|t| t.columns.iter().find(|x| x.name == col))
-                .is_some_and(|x| x.single)
-        })
+        self.column_of(rel, c).is_some_and(|x| x.single)
+    }
+
+    /// What a value of unknown origin is: none of what [`KeyFlags`] says is safe.
+    fn unknown_flags(&self) -> KeyFlags {
+        KeyFlags {
+            plain: false,
+            nondet: self.nondet_cat,
+            inexact: true,
+            real: true,
+        }
+    }
+
+    /// What a path's value `c` is: its table column's, else unknown. A json
+    /// field read as text has the database's collation.
+    fn path_flags_of(&self, rel: &Rel, c: &CExpr, json: bool) -> KeyFlags {
+        match self.column_of(rel, c) {
+            // `coalesce(i, f)` is a double if `f` is one, whatever its type here.
+            Some(x) => KeyFlags {
+                plain: !x.zoned,
+                nondet: !x.deterministic,
+                inexact: x.ty != Type::Int,
+                real: x.single,
+            },
+            // A json field is read as text, `numeric` or `jsonb`, never a `real`.
+            None if json => KeyFlags {
+                nondet: false,
+                real: false,
+                ..self.unknown_flags()
+            },
+            None => self.unknown_flags(),
+        }
     }
 
     fn comparable(&mut self, a: &CExpr, b: &CExpr, span: Span) {
@@ -5456,12 +8456,78 @@ impl<'a> Cx<'a> {
         let date_text =
             (timely(a.ty) && b.is_str_lit.is_some()) || (timely(b.ty) && a.is_str_lit.is_some());
         if !a.ty.comparable(b.ty) && !date_text {
-            self.err(Diagnostic::error(
-                "type_mismatch",
-                span,
-                format!("cannot compare {} with {}", a.ty.name(), b.ty.name()),
-            ));
+            // A json field read as text beside a number: say how to read it as one.
+            let mut fixes = match (a.ty.is_numeric(), b.ty.is_numeric()) {
+                (false, true) => self.as_number(&[a]),
+                (true, false) => self.as_number(&[b]),
+                _ => Vec::new(),
+            };
+            // A number compared with a quoted string (a json field that holds numbers
+            // reads as one: `doc.count = 3`, not `= '3'`).
+            let lit = match (&a.is_str_lit, &b.is_str_lit) {
+                (_, Some(l)) if a.ty.is_numeric() => Some(l),
+                (Some(l), _) if b.ty.is_numeric() => Some(l),
+                _ => None,
+            };
+            if let Some(l) = lit {
+                fixes.push(format!(
+                    "this is a number: compare it with one, not with the string '{l}'"
+                ));
+            }
+            // A boolean compared with a quoted word.
+            let word = match (&a.is_str_lit, &b.is_str_lit) {
+                (_, Some(l)) if a.ty == Type::Bool => Some(l),
+                (Some(l), _) if b.ty == Type::Bool => Some(l),
+                _ => None,
+            };
+            if let Some(l) = word {
+                fixes.push(format!(
+                    "this is a boolean: compare it with true or false, not with the string '{l}'"
+                ));
+            }
+            // A json field typed by its sampled values, beside text: it can be compared
+            // as the text it is stored as, on purpose.
+            for (x, y) in [(a, b), (b, a)] {
+                let typed = x.json_raw.as_ref().and_then(|r| r.json_text);
+                if let (Some(sp), Type::Text) = (typed, y.ty) {
+                    if let Some(text) = self.src.get(sp.0..sp.1) {
+                        fixes.push(format!(
+                            "or, to compare the text it is stored as, write `cast({text} as text)`"
+                        ));
+                    }
+                }
+            }
+            if (a.ty == Type::Json) != (b.ty == Type::Json) {
+                fixes.push(
+                    "a json value is compared after reading it: as text with `->>` (`x ->> 'k'`, `x ->> 0`), or as a number with `cast(x ->> 'k' as num)`"
+                        .to_string(),
+                );
+            }
+            self.err(
+                Diagnostic::error(
+                    "type_mismatch",
+                    span,
+                    format!("cannot compare {} with {}", a.ty.name(), b.ty.name()),
+                )
+                .fix_strings(fixes),
+            );
         }
+    }
+
+    /// For each operand that is a json field read as text, the cast that reads it
+    /// as a number, in the program's own words.
+    fn as_number(&self, parts: &[&CExpr]) -> Vec<String> {
+        parts
+            .iter()
+            .filter(|c| c.ty == Type::Text)
+            .filter_map(|c| c.json_text)
+            .filter_map(|sp| self.src.get(sp.0..sp.1))
+            .map(|text| {
+                format!(
+                    "`{text}` is a json field read as text: write `cast({text} as num)` to use it as a number"
+                )
+            })
+            .collect()
     }
 
     /// A sub-pipeline whose source names a table even when the enclosing row
@@ -5478,14 +8544,94 @@ impl<'a> Cx<'a> {
         self.outer_tables
             .push(rel.ents.iter().map(|e| e.table.clone()).collect());
         self.depth += 1;
+        // What the sub-query reads is its own: one marker for the expression
+        // that holds it, and none of its columns.
+        let atoms = self.atoms.len();
         let r = self.pipeline(p, Some(rel));
+        self.atoms.truncate(atoms);
+        self.atoms.push(Atom::Sub);
         self.depth -= 1;
         self.outer.pop();
         self.outer_tables.pop();
         r
     }
 
+    /// Compiles `e`. Whether it is in a positive position (a filter's or
+    /// `where`'s `and` chain, where a row whose condition fails is dropped) is
+    /// passed only to the expressions that decide it for their operands: a
+    /// comparison, `and`/`or`, `not`, `in`, `between`, `has`/`lacks`. Anything else
+    /// (a `case`'s tests and values, a function's arguments) is a value, so what
+    /// it holds is not positive. The flag is as before when it returns.
     fn expr(&mut self, rel: &Rel, e: &Expr, ctx: &mut Ctx) -> CExpr {
+        let positive = self.positive;
+        let decides = match &e.kind {
+            ExprKind::Binary(..)
+            | ExprKind::Not(_)
+            | ExprKind::InList { .. }
+            | ExprKind::Exists { .. } => true,
+            ExprKind::Call { name, .. } => {
+                matches!(
+                    name.name.as_str(),
+                    "in" | "not in" | "between" | "not between"
+                )
+            }
+            _ => false,
+        };
+        if !decides {
+            self.positive = false;
+        }
+        let start = self.atoms.len();
+        if matches!(e.kind, ExprKind::Agg { .. } | ExprKind::Window { .. }) {
+            self.atoms.push(Atom::Agg);
+        }
+        // What this compile finds, not an earlier one of the same span.
+        self.path_keys.remove(&e.span);
+        self.path_flags.remove(&e.span);
+        let c = self.expr_at(rel, e, ctx);
+        // A json path read as a typed field compiles its `->>` chain first,
+        // under the same span: the outermost expression, compiled last, is the
+        // one recorded.
+        self.span_types.insert(e.span, c.ty);
+        // `doc ->> 'k'`: the path is its own value, not `doc`.
+        if let ExprKind::Call { name, .. } = &e.kind {
+            if name.name == "->" || name.name == "->>" {
+                if let Some(id) = json_field_id(rel, e) {
+                    self.path_keys
+                        .insert(e.span, PathKey::Leaf(format!("j{id}")));
+                    let f = self.path_flags_of(rel, &c, true);
+                    self.path_flags.insert(e.span, f);
+                }
+            }
+        }
+        if let Some(k) = self.path_keys.get(&e.span) {
+            if matches!(e.kind, ExprKind::Path(_)) {
+                let json = matches!(k, PathKey::Leaf(l) if l.starts_with('j'));
+                let f = self.path_flags_of(rel, &c, json);
+                self.path_flags.insert(e.span, f);
+            }
+        }
+        if self
+            .conj_spans
+            .as_ref()
+            .is_some_and(|s| s.contains(&e.span))
+        {
+            let atoms = dedup_atoms(&self.atoms[start..]);
+            self.conj_parts.retain(|(s, ..)| *s != e.span);
+            self.conj_parts.push((e.span, paren(&c, 1), atoms));
+        }
+        self.positive = positive;
+        c
+    }
+
+    /// An operand that is a value whatever the position of what holds it.
+    fn value_expr(&mut self, rel: &Rel, e: &Expr, ctx: &mut Ctx) -> CExpr {
+        let positive = std::mem::replace(&mut self.positive, false);
+        let c = self.expr(rel, e, ctx);
+        self.positive = positive;
+        c
+    }
+
+    fn expr_at(&mut self, rel: &Rel, e: &Expr, ctx: &mut Ctx) -> CExpr {
         const CMP_FIXES: [&str; 3] = [
             "`x ?? <default>` substitutes a value",
             "`x is not null and ...` drops those rows on purpose",
@@ -5572,6 +8718,14 @@ impl<'a> Cx<'a> {
             }
             ExprKind::Path(path) => match self.lookup(rel, path) {
                 Found::Col(c, outer) => {
+                    self.reads.push(c.id);
+                    if let Some(a) = self.col_atoms.get(&c.id) {
+                        let a = a.clone();
+                        self.atoms.extend(a);
+                    }
+                    if !outer {
+                        self.path_keys.insert(e.span, PathKey::Col(c.id));
+                    }
                     if let Some(keys) = &ctx.group_cols {
                         if !ctx.in_agg && (outer || !keys.contains(&c.id)) {
                             self.err(
@@ -5592,7 +8746,10 @@ impl<'a> Cx<'a> {
                     }
                     let mut x = CExpr::new(c.sql.clone(), 7, c.ty);
                     x.nullable = c.nullable;
+                    x.agg_null = c.nullable && self.agg_null_cols.contains(&c.id);
                     x.values = c.values.clone();
+                    x.json_composite = c.json_composite.as_deref().cloned();
+                    x.json_mixed = c.json_mixed.as_deref().cloned();
                     if outer {
                         self.outer_hits.push(c.id);
                         x.ncols = None;
@@ -5605,6 +8762,10 @@ impl<'a> Cx<'a> {
                         x.ranges = c.ranges.clone();
                         x.col = Some(c.id);
                         x.origin = c.origin.clone();
+                        x.null_src = c.nullable
+                            && c.origin.as_ref().is_some_and(|(e, _)| {
+                                rel.ents.get(*e).is_some_and(|e| !e.null_ext)
+                            });
                     }
                     x
                 }
@@ -5637,16 +8798,38 @@ impl<'a> Cx<'a> {
                     CExpr::unknown()
                 }
                 Found::None => {
-                    match self.json_path(rel, path) {
-                        Some(Ok(x)) => return self.expr(rel, &x, ctx),
-                        Some(Err(())) => return CExpr::unknown(),
-                        None => {}
+                    if let Some(mut c) = self.json_field(rel, path, ctx) {
+                        // Null bookkeeping knows the field by the path as written,
+                        // which is what `x.a.b is not null` names.
+                        if c.nullable {
+                            c.ncols = tested_col(rel, path).map(|id| BTreeSet::from([id]));
+                        }
+                        match tested_col(rel, path) {
+                            Some(id) => {
+                                self.path_keys
+                                    .insert(e.span, PathKey::Leaf(format!("j{id}")));
+                            }
+                            None => self.atoms.push(Atom::Sub),
+                        }
+                        return c;
                     }
-                    match self.navigate(rel, path, ctx) {
+                    let saved = self.nav_leaf.take();
+                    let found = self.navigate(rel, path, ctx);
+                    if let Some(leaf) = std::mem::replace(&mut self.nav_leaf, saved) {
+                        self.path_keys.insert(e.span, PathKey::Leaf(leaf));
+                    }
+                    match found {
                         Some(x) => x,
                         None => {
-                            self.unknown_column(rel, path);
-                            CExpr::unknown()
+                            // A json path completed from its last key, or no column.
+                            self.atoms.push(Atom::Sub);
+                            match self.json_complete(rel, path, ctx) {
+                                Some(x) => x,
+                                None => {
+                                    self.unknown_column(rel, path);
+                                    CExpr::unknown()
+                                }
+                            }
                         }
                     }
                 }
@@ -5662,11 +8845,14 @@ impl<'a> Cx<'a> {
             ExprKind::Neg(x) => {
                 let c = self.expr(rel, x, ctx);
                 if !c.ty.is_numeric() && !matches!(c.ty, Type::Interval | Type::Unknown) {
-                    self.err(Diagnostic::error(
-                        "type_mismatch",
-                        e.span,
-                        format!("cannot negate {}", c.ty.name()),
-                    ));
+                    self.err(
+                        Diagnostic::error(
+                            "type_mismatch",
+                            e.span,
+                            format!("cannot negate {}", c.ty.name()),
+                        )
+                        .fix_strings(self.as_number(&[&c])),
+                    );
                 }
                 CExpr::new(format!("-{}", paren(&c, 7)), 6, c.ty).with_parts(&[&c])
             }
@@ -5676,11 +8862,44 @@ impl<'a> Cx<'a> {
                 let positive = self.positive;
                 let cmp = matches!(op, BinOp::Eq);
                 self.positive = positive && *op == BinOp::And;
+                // `x is null or (case ... end) = 'low'`: the rows where `x` is null
+                // pass by the other side, whatever the `case` gives them.
+                let saved_handled = (*op == BinOp::Or).then(|| {
+                    let saved = self.filter_rejects.clone();
+                    is_null_disjuncts(r, rel, &mut self.filter_rejects);
+                    saved
+                });
+                let n0 = ctx.sites.len();
                 let a = self.expr(rel, l, ctx);
+                let n1 = ctx.sites.len();
+                if let Some(saved) = &saved_handled {
+                    self.filter_rejects = saved.clone();
+                    is_null_disjuncts(l, rel, &mut self.filter_rejects);
+                }
                 // A comparison leaves the flag as its own position wants it, so
                 // the right operand of an `and` is set again.
                 self.positive = positive && *op == BinOp::And;
                 let b = self.expr(rel, r, ctx);
+                if let Some(saved) = saved_handled {
+                    self.filter_rejects = saved;
+                }
+                // In a filter's `a and b`, what a `case` in one side gives matters
+                // only on rows where the other side is true: its probe counts only
+                // those. (Not under `not` or as a value: probed on every row.)
+                if *op == BinOp::And && positive {
+                    let n2 = ctx.sites.len();
+                    for (range, other) in [(n0..n1, &b), (n1..n2, &a)] {
+                        if other.has_agg {
+                            continue;
+                        }
+                        for s in &mut ctx.sites[range] {
+                            if s.case_else.is_some() {
+                                s.sql =
+                                    format!("CASE WHEN {} THEN {} ELSE 0 END", other.sql, s.sql);
+                            }
+                        }
+                    }
+                }
                 self.positive = positive && (cmp || *op == BinOp::And);
                 // `price = 548.4` on a `real` column: SQL widens the column to
                 // double precision, where the stored value is 548.4000244, and
@@ -5694,9 +8913,40 @@ impl<'a> Cx<'a> {
                     if self.single(rel, &a) && real_lit(r) {
                         b.sql = format!("CAST({} AS real)", b.sql);
                         b.prec = 7;
+                        self.real_lits.insert(r.span);
                     } else if self.single(rel, &b) && real_lit(l) {
                         a.sql = format!("CAST({} AS real)", a.sql);
                         a.prec = 7;
+                        self.real_lits.insert(l.span);
+                    }
+                }
+                let json_pair = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Same)
+                    && (as_json_pair(&mut a, &mut b) || as_json_pair(&mut b, &mut a));
+                if json_pair {
+                    // Compared as json, where 1 is 1.0 and keys have no order.
+                    self.json_lits.extend([l.span, r.span]);
+                }
+                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Same) && !json_pair {
+                    let o = match op {
+                        BinOp::Eq => "=",
+                        BinOp::Ne => "!=",
+                        _ => "same",
+                    };
+                    self.json_mixed_cmp(&a, l.span, &[&b], o, None, e.span);
+                    self.json_mixed_cmp(&b, r.span, &[&a], o, None, e.span);
+                }
+                // `filter (case ... else 'hi' end) = 'lo'`: a row the `case` sends
+                // to its `else` (or to null) is dropped, whichever group it was
+                // meant for, so how a null sorted it changes nothing. Only where a
+                // row that fails is dropped (a filter's or `where`'s `and` chain),
+                // not under `not` or as a value.
+                if *op == BinOp::Eq && positive {
+                    let n2 = ctx.sites.len();
+                    // The right side first: removing from it leaves the left's indices.
+                    for (side, other, range) in [(&**r, &**l, n1..n2), (&**l, &**r, n0..n1)] {
+                        if case_else_misses(side, std::slice::from_ref(other)) {
+                            drop_case_site(&mut ctx.sites, range, side.span);
+                        }
                     }
                 }
                 if *op == BinOp::Or {
@@ -5722,6 +8972,7 @@ impl<'a> Cx<'a> {
                     )
                     .with_parts(&[&a, &b]),
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        self.scalar_cmp(&a, &b, l.span, r.span);
                         if a.is_null_lit || b.is_null_lit {
                             self.err(
                                 Diagnostic::error(
@@ -5732,7 +8983,9 @@ impl<'a> Cx<'a> {
                                 .fixes(&["write `x is null` or `x is not null`"]),
                             );
                         }
-                        self.comparable(&a, &b, e.span);
+                        if !json_pair {
+                            self.comparable(&a, &b, e.span);
+                        }
                         // `orders as o | filter o.placed_at < placed_at`: inside a
                         // sub-pipeline a bare name is the inner row, so this compares
                         // a column with itself.
@@ -5747,8 +9000,9 @@ impl<'a> Cx<'a> {
                             );
                         }
                         if matches!(op, BinOp::Eq | BinOp::Ne) {
-                            self.ground(&a, &b, r.span);
-                            self.ground(&b, &a, l.span);
+                            let o = if *op == BinOp::Eq { "=" } else { "!=" };
+                            self.ground(&a, &b, r.span, l.span, o, None);
+                            self.ground(&b, &a, l.span, r.span, o, None);
                             if *op == BinOp::Eq {
                                 self.ground_on_data(rel, &a, &b, r.span);
                                 self.ground_on_data(rel, &b, &a, l.span);
@@ -5781,7 +9035,10 @@ impl<'a> Cx<'a> {
                         .with_parts(&[&a, &b])
                     }
                     BinOp::Same => {
-                        self.comparable(&a, &b, e.span);
+                        self.scalar_cmp(&a, &b, l.span, r.span);
+                        if !json_pair {
+                            self.comparable(&a, &b, e.span);
+                        }
                         let mut c = CExpr::new(
                             format!("{} IS NOT DISTINCT FROM {}", paren(&a, 4), paren(&b, 4)),
                             3,
@@ -5806,7 +9063,15 @@ impl<'a> Cx<'a> {
                                 effect: String::new(),
                                 fixes: vec![],
                                 observe: Some(text),
+                                case_else: None,
+                                data: false,
+                                agg: a.has_agg,
+                                default: true,
+                                present: a.present.clone(),
                             });
+                            if a.present.is_some() {
+                                self.agg_defaults.insert(l.span);
+                            }
                         }
                         let ty = if a.ty == Type::Unknown { b.ty } else { a.ty };
                         let mut c = CExpr::new(format!("COALESCE({}, {})", a.sql, b.sql), 7, ty);
@@ -5818,9 +9083,29 @@ impl<'a> Cx<'a> {
                         } else {
                             Some(BTreeSet::new())
                         };
+                        c.json_composite = a.json_composite.clone();
+                        c.json_mixed = a.json_mixed.clone().or_else(|| b.json_mixed.clone());
+                        // `doc.tags ?? '[]'`: a json default keeps it json.
+                        if let (Some(v), true) = (
+                            json_value_of(&a),
+                            b.is_str_lit.as_deref().is_some_and(json_text_lit),
+                        ) {
+                            c.json_value = Some(format!("COALESCE({v}, CAST({} AS jsonb))", b.sql));
+                            // An object or array (or a json value) is the json value,
+                            // also where it is kept or grouped (a string "[]" is not
+                            // the array `[]`). On a path that also holds plain values
+                            // the value stays text (`red`, not `"red"`): json only
+                            // beside json text.
+                            if a.json_composite.is_some() || a.ty == Type::Json {
+                                c.ty = Type::Json;
+                                c.sql = c.json_value.clone().unwrap_or_default();
+                            }
+                        }
                         c
                     }
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        self.scalar_use(&a, l.span);
+                        self.scalar_use(&b, r.span);
                         let additive = matches!(op, BinOp::Add | BinOp::Sub);
                         let ty = match (a.ty, b.ty) {
                             (Type::Unknown, _) | (_, Type::Unknown) => Type::Unknown,
@@ -5863,15 +9148,27 @@ impl<'a> Cx<'a> {
                                 Type::Interval
                             }
                             _ => {
-                                self.err(Diagnostic::error(
-                                    "type_mismatch",
-                                    e.span,
-                                    format!(
-                                        "this arithmetic is not defined for {} and {}",
-                                        a.ty.name(),
-                                        b.ty.name()
-                                    ),
-                                ));
+                                // Beside a number, or two fields read as text.
+                                let numeric = a.ty.is_numeric()
+                                    || b.ty.is_numeric()
+                                    || (a.json_text.is_some() && b.json_text.is_some());
+                                let fixes = if numeric {
+                                    self.as_number(&[&a, &b])
+                                } else {
+                                    Vec::new()
+                                };
+                                self.err(
+                                    Diagnostic::error(
+                                        "type_mismatch",
+                                        e.span,
+                                        format!(
+                                            "this arithmetic is not defined for {} and {}",
+                                            a.ty.name(),
+                                            b.ty.name()
+                                        ),
+                                    )
+                                    .fix_strings(fixes),
+                                );
                                 Type::Unknown
                             }
                         };
@@ -5935,17 +9232,75 @@ impl<'a> Cx<'a> {
                 list,
                 negated,
             } => {
-                let c = self.expr(rel, expr, ctx);
+                let positive = self.positive;
+                let n0 = ctx.sites.len();
+                let mut c = self.value_expr(rel, expr, ctx);
+                // `filter (case ... else 'hi' end) in ('lo', 'mid')`: as for `=`.
+                if positive && !*negated && case_else_misses(expr, list) {
+                    let n1 = ctx.sites.len();
+                    drop_case_site(&mut ctx.sites, n0..n1, expr.span);
+                }
+                let json_items = json_value_of(&c).filter(|_| {
+                    list.iter()
+                        .all(|i| matches!(&i.kind, ExprKind::Str(t) if json_text_lit(t)))
+                });
+                let json_items = if let Some(value) = json_items {
+                    c.sql = value;
+                    true
+                } else {
+                    false
+                };
+                if json_items {
+                    c.prec = 7;
+                    c.ty = Type::Json;
+                    c.json_composite = None;
+                    c.values = None;
+                    c.json_at = None;
+                } else {
+                    self.scalar_use(&c, expr.span);
+                }
+                if !json_items {
+                    let items: Vec<CExpr> = list
+                        .iter()
+                        .filter_map(|i| match &i.kind {
+                            ExprKind::Str(t) => {
+                                let mut v = CExpr::new(str_lit(t), 7, Type::Text);
+                                v.is_str_lit = Some(t.clone());
+                                Some(v)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let refs: Vec<&CExpr> = items.iter().collect();
+                    let o = if *negated { "not in" } else { "in" };
+                    self.json_mixed_cmp(&c, expr.span, &refs, o, Some(list), e.span);
+                }
                 self.site(ctx, &c, expr.span, &CMP_FIXES);
                 let mut parts = vec![c.clone()];
                 for item in list {
-                    let mut v = self.expr(rel, item, ctx);
+                    let mut v = self.value_expr(rel, item, ctx);
+                    if json_items {
+                        v.sql = format!("CAST({} AS jsonb)", v.sql);
+                        v.prec = 7;
+                        v.ty = Type::Json;
+                        v.is_str_lit = None;
+                        self.json_lits.insert(item.span);
+                    }
                     if self.single(rel, &c) && real_lit(item) {
                         v.sql = format!("CAST({} AS real)", v.sql);
                         v.prec = 7;
+                        self.real_lits.insert(item.span);
                     }
-                    self.comparable(&c, &v, item.span);
-                    self.ground(&c, &v, item.span);
+                    if !json_items {
+                        self.comparable(&c, &v, item.span);
+                    }
+                    let items = list
+                        .first()
+                        .zip(list.last())
+                        .and_then(|(f, l)| self.src.get(f.span.0..l.span.1))
+                        .map(str::to_string);
+                    let o = if *negated { "not in" } else { "in" };
+                    self.ground(&c, &v, item.span, expr.span, o, items.as_deref());
                     if !*negated {
                         self.ground_on_data(rel, &c, &v, item.span);
                     }
@@ -6090,18 +9445,72 @@ impl<'a> Cx<'a> {
                 );
                 c.nullable = true;
                 c.ncols = None;
+                c.json_mixed = sub.cols[0].json_mixed.as_deref().cloned();
+                // `scalar(orders | ... | group : m = max(total))`: an aggregate's value.
+                c.agg_null = self.agg_null_cols.contains(&sub.cols[0].id);
                 c
             }
             ExprKind::Case { arms, otherwise } => {
                 let mut sql = String::from("CASE");
                 let mut parts = Vec::new();
                 let mut ty = Type::Unknown;
+                // Tests that a null in the data can make unknown: (SQL, the test, the
+                // columns whose nulls do it, the outer-joined rows it reads).
+                let mut unknown: Vec<(String, &Expr, BTreeSet<u32>, BTreeSet<usize>)> = Vec::new();
+                let mut tests: Vec<String> = Vec::new();
+                let mut agg_test = false;
+                let mut branch_marks: Option<JsonMixed> = None;
+                // A column a `when` tests for null: its null rows are said where to go.
+                // (Not a filter's `x is null or ...`: under `or` the null rows may
+                // still reach the `case`.)
+                let mut tested = BTreeSet::new();
+                for (cond, _) in arms {
+                    null_tests(cond, rel, &mut tested);
+                }
+                // Dropped by the filter this is in, or null only because an outer
+                // join found no row (a column `not null` in its table), where the
+                // `else` is "no match" as written.
+                tested.extend(self.filter_rejects.iter().copied());
+                for c in &rel.cols {
+                    let Some((e, name)) = &c.origin else { continue };
+                    let Some(ent) = rel.ents.get(*e).filter(|e| e.null_ext) else {
+                        continue;
+                    };
+                    let own_null = self
+                        .cat
+                        .table(&ent.table)
+                        .and_then(|t| t.column(name))
+                        .is_none_or(|d| d.nullable);
+                    if !own_null {
+                        tested.insert(c.id);
+                    }
+                }
                 for (cond, val) in arms {
                     let c = self.expr(rel, cond, ctx);
                     self.need_bool(&c, cond.span);
+                    tests.push(c.sql.clone());
+                    agg_test |= c.has_agg;
+                    if let Some(open) = c
+                        .ncols
+                        .as_ref()
+                        .filter(|_| c.nullable)
+                        .map(|s| s.difference(&tested).copied().collect::<BTreeSet<u32>>())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let outer: BTreeSet<usize> = c
+                            .ranges
+                            .iter()
+                            .copied()
+                            .filter(|e| rel.ents.get(*e).is_some_and(|e| e.null_ext))
+                            .collect();
+                        unknown.push((c.sql.clone(), cond, open, outer));
+                    }
                     let v = self.expr(rel, val, ctx);
                     if ty == Type::Unknown {
                         ty = v.ty;
+                    }
+                    if branch_marks.is_none() {
+                        branch_marks = v.json_mixed.clone();
                     }
                     self.comparable(&CExpr::new("", 7, ty), &v, val.span);
                     sql.push_str(&format!(" WHEN {} THEN {}", c.sql, v.sql));
@@ -6117,6 +9526,9 @@ impl<'a> Cx<'a> {
                         if ty == Type::Unknown {
                             ty = v.ty;
                         }
+                        if branch_marks.is_none() {
+                            branch_marks = v.json_mixed.clone();
+                        }
                         self.comparable(&CExpr::new("", 7, ty), &v, o.span);
                         sql.push_str(&format!(" ELSE {}", v.sql));
                         parts.push(v);
@@ -6124,8 +9536,135 @@ impl<'a> Cx<'a> {
                     None => no_else = true,
                 }
                 sql.push_str(" END");
+                // Rows on which no test is true and one is unknown get the `else`
+                // value only because a value they test is null. Only for a column
+                // that two or more `when`s test, sorting rows into several groups by
+                // it: tested by one `when`, the `else` is "not that", which a null
+                // usually is meant to be (`case when x > 5 then 1 else 0 end`).
+                let mut uses: std::collections::BTreeMap<u32, usize> = Default::default();
+                for (_, _, open, _) in &unknown {
+                    for id in open {
+                        *uses.entry(*id).or_default() += 1;
+                    }
+                }
+                let (counted, mut other): (Vec<_>, Vec<_>) = unknown
+                    .iter()
+                    .partition(|(_, _, open, _)| open.iter().any(|id| uses[id] >= 2));
+                // A row an outer join found no match for is "no match", the `else`
+                // as written: only matched rows are counted, told apart by a column
+                // that is never null on a matched row (the side's key, or a `not
+                // null` column). A side with none: its tests are not counted.
+                let mut unmatched: Vec<String> = Vec::new();
+                let mut counted_ok = Vec::new();
+                for entry in counted {
+                    let mut ok = true;
+                    for e in &entry.3 {
+                        let marker = rel.ents.get(*e).and_then(|ent| {
+                            let t = self.cat.table(&ent.table)?;
+                            // The key, a `not null` column, or the column the
+                            // relationship to another table here joins on (equal to
+                            // that table's on a matched row, so not null there).
+                            let others: Vec<&str> = rel
+                                .ents
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| i != e)
+                                .map(|(_, o)| o.table.as_str())
+                                .collect();
+                            let joined: Vec<String> = self
+                                .cat
+                                .relationships_from(&ent.table)
+                                .filter(|r| others.contains(&r.to.as_str()))
+                                .flat_map(|r| r.pairs.iter().map(|(from, _)| from.clone()))
+                                .collect();
+                            t.primary_key
+                                .iter()
+                                .cloned()
+                                .chain(
+                                    t.columns
+                                        .iter()
+                                        .filter(|c| !c.nullable)
+                                        .map(|c| c.name.clone()),
+                                )
+                                .chain(joined)
+                                .find_map(|name| ent_col(rel, *e, &name))
+                                .map(|c| format!("{} IS NULL", c.sql))
+                        });
+                        match marker {
+                            Some(k) => {
+                                if !unmatched.contains(&k) {
+                                    unmatched.push(k);
+                                }
+                            }
+                            None => ok = false,
+                        }
+                    }
+                    if ok {
+                        counted_ok.push(entry);
+                    } else {
+                        // Its nulls are neither group.
+                        other.push(entry);
+                    }
+                }
+                let counted = counted_ok;
+                if !counted.is_empty() && !agg_test {
+                    // 0: a `when` matched (or the row is left out); 1: none did,
+                    // because of a null; 2: none did, every value tested being
+                    // there. The `else` is a group of its own values only when 2
+                    // occurs.
+                    let mut whens: String =
+                        tests.iter().map(|t| format!(" WHEN {t} THEN 0")).collect();
+                    for u in &unmatched {
+                        whens.push_str(&format!(" WHEN {u} THEN 0"));
+                    }
+                    let nulls: Vec<String> = counted
+                        .iter()
+                        .map(|(t, ..)| format!("({t}) IS NULL"))
+                        .collect();
+                    // A null in a column one `when` tests: neither.
+                    if !other.is_empty() {
+                        let o: Vec<String> = other
+                            .iter()
+                            .map(|(t, ..)| format!("({t}) IS NULL"))
+                            .collect();
+                        whens.push_str(&format!(" WHEN {} THEN 1", nulls.join(" OR ")));
+                        whens.push_str(&format!(" WHEN {} THEN 0", o.join(" OR ")));
+                    } else {
+                        whens.push_str(&format!(" WHEN {} THEN 1", nulls.join(" OR ")));
+                    }
+                    let x = first_path(counted[0].1)
+                        .and_then(|p| self.src.get(p.span.0..p.span.1))
+                        .unwrap_or("x")
+                        .to_string();
+                    let otherwise_text = otherwise
+                        .as_ref()
+                        .and_then(|o| self.src.get(o.span.0..o.span.1))
+                        .map(|t| format!("`{}`", t.trim()))
+                        .unwrap_or_default();
+                    ctx.sites.push(Site {
+                        span: e.span,
+                        sql: format!("CASE{whens} ELSE 2 END"),
+                        col: None,
+                        effect: String::new(),
+                        fixes: vec![
+                            format!("say where those rows go: `case when {x} is null then ... when ...`"),
+                            format!("or give them a value to test: `({x} ?? <default>)`"),
+                            format!("or leave them out before: `filter {x} is not null`"),
+                        ],
+                        observe: None,
+                        case_else: Some(otherwise_text),
+                        data: false,
+                        agg: false,
+                        default: false,
+                        present: None,
+                    });
+                }
                 let refs: Vec<&CExpr> = parts.iter().collect();
                 let mut c = CExpr::new(sql, 7, ty).with_parts(&refs);
+                // A branch's value is the result: a mixed json path's text still.
+                if c.ty == Type::Text {
+                    c.json_mixed = branch_marks;
+                }
                 if no_else {
                     c.nullable = true;
                     c.ncols = None;
@@ -6133,6 +9672,18 @@ impl<'a> Cx<'a> {
                 c
             }
         }
+    }
+
+    /// An aggregate's `where`: a literal there that no row holds leaves the
+    /// aggregate nothing to count, as a filter's leaves the answer no rows, so
+    /// it is checked against the data the same way (`value_spelling`).
+    fn agg_condition(&mut self, rel: &Rel, x: &Expr, ctx: &mut Ctx) -> CExpr {
+        let saved = std::mem::replace(&mut self.positive, true);
+        let in_cond = std::mem::replace(&mut self.agg_cond, true);
+        let c = self.expr(rel, x, ctx);
+        self.positive = saved;
+        self.agg_cond = in_cond;
+        c
     }
 
     fn need_bool(&mut self, c: &CExpr, span: Span) {
@@ -6285,8 +9836,10 @@ impl<'a> Cx<'a> {
         {
             if let Some(c) = self.cat.table(&table).and_then(|t| t.column(&column)) {
                 nullable |= c.nullable;
+                self.nav_leaf = Some(format!("n{ent}:{key}:{column}"));
                 let mut x = CExpr::new(format!("{}.{}", qi(alias), qi(&column)), 7, c.ty);
                 x.values = c.values.clone();
+                x.null_src = c.nullable;
                 x.base = Some((table.clone(), column.clone()));
                 x.ranges = BTreeSet::from([ent]);
                 x.nullable = nullable;
@@ -6300,6 +9853,7 @@ impl<'a> Cx<'a> {
         }
         // A missing link gives null either way; keeping the row makes that the
         // value's own nullability instead of a row dropped inside the lookup.
+        self.atoms.push(Atom::Sub);
         let errors = |d: &[Diagnostic]| d.iter().filter(|d| d.severity == Severity::Error).count();
         let before = errors(&self.diags);
         let sub = self.rel_from_hops(rel, ent, &hops, How::KeepLeft, span);
@@ -6310,6 +9864,11 @@ impl<'a> Cx<'a> {
         nullable |= col.nullable;
         let mut x = CExpr::new(format!("({})", sub.block.render(&col.sql, " ")), 7, col.ty);
         x.values = col.values.clone();
+        x.null_src = self
+            .cat
+            .table(&table)
+            .and_then(|t| t.column(&column))
+            .is_some_and(|c| c.nullable);
         x.base = Some((table.clone(), column.clone()));
         x.ranges = BTreeSet::from([ent]);
         x.nullable = nullable;
@@ -6416,7 +9975,7 @@ impl<'a> Cx<'a> {
     fn call(&mut self, rel: &Rel, e: &Expr, name: &Ident, args: &[Expr], ctx: &mut Ctx) -> CExpr {
         // name, min args, max args, result type (None: type of the first argument),
         // result is null only when an argument is.
-        const FUNCS: [(&str, usize, usize, Option<Type>, bool); 56] = [
+        const FUNCS: [(&str, usize, usize, Option<Type>, bool); 57] = [
             ("substring", 2, 3, Some(Type::Text), false),
             ("split_part", 3, 3, Some(Type::Text), true),
             ("left", 2, 2, Some(Type::Text), true),
@@ -6429,6 +9988,7 @@ impl<'a> Cx<'a> {
             ("trim", 1, 1, Some(Type::Text), true),
             ("replace", 3, 3, Some(Type::Text), true),
             ("power", 2, 2, Some(Type::Num), true),
+            ("pow", 2, 2, Some(Type::Num), true),
             ("sqrt", 1, 1, Some(Type::Num), true),
             ("lower", 1, 1, Some(Type::Text), true),
             ("upper", 1, 1, Some(Type::Text), true),
@@ -6483,7 +10043,9 @@ impl<'a> Cx<'a> {
             _ => None,
         };
         if let (Some(op), [a, b]) = (like, args) {
-            let (a, b) = (self.expr(rel, a, ctx), self.expr(rel, b, ctx));
+            let (mut a, mut b) = (self.expr(rel, a, ctx), self.expr(rel, b, ctx));
+            read_as_text(&mut a);
+            read_as_text(&mut b);
             for x in [&a, &b] {
                 if x.ty != Type::Text && x.ty != Type::Unknown {
                     self.err(Diagnostic::error(
@@ -6512,7 +10074,8 @@ impl<'a> Cx<'a> {
         if let ("in" | "not in", [x, sub]) = (name.name.as_str(), args) {
             if let ExprKind::Scalar(p) = &sub.kind {
                 self.no_test_in_group(ctx, e.span);
-                let x = self.expr(rel, x, ctx);
+                let x = self.value_expr(rel, x, ctx);
+                self.scalar_use(&x, e.span);
                 let positive = self.positive;
                 self.positive = positive && name.name == "in";
                 let sub = self.sub_query(rel, p);
@@ -6566,10 +10129,11 @@ impl<'a> Cx<'a> {
         }
         if let ("between" | "not between", [x, lo, hi]) = (name.name.as_str(), args) {
             let (x, lo, hi) = (
-                self.expr(rel, x, ctx),
-                self.expr(rel, lo, ctx),
-                self.expr(rel, hi, ctx),
+                self.value_expr(rel, x, ctx),
+                self.value_expr(rel, lo, ctx),
+                self.value_expr(rel, hi, ctx),
             );
+            self.scalar_use(&x, args[0].span);
             self.comparable(&x, &lo, e.span);
             self.comparable(&x, &hi, e.span);
             let fixes = [
@@ -6607,7 +10171,9 @@ impl<'a> Cx<'a> {
             return c;
         }
         if let ("||", [a, b]) = (name.name.as_str(), args) {
-            let (a, b) = (self.expr(rel, a, ctx), self.expr(rel, b, ctx));
+            let (mut a, mut b) = (self.expr(rel, a, ctx), self.expr(rel, b, ctx));
+            read_as_text(&mut a);
+            read_as_text(&mut b);
             for x in [&a, &b] {
                 if x.ty != Type::Text && x.ty != Type::Unknown {
                     self.err(
@@ -6634,9 +10200,13 @@ impl<'a> Cx<'a> {
                 None => (t, ""),
             };
             let target = match t {
-                "int" | "integer" | "bigint" | "smallint" => Some(("bigint", Type::Int)),
+                "int" | "integer" | "bigint" | "smallint" | "int2" | "int4" | "int8" => {
+                    Some(("bigint", Type::Int))
+                }
                 "num" | "numeric" | "decimal" => Some(("numeric", Type::Num)),
-                "real" | "float" | "double" => Some(("double precision", Type::Num)),
+                "real" | "float" | "double" | "float4" | "float8" => {
+                    Some(("double precision", Type::Num))
+                }
                 "text" | "varchar" | "char" | "character" | "string" => Some(("text", Type::Text)),
                 "date" => Some(("date", Type::Date)),
                 "timestamp" | "datetime" => Some(("timestamp", Type::Timestamp)),
@@ -6644,7 +10214,30 @@ impl<'a> Cx<'a> {
                 "bool" | "boolean" => Some(("boolean", Type::Bool)),
                 _ => None,
             };
-            let x = self.expr(rel, x, ctx);
+            let mut x = self.expr(rel, x, ctx);
+            if !matches!(target, Some((_, Type::Text))) {
+                self.scalar_use(&x, args[0].span);
+            }
+            // A number field cast to int: a whole number (3, 3.0, 1e2) converts, and
+            // a fraction fails loudly, as `cast(x ->> 'k' as int)` would; it is not
+            // rounded as a numeric cast to int is.
+            if let (Some(raw), Type::Num, Some((_, Type::Int)), "") =
+                (&x.json_raw, x.ty, target, modifier)
+            {
+                let n = &x.sql;
+                let sql = format!(
+                    "CASE WHEN {n} = trunc({n}) THEN CAST({n} AS bigint) ELSE CAST({} AS bigint) END",
+                    raw.sql
+                );
+                return CExpr::new(sql, 7, Type::Int).with_parts(&[&x]);
+            }
+            // Cast to any other type, a typed json field is cast from its text, as
+            // `cast(x ->> 'k' as t)` is (a boolean field to int stays 1 or 0).
+            if let Some((_, to)) = target {
+                if !(x.ty == Type::Bool && to == Type::Int) {
+                    read_as_text(&mut x);
+                }
+            }
             if x.ty == Type::Json && matches!(target, Some((_, Type::Text))) {
                 self.err(
                     Diagnostic::error(
@@ -6675,10 +10268,50 @@ impl<'a> Cx<'a> {
                     return CExpr::unknown();
                 }
             };
-            return CExpr::new(format!("CAST({} AS {sql_ty})", x.sql), 7, ty).with_parts(&[&x]);
+            // PostgreSQL casts a boolean to integer (1 or 0), but not to bigint.
+            let sql_ty = if x.ty == Type::Bool && sql_ty == "bigint" {
+                "integer".to_string()
+            } else {
+                sql_ty
+            };
+            let mut c = CExpr::new(format!("CAST({} AS {sql_ty})", x.sql), 7, ty).with_parts(&[&x]);
+            c.null_src = x.null_src;
+            if ty == Type::Text {
+                c.json_composite = x.json_composite.clone();
+                c.json_mixed = x.json_mixed.clone();
+                // Text cast to text is the same value: it escapes the catalog's
+                // closed list of values (`values` is gone), not the lookup of
+                // the literal in the data. The other checks of the column (its
+                // text order, ranges) it still escapes, as before.
+                if x.ty == Type::Text {
+                    let mut inner = x.clone();
+                    inner.cast_of = None;
+                    c.cast_of = Some(Box::new(inner));
+                }
+            }
+            return c;
         }
         if let (op @ ("->" | "->>"), [a, k]) = (name.name.as_str(), args) {
-            let (a, k) = (self.expr(rel, a, ctx), self.expr(rel, k, ctx));
+            if !self.json_exact {
+                if let Some(c) = self.json_explicit(rel, e, ctx) {
+                    return c;
+                }
+            }
+            // `doc.tags -> 0`, `doc['tags'][0]`: a dotted path into a json column is
+            // read as json here (every step `->`), as the operator needs.
+            let a = match &a.kind {
+                ExprKind::Path(p) if matches!(self.lookup(rel, p), Found::None) => {
+                    match self.json_resolve(rel, p) {
+                        Some(Ok((full, k, _))) if full.len() > k => {
+                            self.expr_exact(rel, &json_chain_ops(&full, k, false), ctx)
+                        }
+                        Some(Err(())) => CExpr::unknown(),
+                        _ => self.expr(rel, a, ctx),
+                    }
+                }
+                _ => self.expr(rel, a, ctx),
+            };
+            let k = self.expr(rel, k, ctx);
             if a.ty != Type::Json && a.ty != Type::Unknown {
                 self.err(
                     Diagnostic::error(
@@ -6706,14 +10339,27 @@ impl<'a> Cx<'a> {
             } else {
                 paren(&k, 7)
             };
+            let from = paren(&a, 7);
             // Parenthesized: SQL's `+` binds tighter than `->>`.
-            let mut c =
-                CExpr::new(format!("({} {op} {key})", paren(&a, 7)), 7, ty).with_parts(&[&a, &k]);
+            let mut c = CExpr::new(format!("({from} {op} {key})"), 7, ty).with_parts(&[&a, &k]);
             // A missing key gives null even when the column is not null; a field with
             // literal keys has an id of its own, so `is not null` can guard it.
             c.nullable = true;
             c.ncols = json_field_id(rel, e).map(|id| BTreeSet::from([id]));
             c.values = None;
+            // The data's nulls, unless the document is on the optional side of an
+            // outer join (a row with no match has no document).
+            c.null_src = match &a.origin {
+                Some((ent, _)) => rel.ents.get(*ent).is_some_and(|e| !e.null_ext),
+                None => a
+                    .ranges
+                    .iter()
+                    .all(|e| rel.ents.get(*e).is_none_or(|e| !e.null_ext)),
+            };
+            if op == "->>" {
+                c.json_text = Some(e.span);
+                c.json_value = Some(json_or_null(&format!("({from} -> {key})")));
+            }
             return c;
         }
         if name.name == "div" {
@@ -6766,11 +10412,14 @@ impl<'a> Cx<'a> {
                 );
             }
             if !x.ty.is_numeric() && x.ty != Type::Unknown {
-                self.err(Diagnostic::error(
-                    "type_mismatch",
-                    e.span,
-                    format!("{} needs a number, not {}", name.name, x.ty.name()),
-                ));
+                self.err(
+                    Diagnostic::error(
+                        "type_mismatch",
+                        e.span,
+                        format!("{} needs a number, not {}", name.name, x.ty.name()),
+                    )
+                    .fix_strings(self.as_number(&[&x])),
+                );
             }
             return CExpr::new(
                 format!("{}(CAST({} AS numeric), {})", name.name, x.sql, n.sql),
@@ -6788,14 +10437,22 @@ impl<'a> Cx<'a> {
                 .chain(["div".to_string()])
                 .chain(AGGS.iter().map(|a| a.to_string()))
                 .collect();
-            self.err(
-                Diagnostic::error(
-                    "unknown_function",
-                    name.span,
-                    format!("no function '{}'", name.name),
-                )
-                .candidates(nearest(&name.name, &opts)),
-            );
+            let mut d = Diagnostic::error(
+                "unknown_function",
+                name.span,
+                format!("no function '{}'", name.name),
+            )
+            .candidates(nearest(&name.name, &opts));
+            // A list of values in one cell is no value the checker can follow.
+            if matches!(
+                name.name.as_str(),
+                "array_agg" | "string_agg" | "json_agg" | "jsonb_agg"
+            ) {
+                d = d.fixes(&[
+                    "Pipette has no arrays: return one row per value (`group k, v : n = count()`, or `keep k, v | distinct`)",
+                ]);
+            }
+            self.err(d);
             for a in args {
                 self.expr(rel, a, ctx);
             }
@@ -6816,7 +10473,22 @@ impl<'a> Cx<'a> {
                 ),
             ));
         }
-        let cs: Vec<CExpr> = args.iter().map(|a| self.expr(rel, a, ctx)).collect();
+        let mut cs: Vec<CExpr> = args.iter().map(|a| self.expr(rel, a, ctx)).collect();
+        // The text arguments: a typed json field there is read as text.
+        let text_args: &[usize] = match fname {
+            "substring" | "substr" | "split_part" | "left" | "right" | "trim" | "lower"
+            | "upper" | "length" | "char_length" | "initcap" | "ltrim" | "rtrim" | "btrim"
+            | "to_date" | "to_number" => &[0],
+            "strpos" => &[0, 1],
+            "lpad" | "rpad" => &[0, 2],
+            "replace" | "translate" | "regexp_replace" => &[0, 1, 2, 3],
+            _ => &[],
+        };
+        for (i, c) in cs.iter_mut().enumerate() {
+            if text_args.contains(&i) || matches!(fname, "concat" | "concat_ws") {
+                read_as_text(c);
+            }
+        }
         // Positions, lengths and parts of a date are ints in PostgreSQL:
         // left(text, numeric) does not exist. A `/` gives a fraction here.
         let int_args: &[usize] = match fname {
@@ -6844,6 +10516,13 @@ impl<'a> Cx<'a> {
                 );
             }
         }
+        // `lower(doc.name)` of an object is still the whole document.
+        let composite = match fname {
+            "lower" | "upper" | "trim" | "btrim" | "ltrim" | "rtrim" | "initcap" => {
+                cs.first().and_then(|c| c.json_composite.clone())
+            }
+            _ => None,
+        };
         let is_json_fn = fname.starts_with("json_") || fname.starts_with("jsonb_");
         if is_json_fn {
             if let Some(j) = cs.first() {
@@ -6893,6 +10572,32 @@ impl<'a> Cx<'a> {
             "mod" if cs.iter().any(|c| c.ty == Type::Num) => Type::Num,
             _ => ret.unwrap_or_else(|| cs.first().map(|c| c.ty).unwrap_or(Type::Unknown)),
         };
+        // `coalesce(sum(x), 0)` is `sum(x) ?? 0`: a stated default, reported
+        // where it applied, and with two arguments checked as one (`all_fallback`).
+        if let (true, Some(first), Some(rest)) = (fname == "coalesce", cs.first(), args.get(1..)) {
+            if first.nullable && first.agg_null && !rest.is_empty() {
+                let given: Vec<&str> = rest
+                    .iter()
+                    .map(|a| self.src.get(a.span.0..a.span.1).unwrap_or("").trim())
+                    .collect();
+                ctx.sites.push(Site {
+                    span: args[0].span,
+                    sql: first.sql.clone(),
+                    col: first.col,
+                    effect: String::new(),
+                    fixes: vec![],
+                    observe: Some(format!("coalesce(..., {})", given.join(", "))),
+                    case_else: None,
+                    data: false,
+                    agg: first.has_agg,
+                    default: true,
+                    present: first.present.clone().filter(|_| args.len() == 2),
+                });
+                if first.present.is_some() && args.len() == 2 {
+                    self.agg_defaults.insert(args[0].span);
+                }
+            }
+        }
         let refs: Vec<&CExpr> = cs.iter().collect();
         let mut out = CExpr::new(sql, 7, ty).with_parts(&refs);
         if !propagates {
@@ -6917,6 +10622,13 @@ impl<'a> Cx<'a> {
                 | "json_extract_path" => {
                     out.nullable = true;
                     out.ncols = None;
+                    // A key path read from the data: null where no value holds it.
+                    out.null_src = fname != "nullif"
+                        && cs.first().is_some_and(|a| {
+                            a.ranges
+                                .iter()
+                                .all(|e| rel.ents.get(*e).is_none_or(|e| !e.null_ext))
+                        });
                 }
                 // null only when the separator is
                 "concat_ws" => {
@@ -6929,6 +10641,20 @@ impl<'a> Cx<'a> {
                 }
                 _ => {}
             }
+        }
+        out.json_composite = composite;
+        // A mixed json path's text stays that text through what returns it as it
+        // is (only its case or spacing changed, which still looks like json): an
+        // argument that can be the result. Not through what makes new text from
+        // it (`left`, `replace`, `||`, `concat`).
+        if out.ty == Type::Text {
+            out.json_mixed = match fname {
+                "lower" | "upper" | "trim" | "btrim" | "ltrim" | "rtrim" | "initcap" | "nullif" => {
+                    cs.first().and_then(|c| c.json_mixed.clone())
+                }
+                "coalesce" | "greatest" | "least" => cs.iter().find_map(|c| c.json_mixed.clone()),
+                _ => None,
+            };
         }
         out
     }
@@ -7101,11 +10827,14 @@ impl<'a> Cx<'a> {
                     ) && !a.ty.is_numeric()
                         && a.ty != Type::Unknown
                     {
-                        self.err(Diagnostic::error(
-                            "type_mismatch",
-                            func.span,
-                            format!("{fname} needs a number, not {}", a.ty.name()),
-                        ));
+                        self.err(
+                            Diagnostic::error(
+                                "type_mismatch",
+                                func.span,
+                                format!("{fname} needs a number, not {}", a.ty.name()),
+                            )
+                            .fix_strings(self.as_number(&[a])),
+                        );
                     }
                     if matches!(fname, "min" | "max") {
                         det_arg = Some(a.sql.clone());
@@ -7121,6 +10850,11 @@ impl<'a> Cx<'a> {
                                 effect: String::new(),
                                 fixes: vec![],
                                 observe: Some("nulls: skip".into()),
+                                case_else: None,
+                                data: false,
+                                agg: false,
+                                default: false,
+                                present: None,
                             });
                         } else if !acked {
                             ctx.sites.push(Site {
@@ -7133,6 +10867,11 @@ impl<'a> Cx<'a> {
                                     format!("`{fname}(x ?? <default>)` counts them with a value"),
                                 ],
                                 observe: None,
+                                case_else: None,
+            data: false,
+            agg: false,
+            default: false,
+            present: None,
                             });
                         }
                     }
@@ -7204,6 +10943,11 @@ impl<'a> Cx<'a> {
                     effect: String::new(),
                     fixes: vec![],
                     observe: Some("rows with no partition key form one partition".into()),
+                    case_else: None,
+                    data: false,
+                    agg: false,
+                    default: false,
+                    present: None,
                 });
             }
             tie_items.push(c.sql.clone());
@@ -7240,6 +10984,11 @@ impl<'a> Cx<'a> {
                         vec!["add `nulls: first` or `nulls: last` to the window's order key".into()]
                     },
                     observe: stated.map(str::to_string),
+                    case_else: None,
+                    data: false,
+                    agg: false,
+                    default: false,
+                    present: None,
                 });
             }
             let mut s = paren(&c, 4);
@@ -7363,6 +11112,7 @@ impl<'a> Cx<'a> {
         let mut out = CExpr::new(format!("{head}{filter} OVER ({})", over.join(" ")), 7, ty);
         out.nullable = nullable;
         out.ncols = None;
+        out.agg_null = nullable && matches!(kind, Kind::Agg);
         out.ranges = (0..rel.ents.len()).collect();
         out
     }
@@ -7655,15 +11405,22 @@ impl<'a> Cx<'a> {
                 ctx.in_agg = true;
                 let saved = ctx.effect;
                 ctx.effect = "are not counted";
-                let cond = self.expr(rel, x, ctx);
+                let atoms_mark = self.atoms.len();
+                let cond = self.agg_condition(rel, x, ctx);
+                let reads = dedup_atoms(&self.atoms[atoms_mark..]);
                 ctx.effect = saved;
                 ctx.in_agg = false;
                 self.need_bool(&cond, x.span);
                 if c.ty != Type::Unknown {
                     c.sql.push_str(&format!(" FILTER (WHERE {})", cond.sql));
+                    if !cond.has_agg && !ctx.no_keys && ctx.group_cols.is_some() {
+                        let keys = self.group.keys_sql.clone();
+                        self.where_never_true(f, e, (&cond.sql, x), &reads, &rel.block, &keys);
+                    }
                 }
             }
             c.has_agg = true;
+            self.group_row_aggs += 1;
             return c;
         }
 
@@ -7748,10 +11505,12 @@ impl<'a> Cx<'a> {
                     self.prejoin(&mut sub, p);
                 }
             }
+            // The related rows whatever the `where`: whether the path reaches any.
+            let reach = sub.block.clone();
             if let Some(cond) = filter {
                 let mut fctx = Ctx::row("are not aggregated");
                 null_tests(cond, &sub, &mut fctx.ack);
-                let c = self.expr(&sub, cond, &mut fctx);
+                let c = self.agg_condition(&sub, cond, &mut fctx);
                 self.flush_sites(&sub.block, std::mem::take(&mut fctx.sites));
                 sub.block.wheres.push(paren(&c, 1));
             }
@@ -7772,6 +11531,8 @@ impl<'a> Cx<'a> {
                         origin: None,
                         ranges: v.ranges.clone(),
                         values: None,
+                        json_composite: None,
+                        json_mixed: None,
                     })
                 }
             };
@@ -7810,6 +11571,11 @@ impl<'a> Cx<'a> {
                                 "`{f}(...) nulls: skip` says skipping is intended"
                             )],
                             observe: None,
+                            case_else: None,
+                            data: false,
+                            agg: false,
+                            default: false,
+                            present: None,
                         });
                     }
                     if dup_sensitive
@@ -7884,6 +11650,7 @@ impl<'a> Cx<'a> {
             // there (a cast, a division by zero) would fail the whole query where
             // the subquery never meets it. Only what cannot raise goes into it.
             let safe = filter.is_none_or(cannot_raise) && over.as_ref().is_none_or(cannot_raise);
+            let mut joined_as: Option<String> = None;
             let joined = match host {
                 Some(host) if safe && !reads_row && !ties.is_empty() && rel_path.is_some() => {
                     let mut b = sub.block.clone();
@@ -7899,6 +11666,7 @@ impl<'a> Cx<'a> {
                     items.push(format!("{inner} AS v"));
                     let alias = self.alias(&format!("{last_hop}_agg"));
                     self.agg_aliases.push(alias.clone());
+                    joined_as = Some(alias.clone());
                     let on: Vec<String> = ties
                         .iter()
                         .enumerate()
@@ -7934,6 +11702,36 @@ impl<'a> Cx<'a> {
             if f != "count" {
                 c.nullable = true;
                 c.ncols = None;
+                c.agg_null = true;
+                // Null on a row whose path reaches no related row: `?? 0` there is
+                // what `all_fallback` counts (a related row with a null value,
+                // or one the `where` passes over, is the data's).
+                // With no `where`, the grouped pass has a row for exactly the
+                // rows the path reaches a row from: its key says so at no cost.
+                // After `filter lacks(shop)`, `sum(shop.purchase.amount) ?? 0` is
+                // the default by the program's own choice of rows: not counted.
+                let lacked = rel_path.as_ref().is_some_and(|(_, hops, _)| {
+                    self.lacked.iter().any(|l| {
+                        !l.is_empty()
+                            && l.len() <= hops.len()
+                            && l.iter().zip(hops.iter()).all(|(a, h)| *a == h.name)
+                    })
+                });
+                c.present = match (
+                    &joined_as,
+                    filter,
+                    rel_path.is_some() && !ties.is_empty() && !lacked,
+                ) {
+                    (_, _, false) => None,
+                    (Some(a), None, true) => Some(format!("{}.k0 IS NOT NULL", qi(a))),
+                    _ => {
+                        let mut b = reach;
+                        let t: Vec<String> =
+                            ties.iter().map(|(i, o)| format!("{i} = {o}")).collect();
+                        b.wheres.splice(0..0, t);
+                        Some(format!("EXISTS ({})", b.render("1", " ")))
+                    }
+                };
             }
             return c;
         }
@@ -7962,15 +11760,53 @@ impl<'a> Cx<'a> {
             self.err(d);
             return CExpr::unknown();
         }
+        // Over one row, a count is 1 and a sum or average the row's own value;
+        // `min`, `max` and the rest are what the row holds, as meant.
+        if matches!(f, "count" | "sum" | "avg") {
+            self.group_row_aggs += 1;
+        }
         ctx.in_agg = true;
+        // The rows the `where` leaves out are not aggregated: a value one of its
+        // top-level `and` conjuncts tests `is not null`, or compares, is never null
+        // in the argument (under `or` or `not` it may be).
+        let saved_ack = ctx.ack.clone();
+        let mut dropped = self.filter_rejects.clone();
+        if let Some(x) = filter {
+            not_null_conjuncts_b(x, rel, &mut dropped);
+            null_rejecting_conjuncts(x, rel, &mut dropped);
+            ctx.ack.extend(dropped.iter().copied());
+        }
+        let saved_rejects = std::mem::replace(&mut self.filter_rejects, dropped);
+        let n0 = ctx.sites.len();
         let a = plain.map(|x| self.expr(rel, x, ctx));
+        let n1 = ctx.sites.len();
+        ctx.ack = saved_ack;
+        self.filter_rejects = saved_rejects;
+        let atoms_mark = self.atoms.len();
         let cond = filter.map(|x| {
             let saved = ctx.effect;
             ctx.effect = "are not aggregated";
-            let c = self.expr(rel, x, ctx);
+            let c = self.agg_condition(rel, x, ctx);
             ctx.effect = saved;
             c
         });
+        let reads = dedup_atoms(&self.atoms[atoms_mark..]);
+        // A `where` true on none of the rows the aggregate reads, because a
+        // filter before the group removed them: every group gets the same empty
+        // value. With no keys the answer is that value, which is reported as an
+        // answer of zeros or nulls.
+        if let (Some(c), Some(x)) = (cond.as_ref().filter(|c| !c.has_agg && !ctx.no_keys), filter) {
+            let keys = self.group.keys_sql.clone();
+            self.where_never_true(f, e, (&c.sql, x), &reads, &rel.block, &keys);
+        }
+        // A `case` in the argument is probed on the rows the `where` keeps.
+        if let Some(c) = cond.as_ref().filter(|c| !c.has_agg) {
+            for s in &mut ctx.sites[n0..n1] {
+                if s.case_else.is_some() {
+                    s.sql = format!("CASE WHEN {} THEN {} ELSE 0 END", c.sql, s.sql);
+                }
+            }
+        }
         ctx.in_agg = false;
         if a.is_none() && f != "count" {
             self.err(Diagnostic::error(
@@ -8033,11 +11869,14 @@ impl<'a> Cx<'a> {
             ) && !a.ty.is_numeric()
                 && a.ty != Type::Unknown
             {
-                self.err(Diagnostic::error(
-                    "type_mismatch",
-                    e.span,
-                    format!("{f} needs a number, not {}", a.ty.name()),
-                ));
+                self.err(
+                    Diagnostic::error(
+                        "type_mismatch",
+                        e.span,
+                        format!("{f} needs a number, not {}", a.ty.name()),
+                    )
+                    .fix_strings(self.as_number(&[a])),
+                );
             }
             if a.nullable && nulls_skip {
                 ctx.sites.push(Site {
@@ -8047,6 +11886,11 @@ impl<'a> Cx<'a> {
                     effect: String::new(),
                     fixes: vec![],
                     observe: Some("nulls: skip".into()),
+                    case_else: None,
+                    data: false,
+                    agg: false,
+                    default: false,
+                    present: None,
                 });
             }
             if a.nullable && !nulls_skip && !a.is_null_lit {
@@ -8066,6 +11910,11 @@ impl<'a> Cx<'a> {
                             format!("`{f}(x ?? <default>)` counts them with a value"),
                         ],
                         observe: None,
+                        case_else: None,
+                        data: false,
+                        agg: false,
+                        default: false,
+                        present: None,
                     });
                 }
             }
@@ -8132,8 +11981,92 @@ impl<'a> Cx<'a> {
         {
             out.nullable = true;
             out.ncols = None;
+            out.agg_null = true;
         }
         out
+    }
+}
+
+/// The relationship paths a filter keeps only the rows without: `lacks(shop)`
+/// or `not has(shop)`, alone or among `and`s, with no stage inside (a row
+/// that lacks some of its shops may have others). A leading name of the
+/// relation's rows (`lacks(area.shop)`) is left out.
+fn lacked_paths(e: &Expr, rel: &Rel, out: &mut Vec<Vec<String>>) {
+    let bare = |p: &Pipeline| match (&p.source.kind, p.stages.is_empty()) {
+        (SourceKind::Path(path), true) => {
+            let mut names: Vec<String> = path.iter().map(|i| i.name.clone()).collect();
+            if names.len() > 1 && rel.ents.iter().any(|en| en.qual == names[0]) {
+                names.remove(0);
+            }
+            Some(names)
+        }
+        _ => None,
+    };
+    match &e.kind {
+        ExprKind::Binary(BinOp::And, a, b) => {
+            lacked_paths(a, rel, out);
+            lacked_paths(b, rel, out);
+        }
+        ExprKind::Exists {
+            negated: true,
+            pipeline,
+        } => out.extend(bare(pipeline)),
+        ExprKind::Not(x) => {
+            if let ExprKind::Exists {
+                negated: false,
+                pipeline,
+            } = &x.kind
+            {
+                out.extend(bare(pipeline));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The `??` default of a literal (or `coalesce(x, <literal>)`) that, with
+/// literals only, makes `e`: the spans of its value and of its default. Where
+/// every row takes the default, such a column is the same on every row: the
+/// default, or what `e` makes of it.
+fn fallback_only(e: &Expr) -> Option<(Span, Span)> {
+    let literal = |x: &Expr| {
+        matches!(
+            x.kind,
+            ExprKind::Int(_)
+                | ExprKind::Num(_)
+                | ExprKind::Str(_)
+                | ExprKind::Bool(_)
+                | ExprKind::Null
+                | ExprKind::Duration(..)
+                | ExprKind::Typed(..)
+        )
+    };
+    // `-1` is a literal too.
+    let constant = |x: &Expr| literal(x) || matches!(&x.kind, ExprKind::Neg(y) if literal(y));
+    match &e.kind {
+        // The default a literal: with one taken on every row, the column is one
+        // value (`?? opened`, `coalesce(max(a), max(b))` are not).
+        ExprKind::Binary(BinOp::Default, l, r) => constant(r).then_some((l.span, r.span)),
+        ExprKind::Call { name, args }
+            if name.name == "coalesce" && args.len() == 2 && constant(&args[1]) =>
+        {
+            Some((args[0].span, args[1].span))
+        }
+        ExprKind::Call { name, .. } if name.name == "coalesce" => None,
+        ExprKind::Neg(x) => fallback_only(x),
+        ExprKind::Binary(_, a, b) => match (literal(a), literal(b)) {
+            (true, false) => fallback_only(b),
+            (false, true) => fallback_only(a),
+            _ => None,
+        },
+        ExprKind::Call { args, .. } => {
+            let mut rest = args.iter().filter(|a| !literal(a));
+            match (rest.next(), rest.next()) {
+                (Some(x), None) => fallback_only(x),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -8232,6 +12165,60 @@ fn not_null_conjuncts(e: &Expr, rel: &Rel, out: &mut HashSet<u32>) {
     }
 }
 
+/// Columns a top-level conjunct of a filter compares (`x > 0`, `x in (...)`):
+/// a row where one is null fails the filter whatever the other conjuncts say.
+fn null_rejecting_conjuncts(e: &Expr, rel: &Rel, out: &mut BTreeSet<u32>) {
+    let mut side = |x: &Expr| {
+        if let ExprKind::Path(p) = &x.kind {
+            if let Some(id) = tested_col(rel, p) {
+                out.insert(id);
+            }
+        } else if let Some(id) = json_field_id(rel, x) {
+            out.insert(id);
+        }
+    };
+    match &e.kind {
+        ExprKind::Binary(BinOp::And, a, b) => {
+            null_rejecting_conjuncts(a, rel, out);
+            null_rejecting_conjuncts(b, rel, out);
+        }
+        ExprKind::Binary(
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+            a,
+            b,
+        ) => {
+            side(a);
+            side(b);
+        }
+        ExprKind::InList { expr, .. } => side(expr),
+        _ => {}
+    }
+}
+
+/// The columns `e` tests `is null` as one of its `or`ed alternatives (not
+/// inside an `and` or a `not`): where one is null, `e` is true.
+fn is_null_disjuncts(e: &Expr, rel: &Rel, out: &mut BTreeSet<u32>) {
+    match &e.kind {
+        ExprKind::Binary(BinOp::Or, a, b) => {
+            is_null_disjuncts(a, rel, out);
+            is_null_disjuncts(b, rel, out);
+        }
+        ExprKind::IsNull {
+            expr,
+            negated: false,
+        } => {
+            if let ExprKind::Path(p) = &expr.kind {
+                if let Some(id) = tested_col(rel, p) {
+                    out.insert(id);
+                }
+            } else if let Some(id) = json_field_id(rel, expr) {
+                out.insert(id);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn not_null_conjuncts_b(e: &Expr, rel: &Rel, out: &mut BTreeSet<u32>) {
     let mut h = HashSet::new();
     not_null_conjuncts(e, rel, &mut h);
@@ -8263,5 +12250,31 @@ fn eq_pairs<'e>(e: &'e Expr, out: &mut Vec<(&'e [Ident], &'e [Ident])>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_derived_columns_atoms_are_each_once() {
+        let cat = Catalog::from_json(
+            r#"{"tables": [{"name": "t", "primary_key": ["id"], "columns": [
+                {"name": "id", "type": "int", "nullable": false},
+                {"name": "v", "type": "int", "nullable": false}]}]}"#,
+        )
+        .expect("catalog");
+        // Each column reads the one before twice: without merging, the last
+        // one's list would hold 2^16 markers.
+        let mut src = "t | derive a0 = v + scalar(t | group : m = max(v))".to_string();
+        for i in 1..=16 {
+            src.push_str(&format!(" | derive a{i} = a{} + a{}", i - 1, i - 1));
+        }
+        src.push_str(" | keep id, a16");
+        LONGEST_ATOMS.with(|l| l.set(0));
+        let out = compile(&src, &cat, &Options::default());
+        assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+        assert_eq!(LONGEST_ATOMS.with(|l| l.get()), 1);
     }
 }
