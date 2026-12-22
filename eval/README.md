@@ -371,7 +371,8 @@ These sets were added to test small models trained on Pipette and on SQL
   evaluation), `train/merge_lora.py` (merge for GGUF conversion). The trained arms
   (`trained_sql`, `trained_pipette`, `trained_sql_checks`) give the model only the schema
   and the question, and run through `--backend openai-compat` against a local server; pass
-  `--extra-body '{"chat_template_kwargs":{"enable_thinking":false}}'` for a Qwen3.5 model.
+  `--extra-body '{"chat_template_kwargs":{"enable_thinking":false}}'` for a Qwen3.5 or Qwen4 model.
+  Results: `results/2026-12-16-small-model/` (Qwen3.5-4B), `results/2026-12-22-qwen4-35b/`.
 
 ## What was verified, and what was not
 
@@ -387,8 +388,9 @@ Verified on PostgreSQL 17:
 
 Not verified:
 
-- The `claude-cli` backend has been used for every run under `results/`; the `anthropic-api`
-  and `openai-compat` backends have only been run against local stub servers.
+- The runs under `results/` used the `claude-cli` backend (Claude models) and `openai-compat`
+  (Qwen models on llama.cpp); the `anthropic-api` backend has only been run against a local stub
+  server.
 - A summary does not record `--claude-bare`, `--effort` or extra CLI arguments.
 - Whether the questions separate models, or arms. The trap list comes from the
   author's knowledge of where text-to-SQL goes wrong, not from observed failures.

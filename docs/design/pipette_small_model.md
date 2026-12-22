@@ -1,6 +1,9 @@
 # Pipette on a small local model: experiment plan
 
-**Status:** plan, 2026-12-12. Nothing in it has run yet. Follows the Pipette design
+**Status:** plan, written 2026-12-12 and kept as written. What ran since: SFT of Qwen3.5-4B (S1, S2
+and P1, `eval/results/2026-12-16-small-model/`) and of Qwen4-35B-A3B
+(`eval/results/2026-12-22-qwen4-35b/`), which trained at 130-150 tokens/s with `train/sft.py`, far
+faster than §2 and §3 assumed. Not run: the other sizes, S1g, constrained decoding and RL. Follows the Pipette design
 (`docs/design/pipette.md`) and the technical report draft (`paper/`).
 
 ## 1. The claim to test
