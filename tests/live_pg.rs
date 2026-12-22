@@ -1749,6 +1749,161 @@ fn where_never_true_reads_the_rows_of_each_group_returned() {
 }
 
 #[test]
+fn where_never_true_reads_the_conditions_one_filter_contradicts_in_one_query() {
+    let Some(live) = Live::new("wntcases", 1) else {
+        return;
+    };
+    live.exec(SKEW);
+    live.exec(NK);
+    // Four conditions the one filter contradicts: one query, and a finding
+    // for each that the data shows.
+    let src = "skew | filter v < 10 | group k : n = count(), big = count() where v >= 10, top = count() where v = 18, neg = count() where v < -5, s = sum(v) where v > 100 | keep k, n, big, top, neg, s";
+    let out = live.run_observed(src);
+    assert_eq!(
+        failed_kinds(&out),
+        ["where_never_true", "where_never_true"],
+        "{out:#?}"
+    );
+    let at = |i: usize| &src[out.failures[i].span[0]..out.failures[i].span[1]];
+    assert!(at(0).contains("v >= 10"), "{}", at(0));
+    assert!(at(1).contains("v = 18"), "{}", at(1));
+    assert_eq!((out.failures[0].rows, out.failures[0].of), (1, Some(2)));
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("1 of the 2 groups has 9 rows the condition is true on"),
+        "{out:#?}"
+    );
+    assert!(
+        out.failures[1].message.contains(
+            "so `count() where v = 18` is 0 in every group; without that filter, 1 of the 2 groups has 1 row the condition is true on"
+        ),
+        "{out:#?}"
+    );
+    // Group 'a' alone has none.
+    let out = live.run_observed(&format!(
+        "{} | filter k = 'a' | keep k, n, big, top, neg, s",
+        src.split(" | keep").next().unwrap()
+    ));
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // The group of no key is counted like the others.
+    let out = live.run_observed(
+        "nk | filter v < 10 | group k nulls: group : n = count(), big = count() where v >= 10, top = count() where v >= 25, none = count() where v >= 100 | keep k, n, big, top, none",
+    );
+    assert_eq!(
+        failed_kinds(&out),
+        ["where_never_true", "where_never_true"],
+        "{out:#?}"
+    );
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("1 of the 3 groups has 21 rows the condition is true on"),
+        "{out:#?}"
+    );
+    assert!(
+        out.failures[1]
+            .message
+            .ends_with("1 of the 3 groups has 6 rows the condition is true on"),
+        "{out:#?}"
+    );
+    let out = live.run_observed(
+        "nk | filter v < 10 and k is not null | group k : n = count(), big = count() where v >= 10, top = count() where v >= 25 | keep k, n, big, top",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+#[test]
+fn a_list_beside_a_real_value_reads_every_item_as_a_real() {
+    let Some(live) = Live::new("reallist", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE m (id int PRIMARY KEY, k int NOT NULL, r real); \
+         INSERT INTO m VALUES (1, 1, 0.8), (2, 1, 0.5), (3, 2, 0.5), (4, 2, 1.5), (5, 1, 1.5), (6, 2, 0.1); \
+         ANALYZE m",
+    );
+    let def = live.read_catalog();
+    // A list reads 0.7 and 0.8 as reals, the first just below 0.7, which the
+    // filter's double keeps: no proof, and the zeros are the answer (no row
+    // holds the real 0.7), though the first row is the real 0.8.
+    let out = live.run_def_observed(
+        "m | derive p = r | filter p not between 0.7 and 0.9 | group k : x = count() where p in (0.7, 0.8) | sort k | keep k, x",
+        def.clone(),
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [
+            [Some("1".to_string()), Some("0".to_string())],
+            [Some("2".to_string()), Some("0".to_string())]
+        ]
+    );
+    // Items that are reals exactly are read as written.
+    let out = live.run_def_observed(
+        "m | derive p = r | filter p > 1 | group k : x = count() where p in (0.5, 0.25) | keep k, x",
+        def,
+    );
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("2 of the 2 groups have 2 rows the condition is true on"),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn a_where_probe_reports_a_condition_only_where_the_rows_read_never_meet_it() {
+    let Some(live) = Live::new("wntmet", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE COLLATION nk (provider = icu, locale = 'und-u-kn-true', deterministic = false); \
+         CREATE TABLE lie (id int PRIMARY KEY, k int NOT NULL, s text COLLATE nk); \
+         INSERT INTO lie VALUES (1, 1, '1'), (2, 1, '2'), (3, 2, '01'), (4, 2, '3'); \
+         ANALYZE lie",
+    );
+    // A catalog made before `--merge` wrote `"deterministic": false` says the
+    // collation is deterministic: then `s = '1'` and `s = '01'` hold no value
+    // together, but the server's collation compares the digits as numbers. A
+    // proof the rows read contradict makes no finding, alone or beside a
+    // condition they do not meet, and the answer stands.
+    let mut def = live.read_catalog();
+    for t in &mut def.tables {
+        for c in &mut t.columns {
+            if c.name == "s" {
+                assert!(!c.deterministic, "{c:?}");
+                c.deterministic = true;
+            }
+        }
+    }
+    let out = live.run_def_observed(
+        "lie | filter s = '1' | group k : x = count() where s = '01' | sort k | keep k, x",
+        def.clone(),
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [
+            [Some("1".to_string()), Some("1".to_string())],
+            [Some("2".to_string()), Some("1".to_string())]
+        ]
+    );
+    let src = "lie | filter s = '1' | group k : x = count() where s = '01', y = count() where s = '2' | keep k, x, y";
+    let out = live.run_def_observed(src, def);
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    let at = &src[out.failures[0].span[0]..out.failures[0].span[1]];
+    assert!(at.contains("s = '2'"), "{at}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("1 of the 2 groups has 1 row the condition is true on"),
+        "{out:#?}"
+    );
+}
+
+#[test]
 fn a_where_probe_reads_times_and_texts_as_the_server_compares_them() {
     let Some(live) = Live::new("zonecoll", 1) else {
         return;

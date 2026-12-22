@@ -7,6 +7,7 @@
 //! (grain) and whether a to-many join multiplied an entity's rows.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use serde::Serialize;
 
@@ -61,6 +62,20 @@ pub struct Probe {
     /// path or column far more often than a stated choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub all_null: Option<String>,
+    /// Several findings one query reads (`where_never_true`: a group's
+    /// aggregates whose conditions the same filter conjuncts contradict). The
+    /// query then returns a row for each case found, in order, its fourth
+    /// column the case's number (from 1), and the row's finding has that
+    /// case's span and message; no row, none found.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<ProbeCase>,
+}
+
+/// One finding of a probe with [`Probe::cases`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProbeCase {
+    pub span: [usize; 2],
+    pub message: String,
 }
 
 /// The fewest rows on which a value null everywhere fails the answer (`all_null`).
@@ -328,6 +343,8 @@ fn compile_program(
             .iter()
             .any(|t| t.columns.iter().any(|c| !c.deterministic)),
         wheres_ahead: false,
+        source_ahead: false,
+        where_group: None,
         groups_info: Vec::new(),
         reads: Vec::new(),
         deps: Vec::new(),
@@ -665,6 +682,7 @@ fn tie_variant_probe(
         sql: probe_sql,
         optional: true,
         all_null: None,
+        cases: Vec::new(),
     })
 }
 
@@ -1207,6 +1225,14 @@ struct Cx<'a> {
     /// `where`, which the filter's conjuncts may contradict: only then are
     /// their values worked out ([`Cx::where_never_true`]).
     wheres_ahead: bool,
+    /// The pipeline about to be compiled is the source of one with such a
+    /// `group` (`(t | filter ...) | group ...`), whose rows are its own: set
+    /// just before the source, taken as its pipeline begins.
+    source_ahead: bool,
+    /// The last group's filters as [`Cx::where_group`] worked them out: its
+    /// [`GroupScope::gid`], the conditions read, and what they allow (`None`:
+    /// nothing a probe can read).
+    where_group: Option<(usize, Vec<String>, Option<Rc<WhereGroup>>)>,
     /// Each `group` compiled, by [`GroupScope::gid`].
     groups_info: Vec<GroupInfo>,
     /// The columns expressions read, in order, until a stage or a column takes
@@ -1376,6 +1402,12 @@ struct KeyFlags {
     /// An integer PostgreSQL may compute as a double (`floor(i)`), or a value
     /// of unknown origin.
     inexact: bool,
+    /// May be a `real`: made from a `real` column (`p` of `derive p = r`,
+    /// `coalesce(r, 0)`, `-r`), or of unknown origin. A list of two or more
+    /// items reads every one at the type it shares with the left side, a
+    /// `real` here (`r in (0.5, 1000150000)` reads 1000150016), where a
+    /// comparison and `between` read a double.
+    real: bool,
 }
 
 impl KeyFlags {
@@ -1383,6 +1415,7 @@ impl KeyFlags {
         plain: true,
         nondet: false,
         inexact: false,
+        real: false,
     };
 
     fn and(self, o: KeyFlags) -> KeyFlags {
@@ -1390,6 +1423,7 @@ impl KeyFlags {
             plain: self.plain && o.plain,
             nondet: self.nondet || o.nondet,
             inexact: self.inexact || o.inexact,
+            real: self.real || o.real,
         }
     }
 }
@@ -1419,16 +1453,56 @@ struct WhereProbe {
     empty: &'static str,
     cond: String,
     keys: Vec<String>,
-    /// The rows the aggregate reads (before the group).
-    rows: Block,
-    /// Their conditions without the filter conjuncts that contradict the
-    /// condition.
-    kept: Vec<String>,
+    /// The group's rows and filters.
+    group: Rc<WhereGroup>,
+    /// The filter conjuncts that contradict the condition (by index in
+    /// [`WhereGroup::parts`], in order), lifted for the probe.
+    lifted: Vec<usize>,
     /// What those conjuncts allow and what the condition asks for.
     contra: String,
     /// The column it makes, and its name.
     col: Option<(u32, String)>,
 }
+
+/// What a group's filters allow, worked out once for all its aggregates
+/// ([`Cx::where_group`]).
+#[derive(Debug)]
+struct WhereGroup {
+    /// The rows the aggregates read (before the group).
+    rows: Block,
+    /// The conjuncts of the filters written before the group: the first
+    /// `written` of `rows.wheres`, split.
+    parts: Vec<Part>,
+    written: usize,
+    /// The values the conjuncts allow each expression, by key: their sets
+    /// met, its text, and which conjuncts gave it.
+    allowed: BTreeMap<u32, (VSet, String, Vec<usize>)>,
+    /// What each says of them, for a message ("`i` in (0, 2, … and 5994
+    /// more)"): said once, not for each aggregate.
+    phrases: std::cell::RefCell<HashMap<u32, String>>,
+}
+
+impl WhereGroup {
+    /// The rows' conditions without the conjuncts `lifted`.
+    fn kept(&self, lifted: &[usize]) -> Vec<String> {
+        let mut kept: Vec<String> = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| lifted.binary_search(i).is_err())
+            .map(|(_, p)| p.sql.clone())
+            .collect();
+        kept.extend(self.rows.wheres[self.written..].iter().cloned());
+        kept
+    }
+}
+
+/// The most probes `where_never_true` makes for one group: one for each set
+/// of filter conjuncts its aggregates' conditions contradict, the
+/// conditions that contradict the same ones read by one query. A group whose
+/// aggregates contradict more sets than this, each a different part of its
+/// filters, is a program written to be one, and its further sets are not read.
+const WHERE_PROBE_SETS: usize = 8;
 
 /// A `group`: its block when made (keys, joins and the program's and its own
 /// conditions), the filters on its groups after it (SQL's HAVING), and
@@ -5061,6 +5135,7 @@ impl<'a> Cx<'a> {
                     | "all_fallback"
             ),
             all_null: None,
+            cases: Vec::new(),
         });
     }
 
@@ -5252,7 +5327,18 @@ impl<'a> Cx<'a> {
     }
 
     fn pipeline_stages(&mut self, p: &Pipeline, encl: Option<&Rel>, top: bool) -> Rel {
+        // A `group` with an aggregate's `where` after stage `i`, here or, for a
+        // source in parentheses, in the pipeline it is the source of.
+        let outer = std::mem::take(&mut self.source_ahead);
+        let ahead = |i: usize| {
+            outer
+                || p.stages[i..].iter().any(|s| {
+                    matches!(&s.kind, StageKind::Group { aggs, .. } if aggs.iter().any(|(_, e)| has_agg_where(e)))
+                })
+        };
+        self.source_ahead = ahead(0);
         let mut rel = self.source(&p.source, encl);
+        self.source_ahead = false;
         // A join stated `many_to_many` (its text), until a `group` or a
         // `distinct` reduces its pairs; a binding made of such pairs carries it.
         // With it, what identifies each side's rows (`sides`), when known: a
@@ -5347,9 +5433,7 @@ impl<'a> Cx<'a> {
                 }
             }
             let ents_before = rel.ents.len();
-            self.wheres_ahead = p.stages[i + 1..].iter().any(|s| {
-                matches!(&s.kind, StageKind::Group { aggs, .. } if aggs.iter().any(|(_, e)| has_agg_where(e)))
-            });
+            self.wheres_ahead = ahead(i + 1);
             rel = self.stage(rel, st);
             match &st.kind {
                 // The right side's rows: those of a table the join brought in.
@@ -6980,52 +7064,26 @@ impl<'a> Cx<'a> {
         if self.depth > 0 || written == 0 || self.group.keys_agg || !cond_atoms.is_empty() {
             return;
         }
-        let mut parts: Vec<Part> = Vec::new();
-        for w in &rows.wheres[..written] {
-            let Some(ps) = self.filter_parts.get(w) else {
-                return;
-            };
-            if ps.iter().any(|p| p.atoms.contains(&Atom::Agg)) {
-                return;
-            }
-            parts.extend(ps.iter().cloned());
-        }
-        // What the filters allow each expression: the conjuncts' sets met, and
-        // which conjuncts gave it.
-        let mut allowed: BTreeMap<u32, (VSet, String, Vec<usize>)> = BTreeMap::new();
-        for (i, p) in parts.iter().enumerate() {
-            for (k, (set, text)) in p.cons.iter().flatten() {
-                match allowed.get_mut(k) {
-                    None => {
-                        allowed.insert(*k, (set.clone(), text.clone(), vec![i]));
-                    }
-                    Some(a) => {
-                        // Read as another type: the first one stands.
-                        if let Some(x) = a.0.intersect(set) {
-                            a.0 = x;
-                            a.2.push(i);
-                        }
-                    }
-                }
-            }
-        }
-        let Some(proof) = self.prove(cond_e, &allowed) else {
+        let Some(group) = self.where_group(rows, written) else {
             return;
         };
-        let lifted: HashSet<usize> = proof
+        let allowed = &group.allowed;
+        let Some(proof) = self.prove(cond_e, allowed) else {
+            return;
+        };
+        let mut lifted: Vec<usize> = proof
             .iter()
             .flat_map(|k| allowed[k].2.iter().copied())
             .collect();
-        let mut kept: Vec<String> = parts
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !lifted.contains(i))
-            .map(|(_, p)| p.sql.clone())
-            .collect();
-        kept.extend(rows.wheres[written..].iter().cloned());
+        lifted.sort_unstable();
+        lifted.dedup();
         let keeps: Vec<String> = proof
             .iter()
-            .map(|k| format!("`{}` {}", allowed[k].1, allowed[k].0.phrase()))
+            .map(|k| {
+                let mut said = group.phrases.borrow_mut();
+                let phrase = said.entry(*k).or_insert_with(|| allowed[k].0.phrase());
+                format!("`{}` {phrase}", allowed[k].1)
+            })
             .collect();
         let asked = self.constraints(cond_e).unwrap_or_default();
         let asks: Option<Vec<String>> = proof
@@ -7057,11 +7115,64 @@ impl<'a> Cx<'a> {
             empty: if f == "count" { "0" } else { "null" },
             cond: cond.to_string(),
             keys: keys.to_vec(),
-            rows: rows.clone(),
-            kept,
+            group: Rc::clone(&group),
+            lifted,
             contra,
             col: None,
         });
+    }
+
+    /// The current group's filters, conjunct by conjunct, and what they allow
+    /// each expression: worked out at its first aggregate with a `where` and
+    /// kept for the others (a group of a thousand aggregates against a list of
+    /// thousands reads the list once). `None` where a probe cannot read them:
+    /// a filter not split into conjuncts, or one that reads a value over other
+    /// rows (a per-row aggregate, a window).
+    fn where_group(&mut self, rows: &Block, written: usize) -> Option<Rc<WhereGroup>> {
+        let gid = self.group.gid;
+        if let Some((id, wheres, group)) = &self.where_group {
+            if *id == gid && wheres[..] == rows.wheres[..written] {
+                return group.clone();
+            }
+        }
+        let group = (|| {
+            let mut parts: Vec<Part> = Vec::new();
+            for w in &rows.wheres[..written] {
+                let ps = self.filter_parts.get(w)?;
+                if ps.iter().any(|p| p.atoms.contains(&Atom::Agg)) {
+                    return None;
+                }
+                parts.extend(ps.iter().cloned());
+            }
+            // What the filters allow each expression: the conjuncts' sets met,
+            // and which conjuncts gave it.
+            let mut allowed: BTreeMap<u32, (VSet, String, Vec<usize>)> = BTreeMap::new();
+            for (i, p) in parts.iter().enumerate() {
+                for (k, (set, text)) in p.cons.iter().flatten() {
+                    match allowed.get_mut(k) {
+                        None => {
+                            allowed.insert(*k, (set.clone(), text.clone(), vec![i]));
+                        }
+                        Some(a) => {
+                            // Read as another type: the first one stands.
+                            if let Some(x) = a.0.intersect(set) {
+                                a.0 = x;
+                                a.2.push(i);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(Rc::new(WhereGroup {
+                rows: rows.clone(),
+                parts,
+                written,
+                allowed,
+                phrases: Default::default(),
+            }))
+        })();
+        self.where_group = Some((gid, rows.wheres[..written].to_vec(), group.clone()));
+        group
     }
 
     /// The keys of the expressions whose allowed values (`allowed`, by
@@ -7086,7 +7197,7 @@ impl<'a> Cx<'a> {
         let mut keys: Vec<u32> = Vec::new();
         for (k, (set, _)) in self.constraints(e).iter().flatten() {
             if let Some((a, ..)) = allowed.get(k) {
-                if a.intersect(set).is_some_and(|x| x.is_empty()) {
+                if a.disjoint(set) == Some(true) {
                     keys.push(*k);
                 }
             }
@@ -7172,7 +7283,7 @@ impl<'a> Cx<'a> {
                     (b, a, flip(op))
                 };
                 let (k, dom, text) = self.keyed(x)?;
-                let set = VSet::compare(dom, sym, self.lit(dom, x, k, lit)?)?;
+                let set = VSet::compare(dom, sym, self.lit(dom, x, k, lit, false)?)?;
                 Some(BTreeMap::from([(k, (set, text))]))
             }
             ExprKind::Call { name, args }
@@ -7182,7 +7293,10 @@ impl<'a> Cx<'a> {
                     return None;
                 };
                 let (k, dom, text) = self.keyed(x)?;
-                let (lo, hi) = (self.lit(dom, x, k, lo)?, self.lit(dom, x, k, hi)?);
+                let (lo, hi) = (
+                    self.lit(dom, x, k, lo, false)?,
+                    self.lit(dom, x, k, hi, false)?,
+                );
                 let set = VSet::between(dom, lo, hi, name.name == "not between")?;
                 Some(BTreeMap::from([(k, (set, text))]))
             }
@@ -7192,8 +7306,13 @@ impl<'a> Cx<'a> {
                 negated,
             } => {
                 let (k, dom, text) = self.keyed(expr)?;
-                let lits: Option<Vec<Lit>> =
-                    list.iter().map(|l| self.lit(dom, expr, k, l)).collect();
+                // A list of one is `=`; of more, an array of the items' and the
+                // left side's common type.
+                let listed = list.len() >= 2;
+                let lits: Option<Vec<Lit>> = list
+                    .iter()
+                    .map(|l| self.lit(dom, expr, k, l, listed))
+                    .collect();
                 let set = VSet::one_of(dom, lits?, *negated)?;
                 Some(BTreeMap::from([(k, (set, text))]))
             }
@@ -7226,17 +7345,19 @@ impl<'a> Cx<'a> {
     /// A literal compared with `x` (key `k`), in `x`'s domain: a number with
     /// a number, a date or timestamp with a time, a string with a text; never
     /// across them. Only one PostgreSQL compares as it is read here: not one
-    /// compared as json; a decimal read as a `real` only where it is one
-    /// exactly (`between` reads it as a double); a time of day only beside a
-    /// time without a zone; a text only under a deterministic collation.
-    fn lit(&self, dom: Dom, x: &Expr, k: u32, l: &Expr) -> Option<Lit> {
+    /// compared as json; a number read as a `real` only where it is one
+    /// exactly (`between` reads it as a double): a decimal cast to one, and
+    /// every item of a list of two or more (`listed`) beside a value that may
+    /// be one; a time of day only beside a time without a zone; a text only
+    /// under a deterministic collation.
+    fn lit(&self, dom: Dom, x: &Expr, k: u32, l: &Expr, listed: bool) -> Option<Lit> {
         if self.json_lits.contains(&l.span) {
             return None;
         }
         let flags = self.key_flags[k as usize];
         let text = self.src.get(l.span.0..l.span.1)?.trim().to_string();
         let exact = self.span_types.get(&x.span) == Some(&Type::Int) && !flags.inexact;
-        let real = self.real_lits.contains(&l.span);
+        let real = self.real_lits.contains(&l.span) || (listed && flags.real);
         let num = |d: Dec| (!real || d.is_real()).then(|| Lit::Val(Val::Num(d), text.clone()));
         match (dom, literal(l)?) {
             (Dom::Num, (neg, ExprKind::Int(v))) => num(Dec::parse(
@@ -7353,6 +7474,12 @@ impl<'a> Cx<'a> {
                     ) {
                         flags.inexact = true;
                     }
+                    // A cast is to `bigint`, `numeric`, `double precision` or a
+                    // type that is no number; any other function of a `real`
+                    // may be one (`abs(r)`).
+                    if f.starts_with("cast ") {
+                        flags.real = false;
+                    }
                     (t + ")", flags)
                 }
             }
@@ -7463,26 +7590,41 @@ impl<'a> Cx<'a> {
     /// count past the short limit, skips it.
     fn where_probes_answered(&mut self, rel: &Rel) {
         let used = self.used_cols(rel);
-        let mut sets: Vec<Vec<WhereProbe>> = Vec::new();
+        // A probe for each group and set of conjuncts lifted, with a case for
+        // each condition, which its aggregates alike share.
+        let mut probes: Vec<Vec<Vec<WhereProbe>>> = Vec::new();
+        let mut sets: HashMap<usize, usize> = HashMap::new();
         for w in std::mem::take(&mut self.where_probes) {
             if !w.col.as_ref().is_some_and(|(id, _)| used.contains(id)) {
                 continue;
             }
-            match sets
+            match probes
                 .iter_mut()
-                .find(|s| s[0].gid == w.gid && s[0].cond == w.cond)
+                .find(|p| p[0][0].gid == w.gid && p[0][0].lifted == w.lifted)
             {
-                Some(s) => s.push(w),
-                None => sets.push(vec![w]),
+                Some(p) => match p.iter_mut().find(|c| c[0].cond == w.cond) {
+                    Some(c) => c.push(w),
+                    None => p.push(vec![w]),
+                },
+                None => {
+                    let n = sets.entry(w.gid).or_default();
+                    if *n < WHERE_PROBE_SETS {
+                        *n += 1;
+                        probes.push(vec![vec![w]]);
+                    }
+                }
             }
         }
-        for set in sets {
-            self.where_probe(set);
+        for p in probes {
+            self.where_probe(p);
         }
     }
 
-    fn where_probe(&mut self, set: Vec<WhereProbe>) {
-        let first = &set[0];
+    /// One probe for the conditions `cases` of a group that contradict the
+    /// same filter conjuncts: the rows are read once for all of them, and the
+    /// lists of thousands a filter may hold are written once.
+    fn where_probe(&mut self, cases: Vec<Vec<WhereProbe>>) {
+        let first = &cases[0][0];
         let Some(info) = self.groups_info.get(first.gid).cloned() else {
             return;
         };
@@ -7490,7 +7632,7 @@ impl<'a> Cx<'a> {
             return;
         };
         read.havings.extend(info.havings.iter().cloned());
-        let cond = &first.cond;
+        let rows = &first.group.rows;
         let g: Vec<String> = (0..first.keys.len()).map(|i| format!("g{i}")).collect();
         let keyed: Vec<String> = first
             .keys
@@ -7498,73 +7640,113 @@ impl<'a> Cx<'a> {
             .enumerate()
             .map(|(i, k)| format!("{k} AS g{i}"))
             .collect();
-        let texts = [read.render("1", " "), first.rows.render("1", " ")];
+        let texts = [read.render("1", " "), rows.render("1", " ")];
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         let rd = self.fresh_alias("pipette_read", &texts);
         let ex = self.fresh_alias("pipette_expect", &texts);
-        // Counted only when the condition is true on none of the rows read:
-        // the gate is one-time, no scan otherwise.
-        let gate = [format!("{rd}.m = 0"), format!("{rd}.n > 0")];
-        let totals = read.render(
-            &format!("COUNT(*) FILTER (WHERE {cond}) AS m, COUNT(*) AS c"),
-            " ",
-        );
-        let mut returned = read.clone();
-        returned.wheres.extend(gate.iter().cloned());
-        let mut before = Block::new(first.rows.from.clone());
-        before.joins = first.rows.joins.clone();
-        before.wheres = first.kept.clone();
-        before.wheres.extend(gate.iter().cloned());
+        let mut before = Block::new(rows.from.clone());
+        before.joins = rows.joins.clone();
+        before.wheres = first.group.kept(&first.lifted);
         before.group_by = Some(first.keys.clone());
         before.phase = Phase::Grouped;
+        let mut returned = read.clone();
+        let hint = format!(
+            "concat(CASE WHEN {rd}.g = 1 THEN 'its one group has ' \
+             ELSE concat({ex}.hit, ' of the ', {rd}.g, CASE WHEN {ex}.hit = 1 THEN ' groups has ' ELSE ' groups have ' END) END, \
+             {ex}.r, CASE WHEN {ex}.r = 1 THEN ' row' ELSE ' rows' END, ' the condition is true on') AS hint"
+        );
         // Proof that no row meets the filters and the condition is static: the
         // data only says whether the answer could be other than the empty
         // value, i.e. whether a group returned has rows the condition is true
-        // on once the conjuncts that contradict it are lifted.
-        let sql = format!(
-            "SELECT {ex}.hit AS k, {rd}.g AS n, \
-             concat(CASE WHEN {rd}.g = 1 THEN 'its one group has ' \
-             ELSE concat({ex}.hit, ' of the ', {rd}.g, CASE WHEN {ex}.hit = 1 THEN ' groups has ' ELSE ' groups have ' END) END, \
-             {ex}.r, CASE WHEN {ex}.r = 1 THEN ' row' ELSE ' rows' END, ' the condition is true on') AS hint \
-             FROM (SELECT COALESCE(SUM(m), 0) AS m, COALESCE(SUM(c), 0) AS n, COUNT(*) AS g FROM ({totals}) x) {rd} \
-             CROSS JOIN LATERAL (SELECT COUNT(*) FILTER (WHERE r > 0) AS hit, COALESCE(SUM(r), 0) AS r \
-             FROM (SELECT SUM(r) AS r FROM ({} UNION ALL {}) u GROUP BY {} HAVING SUM(c) > 0) v) {ex}",
-            returned.render(&format!("{}, COUNT(*) AS c, 0 AS r", keyed.join(", ")), " "),
-            before.render(
-                &format!("{}, 0 AS c, COUNT(*) FILTER (WHERE {cond}) AS r", keyed.join(", ")),
-                " "
-            ),
-            g.join(", "),
-        );
-        let mut texts: Vec<String> = Vec::new();
-        for w in &set {
-            let t = format!("`{}` is {}", w.text, w.empty);
-            if !texts.contains(&t) {
-                texts.push(t);
-            }
-        }
-        let mut message = format!(
-            "{}, so {} in every group; without that filter, {{hint}}",
-            first.contra,
-            and_list(&texts)
-        );
+        // on once the conjuncts that contradict it are lifted. Counted only
+        // when the condition is true on none of the rows read: the gate is
+        // one-time, no scan otherwise.
+        let sql = if let [case] = cases.as_slice() {
+            let cond = &case[0].cond;
+            let gate = [format!("{rd}.m = 0"), format!("{rd}.n > 0")];
+            let totals = read.render(
+                &format!("COUNT(*) FILTER (WHERE {cond}) AS m, COUNT(*) AS c"),
+                " ",
+            );
+            returned.wheres.extend(gate.iter().cloned());
+            before.wheres.extend(gate.iter().cloned());
+            format!(
+                "SELECT {ex}.hit AS k, {rd}.g AS n, {hint} \
+                 FROM (SELECT COALESCE(SUM(m), 0) AS m, COALESCE(SUM(c), 0) AS n, COUNT(*) AS g FROM ({totals}) x) {rd} \
+                 CROSS JOIN LATERAL (SELECT COUNT(*) FILTER (WHERE r > 0) AS hit, COALESCE(SUM(r), 0) AS r \
+                 FROM (SELECT SUM(r) AS r FROM ({} UNION ALL {}) u GROUP BY {} HAVING SUM(c) > 0) v) {ex}",
+                returned.render(&format!("{}, COUNT(*) AS c, 0 AS r", keyed.join(", ")), " "),
+                before.render(
+                    &format!("{}, 0 AS c, COUNT(*) FILTER (WHERE {cond}) AS r", keyed.join(", ")),
+                    " "
+                ),
+                g.join(", "),
+            )
+        } else {
+            // Each condition's counts in an array, in the cases' order: per
+            // condition `j`, the rows read it is true on (`ms[j]`), and over
+            // the groups returned, those its rows before the filters meet.
+            let counts = cases
+                .iter()
+                .map(|c| format!("COUNT(*) FILTER (WHERE {})", c[0].cond))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let gate = [format!("{rd}.n > 0"), format!("0 = ANY({rd}.ms)")];
+            let totals = read.render(&format!("ARRAY[{counts}] AS m, COUNT(*) AS c"), " ");
+            returned.wheres.extend(gate.iter().cloned());
+            before.wheres.extend(gate.iter().cloned());
+            format!(
+                "SELECT {ex}.hit AS k, {rd}.g AS n, {hint}, {ex}.j AS j \
+                 FROM (SELECT array_agg(m ORDER BY j) AS ms, MAX(n) AS n, MAX(g) AS g \
+                 FROM (SELECT t.j, SUM(t.m) AS m, SUM(x.c) AS n, COUNT(*) AS g FROM ({totals}) x \
+                 CROSS JOIN LATERAL unnest(x.m) WITH ORDINALITY AS t(m, j) GROUP BY t.j) s) {rd} \
+                 CROSS JOIN LATERAL (SELECT t.j, COUNT(*) FILTER (WHERE t.r > 0) AS hit, COALESCE(SUM(t.r), 0) AS r \
+                 FROM (SELECT MAX(r) AS r FROM ({} UNION ALL {}) u GROUP BY {} HAVING SUM(c) > 0) v \
+                 CROSS JOIN LATERAL unnest(v.r) WITH ORDINALITY AS t(r, j) \
+                 WHERE {rd}.ms[t.j] = 0 GROUP BY t.j) {ex} \
+                 WHERE {ex}.hit > 0 ORDER BY {ex}.j",
+                returned.render(
+                    &format!("{}, COUNT(*) AS c, CAST(NULL AS bigint[]) AS r", keyed.join(", ")),
+                    " "
+                ),
+                before.render(
+                    &format!("{}, 0 AS c, ARRAY[{counts}] AS r", keyed.join(", ")),
+                    " "
+                ),
+                g.join(", "),
+            )
+        };
         let fail = info
             .after
             .is_some_and(|a| a + info.havings.len() == self.row_changes);
-        if !fail {
-            message.push_str(match info.after {
-                Some(_) if !info.havings.is_empty() => " (counted over the groups the filters after the `group` keep, before the later stages choose the rows returned: a note)",
-                Some(_) => " (counted over every group the `group` makes, before the stages after it choose the rows returned: a note)",
-                None => " (counted over every group of a binding, or of a pipeline inside the program, which the answer may not return in full: a note)",
-            });
-        }
-        let empties: BTreeSet<&str> = set.iter().map(|w| w.empty).collect();
+        let note = match info.after {
+            _ if fail => "",
+            Some(_) if !info.havings.is_empty() => " (counted over the groups the filters after the `group` keep, before the later stages choose the rows returned: a note)",
+            Some(_) => " (counted over every group the `group` makes, before the stages after it choose the rows returned: a note)",
+            None => " (counted over every group of a binding, or of a pipeline inside the program, which the answer may not return in full: a note)",
+        };
+        let message = |case: &[WhereProbe]| {
+            let mut texts: Vec<String> = Vec::new();
+            for w in case {
+                let t = format!("`{}` is {}", w.text, w.empty);
+                if !texts.contains(&t) {
+                    texts.push(t);
+                }
+            }
+            format!(
+                "{}, so {} in every group; without that filter, {{hint}}{note}",
+                case[0].contra,
+                and_list(&texts)
+            )
+        };
+        let empties: BTreeSet<&str> = cases.iter().flatten().map(|w| w.empty).collect();
         let empty = empties.into_iter().collect::<Vec<_>>().join(" or ");
+        let made = self.probes.len();
         self.probe(
             "where_never_true",
             if fail { "fail" } else { "observe" },
             first.span,
-            message,
+            message(&cases[0]),
             vec![
                 "a filter before the `group` removes rows from every aggregate: to count rows it removes, give its condition to the aggregates that need it as their own `where` instead (`group k : a = count() where <that filter>, b = count() where <this condition>`)".to_string(),
                 "or ask it of each row's related rows with `has(...)` and `lacks(...)`, which no earlier filter narrows (`<table> | filter has(<rows> | filter ...) and lacks(<rows> | filter <this condition>)`)".to_string(),
@@ -7572,6 +7754,18 @@ impl<'a> Cx<'a> {
             ],
             sql,
         );
+        if cases.len() > 1 && self.probes.len() > made {
+            let cases = cases
+                .iter()
+                .map(|c| ProbeCase {
+                    span: [c[0].span.0, c[0].span.1],
+                    message: message(c),
+                })
+                .collect();
+            if let Some(p) = self.probes.last_mut() {
+                p.cases = cases;
+            }
+        }
     }
 
     /// `min(time)` / `max(time)` over a text column: per group (`keys`: the
@@ -8231,6 +8425,7 @@ impl<'a> Cx<'a> {
             plain: false,
             nondet: self.nondet_cat,
             inexact: true,
+            real: true,
         }
     }
 
@@ -8243,9 +8438,12 @@ impl<'a> Cx<'a> {
                 plain: !x.zoned,
                 nondet: !x.deterministic,
                 inexact: x.ty != Type::Int,
+                real: x.single,
             },
+            // A json field is read as text, `numeric` or `jsonb`, never a `real`.
             None if json => KeyFlags {
                 nondet: false,
+                real: false,
                 ..self.unknown_flags()
             },
             None => self.unknown_flags(),

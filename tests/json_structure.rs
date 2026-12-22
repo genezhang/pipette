@@ -2,7 +2,7 @@
 //! (`pipette catalog --conn`), how they are kept in a catalog file, and how the
 //! checker uses them. The schemas here are made up.
 
-use pipette::catalog::{merge_json_shapes, CatalogDef};
+use pipette::catalog::{merge_from_server, CatalogDef};
 use pipette::{compile, Catalog, Diagnostic, Options, Output};
 
 /// `doc.power.watts` is always a number, `doc.power.eco` a boolean,
@@ -113,7 +113,7 @@ fn merging_puts_structure_into_a_file_and_keeps_its_descriptions() {
     )
     .unwrap();
     let live: CatalogDef = serde_json::from_str(SHAPED).expect("def");
-    let notes = merge_json_shapes(&mut file, &live);
+    let notes = merge_from_server(&mut file, &live);
     assert_eq!(notes, ["table 'gone' is not on the server"]);
     assert_eq!(file["notes"][0], "keep me");
     assert_eq!(file["tables"][0]["description"], "things");
@@ -127,6 +127,72 @@ fn merging_puts_structure_into_a_file_and_keeps_its_descriptions() {
     file["tables"].as_array_mut().unwrap().pop();
     let cat = Catalog::from_json(&file.to_string()).expect("catalog");
     assert!(cat.tables[0].columns[1].json.is_some());
+}
+
+#[test]
+fn merging_refreshes_what_the_server_decides_of_each_column() {
+    // A catalog kept by hand, made before the server's collation and types
+    // changed, or before `pipette catalog` wrote the collation.
+    let mut file: serde_json::Value = serde_json::from_str(
+        r#"{"tables": [{"name": "ev", "description": "events", "columns": [
+            {"name": "code", "type": "text", "description": "a code", "values": ["1", "2"]},
+            {"name": "ts", "type": "timestamp without time zone", "description": "when"},
+            {"name": "t2", "type": "timestamp"},
+            {"name": "r", "type": "numeric"},
+            {"name": "n", "type": "int"},
+            {"name": "was", "type": "text", "deterministic": false},
+            {"name": "same", "type": "text"}]}]}"#,
+    )
+    .unwrap();
+    let live: CatalogDef = serde_json::from_str(
+        r#"{"tables": [{"name": "ev", "columns": [
+            {"name": "code", "type": "text", "deterministic": false},
+            {"name": "ts", "type": "timestamp with time zone"},
+            {"name": "t2", "type": "timestamp with time zone"},
+            {"name": "r", "type": "real"},
+            {"name": "n", "type": "integer"},
+            {"name": "was", "type": "text"},
+            {"name": "same", "type": "text"}]}]}"#,
+    )
+    .unwrap();
+    let notes = merge_from_server(&mut file, &live);
+    let cols = &file["tables"][0]["columns"];
+    assert_eq!(cols[0]["deterministic"], false, "{file}");
+    assert_eq!(cols[1]["type"], "timestamp with time zone", "{file}");
+    assert_eq!(cols[3]["type"], "real", "{file}");
+    // Spelled otherwise, read the same: the file's kept (a `timestamp` that
+    // does not say `without time zone` is read as one that may have one).
+    assert_eq!(cols[2]["type"], "timestamp", "{file}");
+    assert_eq!(cols[4]["type"], "int", "{file}");
+    assert!(cols[5].get("deterministic").is_none(), "{file}");
+    assert!(cols[6].get("deterministic").is_none(), "{file}");
+    // What is the file's own stays.
+    assert_eq!(file["tables"][0]["description"], "events");
+    assert_eq!(cols[0]["description"], "a code");
+    assert_eq!(cols[0]["values"][1], "2");
+    assert_eq!(cols[1]["description"], "when");
+    // Each change is said.
+    assert_eq!(notes.len(), 4, "{notes:#?}");
+    assert!(
+        notes.iter().any(|n| n.contains("'ev.ts'")
+            && n.contains("'timestamp without time zone'")
+            && n.contains("'timestamp with time zone'")),
+        "{notes:#?}"
+    );
+    // And the compiler reads them.
+    let cat = Catalog::from_json(&file.to_string()).expect("catalog");
+    let col = |n: &str| {
+        cat.tables[0]
+            .columns
+            .iter()
+            .find(|c| c.name == n)
+            .unwrap()
+            .clone()
+    };
+    assert!(!col("code").deterministic);
+    assert!(col("ts").zoned && col("t2").zoned);
+    assert!(col("r").single);
+    assert!(col("was").deterministic);
 }
 
 // ---- typed paths -------------------------------------------------------------

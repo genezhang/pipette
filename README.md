@@ -81,6 +81,11 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   There a foreign-key name used on two tables cannot be attributed and is left out.
 - A foreign key to another schema is left out, and so are the keys of an inheritance
   parent, which its children's rows do not obey.
+- Each column's type is the one PostgreSQL reports (`timestamp with time zone`, `real`),
+  and a text column whose collation is nondeterministic (an ICU collation declared
+  `deterministic = false`, under which texts that differ can be equal) is marked
+  `"deterministic": false`: `where_never_true` reads a literal only as the server
+  compares it.
 - A text column with few distinct values over many rows gets its values listed
   (`--values N`, default 20), so a mistyped literal is caught. `char(n)`, `uuid` and
   `citext` columns get none. The list is every distinct value at the time it is read,
@@ -120,10 +125,13 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   paths each), under the same limits as the sampling (5 s a column, 60 s in all); a
   column whose query does not finish gets no lists, with a note, since a partial list
   would refuse correct literals.
-  `pipette catalog --conn ... --merge <file>` prints `<file>` with the structure put into
-  its json columns (matched by table and column name) and everything else kept, so a
-  catalog with descriptions can be enriched; what it cannot match goes to stderr. A
-  catalog without structure reads as before.
+  `pipette catalog --conn ... --merge <file>` prints `<file>` refreshed from the server,
+  tables and columns matched by name, and everything else kept, so a catalog with
+  descriptions can be enriched: the structure put into its json columns, a column's
+  `"deterministic": false` written (or removed) as its collation now is, and its type
+  replaced where the server's reads otherwise (a `timestamp without time zone` that is now
+  `timestamp with time zone`, a `numeric` now `real`; `int` for `integer` is kept). What it
+  changes or cannot match goes to stderr. A catalog without structure reads as before.
 
 Limits: the catalog is read just before the snapshot opens, not inside it; `--max-rows`
 limits what is printed, not what the server sends. Library:
@@ -438,9 +446,15 @@ These checks exist because of answers that were silently wrong in evaluation run
       above 2^53, so any function's value but `abs`, `length`, `mod`, `coalesce`,
       `nullif`, `greatest` and `least` counts as not an integer, as does a column whose
       table column is not known (one of a joined pipeline).
-    - Beside a `real` column a comparison or a list reads a decimal literal as a `real`
-      (`CAST(0.1 AS real)`) but `between` reads it as a double, so 0.1 is two values: a
-      literal read as a `real` is taken only where it is one exactly (0.5, 2.25, 1000).
+    - Beside a `real` column a comparison reads a decimal literal as a `real` (the compiler
+      writes `CAST(0.1 AS real)`) but `between` reads it as a double, so 0.1 is two values.
+      A list of two or more items reads every item at the type it shares with the left
+      side, which is `real` beside any value that may be one: the column, a column derived
+      from it (`derive p = r`), what a function, an operator, a `case` or `??` makes of it
+      (`coalesce(r, 0)`, `abs(r)`, `-r`, `r + r`), or a value whose columns are not known;
+      integers too (`r in (0.5, 1000150000)` reads 1000150016). A literal read as a `real`
+      is taken only where it is one exactly (0.5, 2.25, 1000). A list of one is `=`, which
+      reads a double, and a cast is never a `real` (`cast(x as real)` is a double).
     - Dates and timestamps are compared as times (a date is its midnight). Only the
       full-width ISO form is read (`date '2024-04-01'`, `timestamp '2024-04-01 10:30[:00[.5]]'`);
       PostgreSQL reads `date '04-01-24'` as 2024-04-01 under its default `DateStyle`.
@@ -449,7 +463,12 @@ These checks exist because of answers that were silently wrong in evaluation run
       time is converted in the session's zone, and in the hour a spring change skips,
       02:30 comes after 03:00 (Los Angeles, 2024-03-10: 10:30 and 10:00 UTC). There only
       midnights are read, which keep their order; a time of day proves nothing. `pipette
-      catalog` writes the type PostgreSQL reports, so a catalog it made says which.
+      catalog` writes the type PostgreSQL reports, so a catalog it made says which. Two
+      gaps remain, where a proof can be wrong and a correct answer refused: a zone that
+      skips a whole day, whose midnight is then the next one's instant (Pacific/Apia skipped
+      2011-12-30, so `ts <= date '2011-12-30'` and `ts >= date '2011-12-31'` meet there),
+      and a POSIX zone a session may set (`SET TimeZone = 'AAA+23BBB-23,M3.2.0,M11.1.0'`)
+      whose change moves the clock by more than a day, where two midnights cross.
     - Texts are compared for equality only, since a range of texts depends on the
       collation, and two literals that a case- or accent-insensitive collation, `char(n)`
       padding or a uuid's spelling could make one value are taken as equal. A column whose
@@ -494,8 +513,11 @@ These checks exist because of answers that were silently wrong in evaluation run
   filter jan > 0 and feb = 0`), or ask it of each row with `has(...)` and `lacks(...)`
   (`products | filter has(order_items | filter <January>) and lacks(order_items | filter
   <February>)`); where the 0 (or null) is the answer, write that value instead of the
-  aggregate. Aggregates with the same `where` in one group share one probe, which names
-  each aggregate the answer reaches and its empty value (0 for a count, null for a sum).
+  aggregate. The conditions of one group that contradict the same filter conjuncts are read
+  by one probe query, in which the filters (a list of thousands too) are written once, with
+  a finding for each condition the data shows. Aggregates with the same `where` share a
+  finding, which names each aggregate the answer reaches and its empty value (0 for a
+  count, null for a sum).
 
   A probe is made only for an aggregate whose column the answer reaches: an answer column,
   or a filter, sort, take, join or group key that shapes the answer's rows, along what the
@@ -525,7 +547,9 @@ These checks exist because of answers that were silently wrong in evaluation run
   - a window;
   - anything inside a sub-pipeline (`scalar(...)`, `has(...)`);
   - a contradiction whose groups a filter after the `group` removes (`... | filter feb >
-    0`): the answer is then empty, and the probe reads only the groups it returns.
+    0`): the answer is then empty, and the probe reads only the groups it returns;
+  - past 8 different sets of contradicted conjuncts in one group (aggregates that each
+    contradict another part of the filters), the further sets.
 - **An answer column that is a path's default on every row** (`all_fallback`, a note).
   `categories | filter parent_category_id is null | derive units =
   sum(products.order_items.quantity) ?? 0` when products sit only in the sub-categories:

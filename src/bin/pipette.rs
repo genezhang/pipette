@@ -291,7 +291,7 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                             std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
                         let mut file: serde_json::Value =
                             serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-                        for note in pipette::catalog::merge_json_shapes(&mut file, &live) {
+                        for note in pipette::catalog::merge_from_server(&mut file, &live) {
                             eprintln!("pipette: {path}: {note}");
                         }
                         print_json(&file);

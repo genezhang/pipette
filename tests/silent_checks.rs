@@ -2829,6 +2829,21 @@ fn the_prover_reads_values_as_postgresql_compares_them() {
         ("r between 0 and 0.1", "r > 0.5", true),
         ("r > 0.5", "r <= 0.5", true),
         ("r = 0.25", "r in (0.5, 2)", true),
+        // A list of two or more reads every item at the type it shares with
+        // the left side, a `real` here, integers too: 1000150000 is
+        // 1000150016 there, which `> 1000150000` (a double) keeps. A list
+        // of one is `=`, a double.
+        ("r > 1000150000", "r in (0.5, 1000150000)", false),
+        (
+            "r not between 1000140000 and 1000150000",
+            "r in (1000140000, 1000150000)",
+            false,
+        ),
+        ("r > 1000150000", "r not in (0.5, 1000150000)", false),
+        ("r > 1000", "r in (0.5, 1000)", true),
+        ("r > 1000150000", "r in (1000150000)", true),
+        // 123457000 is one exactly (15432125 * 8).
+        ("r > 123457000", "r in (0.5, 123457000)", true),
         // A json object or array is compared as json, where 7 is 7.0 and keys
         // have no order.
         (
@@ -2842,6 +2857,9 @@ fn the_prover_reads_values_as_postgresql_compares_them() {
             false,
         ),
         ("doc.v = 1", "doc.v = 2", true),
+        // A json number is read as a `numeric`, never a `real`: a list of
+        // integers beside it is read as written.
+        ("doc.v > 1000150000", "doc.v in (0.5, 1000150000)", true),
         // A nondeterministic collation may make any two texts one value.
         ("code in ('1', '2')", "code in ('01', '3')", false),
         ("code = 'a'", "code = 'b'", false),
@@ -2866,6 +2884,21 @@ fn the_prover_reads_values_as_postgresql_compares_them() {
     for (src, disjoint) in [
         ("ev | derive rr = r | filter rr not between 0 and 0.1 | group k : n = count() where r in (0.05, 0.1)", false),
         ("ev | derive rr = r | filter rr > 0.5 | group k : n = count() where r <= 0.5", true),
+        // A list beside a `real` value that is not the column itself: no
+        // cast is written, and PostgreSQL still reads every item as a `real`.
+        ("ev | derive p = r | filter p not between 0.7 and 0.9 | group k : n = count() where p in (0.7, 0.8)", false),
+        ("ev | derive p = r | filter p > 1000150000 | group k : n = count() where p in (0.5, 1000150000)", false),
+        ("ev | derive p = r | filter p > 1000 | group k : n = count() where p in (0.5, 1000)", true),
+        ("ev | filter coalesce(r, 0) > 1000150000 | group k : n = count() where coalesce(r, 0) in (0.5, 1000150000)", false),
+        ("ev | filter abs(r) > 1000150000 | group k : n = count() where abs(r) in (0.5, 1000150000)", false),
+        ("ev | filter -r < -1000150000 | group k : n = count() where -r in (0.5, -1000150000)", false),
+        ("ev | filter r + r > 2000300000 | group k : n = count() where r + r in (0.5, 2000300000)", false),
+        ("ev | filter (r ?? 0) > 1000150000 | group k : n = count() where (r ?? 0) in (0.5, 1000150000)", false),
+        ("ev | filter case when k = 1 then r else 0 end > 1000150000 | group k : n = count() where case when k = 1 then r else 0 end in (0.5, 1000150000)", false),
+        ("ev | filter abs(r) > 1000 | group k : n = count() where abs(r) in (0.5, 1000)", true),
+        // A cast is never a `real` (`cast(x as real)` is a double).
+        ("ev | filter cast(r as num) > 1000150000 | group k : n = count() where cast(r as num) in (0.5, 1000150000)", true),
+        ("ev | filter abs(i) > 1000150000 | group k : n = count() where abs(i) in (0.5, 1000150000)", true),
         ("ev | derive w = ts | filter w < timestamp '2024-03-10 02:30' | group k : n = count() where ts >= timestamp '2024-03-10 03:00'", false),
         ("ev | derive w = t | filter w < timestamp '2024-03-10 02:30' | group k : n = count() where t >= timestamp '2024-03-10 03:00'", true),
         ("ev | derive fb = floor(b) | filter fb >= 9007199254740993 | group k : n = count() where fb <= 9007199254740992", false),
@@ -2926,6 +2959,222 @@ fn a_long_list_compiles_in_time_linear_in_its_length() {
             // The sets are said briefly.
             assert!(p.message.len() < 1500, "{}", p.message.len());
         }
+    }
+}
+
+#[test]
+fn a_group_of_many_aggregate_wheres_against_a_long_list_compiles_in_time() {
+    let list = |n: i64, step: i64| -> String {
+        (0..n)
+            .map(|v| (v * step).to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let aggs = |cond: &dyn Fn(i64) -> String| -> String {
+        (0..1000)
+            .map(|j| format!("a{j} = count() where {}", cond(j)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let cat = Catalog::from_json(SHOP).expect("catalog");
+    for (src, proven) in [
+        // Nothing to prove: each `where` is met with the list all the same.
+        (
+            format!(
+                "ev | filter i not in ({}) | group k : {}",
+                list(6000, 1),
+                aggs(&|j| format!("i > {j}"))
+            ),
+            false,
+        ),
+        // Every one proven: odd numbers against a list of even ones.
+        (
+            format!(
+                "ev | filter i in ({}) | group k : {}",
+                list(6000, 2),
+                aggs(&|j| format!("i = {}", 2 * j + 1))
+            ),
+            true,
+        ),
+    ] {
+        let t = std::time::Instant::now();
+        let out = compile(&src, &cat, &Options::default());
+        let took = t.elapsed();
+        assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+        assert!(took.as_secs_f64() < 5.0, "{took:?} for {}", &src[..80]);
+        let probes: Vec<_> = out
+            .probes
+            .iter()
+            .filter(|p| p.kind == "where_never_true")
+            .collect();
+        if proven {
+            // One query for the group, the list written in it twice (the rows
+            // read, and those of the groups returned), not once for each
+            // aggregate: its size is the program's and each case's own.
+            assert_eq!(probes.len(), 1, "{}", probes.len());
+            let p = probes[0];
+            assert_eq!(p.cases.len(), 1000);
+            let bytes = p.sql.len() + p.cases.iter().map(|c| c.message.len()).sum::<usize>();
+            assert!(
+                bytes < 2 * src.len() + 400 * p.cases.len(),
+                "{bytes} bytes of probe for {}",
+                src.len()
+            );
+            assert!(
+                p.cases.iter().all(|c| c.message.len() < 1500),
+                "{}",
+                p.cases[0].message
+            );
+        } else {
+            assert!(probes.is_empty(), "{}", probes.len());
+        }
+    }
+}
+
+#[test]
+fn conditions_that_contradict_the_same_filter_are_read_by_one_query() {
+    let src = "sale | filter amount > 5 | group store_id : a = count() where amount < 5, b = sum(amount) where amount < 2, c = count() where amount < 5 | keep store_id, a, b, c";
+    let out = no_error(src);
+    let ps: Vec<_> = out
+        .probes
+        .iter()
+        .filter(|p| p.kind == "where_never_true")
+        .collect();
+    assert_eq!(ps.len(), 1, "{:#?}", out.probes);
+    let p = ps[0];
+    // A case for each condition, at its first aggregate; aggregates with the
+    // same condition share one.
+    let at = |c: &pipette::ProbeCase| &src[c.span[0]..c.span[1]];
+    assert_eq!(p.cases.len(), 2, "{:#?}", p.cases);
+    assert!(
+        at(&p.cases[0]).contains("count() where amount < 5"),
+        "{}",
+        at(&p.cases[0])
+    );
+    assert!(
+        at(&p.cases[1]).contains("sum(amount) where amount < 2"),
+        "{}",
+        at(&p.cases[1])
+    );
+    assert!(
+        p.cases[0].message.contains(
+            "the filter keeps `amount` > 5 and the condition asks for `amount` < 5, so `count() where amount < 5` is 0 in every group"
+        ),
+        "{}",
+        p.cases[0].message
+    );
+    assert!(
+        p.cases[1]
+            .message
+            .contains("so `sum(amount) where amount < 2` is null in every group"),
+        "{}",
+        p.cases[1].message
+    );
+    assert!(
+        p.fixes.iter().any(|f| f.contains("0 or null")),
+        "{:?}",
+        p.fixes
+    );
+    // The filter is written once in the rows read, once in the groups returned.
+    assert_eq!(p.sql.matches("sale.amount > 5").count(), 2, "{}", p.sql);
+    assert!(p.sql.contains("pipette_expect.j AS j"), "{}", p.sql);
+    // A condition contradicting another conjunct is another query.
+    let out = no_error(
+        "sale | filter amount > 5 and store_id < 3 | group store_id : a = count() where amount < 5, b = count() where store_id > 4 | keep store_id, a, b",
+    );
+    let ps: Vec<_> = out
+        .probes
+        .iter()
+        .filter(|p| p.kind == "where_never_true")
+        .collect();
+    assert_eq!(ps.len(), 2, "{:#?}", out.probes);
+    assert!(ps.iter().all(|p| p.cases.is_empty()), "{ps:#?}");
+}
+
+#[test]
+fn each_case_found_is_its_own_finding() {
+    let src = "sale | filter amount > 5 | group store_id : a = count() where amount < 5, b = count() where amount < 2, c = count() where amount < 0 | keep store_id, a, b, c";
+    let (out, _) = go(
+        src,
+        vec![
+            (
+                "pipette_expect.j AS j",
+                Ok(vec![
+                    vec![
+                        Some("2"),
+                        Some("4"),
+                        Some("2 of the 4 groups have 7 rows the condition is true on"),
+                        Some("1"),
+                    ],
+                    // A case counted none: not a finding.
+                    vec![Some("0"), Some("4"), Some("none"), Some("2")],
+                    vec![
+                        Some("1"),
+                        Some("4"),
+                        Some("1 of the 4 groups has 1 row the condition is true on"),
+                        Some("3"),
+                    ],
+                ]),
+            ),
+            ("SELECT sale.store_id", Ok(vec![vec![Some("1")]])),
+        ],
+    );
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures.len(), 2, "{out:#?}");
+    let at = |i: usize| &src[out.failures[i].span[0]..out.failures[i].span[1]];
+    assert!(at(0).contains("amount < 5"), "{}", at(0));
+    assert!(at(1).contains("amount < 0"), "{}", at(1));
+    assert_eq!((out.failures[0].rows, out.failures[0].of), (2, Some(4)));
+    assert!(
+        out.failures[1].message.contains("so `count() where amount < 0` is 0 in every group; without that filter, 1 of the 4 groups has 1 row the condition is true on"),
+        "{}",
+        out.failures[1].message
+    );
+    // No row: none found, and the answer.
+    let (out, _) = go(
+        src,
+        vec![
+            ("pipette_expect.j AS j", Ok(vec![])),
+            ("SELECT sale.store_id", Ok(vec![vec![Some("1")]])),
+        ],
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+#[test]
+fn a_group_reads_at_most_eight_sets_of_contradicted_conjuncts() {
+    // Each aggregate contradicts its own conjunct: nine sets.
+    let filter = (1..=9)
+        .map(|j| format!("amount + {j} = 1"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let aggs = (1..=9)
+        .map(|j| format!("a{j} = count() where amount + {j} = 2"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let out = no_error(&format!("sale | filter {filter} | group store_id : {aggs}"));
+    let n = out
+        .probes
+        .iter()
+        .filter(|p| p.kind == "where_never_true")
+        .count();
+    assert_eq!(n, 8, "{:#?}", out.probes);
+}
+
+#[test]
+fn a_source_in_parentheses_is_read_for_the_group_after_it() {
+    for src in [
+        "(sale | filter amount > 5) | group store_id : a = count() where amount < 5",
+        "((sale | filter amount > 5)) | group store_id : a = count() where amount < 5",
+        "(sale | filter amount > 5 | derive x = 1) | group store_id : a = count() where amount < 5",
+        "(sale | filter amount > 5) | derive y = 2 | group store_id : a = count() where amount < 5",
+    ] {
+        let out = no_error(src);
+        assert!(
+            probe(&out, "where_never_true").is_some(),
+            "{src}: {:#?}",
+            out.probes
+        );
     }
 }
 

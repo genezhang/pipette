@@ -680,14 +680,56 @@ fn execute(
                 }
             }
         };
+        if p.on_hit != "fail" && p.on_hit != "observe" {
+            return Err(format!("probe {}: unknown outcome '{}'", p.kind, p.on_hit));
+        }
+        // Several findings of one query: a row for each case found.
+        if !p.cases.is_empty() {
+            for row in &r.rows {
+                let (Some(k), Some(j)) = (count(row.first()), count(row.get(3))) else {
+                    return Err(format!(
+                        "probe {} did not return a count and a case",
+                        p.kind
+                    ));
+                };
+                let Some(case) = (j as usize).checked_sub(1).and_then(|j| p.cases.get(j)) else {
+                    return Err(format!(
+                        "probe {} returned case {j} of {}",
+                        p.kind,
+                        p.cases.len()
+                    ));
+                };
+                if k == 0 {
+                    continue;
+                }
+                let n = count(row.get(1));
+                let message = with_hint(fill(&case.message, k, n), Some(row));
+                if p.on_hit == "fail" {
+                    result.failures.push(Failure {
+                        kind: p.kind.clone(),
+                        span: case.span,
+                        message,
+                        rows: k,
+                        of: n,
+                        fixes: p.fixes.clone(),
+                    });
+                } else {
+                    result.observations.push(Observation {
+                        kind: p.kind.clone(),
+                        span: case.span,
+                        message,
+                        rows: k,
+                        of: n,
+                    });
+                }
+            }
+            continue;
+        }
         let row = r.rows.first();
         let Some(k) = count(row.and_then(|r| r.first())) else {
             return Err(format!("probe {} did not return a count", p.kind));
         };
         let n = count(row.and_then(|r| r.get(1)));
-        if p.on_hit != "fail" && p.on_hit != "observe" {
-            return Err(format!("probe {}: unknown outcome '{}'", p.kind, p.on_hit));
-        }
         // A value null on every row that reaches it: withheld whatever the
         // stated policy, observed or not.
         if let (Some(message), Some(n)) = (&p.all_null, n) {

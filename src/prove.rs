@@ -270,8 +270,72 @@ fn hi_cmp(a: &Option<Lim>, b: &Option<Lim>) -> Ordering {
     }
 }
 
+/// `a` ends before `b` begins: no value is in both, nor in `b` and a later
+/// run of `a`'s list.
+fn ends_before(a: &Run, b: &Run) -> bool {
+    match (&a.hi, &b.lo) {
+        (Some(h), Some(l)) => match h.v.cmp(&l.v) {
+            Ordering::Less => true,
+            Ordering::Equal => !(h.incl && l.incl),
+            Ordering::Greater => false,
+        },
+        _ => false,
+    }
+}
+
+/// Disjoint intervals in order, none empty, no two that meet or touch: the
+/// form every set's intervals are made in (a comparison, a list sorted once,
+/// an intersection walked in step, a union [`normalize`]d), which
+/// [`meet_runs`] relies on.
+fn normalized(runs: &[Run]) -> bool {
+    runs.iter().all(|r| !r.is_empty())
+        && runs.windows(2).all(|w| {
+            lo_cmp(&w[0].lo, &w[1].lo) == Ordering::Less
+                && matches!((&w[0].hi, &w[1].lo), (Some(h), Some(l))
+                    if h.v < l.v || (h.v == l.v && !h.incl && !l.incl))
+        })
+}
+
+/// The intervals of two [`normalized`] lists that both hold, in the same
+/// form: in step along both, past a stretch of one that ends before the
+/// other's next interval by binary search, so a short list met with a long
+/// one costs its own length times the long one's logarithm, not the long
+/// one's length (an aggregate's `where` against a filter's list of
+/// thousands, once for each aggregate of the group).
+fn meet_runs(a: &[Run], b: &[Run]) -> Vec<Run> {
+    walk_runs(a, b, false)
+}
+
+/// [`meet_runs`], stopped at the first interval both hold (`first`): only
+/// whether there is one, without making the rest.
+fn walk_runs(a: &[Run], b: &[Run], first: bool) -> Vec<Run> {
+    debug_assert!(normalized(a) && normalized(b));
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::new();
+    while i < a.len() && j < b.len() && (!first || out.is_empty()) {
+        if ends_before(&a[i], &b[j]) {
+            i += a[i..].partition_point(|r| ends_before(r, &b[j]));
+            continue;
+        }
+        if ends_before(&b[j], &a[i]) {
+            j += b[j..].partition_point(|r| ends_before(r, &a[i]));
+            continue;
+        }
+        let x = a[i].intersect(&b[j]);
+        if !x.is_empty() {
+            out.push(x);
+        }
+        if hi_cmp(&a[i].hi, &b[j].hi) == Ordering::Less {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
 /// The same values as disjoint intervals in order, those that meet or touch
-/// merged: what [`VSet::intersect`] walks in step.
+/// merged ([`normalized`]).
 fn normalize(mut runs: Vec<Run>) -> Vec<Run> {
     runs.retain(|r| !r.is_empty());
     runs.sort_by(|a, b| lo_cmp(&a.lo, &b.lo));
@@ -304,6 +368,7 @@ fn normalize(mut runs: Vec<Run>) -> Vec<Run> {
 /// their ASCII letters and digits, lower case; any other letter may be equal
 /// to anything. (A nondeterministic collation may make any two texts equal: no
 /// text compared under one is read, `Cx::lit`.) Looked up in constant time.
+#[derive(Debug, Clone)]
 struct Fuzzy {
     any: bool,
     wild: bool,
@@ -350,6 +415,10 @@ pub(crate) struct VSet {
     dom: Dom,
     null: bool,
     vals: Vals,
+    /// A set of texts' [`Fuzzy`] lookup, made the first time it is met
+    /// ([`VSet::disjoint`]): once for a filter's list of thousands, not for
+    /// each aggregate's `where` met with it.
+    fuzzy: std::cell::OnceCell<Fuzzy>,
 }
 
 /// Two texts that may be equal ([`Fuzzy`]), one pair at a time.
@@ -362,17 +431,10 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Items for a message: six, and how many more.
-fn listed(items: impl Iterator<Item = String>) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut more = 0;
-    for t in items {
-        if out.len() < 6 {
-            out.push(t);
-        } else {
-            more += 1;
-        }
-    }
+/// Items for a message: six, and how many more (only those six written).
+fn listed<T>(mut items: impl Iterator<Item = T>, show: impl Fn(T) -> String) -> String {
+    let mut out: Vec<String> = items.by_ref().take(6).map(show).collect();
+    let more = items.count();
     if more > 0 {
         out.push(format!("… and {more} more"));
     }
@@ -380,6 +442,15 @@ fn listed(items: impl Iterator<Item = String>) -> String {
 }
 
 impl VSet {
+    fn new(dom: Dom, null: bool, vals: Vals) -> VSet {
+        VSet {
+            dom,
+            null,
+            vals,
+            fuzzy: std::cell::OnceCell::new(),
+        }
+    }
+
     fn all(dom: Dom) -> Vals {
         match dom {
             Dom::Text | Dom::Any => Vals::Text {
@@ -402,15 +473,12 @@ impl VSet {
 
     /// `x is null` / `x is not null`.
     pub(crate) fn null(dom: Dom, is_null: bool) -> VSet {
-        VSet {
-            dom,
-            null: is_null,
-            vals: if is_null {
-                VSet::none(dom)
-            } else {
-                VSet::all(dom)
-            },
-        }
+        let vals = if is_null {
+            VSet::none(dom)
+        } else {
+            VSet::all(dom)
+        };
+        VSet::new(dom, is_null, vals)
     }
 
     /// `x <op> lit`: `=`, `<>`, `<`, `<=`, `>`, `>=`. A text takes only `=` and `<>`.
@@ -449,11 +517,7 @@ impl VSet {
             }
             _ => return None,
         };
-        Some(VSet {
-            dom,
-            null: false,
-            vals,
-        })
+        Some(VSet::new(dom, false, vals))
     }
 
     /// `x between lo and hi` (`not between`: outside it).
@@ -531,11 +595,7 @@ impl VSet {
             }
             Dom::Any => return None,
         };
-        Some(VSet {
-            dom,
-            null: false,
-            vals,
-        })
+        Some(VSet::new(dom, false, vals))
     }
 
     /// The values both allow; `None` across domains.
@@ -544,24 +604,8 @@ impl VSet {
             return None;
         }
         let vals = match (&self.vals, &o.vals) {
-            // In step along both, each in order: linear, not every pair.
-            (Vals::Runs(a), Vals::Runs(b)) => {
-                let (a, b) = (normalize(a.clone()), normalize(b.clone()));
-                let (mut i, mut j) = (0, 0);
-                let mut out = Vec::new();
-                while i < a.len() && j < b.len() {
-                    let x = a[i].intersect(&b[j]);
-                    if !x.is_empty() {
-                        out.push(x);
-                    }
-                    if hi_cmp(&a[i].hi, &b[j].hi) == Ordering::Less {
-                        i += 1;
-                    } else {
-                        j += 1;
-                    }
-                }
-                Vals::Runs(out)
-            }
+            // In step along both, each in order: not every pair.
+            (Vals::Runs(a), Vals::Runs(b)) => Vals::Runs(meet_runs(a, b)),
             (Vals::Text { but: false, set: a }, Vals::Text { but: false, set: b }) => {
                 let b = Fuzzy::of(b);
                 Vals::Text {
@@ -580,10 +624,36 @@ impl VSet {
             },
             _ => return None,
         };
-        Some(VSet {
-            dom: self.dom,
-            null: self.null && o.null,
-            vals,
+        Some(VSet::new(self.dom, self.null && o.null, vals))
+    }
+
+    /// No value both allow, null included: [`VSet::intersect`] empty, found
+    /// without making it, at the first value both hold (`x > 5` met with a
+    /// filter's `not in` list of thousands is thousands of intervals). `None`
+    /// across domains.
+    pub(crate) fn disjoint(&self, o: &VSet) -> Option<bool> {
+        if self.dom != o.dom {
+            return None;
+        }
+        if self.null && o.null {
+            return Some(false);
+        }
+        Some(match (&self.vals, &o.vals) {
+            (Vals::Runs(a), Vals::Runs(b)) => walk_runs(a, b, true).is_empty(),
+            // Every text but a few, and every one but a few: the rest are many.
+            (Vals::Text { but: true, .. }, Vals::Text { but: true, .. }) => false,
+            // Texts surely excluded, as [`VSet::intersect`] has them.
+            (Vals::Text { but: false, set: a }, Vals::Text { but: true, set: x })
+            | (Vals::Text { but: true, set: x }, Vals::Text { but: false, set: a }) => {
+                a.iter().all(|t| x.contains(t))
+            }
+            // Two texts may be equal both ways round: this set's lookup, made
+            // once, is met with the other's texts.
+            (Vals::Text { but: false, set: a }, Vals::Text { but: false, set: b }) => {
+                let fa = self.fuzzy.get_or_init(|| Fuzzy::of(a));
+                !b.iter().any(|t| fa.meets(t))
+            }
+            _ => return None,
         })
     }
 
@@ -616,14 +686,11 @@ impl VSet {
             },
             _ => return None,
         };
-        Some(VSet {
-            dom: self.dom,
-            null: self.null || o.null,
-            vals,
-        })
+        Some(VSet::new(self.dom, self.null || o.null, vals))
     }
 
-    /// No value, not even null.
+    /// No value, not even null ([`VSet::disjoint`] answers it of a meeting).
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         !self.null
             && match &self.vals {
@@ -643,29 +710,29 @@ impl VSet {
                 let r: Vec<&Run> = r.iter().filter(|x| !x.is_empty()).collect();
                 let point = |x: &Run| matches!((&x.lo, &x.hi), (Some(l), Some(h)) if l.v == h.v);
                 // Every value but some: `(.., a) (a, b) .. (z, ..)`.
-                let holes: Option<Vec<String>> =
-                    (r.len() >= 2 && r[0].lo.is_none() && r[r.len() - 1].hi.is_none())
-                        .then(|| {
-                            r.windows(2)
-                                .map(|w| match (&w[0].hi, &w[1].lo) {
-                                    (Some(h), Some(l)) if h.v == l.v && !h.incl && !l.incl => {
-                                        Some(h.text.clone())
-                                    }
-                                    _ => None,
-                                })
-                                .collect()
-                        })
-                        .flatten();
+                let hole = |w: &[&Run]| {
+                    matches!((&w[0].hi, &w[1].lo),
+                        (Some(h), Some(l)) if h.v == l.v && !h.incl && !l.incl)
+                };
+                let holes = r.len() >= 2
+                    && r[0].lo.is_none()
+                    && r[r.len() - 1].hi.is_none()
+                    && r.windows(2).all(hole);
+                let hi_text = |x: &&Run| x.hi.as_ref().map_or(String::new(), |h| h.text.clone());
                 if r.len() >= 2 && r.iter().all(|x| point(x)) {
-                    let items = r
-                        .iter()
-                        .filter_map(|x| x.lo.as_ref().map(|l| l.text.clone()));
-                    vec![format!("in ({})", listed(items))]
-                } else if let Some(h) = holes {
-                    vec![if h.len() == 1 {
-                        format!("<> {}", h[0])
+                    let items = r.iter().filter(|x| x.lo.is_some());
+                    vec![format!(
+                        "in ({})",
+                        listed(items, |x| x
+                            .lo
+                            .as_ref()
+                            .map_or(String::new(), |l| l.text.clone()))
+                    )]
+                } else if holes {
+                    vec![if r.len() == 2 {
+                        format!("<> {}", hi_text(&r[0]))
                     } else {
-                        format!("not in ({})", listed(h.into_iter()))
+                        format!("not in ({})", listed(r[..r.len() - 1].iter(), hi_text))
                     }]
                 } else {
                     let mut parts: Vec<String> = r.iter().take(6).map(|x| x.phrase()).collect();
@@ -679,13 +746,13 @@ impl VSet {
                 vec![if self.null { "anything" } else { "not null" }.to_string()]
             }
             Vals::Text { but, set } => {
-                let items = || set.iter().map(|s| quote(s));
+                let items = || listed(set.iter(), |s| quote(s));
                 match (but, set.len()) {
                     (_, 0) => Vec::new(),
-                    (false, 1) => vec![format!("= {}", listed(items()))],
-                    (true, 1) => vec![format!("<> {}", listed(items()))],
-                    (false, _) => vec![format!("in ({})", listed(items()))],
-                    (true, _) => vec![format!("not in ({})", listed(items()))],
+                    (false, 1) => vec![format!("= {}", items())],
+                    (true, 1) => vec![format!("<> {}", items())],
+                    (false, _) => vec![format!("in ({})", items())],
+                    (true, _) => vec![format!("not in ({})", items())],
                 }
             }
         };
@@ -936,6 +1003,120 @@ mod tests {
             "not in (3, 4)"
         );
         assert_eq!(cmp(Dom::Num, "<>", n(3)).phrase(), "<> 3");
+    }
+
+    #[test]
+    fn meeting_skips_what_ends_before_and_misses_nothing() {
+        // Random sets of small integers, met by binary search, against every
+        // value checked one by one.
+        let mut seed: u64 = 7;
+        let mut next = |m: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % m
+        };
+        let n = |i: i64| num(&i.to_string());
+        let ops = ["=", "<>", "<", "<=", ">", ">="];
+        let make = |next: &mut dyn FnMut(u64) -> u64| -> VSet {
+            let mut set: Option<VSet> = None;
+            for _ in 0..1 + next(4) {
+                let atom = match next(3) {
+                    0 => {
+                        let pts: Vec<Lit> = (0..1 + next(30)).map(|_| n(next(40) as i64)).collect();
+                        VSet::one_of(Dom::Num, pts, next(2) == 0).unwrap()
+                    }
+                    _ => cmp(Dom::Num, ops[next(6) as usize], n(next(40) as i64)),
+                };
+                set = Some(match set {
+                    None => atom,
+                    Some(s) if next(2) == 0 => s.union(&atom).unwrap(),
+                    Some(s) => s.intersect(&atom).unwrap(),
+                });
+            }
+            set.unwrap()
+        };
+        // Whether a set holds a value, run by run.
+        let has = |s: &VSet, v: &Val| {
+            let Vals::Runs(r) = &s.vals else {
+                unreachable!()
+            };
+            r.iter().any(|x| {
+                x.lo.as_ref()
+                    .is_none_or(|l| l.v < *v || (l.v == *v && l.incl))
+                    && x.hi
+                        .as_ref()
+                        .is_none_or(|h| *v < h.v || (h.v == *v && h.incl))
+            })
+        };
+        for _ in 0..400 {
+            let (a, b) = (make(&mut next), make(&mut next));
+            let (Vals::Runs(ra), Vals::Runs(rb)) = (&a.vals, &b.vals) else {
+                unreachable!()
+            };
+            assert!(normalized(ra) && normalized(rb), "{a:?} {b:?}");
+            let m = a.intersect(&b).unwrap();
+            let Vals::Runs(rm) = &m.vals else {
+                unreachable!()
+            };
+            assert!(normalized(rm), "{m:?}");
+            // Halves too: (3, 4) holds 3.5.
+            for v in -3i64..84 {
+                let text = format!("{}{}", v.abs() / 2, if v % 2 == 0 { "" } else { ".5" });
+                let v = Val::Num(Dec::parse(v < 0, &text, true).unwrap());
+                assert_eq!(
+                    has(&m, &v),
+                    has(&a, &v) && has(&b, &v),
+                    "{v:?}: {a:?} {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disjoint_is_an_empty_meeting() {
+        let texts = |but: bool, ts: &[&str]| VSet {
+            dom: Dom::Text,
+            null: false,
+            vals: Vals::Text {
+                but,
+                set: ts.iter().map(|t| t.to_string()).collect(),
+            },
+            fuzzy: Default::default(),
+        };
+        let mut sets = Vec::new();
+        for ts in [
+            &["a"][..],
+            &["a", "b"],
+            &["A", "b"],
+            &["a ", "c"],
+            &["é"],
+            &["e", "x-1"],
+            &["x1"],
+            &[],
+            &["d"],
+        ] {
+            sets.push(texts(false, ts));
+            sets.push(texts(true, ts));
+        }
+        sets.push(VSet::null(Dom::Text, true));
+        sets.push(VSet::null(Dom::Text, false));
+        let n = |s: &str| num(s);
+        for (op, v) in [("<", "1"), (">", "1"), ("=", "2"), ("<>", "2"), (">=", "3")] {
+            sets.push(cmp(Dom::Num, op, n(v)));
+        }
+        sets.push(VSet::one_of(Dom::Num, vec![n("1"), n("2")], false).unwrap());
+        sets.push(VSet::one_of(Dom::Num, vec![n("1"), n("2")], true).unwrap());
+        sets.push(VSet::null(Dom::Num, true));
+        for a in &sets {
+            for b in &sets {
+                assert_eq!(
+                    a.disjoint(b),
+                    a.intersect(b).map(|x| x.is_empty()),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
     }
 
     #[test]
