@@ -1,6 +1,6 @@
 # Accounting: the first domain
 
-**Status:** proposal, 2026-12-22. Nothing here is implemented. It makes concrete the operator catalog
+**Status:** proposal, 2026-12-22, for review. Nothing here is implemented. It makes concrete the operator catalog
 (§6) and domain packs (§6.7) of `pipette.md`, which are not implemented either. Syntax marked *new*
 exists in neither.
 
@@ -64,11 +64,19 @@ without them behaves as it does now.
    {"name": "usd_debit", "unit": {"currency": "USD"}}]},
 {"name": "balance_snapshot", "columns": [
    {"name": "balance_usd", "unit": {"currency": "USD"},
-    "balance": {"as_of": "as_of", "of": ["account_id"]}}]}
+    "balance": {"as_of": "as_of", "of": ["account_id"]}}]},
+{"name": "gl_entry", "must_state": ["status", "kind"]}
 ```
 
-**A fact follows its column** through `derive v = x`, `keep x as v`, `let`, sub-pipelines and
-`scalar(...)`. Otherwise renaming a column would switch its rule off.
+**A fact follows its value,** or a second step would switch its rule off:
+
+- through `derive v = x`, `keep x as v`, `let`, sub-pipelines, `scalar(...)`, `??`, `case` and scaling by a
+  constant;
+- through `sum`, `avg`, `min` and `max`. A balance summed by date is still a balance, of whatever keys
+  remain. So `group as_of : t = sum(balance_usd) | group : v = sum(t)`, which gives 38,900 for the toy
+  ledger's cash, breaks B-1 at its second step;
+- a group key settles a unit or a stated column only while it stays a key. Grouping by currency and then
+  summing the groups breaks U-1, and the same with `status` breaks S-1.
 
 **Compile time first, then the data.** When keys and filters prove a rule holds, nothing more happens.
 When they prove it broken, the program is refused. Otherwise a data check decides, in the same snapshot
@@ -92,13 +100,20 @@ only the rows the aggregate's own `where` keeps.
   rows (7,780 for the toy ledger's cash) is not the average of the month-end totals (12,967). The
   note's fix is to total by date first.
 
+A refusal names the accepted forms for the sums it cannot allow as written: two aggregates with their own
+`where` for closing minus opening, and a total by date followed by `avg` for an average balance. A balance
+times a rate that varies by row (daily interest) is a flow, and may be summed.
+
 **Rule B-2, the missing row.** `as_of = date '2025-04-30'` satisfies B-1 and is still wrong above: the
 EUR account's last row is from 16 April, so it silently drops out. Grouping by `as_of`, the usual
 "cash by month" chart, has the same fault at each date. Snowflake's documented behaviour is to drop
 the account, and dbt and Databricks are reported to do so by default (dbt has a setting to avoid it).
 
-Here a data check looks, per group, for entities with an earlier row and none at that date, under the
-program's other filters. The answer carries a note with how many there are and their last known total.
+Here a data check looks, for each date the answer uses, for entities with an earlier row and no row at that
+date in *any* group, under the program's other filters. (Checking group by group would miss an entity whose
+whole group vanished, and would report a customer who only moved from one group to another.) Entities whose
+last balance was zero are left out, so closed accounts are not reported forever. The answer carries a note
+with how many there are and their last known total, under their last known group.
 The operator makes the choice explicit (*new*):
 
 ```
@@ -116,9 +131,10 @@ and only the person knows.
 | Operation | Rule |
 |---|---|
 | `a + b`, `a - b`, `a < b`, `sum`, `avg`, `min`, `max`, `sort`, `take` | one unit per group or row pair |
-| `a * b`, `a / b` | at most one side has a unit; same units divide to a plain number |
-| compared with a bare literal (`amount > 1000`) | allowed when the column's unit is single |
-| a percentage or ratio column (`"unit": "ratio"`) | `sum` is refused; `avg` gets a note that it is unweighted |
+| `a * b`, `a / b` | allowed; the result has the combined unit (USD per kg times kg is USD), and equal units cancel |
+| an amount times a rate column (`"unit": {"rate_from": "from_currency", "to": "USD"}`) | the result is in USD, so conversion written by hand works |
+| compared with a bare literal (`amount > 1000`) | allowed when the column's unit is single, and always for 0 |
+| a percentage or ratio column (`"unit": "ratio"`) | `sum` and `avg` get a note: 10% and 20% do not add to a margin, but shares may add to 100% |
 
 - `currency_from` names a column or a to-one path (`invoice.currency`).
 - The unit is single when the currency is fixed by an equality or is a group key. Otherwise the data
@@ -146,11 +162,14 @@ not mean. Filtering them silently would be a hidden default, which the design fo
 summed. Every aggregate and every `take` over a read of that table needs each of them stated, in one of
 these ways:
 
-- a condition that applies to every row it uses: a filter before it, or its own `where`, joined by `and`;
+- a condition that every row it uses is known to satisfy: a filter before it, or its own `where`, joined by
+  `and`. The condition may sit on the row the path leads to, in an inner join to a filtered `entry`, in
+  `has(entry | filter ...)` or in `entry_id in (...)`;
 - a group key, since the answer then shows the split;
-- an equality on the table's key, since the question is then about one row.
+- an equality on the table's key, or on the entry's, since the question is then about one of them.
 
-A test under `or`, in another aggregate's `where`, or on another read of the table does not count. Naming
+A test under `or`, in another aggregate's `where`, or on a read of the table that these rows are not joined
+to does not count. Naming
 every value (`entry.status in ('posted', 'draft')`) does: it says the choice was made. A list without an
 aggregate gets a note only.
 
@@ -162,8 +181,9 @@ S-1 cannot tell a good choice from a bad one: `kind = 'normal'` states the colum
 reversals. The pack's predicates are the answer to that.
 
 **The risk is refusing too much.** Failing on every unstated null policy lowered trained SQL's BIRD
-accuracy by 1.7 points and removed no silent errors there (`eval/results/2026-12-22-qwen4-35b/`). S-1
-differs in that a person picks a few columns. §7 measures whether that is enough.
+accuracy by 1.7 points and removed no silent errors there. On LiveSQLBench there is weak evidence that it did
+remove some (71.2% to 64.4%, p = 0.038; `eval/results/2026-12-22-qwen4-35b/`). S-1 differs in that a person
+picks a few columns. §7 measures whether that is enough.
 
 ### 2.4 Fiscal calendar
 
@@ -173,7 +193,7 @@ From a table of periods, or from a rule:
 "calendars": {"fiscal": {"table": "fiscal_period", "start": "starts_on", "end": "ends_on",
                          "year": "fy", "quarter": "fq", "period": "fp",
                          "entry_period": "gl_entry.period_id"}}
-"calendars": {"fiscal": {"year_starts": "02-01", "named_for": "start"}}
+"calendars": {"fiscal": {"year_starts": "02-01", "named_for": "start", "date": "gl_entry.posted_on"}}
 ```
 
 - `named_for` is required: February 2025 to January 2026 is FY2025 to some companies and FY2026 to others.
@@ -207,8 +227,11 @@ pred not_closing on gl_entry
 
 ```
 gl_line | filter posted(entry) and not_closing(entry) and entry in fiscal(2025)
-        | group m = date_trunc('month', entry.posted_on) : revenue = net_revenue()
+        | group period = fiscal_period(entry) : revenue = net_revenue()
 ```
+
+It groups by fiscal period (*new*) and not by the month of `posted_on`, which would put a late adjustment in a
+thirteenth month.
 
 `posted` and `not_closing` are separate because a balance sheet wants the first and not the second:
 leaving closing entries out of retained earnings makes them wrong. Applying a predicate to a to-one path
@@ -246,7 +269,7 @@ Details where hand-written SQL commonly goes wrong:
 - **Hierarchies.** A total over a summary account and its children counts them twice. Lines are summed
   where they were posted, including on a parent account where the books allow that, and rolled up once.
 - **Opening entries.** Some books start each year with an entry that restates every balance. Summing the
-  whole ledger then counts history twice, so the mapping marks them and balances start from the last one.
+  whole ledger then counts history twice, so the mapping marks them and a balance starts from the last one on or before its date.
 
 ### 4.2 Mapping a company
 
@@ -261,8 +284,9 @@ The pack is written against fixed *slots* and *account roles*, and each company 
 | draft, closing, reversal and opening entries | conditions on `status` and `kind` |
 
 **Account roles:** cash, receivable, inventory, fixed asset, asset contra, other asset, payable, debt, other
-liability, capital, retained earnings, dividends, sales, sales contra, cost of sales, operating expense,
-other income, other expense, interest, tax. Finer than the five account types, because `gross_profit`
+liability, capital, retained earnings, dividends, other equity, sales, sales contra, cost of sales, operating
+expense, other income, other expense, interest expense, tax, and *not financial* for statistical accounts such
+as headcount, which statements leave out. Finer than the five account types, because `gross_profit`
 needs cost of sales apart from operating expense, and a gain on selling a van is not `net_revenue`
 although many charts of accounts type it as revenue.
 
@@ -277,6 +301,7 @@ wrong mapping makes every answer wrong in the same way and few checks can see it
 - fiscal periods leave no gaps and do not overlap, except adjustment periods;
 - each amount has a currency, and rates exist for the dates in use;
 - `of` + `as_of` is a key of each balance table;
+- a table with drafts or closing entries has its own `must_state`, not only the tables that point to it;
 - snapshot balances equal the ledger's on their dates, where both exist.
 
 ## 5. Checks on the books
@@ -287,11 +312,14 @@ They run with the statement operators, in the same snapshot as the answer.
 |---|---|---|---|
 | Debits = credits, all accounts, reporting currency, under the program's entry filter | withhold | lines lost or repeated within an entry | whole entries wrongly in, out or repeated |
 | Assets = liabilities + equity + profit not yet closed, over all unclosed years | withhold | an account with no role, or counted twice | an account in the *wrong* role: rent mapped as an asset still balances, and income is off by the rent |
-| Net income = what the closing entries moved out of revenue and expense | withhold | closing entries included; a wrong year | years with no closing entry: skipped, with a note |
+| Net income = what the closing entries moved out of revenue and expense, for whole fiscal years of the whole company | withhold | closing entries included; a wrong year | part-years, and years with no closing entry: skipped, with a note |
 | Receivables ledger = receivables account | note | drafts or unapplied payments on one side | the same error on both |
 
 - The third compares with the closing entries and not with the change in retained earnings, which
-  dividends and prior-year corrections also move.
+  dividends and prior-year corrections also move. A closing entry's year comes from `entry_period`: one dated
+  1 February 2026 may close FY2025. If the books do not say, the check is skipped with a note.
+- The first two allow the rounding difference `catalog check` already accepted for the same entries, since
+  cents add up over many of them.
 - The fourth only notes, because the two often differ mid-period for valid reasons.
 - If the books themselves are out of balance, `catalog check` reports it once with the entries at fault, and
   statements carry a note in place of a failure.
@@ -309,10 +337,11 @@ They run with the statement operators, in the same snapshot as the answer.
 
 ## 7. How we will know it works
 
-**Pilot first.** Frontier models scored 95–100% in plain SQL on our earlier traps (`pipette.md` §14), where
-no difference between languages could show. So step A1 runs plain SQL on a pilot of about 60 traps, on one
-frontier model and Qwen4-35B. If SQL already gets them right, the traps are too easy or the domain does
-not need this, and we stop and say which.
+**Pilot first.** Frontier models scored 95–100% in plain SQL on our earlier traps (`pipette.md` §14.3), where
+no difference between languages could show. So step A1 runs S0 and S1 (below) on about 60 traps, with one
+frontier model and Qwen4-35B. The decision rests on S1, SQL that has been *told* the definitions: S0 will miss a
+fiscal year however easy the trap is. We go on for a model if S1 is silently wrong on at least 15% of the traps
+(9 of 60). If neither model reaches that, writing the definitions down is enough, and we stop and say so.
 
 **Data.** A generator makes two companies' books with different designs: one with debit and credit columns
 and a February fiscal year, one with a single signed column, several currencies, two-currency entries,
@@ -323,9 +352,11 @@ totals, computed in Python, with a separately written SQL query that must agree.
 
 - *Traps*, written by someone who has not read this note (`pipette.md` §11.2), from a description of the
   companies and not from §1's list. Traps no rule covers stay in.
-- *Ordinary questions*, to find what the rules cost. Showing a loss smaller than 3 points takes about 350
-  questions if 5% of pairs differ between two arms and 700 if 10% do. The margin is fixed before the run,
-  and the share of right programs refused is reported directly.
+- *Ordinary questions*, to find what the rules cost. The margin is 2 points, close to the 1.7 that strict null
+  checks cost. Showing a smaller loss takes about 770 questions if 5% of pairs differ between two arms and 1,550
+  if 10% do (one-sided 5% test, 80% power, no true loss), and more once templates are counted. The generator
+  makes that affordable on the local model; a frontier model gets a smaller set and a weaker claim. The share of
+  right programs refused is reported directly.
 - Results are resampled by template, since variants of one template are not independent. The number of traps
   is set from the pilot.
 
@@ -340,6 +371,8 @@ totals, computed in Python, with a separately written SQL query that must agree.
 | P1 | Pipette | text | |
 | P2 | Pipette | text | yes |
 | P3 | Pipette | the pack | yes |
+
+The main comparison, named in advance, is silent errors on traps for P2 against P1. The rest are secondary.
 
 | Question | Compare |
 |---|---|
@@ -362,8 +395,8 @@ questions once its licence is known.
 
 | Step | What | Go on when |
 |---|---|---|
-| A1 | Generator, blind questions, pilot of S0 | plain SQL is silently wrong often enough to measure an improvement |
-| A2 | The facts, with B-1, B-2, U-1 and S-1, for Pipette and the SQL checker | P2 and S2 have fewer silent errors, within the 3-point margin on ordinary questions |
+| A1 | Generator, blind questions, pilot of S0 and S1 | S1 is silently wrong on at least 15% of traps for some model |
+| A2 | The facts, with B-1, B-2, U-1 and S-1, for Pipette and the SQL checker | P2 and S2 have fewer silent errors, within the 2-point margin on ordinary questions |
 | A3 | Fiscal calendar, `convert`, `measure`, `pred`, `op` | §1's right answers can be written with them |
 | A4 | The pack, the mapping, `catalog check`, checks on the books | measured on both companies |
 | A5 | Training examples for a small model | P3 beats P2 |
@@ -385,7 +418,7 @@ should count columns fixed by an equality as part of the key. Until then `ties: 
 1. **Should S-1 refuse, or only note?** Pick: refuse, for the columns a person listed, and measure both.
 2. **Where do definitions live?** Pick: in the catalog file, under version control. An exporter to Apache Ossie
    (the open semantic interchange format) waits: its draft does not yet define a balance-type measure.
-3. **How much currency support first?** Pick: refusing to mix currencies in A2, `convert` in A3, no
+3. **How much currency support first?** Pick: refusing to mix currencies and rate columns in A2, `convert` in A3, no
    revaluation or translation.
 4. **Is a real chart of accounts available?** With amounts changed, it would be a better second company than a
    generated one.
