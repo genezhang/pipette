@@ -2,6 +2,7 @@
 """Coverage questions: training questions that need the query patterns BIRD's train split rarely asks.
 
     eval "$(python3 bird/setup_bird.py env ROOT)"
+    python3 bird/setup_bird.py reader ROOT      # once: the role the reference queries run as
     python3 train/gen_coverage.py --schemas bird/train/schemas --prefix bt_ --out bird/coverage \\
         [--per-call 12] [--calls 2] [--model claude-sonnet-5-5] [--only db1,db2] [--concurrency 6]
 
@@ -125,10 +126,15 @@ def main():
     backend = run_eval.ClaudeCliBackend(a.model)
     gold_cmd = ["python3", "executors/sql_psql.py"]
     base_env = dict(os.environ)
-    if os.environ.get("PIPETTE_EVAL_DB_USER"):
-        base_env["PGUSER"] = os.environ["PIPETTE_EVAL_DB_USER"]
+    # Model-written SQL never runs as the cluster owner, whom a read-only transaction does not hold.
+    base_env["PGUSER"] = os.environ.get("PIPETTE_EVAL_DB_USER") or "pipette_reader"
     only = set(filter(None, a.only.split(",")))
     dbs = sorted(f[:-5] for f in os.listdir(a.schemas) if f.endswith(".json") and (not only or f[:-5] in only))
+    if dbs:
+        check = run_eval.run_executor(gold_cmd, "select 1", dict(base_env, PGDATABASE=a.prefix + dbs[0]))
+        if check.get("status") != "ok":
+            sys.exit("cannot query %s%s as %s: %s\n(create the role with: python3 bird/setup_bird.py reader ROOT)"
+                     % (a.prefix, dbs[0], base_env["PGUSER"], check.get("diagnostic", "")[:300]))
     rnd = random.Random(a.seed)
     jobs = []
     for db in dbs:

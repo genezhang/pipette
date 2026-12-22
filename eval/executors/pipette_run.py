@@ -113,6 +113,8 @@ def main():
             chosen = branches[0]
             extra["readings"] = {k: readings[k] for k in ("verdict", "primary", "counts", "differences")
                                  if k in readings}
+            # Every reading's answer, for scoring whether the readings cover the intended ones.
+            extra["readings"]["rows"] = {b["name"]: b.get("rows", []) for b in branches}
         elif readings:
             # A reading did not run: the model sees each failed reading's reason.
             parts = ["reading '%s': %s" % (b["name"], diagnostic(src, b)) for b in branches

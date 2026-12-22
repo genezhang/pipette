@@ -344,6 +344,11 @@ These sets were added to test small models trained on Pipette and on SQL
   answers for questions the teacher missed, and repairs of the model's own refused programs.
   `train/recheck.py` replays a teacher's captured conversations through a newer compiler,
   without calling the model.
+- **Ambiguity set.** `train/gen_ambiguity.py` asks a model for questions on BIRD's training
+  databases that have two reasonable readings with different answers, and for as many clear
+  controls (`docs/design/fork_and_save.md` §5). A run on them records which intended readings its
+  `readings` answers cover, and `ambiguity_report.py` reports flagged, covered and false-flag
+  rates. Output in `bird/ambiguity/` (ignored by git).
 - **JSON training databases.** BIRD has no JSON. `train/json_repack.py` copies BIRD's training
   databases (`bt_<db>` -> `bt_<db>_j`, by `CREATE DATABASE ... TEMPLATE`; the originals are not
   touched) and moves groups of non-key columns of a few tables into 1-3 jsonb columns each, keyed by
@@ -371,7 +376,8 @@ These sets were added to test small models trained on Pipette and on SQL
   evaluation), `train/merge_lora.py` (merge for GGUF conversion). The trained arms
   (`trained_sql`, `trained_pipette`, `trained_sql_checks`) give the model only the schema
   and the question, and run through `--backend openai-compat` against a local server; pass
-  `--extra-body '{"chat_template_kwargs":{"enable_thinking":false}}'` for a Qwen3.5 model.
+  `--extra-body '{"chat_template_kwargs":{"enable_thinking":false}}'` for a Qwen3.5 or Qwen4 model.
+  Results: `results/2026-12-16-small-model/` (Qwen3.5-4B), `results/2026-12-22-qwen4-35b/`.
 
 ## What was verified, and what was not
 
@@ -379,7 +385,7 @@ Verified on PostgreSQL 17:
 
 - `verify_gold.py` passes: all 122 gold queries run, are deterministic and non-empty;
   all 63 alternative formulations agree with gold; all 63 wrong queries differ from gold.
-- `selftest.py` passes (11 tests): generated files are reproducible; scoring rules;
+- `selftest.py` passes (13 tests): generated files are reproducible; scoring rules; ambiguity coverage and generation;
   executor guards; a question's own schema reaches the prompt and the executor; `--dry-run gold` scores 100% `correct_first_try` on both sets and
   both arms; `--dry-run wrong` scores 0% correct on traps; the repair loop, the turn
   limit, `--resume`; the `claude-cli` backend against a fake `claude` script and the
@@ -387,8 +393,9 @@ Verified on PostgreSQL 17:
 
 Not verified:
 
-- The `claude-cli` backend has been used for every run under `results/`; the `anthropic-api`
-  and `openai-compat` backends have only been run against local stub servers.
+- The runs under `results/` used the `claude-cli` backend (Claude models) and `openai-compat`
+  (Qwen models on llama.cpp); the `anthropic-api` backend has only been run against a local stub
+  server.
 - A summary does not record `--claude-bare`, `--effort` or extra CLI arguments.
 - Whether the questions separate models, or arms. The trap list comes from the
   author's knowledge of where text-to-SQL goes wrong, not from observed failures.
