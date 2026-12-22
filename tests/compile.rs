@@ -34,11 +34,23 @@ fn errors(src: &str) -> Vec<String> {
 fn probe_kinds(src: &str) -> Vec<(String, String)> {
     let out = run(src);
     assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
-    // The spelling check of string literals has its own test.
+    checks(&out)
+        .iter()
+        .map(|p| (p.kind.clone(), p.on_hit.clone()))
+        .collect()
+}
+
+/// The probes, without those that look up a literal or a range in the tables
+/// (they have their own tests, in `silent_checks.rs` and below).
+fn checks(out: &Output) -> Vec<&pipette::Probe> {
     out.probes
         .iter()
-        .filter(|p| p.kind != "value_spelling")
-        .map(|p| (p.kind.clone(), p.on_hit.clone()))
+        .filter(|p| {
+            !matches!(
+                p.kind.as_str(),
+                "value_spelling" | "value_absent" | "value_elsewhere" | "value_range"
+            )
+        })
         .collect()
 }
 
@@ -140,14 +152,15 @@ fn bindings_become_ctes_and_probes_carry_them() {
     let out = run("let recent = orders | filter placed_at in last(90d)
         recent | filter discount > 5 | group customer_id : n = count()");
     assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
-    let s = out.sql.unwrap();
+    let s = out.sql.clone().unwrap();
     assert!(s.starts_with("WITH recent AS (SELECT orders.id"), "{s}");
     assert!(s.contains("FROM recent\nWHERE recent.discount > 5"), "{s}");
-    assert_eq!(out.probes.len(), 1);
+    let probes = checks(&out);
+    assert_eq!(probes.len(), 1);
     assert!(
-        out.probes[0].sql.starts_with("WITH recent AS ("),
+        probes[0].sql.starts_with("WITH recent AS ("),
         "{}",
-        out.probes[0].sql
+        probes[0].sql
     );
 }
 
@@ -280,8 +293,9 @@ fn a_sort_that_nothing_keeps_is_an_error() {
 #[test]
 fn an_unacknowledged_nullable_operand_gets_a_failing_probe() {
     let out = run("orders | filter discount < 15 | keep id");
-    assert_eq!(out.probes.len(), 1);
-    let p = &out.probes[0];
+    let probes = checks(&out);
+    assert_eq!(probes.len(), 1);
+    let p = probes[0];
     assert_eq!(
         (p.kind.as_str(), p.on_hit.as_str()),
         ("null_effect", "fail")
@@ -737,7 +751,7 @@ fn nulls_in_a_per_row_aggregate_and_a_bare_boolean_are_sites() {
         "t | filter flag and id > 1",
     ] {
         let out = compile(src, &cat, &Options::default());
-        assert_eq!(out.probes.len(), 1, "{src}");
+        assert_eq!(checks(&out).len(), 1, "{src}");
     }
     assert!(
         compile("t | filter flag ?? false", &cat, &Options::default())
@@ -1087,12 +1101,13 @@ fn unstated_null_policies_can_be_observed_instead_of_refused() {
             ..Default::default()
         },
     );
-    assert_eq!(out.probes.len(), 1);
-    assert_eq!(out.probes[0].on_hit, "observe");
+    let probes = checks(&out);
+    assert_eq!(probes.len(), 1);
+    assert_eq!(probes[0].on_hit, "observe");
     assert!(
-        out.probes[0].message.contains("no policy stated"),
+        probes[0].message.contains("no policy stated"),
         "{}",
-        out.probes[0].message
+        probes[0].message
     );
 }
 
@@ -1855,7 +1870,7 @@ fn a_joined_path_is_not_read_from_a_grouped_block() {
 }
 
 #[test]
-fn the_spelling_check_follows_the_position_of_a_sub_pipeline() {
+fn the_spelling_check_runs_inside_a_sub_pipeline_wherever_it_is() {
     let spelling = |src: &str| {
         let out = compile(src, &catalog(), &Options::default());
         assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
@@ -1868,15 +1883,22 @@ fn the_spelling_check_follows_the_position_of_a_sub_pipeline() {
         spelling("orders | filter has(customer | filter region = 'x') | keep id"),
         1
     );
+    // A literal no row holds empties the sub-pipeline's rows, which changes the
+    // answer under `lacks`, `or` and `not in` too.
     assert_eq!(
         spelling("orders | filter lacks(customer | filter region = 'x') | keep id"),
-        0
+        1
     );
     assert_eq!(
         spelling("orders | filter id = 1 or has(customer | filter region = 'x') | keep id"),
+        1
+    );
+    assert_eq!(spelling("orders | filter customer_id not in (customer | filter region = 'x' | keep id) | keep id"), 1);
+    // Inside the sub-pipeline, an `or` still turns it off.
+    assert_eq!(
+        spelling("orders | filter has(customer | filter region = 'x' or region = 'y') | keep id"),
         0
     );
-    assert_eq!(spelling("orders | filter customer_id not in (customer | filter region = 'x' | keep id) | keep id"), 0);
     // A sub-pipeline does not switch the check off for what follows it.
     assert_eq!(
         spelling("customer | filter has(orders | filter id = 1) and region = 'x' | keep id"),

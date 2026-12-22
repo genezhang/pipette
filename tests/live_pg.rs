@@ -1,0 +1,1997 @@
+//! The data-dependent checks against a real PostgreSQL server: what they
+//! compute, not only the text they send. Set `PIPETTE_TEST_PG` to a libpq
+//! connection string for a server where the user may create a schema (for
+//! example a scratch cluster from `eval/pg_scratch.py start DIR`); without it
+//! each test says so and passes. Every test makes its own schema of made-up
+//! tables and drops it at the end.
+
+#![cfg(feature = "runner")]
+
+use pipette::catalog::CatalogDef;
+use pipette::pg::{
+    introspect, list_json_values, list_json_values_limited, sample_json, sample_json_limited,
+    PgDatabase,
+};
+use pipette::{run, Catalog, Database, Options, RunOptions, RunOutput};
+
+const CATALOG: &str = r#"{
+  "tables": [
+    {"name": "region", "primary_key": ["id"], "columns": [
+      {"name": "id", "type": "int"},
+      {"name": "name", "type": "text", "nullable": false}]},
+    {"name": "store", "primary_key": ["id"], "columns": [
+      {"name": "id", "type": "int"},
+      {"name": "region_id", "type": "int", "nullable": false},
+      {"name": "size", "type": "numeric", "nullable": false},
+      {"name": "code", "type": "text", "nullable": false},
+      {"name": "email", "type": "text"}],
+     "foreign_keys": [{"columns": ["region_id"], "references": "region", "ref_columns": ["id"]}]},
+    {"name": "sale", "primary_key": ["id"], "columns": [
+      {"name": "id", "type": "int"},
+      {"name": "store_id", "type": "int", "nullable": false},
+      {"name": "amount", "type": "numeric", "nullable": false}],
+     "foreign_keys": [{"columns": ["store_id"], "references": "store", "ref_columns": ["id"]}]},
+    {"name": "lap", "primary_key": ["id"], "columns": [
+      {"name": "id", "type": "int"},
+      {"name": "heat", "type": "int", "nullable": false},
+      {"name": "t", "type": "text", "nullable": false}]},
+    {"name": "big", "primary_key": ["id"], "columns": [
+      {"name": "id", "type": "int"},
+      {"name": "name", "type": "text", "nullable": false}]}
+  ]
+}"#;
+
+const DATA: &str = "
+CREATE TABLE region (id int PRIMARY KEY, name text NOT NULL);
+CREATE TABLE store (id int PRIMARY KEY, region_id int NOT NULL REFERENCES region, size numeric NOT NULL, code text NOT NULL, email text);
+CREATE TABLE sale (id int PRIMARY KEY, store_id int NOT NULL REFERENCES store, amount numeric NOT NULL);
+CREATE TABLE lap (id int PRIMARY KEY, heat int NOT NULL, t text NOT NULL);
+CREATE TABLE big (id int PRIMARY KEY, name text NOT NULL);
+CREATE TABLE gadget (id int PRIMARY KEY, store_id int NOT NULL REFERENCES store, doc jsonb, meta json NOT NULL);
+INSERT INTO region VALUES (1, 'North'), (2, 'South');
+INSERT INTO store VALUES (1, 1, 10, '9', 'a'), (2, 1, 20, '8', 'b'), (3, 2, 30, '100', 'c'), (4, 2, 30, '050', NULL);
+INSERT INTO lap VALUES (1, 1, '007'), (2, 1, '10'), (3, 2, '59.123'), (4, 2, '1:20.411'), (5, 3, '1:02:03'), (6, 3, '59:59.9'), (7, 3, 'DNF');
+INSERT INTO sale VALUES (1, 1, 90), (2, 1, 80), (3, 2, 80), (4, 2, 70), (5, 3, 60);
+INSERT INTO gadget VALUES
+  (1, 1, '{\"power\": {\"watts\": 120, \"eco\": true}, \"label\": {\"color\": \"red\"}, \"rating\": {\"score\": \"7\"}, \"tags\": [\"a\", \"b\"]}', '{\"origin\": {\"plant\": {\"city\": \"Oslo\"}}}'),
+  (2, 1, '{\"power\": {\"watts\": 80.5, \"eco\": false}, \"label\": {\"color\": null}, \"rating\": {\"score\": \"9\"}, \"tags\": []}', '{\"origin\": {\"plant\": {\"city\": \"Rome\"}}}'),
+  (3, 2, '{\"power\": {\"watts\": 200}, \"rating\": {\"score\": 5}}', '{\"origin\": {}}'),
+  (4, 3, NULL, '{\"origin\": {\"plant\": {\"city\": \"Oslo\"}}}');
+";
+
+/// A schema of the made-up tables, dropped when the test ends.
+struct Live {
+    conn: String,
+    schema: String,
+}
+
+impl Live {
+    fn new(name: &str, big_rows: u32) -> Option<Live> {
+        let Ok(conn) = std::env::var("PIPETTE_TEST_PG") else {
+            eprintln!("PIPETTE_TEST_PG is not set: {name} did not run against a server");
+            return None;
+        };
+        let schema = format!("pipette_live_{name}_{}", std::process::id());
+        let mut db = PgDatabase::connect(&conn).expect("connect");
+        db.query(&format!(
+            "BEGIN READ WRITE; DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}; \
+             SET LOCAL search_path TO {schema}; {DATA} \
+             INSERT INTO big SELECT g, 'name ' || g FROM generate_series(1, {big_rows}) g; COMMIT"
+        ))
+        .expect("create the tables");
+        Some(Live { conn, schema })
+    }
+
+    /// More made-up tables in this test's schema.
+    fn exec(&self, sql: &str) {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        db.query(&format!(
+            "BEGIN READ WRITE; SET LOCAL search_path TO {}; {sql}; COMMIT",
+            self.schema
+        ))
+        .expect("exec");
+    }
+
+    fn run_with(&self, src: &str, opts: RunOptions) -> RunOutput {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        let catalog = Catalog::from_json(CATALOG).expect("catalog");
+        let opts = RunOptions {
+            schema: Some(self.schema.clone()),
+            ..opts
+        };
+        run(&mut db, src, &catalog, &opts)
+    }
+
+    fn run(&self, src: &str) -> RunOutput {
+        self.run_with(src, RunOptions::default())
+    }
+
+    /// The catalog as `pipette catalog` reads it from this schema, json structure included.
+    fn read_catalog(&self) -> CatalogDef {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        let mut def = introspect(&mut db, &self.schema, 20).expect("introspect");
+        sample_json(&mut db, &self.schema, &mut def, 2000).expect("sample json");
+        list_json_values(&mut db, &self.schema, &mut def, 20).expect("json values");
+        def
+    }
+
+    /// [`Self::run_read`] with nulls observed (`--observe-nulls`), as the evaluation runs.
+    fn run_observed(&self, src: &str) -> RunOutput {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        let catalog = Catalog::from_def(self.read_catalog()).expect("catalog");
+        let opts = RunOptions {
+            schema: Some(self.schema.clone()),
+            compile: Options {
+                observe_nulls: true,
+                ..Options::default()
+            },
+            ..RunOptions::default()
+        };
+        run(&mut db, src, &catalog, &opts)
+    }
+
+    /// Run with a catalog read from the server (json structure included).
+    fn run_def(&self, src: &str, def: CatalogDef) -> RunOutput {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        let catalog = Catalog::from_def(def).expect("catalog");
+        let opts = RunOptions {
+            schema: Some(self.schema.clone()),
+            ..RunOptions::default()
+        };
+        run(&mut db, src, &catalog, &opts)
+    }
+
+    /// As [`Live::run_def`], with nulls observed.
+    fn run_def_observed(&self, src: &str, def: CatalogDef) -> RunOutput {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        let catalog = Catalog::from_def(def).expect("catalog");
+        let opts = RunOptions {
+            schema: Some(self.schema.clone()),
+            compile: Options {
+                observe_nulls: true,
+                ..Options::default()
+            },
+            ..RunOptions::default()
+        };
+        run(&mut db, src, &catalog, &opts)
+    }
+
+    fn run_read(&self, src: &str) -> RunOutput {
+        self.run_def(src, self.read_catalog())
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Ok(mut db) = PgDatabase::connect(&self.conn) {
+            let _ = db.query(&format!(
+                "BEGIN READ WRITE; DROP SCHEMA IF EXISTS {} CASCADE; COMMIT",
+                self.schema
+            ));
+        }
+    }
+}
+
+fn failed_kinds(out: &RunOutput) -> Vec<&str> {
+    out.failures.iter().map(|f| f.kind.as_str()).collect()
+}
+
+#[test]
+fn ties_are_judged_by_whether_other_tied_rows_change_the_answer() {
+    let Some(live) = Live::new("ties", 1) else {
+        return;
+    };
+    // No tie at the cut, and output columns named like the probe's aliases
+    // used to be (`a`, `b`): the answer comes.
+    let out = live.run("sale | take 1 by amount desc ties: break(id) | keep amount as a, id as b");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("90".to_string()), Some("1".to_string())]]);
+    // Ids 2 and 3 tie at 80 at the cut: which one is taken changes the answer.
+    let out = live.run("sale | take 2 by amount desc ties: break(id) | keep amount as a, id as b");
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"]);
+    let m = &out.failures[0].message;
+    assert!(
+        m.starts_with("1 answer rows would come from other rows tied"),
+        "{m}"
+    );
+    assert!(m.contains("(80,3)"), "{m}");
+    // A listing: every tied row is the first fix.
+    assert!(
+        out.failures[0].fixes[0].contains("ties: keep"),
+        "{:?}",
+        out.failures[0].fixes
+    );
+    // The same tie under an aggregate of the sort key: the sum is 170 either
+    // way, so it passes (`ties: keep` would give 250).
+    let out = live.run("sale | take 2 by amount desc ties: break(id) | group : s = sum(amount)");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("170".to_string())]]);
+    // Under an aggregate of another column it does not.
+    let out = live.run("sale | take 2 by amount desc ties: break(id) | group : m = max(id)");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(m.contains("(3) in place of (2)"), "{m}");
+    // Stores 3 and 4 tie at size 30; the break column is null for store 4.
+    // Reversed, the null goes to the other end too, so the reversal takes
+    // store 4 where the program takes store 3.
+    let out = live.run("store | take 1 by size desc ties: break(email) | group : m = max(id)");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(m.contains("(4) in place of (3)"), "{m}");
+    // Descending, nulls still go last in the program, and first reversed.
+    let out = live.run("store | take 1 by size desc ties: break(email desc) | group : m = max(id)");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(m.contains("(4) in place of (3)"), "{m}");
+    // A single answer whose tied rows print the same passes, though they are
+    // different rows: ids 2 and 3 both have amount 80.
+    let out =
+        live.run("sale | filter amount < 90 | take 1 by amount desc ties: break(id) | keep amount");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // A single answer whose tied rows print differently does not.
+    let out =
+        live.run("sale | filter amount < 90 | take 1 by amount desc ties: break(id) | keep id");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    assert!(
+        out.failures[0].fixes[0].contains("<deciding column>"),
+        "{:?}",
+        out.failures[0].fixes
+    );
+}
+
+#[test]
+fn a_parents_value_is_flagged_only_where_counting_each_parent_once_differs() {
+    let Some(live) = Live::new("parent", 1) else {
+        return;
+    };
+    // One store per group: nothing to weigh.
+    let out = live.run("sale | group store_id : p = avg(store.size), s = sum(store.size)");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // Stores 1 and 2 have two sales each: weighted equally, same average.
+    let out = live.run("sale | filter store_id <= 2 | group : p = avg(store.size)");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // With store 3's single sale, the sales' average (18) is not the stores' (20).
+    let out = live.run("sale | group : p = avg(store.size)");
+    assert_eq!(failed_kinds(&out), ["parent_over_children"], "{out:#?}");
+    let out = live.run("sale | group : p = avg(store.size * 1) where amount > 0");
+    assert_eq!(failed_kinds(&out), ["parent_over_children"], "{out:#?}");
+    // The fix it offers runs, and is not asked again.
+    let out = live.run("sale | derive v = store.size * 1 | group : p = avg(v) where amount > 0");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("18.0000000000000000".to_string())]]);
+}
+
+#[test]
+fn min_and_max_of_text_are_judged_per_group() {
+    let Some(live) = Live::new("textmax", 1) else {
+        return;
+    };
+    // Within each region text order is number order ('050' is zero padded).
+    let out = live.run("store | group region_id : m = max(code)");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // Over all stores '9' is the text maximum and 100 the number's.
+    let out = live.run("store | group : m = max(code)");
+    assert_eq!(failed_kinds(&out), ["text_order"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(m.starts_with("1 of 1 groups"), "{m}");
+    assert!(m.contains("'9' where the number order gives '100'"), "{m}");
+    // Zero padded numbers: the text maximum '10' is the number's.
+    let out = live.run("lap | filter heat = 1 | group : m = max(t)");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("10".to_string())]]);
+    // A time in m:s is read as seconds: 59.123 is less than 1:20.411.
+    let out = live.run("lap | filter heat = 2 | group : m = min(t)");
+    assert_eq!(failed_kinds(&out), ["text_order"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(
+        m.contains("'1:20.411' where the number order gives '59.123'"),
+        "{m}"
+    );
+    // h:m:s against m:s; 'DNF' reads as neither and is left out.
+    let out = live.run("lap | filter heat = 3 | group : m = min(t)");
+    assert_eq!(failed_kinds(&out), ["text_order"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(
+        m.contains("'1:02:03' where the number order gives '59:59.9'"),
+        "{m}"
+    );
+    // A text maximum that reads as neither ('DNF') is not judged.
+    let out = live.run("lap | filter heat = 3 | group : m = max(t)");
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+#[test]
+fn a_slow_optional_probe_is_skipped_with_a_note_and_the_answer_still_comes() {
+    let Some(live) = Live::new("timeout", 300_000) else {
+        return;
+    };
+    let opts = RunOptions {
+        optional_probe_timeout_ms: Some(1),
+        ..RunOptions::default()
+    };
+    // The tie probe runs before the program, under the 1 ms limit: comparing
+    // 300,000 rows takes longer, so the server cancels it.
+    let out = live.run_with("big | take 1 by name desc ties: break(id) | keep id", opts);
+    assert!(
+        out.observations.iter().any(|o| o.kind == "probe_skipped"
+            && o.message.contains("tie_changes_answer")
+            && o.message.contains("its limit of 1 ms")),
+        "{:#?}",
+        out.observations
+    );
+    // The limit did not reach the program that ran after it: the answer came.
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(out.failures.is_empty(), "{out:#?}");
+    assert_eq!(out.rows, [[Some("99999".to_string())]]);
+    // With the default limit the lookup completes on this table.
+    let out = live.run("big | filter name = 'name 7x' | keep id");
+    assert!(
+        out.observations
+            .iter()
+            .any(|o| o.kind == "value_elsewhere" && o.message.contains("'name 7'")),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn a_value_held_by_a_related_table_is_located_there() {
+    let Some(live) = Live::new("located", 1) else {
+        return;
+    };
+    let out = live.run("store | filter code = 'north ' | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(
+        out.observations
+            .iter()
+            .any(|o| o.kind == "value_elsewhere" && o.message.contains("is in region.name")),
+        "{:#?}",
+        out.observations
+    );
+}
+
+#[test]
+fn json_columns_are_sampled_for_their_key_paths_and_types() {
+    let Some(live) = Live::new("jsonshape", 1) else {
+        return;
+    };
+    let def = live.read_catalog();
+    let gadget = def
+        .tables
+        .iter()
+        .find(|t| t.name == "gadget")
+        .expect("gadget");
+    let col = |n: &str| gadget.columns.iter().find(|c| c.name == n).expect("column");
+    // Not a json column: nothing sampled.
+    assert!(col("id").json.is_none());
+    let doc = col("doc").json.clone().expect("doc structure");
+    // Row 4's doc is null: three values were read.
+    assert_eq!(doc.sampled, 3);
+    let at = |p: &[&str]| {
+        doc.path(p)
+            .unwrap_or_else(|| panic!("{p:?} in {doc:#?}"))
+            .clone()
+    };
+    assert_eq!(at(&["power", "watts"]).types, ["number"]);
+    assert!(!at(&["power", "watts"]).missing && !at(&["power", "watts"]).null);
+    // Row 3 has no `eco`: missing, though no value is null.
+    let eco = at(&["power", "eco"]);
+    assert_eq!(eco.types, ["boolean"]);
+    assert!(eco.missing && !eco.null);
+    // A JSON null in row 2, and no `label` at all in row 3 (its parent is missing,
+    // so `color` is not counted missing where `label` is absent).
+    let color = at(&["label", "color"]);
+    assert_eq!(color.types, ["string"]);
+    assert!(color.null && !color.missing);
+    assert!(at(&["label"]).missing);
+    // Two types at one path.
+    assert_eq!(at(&["rating", "score"]).types, ["number", "string"]);
+    // Arrays are a type, and are not entered.
+    assert_eq!(at(&["tags"]).types, ["array"]);
+    assert_eq!(doc.paths.len(), 8, "{doc:#?}");
+    // A `json` (not jsonb) column is read the same way.
+    let meta = col("meta").json.clone().expect("meta structure");
+    assert_eq!(meta.sampled, 4);
+    let city = meta.path(&["origin", "plant", "city"]).expect("city");
+    assert_eq!(city.types, ["string"]);
+    assert!(meta.path(&["origin", "plant"]).expect("plant").missing);
+}
+
+fn ids(out: &RunOutput) -> Vec<String> {
+    out.rows
+        .iter()
+        .map(|r| r[0].clone().unwrap_or_default())
+        .collect()
+}
+
+#[test]
+fn a_path_of_numbers_or_booleans_reads_as_one_on_the_server() {
+    let Some(live) = Live::new("jsontyped", 1) else {
+        return;
+    };
+    let out = live.run_read("gadget | filter (doc.power.watts ?? 0) > 100 | sort id | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(ids(&out), ["1", "3"]);
+    let out = live.run_read("gadget | filter doc.power.eco ?? false | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(ids(&out), ["1"]);
+    let out = live.run_read(
+        "gadget | group : s = sum(doc.power.watts) nulls: skip, n = count() where doc.power.eco",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [[Some("400.5".to_string()), Some("1".to_string())]]
+    );
+    // The fix offered for `->>` beside a number gives the same rows.
+    let out = live.run_read(
+        "gadget | filter (cast(doc -> 'power' ->> 'watts' as num) ?? 0) > 100 | sort id | keep id",
+    );
+    assert_eq!(ids(&out), ["1", "3"], "{out:#?}");
+    // A path of mixed types is text: compared as text, it matches as text does.
+    let out = live.run_read("gadget | filter (doc.rating.score ?? '') = '5' | keep id");
+    assert_eq!(ids(&out), ["3"], "{out:#?}");
+}
+
+#[test]
+fn a_typed_path_fails_loudly_on_a_value_of_another_type() {
+    let Some(live) = Live::new("jsonloud", 1) else {
+        return;
+    };
+    // A catalog whose sample said `label.color` holds numbers, on data where it
+    // holds a string: the server refuses the cast; no row is silently dropped.
+    let mut def = live.read_catalog();
+    for t in &mut def.tables {
+        for c in &mut t.columns {
+            if let Some(shape) = c.json.as_mut() {
+                for p in &mut shape.paths {
+                    if p.path == ["label", "color"] {
+                        p.types = vec!["number".to_string()];
+                    }
+                }
+            }
+        }
+    }
+    let out = live.run_def("gadget | filter (doc.label.color ?? 0) > 1 | keep id", def);
+    assert_eq!(out.status, "error", "{out:#?}");
+    assert!(
+        out.error.as_deref().unwrap_or("").contains("numeric"),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn a_path_that_skips_json_keys_runs_as_the_full_path_and_says_so() {
+    let Some(live) = Live::new("jsonskip", 1) else {
+        return;
+    };
+    let out = live.run_read("gadget | filter (watts ?? 0) > 100 | sort id | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(ids(&out), ["1", "3"]);
+    assert!(
+        out.observations
+            .iter()
+            .any(|o| o.kind == "json_path"
+                && o.message.contains("'watts' is read as 'doc.power.watts'")),
+        "{:#?}",
+        out.observations
+    );
+    // Two levels skipped, in a json (not jsonb) column, and kept.
+    let out = live.run_read("gadget | filter (meta.city ?? '') = 'Oslo' | sort id | keep id, city");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [
+            [Some("1".to_string()), Some("Oslo".to_string())],
+            [Some("4".to_string()), Some("Oslo".to_string())]
+        ]
+    );
+    // A key no sampled value holds is refused before anything runs.
+    let out = live.run_read("gadget | filter (doc.power.volts ?? 0) > 1 | keep id");
+    assert_eq!(out.status, "rejected", "{out:#?}");
+}
+
+#[test]
+fn sql_spellings_compute_what_sql_computes() {
+    let Some(live) = Live::new("sqlforms", 1) else {
+        return;
+    };
+    let out = live.run_read(
+        "gadget | filter id = 1 \
+         | derive t = doc['tags'][0], u = doc.tags ->> 1, w = doc['power']['watts'] ^ 2, \
+                  r = (doc.power.watts ** 0.5)::numeric(6,2), s = (doc ->> 'rating')::text, \
+                  p = pow(2, 10), m = (-2) ^ 2 \
+         | keep t, u, w, r, p, m",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let row: Vec<Option<&str>> = out.rows[0].iter().map(|c| c.as_deref()).collect();
+    // `doc['tags'][0]` is the json element; `doc.tags ->> 1` the element as text.
+    assert_eq!(
+        row,
+        [
+            Some("\"a\""),
+            Some("b"),
+            Some("14400.000000000000"),
+            Some("10.95"),
+            Some("1024"),
+            Some("4")
+        ]
+    );
+    let out = live.run_read("gadget | group : n = count(*), m = count(*) where doc.power.eco");
+    assert_eq!(out.rows, [[Some("4".to_string()), Some("1".to_string())]]);
+    // A condition cast to int counts.
+    let out = live
+        .run_read("gadget | group : n = sum((id > 1)::int + cast(doc.power.eco ?? false as int))");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("4".to_string())]]);
+    // `::` on a value that does not fit fails on the server, as a cast does.
+    let out = live.run_read(
+        "gadget | filter id = 1 | derive x = (doc -> 'label' ->> 'color')::numeric | keep x",
+    );
+    assert_eq!(out.status, "error", "{out:#?}");
+    // An object read as one value is refused before it runs.
+    let out =
+        live.run_read("gadget | filter id = 1 | derive x = (doc ->> 'label')::numeric | keep x");
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    assert_eq!(out.diagnostics[0].kind, "json_not_a_value", "{out:#?}");
+}
+
+#[test]
+fn a_typed_field_is_text_only_where_text_is_unambiguous_and_casts_whole_numbers() {
+    let Some(live) = Live::new("jsonuse", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE gauge (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO gauge VALUES (1, '{\"v\": 3.0}'), (2, '{\"v\": 2.5}'), (3, '{\"v\": 3}'), \
+           (4, '{\"v\": 10}'), (5, '{\"v\": 9}')",
+    );
+    let out = live.run_read(
+        "gadget | filter id in (1, 2) \
+         | derive a = left(doc.power.watts, 2), b = doc.power.watts || '', c = length(doc.power.watts) \
+         | sort id | keep a, b, c",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let rows: Vec<Vec<Option<&str>>> = out
+        .rows
+        .iter()
+        .map(|r| r.iter().map(|c| c.as_deref()).collect())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            [Some("12"), Some("120"), Some("3")],
+            [Some("80"), Some("80.5"), Some("4")]
+        ]
+    );
+    // Compared as numbers: 10 > 9, and 3.0 = 3, which as text they are not.
+    let out = live.run_read("gauge | filter doc.v > 9 | keep id");
+    assert_eq!(ids(&out), ["4"]);
+    let out = live.run_read("gauge | filter doc.v = 3 | sort id | keep id");
+    assert_eq!(ids(&out), ["1", "3"]);
+    let out = live.run_read("gauge | filter doc.v between 1 and 9 | sort id | keep id");
+    assert_eq!(ids(&out), ["1", "2", "3", "5"]);
+    let out = live.run_read("gauge | take 2 by doc.v desc ties: keep | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(ids(&out), ["4", "5"]);
+    let out = live.run_read("gauge | group : m = max(doc.v)");
+    assert_eq!(out.rows, [[Some("10".to_string())]]);
+    // Beside text it is refused before anything runs, as a numeric column is.
+    let out = live.run_read("gauge | filter doc.v > '9' | keep id");
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    // Cast to int: a whole number (3.0, 3) converts; 2.5 fails, it is not rounded.
+    let out = live.run_read(
+        "gauge | filter id in (1, 3) | derive w = cast(doc.v as int) | sort id | keep id, w",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [
+            [Some("1".to_string()), Some("3".to_string())],
+            [Some("3".to_string()), Some("3".to_string())]
+        ]
+    );
+    let out = live.run_read("gauge | filter id = 2 | derive w = doc.v::int | keep w");
+    assert_eq!(out.status, "error", "{out:#?}");
+}
+
+#[test]
+fn json_sampling_is_spread_over_the_table_bounded_in_time_and_marks_a_cut() {
+    let Some(live) = Live::new("jsonsample", 1) else {
+        return;
+    };
+    // A key only the last 20% of the rows hold (as a shape that changed over time),
+    // a key only a partitioned table's last partition holds, and a column nested
+    // deeper than the sampler follows.
+    live.exec(
+        "CREATE TABLE evolve (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO evolve SELECT g, CASE WHEN g <= 32000 THEN '{\"old\": 1}' ELSE '{\"new\": 2}' END::jsonb \
+           FROM generate_series(1, 40000) g; \
+         CREATE TABLE parted (id int NOT NULL, doc jsonb NOT NULL) PARTITION BY RANGE (id); \
+         CREATE TABLE parted_1 PARTITION OF parted FOR VALUES FROM (0) TO (30000); \
+         CREATE TABLE parted_2 PARTITION OF parted FOR VALUES FROM (30000) TO (40001); \
+         INSERT INTO parted SELECT g, CASE WHEN g < 30000 THEN '{\"first\": 1}' ELSE '{\"second\": 2}' END::jsonb \
+           FROM generate_series(1, 40000) g; ANALYZE parted; \
+         CREATE TABLE deeper (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO deeper VALUES (1, '{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":{\"j\":5}}}}}}}}}}'); \
+         ANALYZE evolve; ANALYZE deeper",
+    );
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    let mut def = introspect(&mut db, &live.schema, 0).expect("introspect");
+    let notes = sample_json(&mut db, &live.schema, &mut def, 200).expect("sample");
+    assert!(notes.is_empty(), "{notes:?}");
+    let shape = |def: &CatalogDef, t: &str| {
+        def.tables
+            .iter()
+            .find(|x| x.name == t)
+            .and_then(|x| x.columns.iter().find(|c| c.name == "doc"))
+            .and_then(|c| c.json.clone())
+    };
+    let evolve = shape(&def, "evolve").expect("evolve shape");
+    assert_eq!(evolve.sampled, 200);
+    assert!(evolve.path(&["old"]).is_some(), "{evolve:#?}");
+    assert!(evolve.path(&["new"]).is_some(), "{evolve:#?}");
+    assert!(!evolve.truncated());
+    let parted = shape(&def, "parted").expect("parted shape");
+    assert!(parted.path(&["first"]).is_some(), "{parted:#?}");
+    assert!(parted.path(&["second"]).is_some(), "{parted:#?}");
+    // Cut off below the depth limit: marked, and a path beyond it runs untyped.
+    let deeper = shape(&def, "deeper").expect("deeper shape");
+    assert_eq!(deeper.listed_depth, Some(8), "{deeper:#?}");
+    let out = live.run_def(
+        "deeper | derive v = doc.a.b.c.d.e.f.g.h.i.j | keep v",
+        def.clone(),
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("5".to_string())]]);
+    assert!(
+        out.observations.iter().any(|o| o.kind == "json_unchecked"),
+        "{:#?}",
+        out.observations
+    );
+    // A key at a level the sample walked whole is checked: a typo is refused.
+    let out = live.run_def("deeper | derive v = doc.a.bb | keep v", def.clone());
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    // A column whose sample takes too long gets no structure, and a note says so.
+    let mut def = introspect(&mut db, &live.schema, 0).expect("introspect");
+    let notes = sample_json_limited(&mut db, &live.schema, &mut def, 40000, 1).expect("sample");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("evolve.doc: no json structure: its sample took longer")),
+        "{notes:?}"
+    );
+    assert!(shape(&def, "evolve").is_none());
+    // The session's own time limit is back.
+    let r = db.query("SHOW statement_timeout").expect("show");
+    assert_eq!(r.rows[0][0].as_deref(), Some("0"));
+    let r = db.query("SHOW jit").expect("show");
+    assert_eq!(r.rows[0][0].as_deref(), Some("on"));
+}
+
+#[test]
+fn json_sampling_cuts_by_nodes_level_by_level_and_falls_back_to_the_first_rows() {
+    let Some(live) = Live::new("jsoncut", 1) else {
+        return;
+    };
+    // `wide`: 2000 values of 150 keys under `a` (more nodes than the sampler reads),
+    // and a number `n`; `sparse`: a value in 5% of the rows; `huge`: two million rows.
+    live.exec(
+        "CREATE TABLE wide (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO wide SELECT g, jsonb_build_object('n', 5, 'a', \
+           (SELECT jsonb_object_agg('k' || i, i) FROM generate_series(1, 150) i)) \
+           FROM generate_series(1, 2000) g; \
+         CREATE TABLE sparse (id int PRIMARY KEY, doc jsonb); \
+         INSERT INTO sparse SELECT g, CASE WHEN g % 20 = 0 THEN '{\"s\": 1}'::jsonb END \
+           FROM generate_series(1, 40000) g; \
+         CREATE TABLE huge (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO huge SELECT g, '{\"h\": 1}' FROM generate_series(1, 2000000) g; \
+         ANALYZE wide; ANALYZE sparse; ANALYZE huge",
+    );
+    let shape = |def: &CatalogDef, t: &str| {
+        def.tables
+            .iter()
+            .find(|x| x.name == t)
+            .and_then(|x| x.columns.iter().find(|c| c.name == "doc"))
+            .and_then(|c| c.json.clone())
+    };
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    let mut def = introspect(&mut db, &live.schema, 0).expect("introspect");
+    let notes = sample_json(&mut db, &live.schema, &mut def, 2000).expect("sample");
+    assert!(notes.is_empty(), "{notes:?}");
+    // The node limit cut the second level: the first is listed whole.
+    let wide = shape(&def, "wide").expect("wide");
+    assert_eq!(wide.listed_depth, Some(1), "{:?}", wide.listed_depth);
+    // A sparse column still gets as many values as asked for.
+    assert_eq!(shape(&def, "sparse").expect("sparse").sampled, 2000);
+    // Below the listed level: unchecked, and it runs.
+    let out = live.run_def(
+        "wide | filter doc.a.zzz is null | group : n = count()",
+        def.clone(),
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("2000".to_string())]]);
+    // Compared with no policy stated, a key that no row holds is null on every
+    // row: an error.
+    let out = live.run_def(
+        "wide | filter doc.a.zzz = '' | group : n = count()",
+        def.clone(),
+    );
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "all_null", "{out:#?}");
+    assert!(
+        out.failures[0].message.contains("all 2000 rows"),
+        "{:#?}",
+        out.failures
+    );
+    assert!(
+        out.observations.iter().any(|o| o.kind == "json_unchecked"),
+        "{:#?}",
+        out.observations
+    );
+    // At the listed level: checked. Below a number nothing can be.
+    let out = live.run_def(
+        "wide | filter doc.n.x is null | group : n = count()",
+        def.clone(),
+    );
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    let out = live.run_def(
+        "wide | filter doc.zz is null | group : n = count()",
+        def.clone(),
+    );
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    // A spread sample that takes too long: the rows as stored, with a note.
+    let mut def = introspect(&mut db, &live.schema, 0).expect("introspect");
+    def.tables.retain(|t| t.name == "huge");
+    let notes = sample_json_limited(&mut db, &live.schema, &mut def, 200, 10).expect("sample");
+    assert_eq!(
+        notes,
+        ["huge.doc: json structure from the first rows stored: a spread sample took longer than 10 ms"]
+    );
+    let huge = shape(&def, "huge").expect("huge");
+    assert_eq!(huge.sampled, 200);
+    assert!(huge.path(&["h"]).is_some());
+}
+
+// ---- checks from an analysis of silently wrong answers on json-heavy schemas ----
+
+/// Made-up tickets: `doc.kind` holds two strings over ten rows (a code list),
+/// `doc.title` one per row, `doc.owner.name` a nested string, `doc.extra` nothing.
+const TICKETS: &str = "CREATE TABLE ticket (id int PRIMARY KEY, w numeric, doc jsonb NOT NULL); \
+     INSERT INTO ticket SELECT g, CASE WHEN g > 6 THEN g END, jsonb_build_object( \
+       'kind', CASE WHEN g % 3 = 0 THEN 'feature' ELSE 'bug' END, \
+       'title', 'Ticket ' || g, 'owner', jsonb_build_object('name', 'Ann ' || g)) \
+     FROM generate_series(1, 10) g; ANALYZE ticket";
+
+#[test]
+fn the_catalog_lists_the_values_of_a_json_string_leaf_with_few_of_them() {
+    let Some(live) = Live::new("jsonvalues", 1) else {
+        return;
+    };
+    live.exec(TICKETS);
+    let def = live.read_catalog();
+    let doc = def
+        .tables
+        .iter()
+        .find(|t| t.name == "ticket")
+        .and_then(|t| t.columns.iter().find(|c| c.name == "doc"))
+        .and_then(|c| c.json.clone())
+        .expect("ticket.doc structure");
+    let values = |path: &[&str]| {
+        doc.paths
+            .iter()
+            .find(|p| p.path == path)
+            .unwrap_or_else(|| panic!("{path:?}: {:#?}", doc.paths))
+            .values
+            .clone()
+    };
+    assert_eq!(
+        values(&["kind"]),
+        Some(vec!["bug".to_string(), "feature".to_string()])
+    );
+    // One value per row is no code list.
+    assert_eq!(values(&["title"]), None);
+    assert_eq!(values(&["owner", "name"]), None);
+    // A literal that is not one of the listed values is an error naming them,
+    // read as a dotted path or with `->>`, in a filter or an aggregate's `where`.
+    for src in [
+        "ticket | filter doc.kind = 'Bug' | keep id",
+        "ticket | filter doc ->> 'kind' in ('bug', 'features') | keep id",
+        "ticket | group : n = count() where doc.kind = 'defect'",
+    ] {
+        let out = live.run_read(src);
+        assert_eq!(out.status, "rejected", "{src}: {out:#?}");
+        let d = &out.diagnostics[0];
+        assert_eq!(d.kind, "unknown_value", "{src}: {d:#?}");
+        assert!(d.message.contains("'bug', 'feature'"), "{}", d.message);
+    }
+    let out = live.run_read("ticket | filter doc.kind = 'bug' | group : n = count()");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows, [[Some("7".to_string())]]);
+    // A leaf with no list is looked up in the data: another case is reported.
+    let out = live.run_read("ticket | filter doc.title = 'ticket 3' | keep id");
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "value_spelling", "{out:#?}");
+    assert!(
+        out.failures[0].message.contains("'Ticket 3'"),
+        "{:#?}",
+        out.failures
+    );
+    let out = live.run_read("ticket | filter doc -> 'owner' ->> 'name' = 'ann 3' | keep id");
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "value_spelling", "{out:#?}");
+    let out = live.run_read("ticket | filter doc.title = 'Ticket 3' | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+#[test]
+fn a_literal_in_an_aggregates_where_is_spell_checked_against_the_data() {
+    let Some(live) = Live::new("aggspell", 1) else {
+        return;
+    };
+    let out = live.run("region | group : n = count() where name = 'north'");
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "value_spelling", "{out:#?}");
+    let out = live.run("region | group : n = count() where name = 'North'");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // In a sub-pipeline under `lacks`.
+    let out = live.run("store | filter lacks(sale | filter store.region.name = 'south') | keep id");
+    assert_eq!(out.status, "failed", "{out:#?}");
+}
+
+#[test]
+fn an_operand_null_on_every_row_is_an_error_even_when_nulls_are_observed() {
+    let Some(live) = Live::new("allnull", 1) else {
+        return;
+    };
+    live.exec(TICKETS);
+    // A key no value holds: null on all 10 rows.
+    let out = live.run_observed("ticket | filter (doc.extra ?? 'x') = 'x' | keep id");
+    // (`doc.extra` is not in the sample: written unchecked.)
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    let out =
+        live.run_observed("ticket | filter jsonb_extract_path_text(doc, 'extra') = 'x' | keep id");
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "all_null", "{out:#?}");
+    assert!(
+        out.failures[0].message.contains("all 10 rows"),
+        "{:#?}",
+        out.failures
+    );
+    assert!(
+        out.failures[0].fixes.iter().any(|f| f.contains("??")),
+        "{:#?}",
+        out.failures
+    );
+    // Null on some rows only: observed, as before.
+    let out = live.run_observed("ticket | filter w > 7 | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(
+        out.observations.iter().any(|o| o.kind == "null_policy"),
+        "{out:#?}"
+    );
+    // On every row that reaches it, but fewer than 5 of them: observed.
+    let out = live.run_observed("ticket | filter id <= 4 | filter w > 7 | keep id");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // On the 6 rows that reach it.
+    let out = live.run_observed("ticket | filter id <= 6 | filter w > 7 | keep id");
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "all_null", "{out:#?}");
+    // An answer that is null itself is no error.
+    let out = live.run_observed("ticket | filter id <= 6 | keep id, w");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // A stated policy is the program's answer for the nulls, and a null the
+    // program makes itself is not the data's.
+    for src in [
+        "ticket | filter id <= 6 | derive x = (w ?? 0) + 1 | keep id, x",
+        "ticket | filter (jsonb_extract_path_text(doc, 'extra') ?? 'x') = 'x' | keep id",
+        "ticket | derive big = (case when id > 50 then 1 end) ?? 0 | group : n = sum(big)",
+        "ticket | derive y = case when id > 50 then 1 end | filter y = 1 | group : n = count()",
+        "ticket | filter id <= 6 | group : m = max(w) nulls: skip",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
+}
+
+#[test]
+fn rows_that_reach_a_cases_else_only_because_a_tested_value_is_null_are_an_error() {
+    let Some(live) = Live::new("casenull", 1) else {
+        return;
+    };
+    live.exec(TICKETS);
+    // `w` is null on rows 1-6: they get 'low', written for w <= 7.
+    let out = live.run_observed(
+        "ticket | derive b = case when w > 8 then 'high' when w > 7 then 'mid' else 'low' end | keep id, b",
+    );
+    assert_eq!(out.status, "failed", "{out:#?}");
+    let f = &out.failures[0];
+    assert_eq!(f.kind, "case_null_else", "{f:#?}");
+    assert_eq!(f.rows, 6, "{f:#?}");
+    assert!(f.message.contains("`'low'`"), "{}", f.message);
+    assert!(
+        f.fixes.iter().any(|x| x.contains("when w is null then")),
+        "{:?}",
+        f.fixes
+    );
+    // No `else`: the null a case gives.
+    let out = live.run_observed(
+        "ticket | derive b = case when w > 8 then 'high' when w > 7 then 'mid' end | keep id, b",
+    );
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "case_null_else", "{out:#?}");
+    // One `when`: the `else` is "not that", which a null usually is meant to be.
+    let out =
+        live.run_observed("ticket | derive b = case when w > 8 then 1 else 0 end | keep id, b");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // Said where those rows go, defaulted, or left out before: no error.
+    for src in [
+        "ticket | derive b = case when w is null then 'none' when w > 8 then 'high' else 'low' end | keep id, b",
+        "ticket | derive b = case when (w ?? 0) > 8 then 'high' when (w ?? 0) > 7 then 'mid' else 'low' end | keep id, b",
+        "ticket | filter w is not null | derive b = case when w > 8 then 'high' when w > 7 then 'mid' else 'low' end | keep id, b",
+        // Every row matches a `when`: the null ones never reach the `else`.
+        "ticket | derive b = case when id > 0 then 'all' when w > 8 then 'high' else 'low' end | keep id, b",
+        // The `when`s cover every value, so only the null rows reach the `else`:
+        // it was written for them.
+        "ticket | derive b = case when w > 8 then 'big' when w <= 8 then 'small' else 'none' end | keep id, b",
+        "ticket | derive b = case when w > 8 then 'big' when w <= 8 then 'small' end | keep id, b",
+        // The filter drops the null rows anyway.
+        "ticket | filter w > 0 and (case when w > 8 then 'high' when w > 7 then 'mid' else 'low' end) = 'low' | keep id",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
+}
+
+#[test]
+fn a_json_value_listing_that_runs_out_of_time_keeps_no_partial_list() {
+    let Some(live) = Live::new("jsonvaltime", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE many (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO many SELECT g, jsonb_build_object('kind', 'k' || (g % 3)) \
+           FROM generate_series(1, 300000) g; ANALYZE many",
+    );
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    let mut def = introspect(&mut db, &live.schema, 0).expect("introspect");
+    sample_json(&mut db, &live.schema, &mut def, 200).expect("sample");
+    let paths = |def: &CatalogDef| {
+        def.tables
+            .iter()
+            .find(|t| t.name == "many")
+            .and_then(|t| t.columns.iter().find(|c| c.name == "doc"))
+            .and_then(|c| c.json.clone())
+            .expect("many.doc structure")
+            .paths
+    };
+    assert_eq!(paths(&def)[0].path, ["kind"]);
+    // 1 ms is not enough to read 300,000 documents: no list, and a note.
+    let mut short = def.clone();
+    let notes = list_json_values_limited(&mut db, &live.schema, &mut short, 20, 1).expect("values");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("many.doc: no json values: reading them took longer")),
+        "{notes:?}"
+    );
+    assert!(paths(&short).iter().all(|p| p.values.is_none()));
+    // The session's own time limit is back.
+    let r = db.query("SHOW statement_timeout").expect("show");
+    assert_eq!(r.rows[0][0].as_deref(), Some("0"));
+    // With time, the whole list.
+    list_json_values(&mut db, &live.schema, &mut def, 20).expect("values");
+    assert_eq!(
+        paths(&def)[0].values,
+        Some(vec!["k0".to_string(), "k1".to_string(), "k2".to_string()])
+    );
+}
+
+#[test]
+fn an_array_or_object_compared_with_json_text_matches_however_the_text_is_spaced() {
+    let Some(live) = Live::new("jsoneq", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE bag (id int PRIMARY KEY, doc jsonb NOT NULL, raw json NOT NULL); \
+         INSERT INTO bag SELECT g, jsonb_build_object('tags', CASE WHEN g % 2 = 0 THEN '[]'::jsonb \
+           ELSE '[\"a\", \"b\"]'::jsonb END, 'meta', jsonb_build_object('a', g, 'b', 'x')), \
+           json_build_object('tags', CASE WHEN g % 2 = 0 THEN '[]'::json ELSE '[\"a\",\"b\"]'::json END) \
+         FROM generate_series(1, 10) g; ANALYZE bag",
+    );
+    let count = |src: &str| {
+        let out = live.run_read(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        out.rows[0][0].clone()
+    };
+    let five = Some("5".to_string());
+    assert_eq!(
+        count("bag | filter doc.tags = '[\"a\",\"b\"]' | group : n = count()"),
+        five
+    );
+    assert_eq!(
+        count("bag | filter doc.tags = '[ ]' | group : n = count()"),
+        five
+    );
+    assert_eq!(
+        count("bag | filter raw.tags = '[\"a\", \"b\"]' | group : n = count()"),
+        five
+    );
+    assert_eq!(
+        count("bag | filter doc.tags in ('[]', '[\"a\",\"b\"]') | group : n = count()"),
+        Some("10".to_string())
+    );
+    assert_eq!(
+        count("bag | filter doc.meta = '{\"b\": \"x\", \"a\": 3}' | group : n = count()"),
+        Some("1".to_string())
+    );
+    let out = live.run_read("bag | filter doc.tags = '[a' | group : n = count()");
+    assert_eq!(out.status, "rejected", "{out:#?}");
+}
+
+#[test]
+fn a_json_text_comparison_reads_a_field_that_some_rows_hold_as_a_string() {
+    let Some(live) = Live::new("jsonmix", 1) else {
+        return;
+    };
+    // Sampled as arrays and objects; one row, excluded by the other conjunct,
+    // holds plain strings there (`"[]"` is a string, not an empty array).
+    live.exec(
+        "CREATE TABLE box (id int PRIMARY KEY, kind text NOT NULL, doc jsonb NOT NULL); \
+         INSERT INTO box SELECT g, 'a', jsonb_build_object('tags', CASE WHEN g % 2 = 0 THEN '[]'::jsonb \
+           ELSE '[\"x\"]'::jsonb END, 'label', jsonb_build_object('c', g)) FROM generate_series(1, 10) g; \
+         ANALYZE box",
+    );
+    // The catalog is read before the row comes.
+    let def = live.read_catalog();
+    live.exec("INSERT INTO box VALUES (11, 'b', '{\"tags\": \"[]\", \"label\": \"plain\"}')");
+    let count = |src: &str| {
+        let out = live.run_def(src, def.clone());
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        out.rows[0][0].clone()
+    };
+    let five = Some("5".to_string());
+    assert_eq!(
+        count("box | filter doc.tags = '[]' | group : n = count()"),
+        five
+    );
+    assert_eq!(
+        count("box | filter doc ->> 'tags' = '[]' | group : n = count()"),
+        five
+    );
+    assert_eq!(
+        count("box | filter kind = 'a' and doc.label = '{\"c\": 3}' | group : n = count()"),
+        Some("1".to_string())
+    );
+}
+
+#[test]
+fn a_json_null_is_a_null_beside_json_text_and_in_a_group() {
+    let Some(live) = Live::new("jsonnull", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE kit (id int PRIMARY KEY, doc jsonb NOT NULL); \
+         INSERT INTO kit SELECT g, jsonb_build_object('tags', CASE WHEN g % 2 = 0 THEN '[]'::jsonb \
+           ELSE '[\"x\"]'::jsonb END, 'label', CASE WHEN g % 3 = 0 THEN jsonb_build_object('c', 'blue') \
+           ELSE jsonb_build_object('c', 'red') END) FROM generate_series(1, 10) g; ANALYZE kit",
+    );
+    // Read before the rows that hold json null, no key, or a plain value come.
+    let def = live.read_catalog();
+    live.exec(
+        "INSERT INTO kit VALUES (11, '{\"tags\": null, \"label\": null}'), (12, '{}'), \
+         (13, '{\"tags\": \"[]\", \"label\": \"plain\"}')",
+    );
+    let rows = |src: &str| {
+        let out = live.run_def_observed(src, def.clone());
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        out.rows
+    };
+    let one = |src: &str| rows(src)[0][0].clone();
+    // 5 arrays, and the json null and missing key take the default.
+    assert_eq!(
+        one("kit | filter (doc.tags ?? '[]') = '[]' | group : n = count()"),
+        Some("7".into())
+    );
+    // A json null is not unequal: it is unknown, as a missing key is.
+    assert_eq!(
+        one("kit | filter doc.tags != '[]' | group : n = count()"),
+        Some("6".into())
+    );
+    assert_eq!(
+        one("kit | filter doc.label != '{\"c\": \"red\"}' | group : n = count()"),
+        Some("4".into())
+    );
+    // The string "[]" is a group of its own.
+    let got = rows("kit | group t = doc.tags ?? '[]' : n = count() | sort t");
+    assert_eq!(got.len(), 3, "{got:?}");
+}
+
+#[test]
+fn a_mixed_json_path_reads_strings_as_text_and_objects_as_json() {
+    let Some(live) = Live::new("jsonmixed", 1) else {
+        return;
+    };
+    // Objects and plain values at `label`, sampled together, in a jsonb and a
+    // json column (stored with its own spacing).
+    live.exec(
+        "CREATE TABLE thing (id int PRIMARY KEY, doc jsonb NOT NULL, raw json NOT NULL); \
+         INSERT INTO thing SELECT g, jsonb_build_object('label', CASE WHEN g % 3 = 0 \
+           THEN jsonb_build_object('color', 'blue') ELSE jsonb_build_object('color', 'red') END), \
+           CASE WHEN g % 2 = 0 THEN '{\"label\" : {\"color\" : \"red\"}}'::json \
+           ELSE '{\"label\":{\"color\":\"red\"}}'::json END \
+         FROM generate_series(1, 9) g; \
+         INSERT INTO thing VALUES (10, '{\"label\": \"red\"}', '{\"label\": \"red\"}'), \
+           (11, '{\"label\": 5}', '{\"label\": 5}'), (12, '{\"label\": null}', '{}'), (13, '{}', '{}'); \
+         ANALYZE thing",
+    );
+    let def = live.read_catalog();
+    let out = live.run_def_observed(
+        "thing | filter doc.label = '{\"color\": \"red\"}' | group : n = count()",
+        def.clone(),
+    );
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    let rows = |src: &str| {
+        let out = live.run_def_observed(src, def.clone());
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        out.rows
+    };
+    // Six red objects compared as json; the string "red" is not one.
+    assert_eq!(
+        rows("thing | filter doc -> 'label' = '{\"color\": \"red\"}' | group : n = count()")[0][0],
+        Some("6".into())
+    );
+    // The string reads as text, through `??` too.
+    let got = rows("thing | filter id = 10 | derive l = doc.label ?? '[]' | keep l");
+    assert_eq!(got[0][0], Some("red".into()));
+    assert_eq!(
+        rows("thing | filter (doc.label ?? '[]') = 'red' | group : n = count()")[0][0],
+        Some("1".into())
+    );
+}
+
+#[test]
+fn a_json_column_reads_its_stored_text_and_the_text_fix_reaches_json_looking_strings() {
+    let Some(live) = Live::new("jsontext", 1) else {
+        return;
+    };
+    // A json (not jsonb) column keeps numbers as written; `label` holds objects
+    // and strings, one of which looks like an array.
+    live.exec(
+        "CREATE TABLE doc (id int PRIMARY KEY, j json NOT NULL); \
+         INSERT INTO doc VALUES \
+           (1, '{\"code\": 1e3, \"v\": 1E-2, \"label\": {\"color\": \"red\"}}'), \
+           (2, '{\"code\": \"A7\", \"v\": 2, \"label\": \"red\"}'), \
+           (3, '{\"code\": 12, \"v\": 3, \"label\": \"[1]\"}'), \
+           (4, '{\"code\": 5, \"v\": 4, \"label\": {\"color\": \"blue\"}}'); ANALYZE doc",
+    );
+    let def = live.read_catalog();
+    let one = |src: &str| {
+        let out = live.run_def_observed(src, def.clone());
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        out.rows[0][0].clone()
+    };
+    let n1 = Some("1".to_string());
+    assert_eq!(one("doc | filter j.code = '1e3' | group : n = count()"), n1);
+    assert_eq!(
+        one("doc | filter j.v || '' like '1E%' | group : n = count()"),
+        n1
+    );
+    // The dotted path beside json-looking text is ambiguous; `->>` is the text,
+    // and reaches the string "[1]"; `->` is the json value.
+    let out = live.run_def_observed(
+        "doc | filter j.label = '[1]' | group : n = count()",
+        def.clone(),
+    );
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    assert_eq!(
+        one("doc | filter j ->> 'label' = '[1]' | group : n = count()"),
+        n1
+    );
+    assert_eq!(
+        one("doc | filter j -> 'label' = '{\"color\":\"red\"}' | group : n = count()"),
+        n1
+    );
+}
+
+#[test]
+fn json_column_probes_fixes_and_grouped_objects_read_the_rows_the_program_does() {
+    let Some(live) = Live::new("jsonprobe", 1) else {
+        return;
+    };
+    // A json (not jsonb) column: 30 names, too many to list; `label` holds
+    // objects and strings, one of which looks like an array; `o` is always an
+    // object. A row added after the catalog was read holds a number jsonb cannot.
+    live.exec(
+        "CREATE TABLE item (id int PRIMARY KEY, doc json NOT NULL); \
+         INSERT INTO item SELECT g, json_build_object('name', 'Part ' || g, \
+           'label', CASE WHEN g = 3 THEN '[1]' ELSE 'red' END, 'o', json_build_object('a', g % 2)) \
+           FROM generate_series(1, 30) g; \
+         INSERT INTO item VALUES (31, '{\"name\": \"Part 31\", \
+           \"label\": {\"color\": \"red\"}, \"o\": {\"a\": 0}}'); ANALYZE item",
+    );
+    let def = live.read_catalog();
+    live.exec(
+        "INSERT INTO item VALUES (32, '{\"name\": \"Part 32\", \"big\": 1e200000, \
+           \"label\": \"red\", \"o\": {\"a\": 0}}')",
+    );
+    // The value probe reads the json column as json: the huge number elsewhere in
+    // a row does not stop it.
+    let out = live.run_def_observed("item | filter doc.name = 'part 7' | keep id", def.clone());
+    assert_eq!(out.status, "failed", "{out:#?}");
+    assert_eq!(out.failures[0].kind, "value_spelling", "{out:#?}");
+    assert!(
+        out.failures[0].message.contains("'Part 7'"),
+        "{:#?}",
+        out.failures
+    );
+    // The fix for a mixed path inside a sub-pipeline reads the sub-pipeline's
+    // row: applied, it gives every row (the label of item 3 is the text '[1]').
+    let src = "item | filter scalar(item as i | filter i.id = 3 | keep i.doc.label) = '[1]' | group : n = count()";
+    let out = live.run_def_observed(src, def.clone());
+    assert_eq!(out.status, "rejected", "{out:#?}");
+    let fix = &out.diagnostics[0].fixes[1];
+    let expr = fix.split('`').nth(1).expect("fix text");
+    let fixed = format!("item | filter {expr} | group : n = count()");
+    let out = live.run_def_observed(&fixed, def.clone());
+    assert_eq!(out.status, "ok", "{fixed}: {out:#?}");
+    assert_eq!(out.rows, [[Some("32".to_string())]], "{fixed}");
+    // A key grouped by an object's json value compares with json text as json.
+    let out = live.run_def_observed(
+        "item | group o = doc.o : n = count() | filter o = '{\"a\":1}'",
+        def,
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [[Some("{\"a\": 1}".to_string()), Some("15".to_string())]]
+    );
+}
+
+/// Shelves (the six top-level ones hold only sub-shelves), the twelve products
+/// on them, and ten order lines of each: half the lines of products 1, 5 and 9
+/// are from February (15 lines), the other 105 from January, so every product
+/// was ordered in January and nine of them only then. No line has a discount.
+const SHELVES: &str = "CREATE TABLE shelf (id int PRIMARY KEY, name text NOT NULL, parent_id int REFERENCES shelf); \
+     CREATE TABLE product (id int PRIMARY KEY, shelf_id int NOT NULL REFERENCES shelf); \
+     CREATE TABLE line (id int PRIMARY KEY, product_id int NOT NULL REFERENCES product, qty int NOT NULL, placed date NOT NULL, discount numeric); \
+     INSERT INTO shelf SELECT g, 'top ' || g, NULL FROM generate_series(1, 6) g; \
+     INSERT INTO shelf SELECT 10 + g, 'sub ' || g, g FROM generate_series(1, 6) g; \
+     INSERT INTO product SELECT g, 10 + (g % 6) + 1 FROM generate_series(1, 12) g; \
+     INSERT INTO line SELECT g, (g % 12) + 1, 1 + g % 3, \
+       CASE WHEN g % 8 = 0 THEN date '2025-02-10' ELSE date '2025-01-10' END + (g % 9), NULL \
+     FROM generate_series(1, 120) g; ANALYZE shelf; ANALYZE product; ANALYZE line";
+
+const JAN: &str = "placed >= date '2025-01-01' and placed < date '2025-02-01'";
+const FEB: &str = "placed >= date '2025-02-01' and placed < date '2025-03-01'";
+
+#[test]
+fn an_aggregates_where_that_no_row_it_reads_meets_is_an_error() {
+    let Some(live) = Live::new("wherenever", 1) else {
+        return;
+    };
+    live.exec(SHELVES);
+    // The filter keeps January's lines; the aggregate counts February's. The
+    // answer would be all twelve products, three of which were ordered in
+    // February too.
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} | group product_id : feb = count() where {FEB} | filter feb = 0 | keep product_id"
+    ));
+    assert_eq!(out.status, "failed", "{out:#?}");
+    let f = &out.failures[0];
+    assert_eq!(f.kind, "where_never_true", "{f:#?}");
+    // The groups returned that have rows the condition is true on, of those returned.
+    assert_eq!((f.rows, f.of), (3, Some(12)), "{f:#?}");
+    assert!(
+        f.message.ends_with(
+            "without that filter, 3 of the 12 groups have 15 rows the condition is true on"
+        ),
+        "{}",
+        f.message
+    );
+    // A sum is null there.
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} | group product_id : q = sum(qty) where {FEB} | keep product_id, q"
+    ));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0].message.contains(&format!(
+            "so `sum(qty) where {FEB}` is null in every group; without that filter, 3 of the 12 groups have 15 rows"
+        )),
+        "{out:#?}"
+    );
+    // One group returned with such rows is enough: product 9 has five
+    // February lines.
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} and product_id = 9 | group product_id : feb = count() where {FEB} | keep product_id, feb"
+    ));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("its one group has 5 rows the condition is true on"),
+        "{out:#?}"
+    );
+    // Products ordered in January and not in February, asked of each product.
+    let out = live.run_observed(&format!(
+        "product | filter has(line | filter {JAN}) and lacks(line | filter {FEB}) | keep id"
+    ));
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows.len(), 9, "{out:#?}");
+    // Every aggregate reads every row: the condition is true on some.
+    let out = live.run_observed(&format!(
+        "line | group product_id : jan = count() where {JAN}, feb = count() where {FEB} | filter jan > 0 and feb = 0 | keep product_id"
+    ));
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows.len(), 9, "{out:#?}");
+    // Not checked: a condition on a column the filter does not test (one line
+    // has id 8), one group, a condition the filter contradicts that no line
+    // meets anyway (no line is from June: the zeros are right), a product
+    // without February lines, or a per-row aggregate, which reads each row's
+    // lines whatever the filters.
+    for src in [
+        format!("line | filter {JAN} | group product_id : last = count() where id = 8 | keep product_id, last"),
+        format!("line | filter {JAN} and product_id = 2 | group product_id : feb = count() where {FEB} | keep product_id, feb"),
+        format!("line | filter {JAN} | group : feb = count() where {FEB}"),
+        format!("line | filter {JAN} | group product_id : june = count() where placed > date '2025-06-01' | keep product_id, june"),
+        format!("product | filter has(line | filter {JAN}) | derive feb = count(line where {FEB}) | keep id, feb"),
+    ] {
+        let out = live.run_observed(&src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
+}
+
+/// The `all_fallback` note of an answer, if any.
+fn fallback_note(out: &RunOutput) -> Option<&pipette::run::Observation> {
+    out.observations.iter().find(|o| o.kind == "all_fallback")
+}
+
+#[test]
+fn an_answer_column_that_is_an_aggregates_fallback_in_every_row_is_a_note() {
+    let Some(live) = Live::new("allfallback", 1) else {
+        return;
+    };
+    live.exec(SHELVES);
+    // Products sit on the sub-shelves only, so a top shelf's own products sum to
+    // null: every row takes the default. The same numbers come from a filter
+    // that keeps the rows with none, which is a correct answer: a note.
+    let out = live.run_observed(
+        "shelf | filter parent_id is null | derive units = sum(product.line.qty) ?? 0 | keep name, units",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let f = fallback_note(&out).expect("all_fallback note");
+    assert!(
+        f.message.contains("any of the 6 rows here") && f.message.contains("a note"),
+        "{}",
+        f.message
+    );
+    // A group's aggregate reads its group's rows: a discount null on all of
+    // them is the right rows with an empty column, the stated policy's case.
+    let out =
+        live.run_observed("line | group product_id : d = sum(discount) ?? 0 | keep product_id, d");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(fallback_note(&out).is_none(), "{out:#?}");
+    // When the aggregate's `where` is true on no row, that is the error.
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} | group product_id : feb = (sum(qty) where {FEB}) ?? 0 | keep product_id, feb"
+    ));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    // On a join's right side: the answer is the left side's one row.
+    let out = live.run_observed(
+        "shelf | filter id = 11 | join (shelf | filter parent_id is null | derive units = sum(product.line.qty) ?? 0) via parent | keep units",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows.len(), 1, "{out:#?}");
+    assert!(fallback_note(&out).is_none(), "{out:#?}");
+    // The answer the question meant: the sub-shelves' products too.
+    let out = live.run_observed(
+        "shelf | filter parent_id is null \
+         | derive own = sum(product.line.qty) ?? 0, below = sum(shelf_by_parent.product.line.qty) ?? 0 \
+         | derive units = own + below | keep name, units",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(
+        out.rows.iter().any(|r| r[1].as_deref() != Some("0")),
+        "{out:#?}"
+    );
+    // Some rows have a value, too few rows, or the value itself: no such note.
+    for src in [
+        "shelf | derive units = sum(product.line.qty) ?? 0 | keep name, units",
+        "shelf | filter parent_id is null and id <= 2 | derive units = sum(product.line.qty) ?? 0 | keep name, units",
+        "shelf | filter parent_id is null | derive units = 0 | keep name, units",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        assert!(fallback_note(&out).is_none(), "{src}: {out:#?}");
+    }
+}
+
+/// Areas 1 to 3 have shops, 4 to 9 none. Every shop has four purchases; ten
+/// shops are in Lyon; shops 1 to 30 belong to a chain; a purchase's discount
+/// is 0 on a fifth of them. (The tables of `DATA` are named otherwise.)
+const STORES: &str = "CREATE TABLE area (id int PRIMARY KEY, name text NOT NULL); \
+     CREATE TABLE chain (id int PRIMARY KEY, name text NOT NULL); \
+     CREATE TABLE shop (id int PRIMARY KEY, area_id int NOT NULL REFERENCES area, chain_id int REFERENCES chain, city text NOT NULL, opened date NOT NULL); \
+     CREATE TABLE purchase (id int PRIMARY KEY, shop_id int NOT NULL REFERENCES shop, amount int NOT NULL, discount int NOT NULL, sold_on date NOT NULL); \
+     INSERT INTO area SELECT g, 'area ' || g FROM generate_series(1, 9) g; \
+     INSERT INTO chain SELECT g, 'chain ' || g FROM generate_series(1, 3) g; \
+     INSERT INTO shop SELECT g, 1 + g % 3, CASE WHEN g <= 30 THEN 1 + g % 3 END, \
+       CASE WHEN g <= 10 THEN 'Lyon' ELSE 'Paris' END, date '2020-01-01' + g FROM generate_series(1, 60) g; \
+     INSERT INTO purchase SELECT g, 1 + g % 60, 1 + g % 7, g % 5, date '2025-01-01' + g % 30 FROM generate_series(1, 240) g; \
+     ANALYZE area; ANALYZE chain; ANALYZE shop; ANALYZE purchase";
+
+#[test]
+fn where_never_true_leaves_alone_what_it_cannot_count_fairly() {
+    let Some(live) = Live::new("wntfair", 1) else {
+        return;
+    };
+    live.exec(STORES);
+    for src in [
+        // The condition reads a per-row aggregate, whose join holds only the
+        // rows the filter keeps: before the filter the others would read 0.
+        "shop | filter city = 'Lyon' | derive n = count(purchase) | group area_id : idle = count() where n = 0",
+        "shop | filter city = 'Lyon' | derive spent = sum(purchase.amount) ?? 0 | group area_id : low = count() where spent < 1",
+        // A condition that raises on rows the filter removed: the check is
+        // skipped, and the answer returned. (A shop's purchases share one
+        // discount, so by shop the filter keeps whole groups and nothing raises.)
+        "purchase | filter discount <> 0 | group amount : n = count(), huge = count() where 100 / discount > 1000",
+        "purchase | filter discount <> 0 | group shop_id : n = count(), huge = count() where 100 / discount > 1000",
+        // No filter written before the group: the group's own conditions (a
+        // key through a relationship that may be missing, `nulls: drop`) are not filters.
+        "shop | group chain.name : n = count(), late = count() where opened > date '2020-01-31'",
+        "shop | group chain_id nulls: drop : n = count(), late = count() where opened > date '2020-01-31'",
+        // With one, the rows before it still meet the group's own conditions:
+        // no shop of a chain opened after January.
+        "shop | filter area_id <> 3 | group chain.name : n = count(), late = count() where opened > date '2020-01-31'",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
+    let out = live.run_observed(
+        "purchase | filter discount <> 0 | group amount : n = count(), huge = count() where discount = 0 and 100 / discount > 1000",
+    );
+    assert!(
+        out.observations
+            .iter()
+            .any(|o| o.kind == "probe_skipped" && o.message.contains("where_never_true")),
+        "{out:#?}"
+    );
+    // One group: said so.
+    live.exec(SHELVES);
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} | group y = date_part('year', placed) : feb = count() where {FEB}"
+    ));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("is 0 in every group; without that filter, its one group has 15 rows the condition is true on"),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn all_fallback_notes_a_path_that_reaches_no_row_on_every_row_returned() {
+    let Some(live) = Live::new("affair", 1) else {
+        return;
+    };
+    live.exec(STORES);
+    // Areas 4 to 9 have no shops: their sums take the default on every row.
+    for src in [
+        "area | filter id > 3 | derive s = sum(shop.purchase.amount) ?? 0 | keep id, s",
+        // Through a plain copy, and on a second default written the same way.
+        "area | filter id > 3 | derive s = sum(shop.purchase.amount) ?? 0 | derive t = s | keep id, t",
+        "area | filter id > 3 | derive a = sum(shop.purchase.amount) ?? 0, b = sum(shop.purchase.amount) ?? 0 | keep id, b",
+        // A group of one row per area.
+        "area | filter id > 3 | group id : s = sum(shop.purchase.amount) ?? 0",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        assert_eq!(out.rows.len(), 6, "{src}: {out:#?}");
+        let n = fallback_note(&out).expect("all_fallback note");
+        assert!(n.message.contains("of the 6 "), "{src}: {out:#?}");
+    }
+    // Four rows: fewer than it takes to say.
+    let out = live.run_observed(
+        "area | filter id > 5 | derive s = sum(shop.purchase.amount) ?? 0 | keep id, s",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(fallback_note(&out).is_none(), "{out:#?}");
+    // The filter kept the areas without shops: their zeros are the answer, and
+    // no note says otherwise, also in a group of one row per area.
+    for src in [
+        "area | filter lacks(shop) | derive revenue = sum(shop.purchase.amount) ?? 0 | keep name, revenue",
+        "area | filter lacks(shop) | group id : revenue = sum(shop.purchase.amount) ?? 0",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        assert_eq!(out.rows.len(), 6, "{src}: {out:#?}");
+        assert!(fallback_note(&out).is_none(), "{src}: {out:#?}");
+    }
+    for src in [
+        // The default is not a literal: the column is not one value.
+        "shop | derive last = max(purchase.sold_on where amount > 1000) ?? opened | keep id, last",
+        "shop | derive last = coalesce(max(purchase.sold_on where amount > 1000), max(purchase.sold_on)) | keep id, last",
+        "area | filter id > 3 | derive s = coalesce(sum(shop.purchase.amount), 0, 1) | keep id, s",
+        // A later filter returns fewer rows than the default was counted on.
+        "area | filter id > 3 | derive s = sum(shop.purchase.amount) ?? 0 | filter id <= 5 | keep id, s",
+        // Rows were read: their values are null, or too few for the aggregate.
+        "shop | derive big = sum(purchase.amount where amount > 1000) ?? 0 | keep id, big",
+        "shop | derive sd = stddev_samp(purchase.amount where discount = 0 and amount = 1) ?? 0 | keep id, sd",
+        "purchase | group id : sd = stddev_samp(amount) ?? 0",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
+}
+
+#[test]
+fn where_never_true_counts_the_rows_of_the_groups_the_filters_kept() {
+    let Some(live) = Live::new("wntgroups", 1) else {
+        return;
+    };
+    live.exec(SHELVES);
+    for src in [
+        // The products kept have no February line at all: their 0 is the data's.
+        format!("line | filter {JAN} and product_id not in (1, 5, 9) | group product_id : feb = count() where {FEB} | filter feb = 0 | keep product_id"),
+        // Filters that choose whole groups.
+        format!("line | filter product_id in (2, 4, 6, 8, 10, 12) | group product_id : lines = count(), feb = count() where {FEB} | keep product_id, lines, feb"),
+        format!("line | filter product.shelf_id in (11, 13, 15) | group product_id : lines = count(), feb = count() where {FEB} | keep product_id, lines, feb"),
+        // An aggregate nothing reads.
+        format!("line | filter {JAN} | group product_id : n = count(), feb = count() where {FEB} | keep product_id, n"),
+    ] {
+        let out = live.run_observed(&src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} and product_id not in (1, 5, 9) | group product_id : feb = count() where {FEB} | filter feb = 0 | keep product_id"
+    ));
+    assert_eq!(out.rows.len(), 9, "{out:#?}");
+}
+
+/// Forty events in four kinds: kinds 1 and 2 have `v` 5 and a `w`, kinds 3
+/// and 4 have `v` 1 and no `w`.
+const EV: &str = "CREATE TABLE ev (id int PRIMARY KEY, k int NOT NULL, v int NOT NULL, w int); \
+     INSERT INTO ev SELECT g, 1 + g % 4, CASE WHEN 1 + g % 4 IN (1, 2) THEN 5 ELSE 1 END, \
+       CASE WHEN 1 + g % 4 IN (1, 2) THEN g END FROM generate_series(1, 40) g; ANALYZE ev";
+
+#[test]
+fn a_groups_null_probe_reads_the_groups_the_answer_returns() {
+    let Some(live) = Live::new("groupnulls", 1) else {
+        return;
+    };
+    live.exec(EV);
+    let def = live.read_catalog();
+    // Kinds 3 and 4 have no `w`: their `hi` is null.
+    let out = live.run_def(
+        "ev | group k : hi = max(w) nulls: skip > 30 | keep k, hi",
+        def.clone(),
+    );
+    assert_eq!(failed_kinds(&out), ["null_effect"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .starts_with("2 of 4 groups are null here"),
+        "{out:#?}"
+    );
+    // A filter after the group (SQL's HAVING) drops those groups; a value that
+    // raises on them (a division by their count of 0) is never computed.
+    for src in [
+        "ev | group k : n = count() where v > 2, hi = max(w) nulls: skip > 30 | filter n > 0 | keep k, hi",
+        "ev | group k : n = count() where v > 2, hi = sum(v) / (count() where v > 2) + max(w) nulls: skip > 0 | filter n > 0 | keep k, hi",
+    ] {
+        let out = live.run_def(src, def.clone());
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        assert_eq!(out.rows.len(), 2, "{src}: {out:#?}");
+    }
+    // With no stage after it, the division is the answer's, and raises there;
+    // the probe, which raises first, is skipped and does not end the run.
+    let out = live.run_def(
+        "ev | group k : hi = sum(v) / (count() where v > 2) + max(w) nulls: skip > 0 | keep k, hi",
+        def,
+    );
+    assert_eq!(out.status, "error", "{out:#?}");
+    assert!(
+        out.error
+            .as_deref()
+            .is_some_and(|e| !e.starts_with("probe")),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn where_never_true_needs_a_filter_on_what_its_condition_reads() {
+    let Some(live) = Live::new("wntoverlap", 1) else {
+        return;
+    };
+    live.exec(STORES);
+    // Shops 1 to 10 are in Lyon and all belong to a chain, while half of all
+    // shops belong to none: a rule of the data ties the city to the chain, and
+    // the zeros are right. The filter tests the city, the condition the chain.
+    let out = live.run_observed(
+        "shop | filter city = 'Lyon' | group area_id : n = count(), unchained = count() where chain_id is null",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(
+        out.rows.iter().all(|r| r[2].as_deref() == Some("0")),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn where_never_true_reads_the_groups_the_answer_returns() {
+    let Some(live) = Live::new("wnthaving", 1) else {
+        return;
+    };
+    live.exec(SHELVES);
+    let head = format!(
+        "line | filter {JAN} | group product_id : jan = count(), feb = count() where {FEB}"
+    );
+    // A later filter on the groups (SQL's HAVING) that leaves only products
+    // with no February line: the zeros are right.
+    let out = live.run_observed(&format!(
+        "{head} | filter product_id not in (1, 5, 9) | keep product_id, jan, feb"
+    ));
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(
+        !out.observations
+            .iter()
+            .any(|o| o.kind == "where_never_true"),
+        "{out:#?}"
+    );
+    // One that keeps them all, the trap's, counts the groups it returns.
+    let out = live.run_observed(&format!("{head} | filter feb = 0 | keep product_id"));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("3 of the 12 groups have 15 rows the condition is true on"),
+        "{out:#?}"
+    );
+    let out = live.run_observed(&format!(
+        "{head} | filter feb = 0 and product_id <= 6 | keep product_id"
+    ));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("2 of the 6 groups have 10 rows the condition is true on"),
+        "{out:#?}"
+    );
+    // A stage that is not a filter on the groups: a note.
+    let out = live.run_observed(&format!(
+        "{head} | take 3 by product_id desc | keep product_id, jan, feb"
+    ));
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(
+        out.observations
+            .iter()
+            .any(|o| o.kind == "where_never_true"
+                && o.message.contains("before the stages after it")),
+        "{out:#?}"
+    );
+}
+
+/// Thirty rows with no `k`, `v` 1 to 30, and nine each in groups 'a' and 'b',
+/// `v` 1 to 9.
+const NK: &str = "CREATE TABLE nk (id int PRIMARY KEY, k text, v int NOT NULL); \
+     INSERT INTO nk SELECT g, NULL, g FROM generate_series(1, 30) g; \
+     INSERT INTO nk SELECT 100 + g, 'a', g FROM generate_series(1, 9) g; \
+     INSERT INTO nk SELECT 200 + g, 'b', g FROM generate_series(1, 9) g; ANALYZE nk";
+
+#[test]
+fn where_never_true_counts_the_group_of_no_key_like_the_others() {
+    let Some(live) = Live::new("wntnull", 1) else {
+        return;
+    };
+    live.exec(NK);
+    // The group of no `k` has 21 rows with `v` 10 or more, which the filter
+    // removed from its 30. Groups 'a' and 'b' have none.
+    let out = live.run_observed(
+        "nk | filter v < 10 | group k nulls: group : n = count(), big = count() where v >= 10 | keep k, n, big",
+    );
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    let f = &out.failures[0];
+    assert_eq!(f.rows, 1, "{f:#?}");
+    assert!(
+        f.message
+            .ends_with("1 of the 3 groups has 21 rows the condition is true on"),
+        "{f:#?}"
+    );
+    // Without the group of no key, none has such rows.
+    let out = live.run_observed(
+        "nk | filter v < 10 and k is not null | group k : n = count(), big = count() where v >= 10 | keep k, n, big",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+/// Group 'a': 100 rows, `v` 1 to 9, none 10 or more. Group 'b': one row with
+/// `v` 1 and nine with `v` 10 to 18.
+const SKEW: &str = "CREATE TABLE skew (id int PRIMARY KEY, k text NOT NULL, v int NOT NULL); \
+     INSERT INTO skew SELECT g, 'a', 1 + g % 9 FROM generate_series(1, 100) g; \
+     INSERT INTO skew SELECT 1000 + g, 'b', CASE WHEN g = 0 THEN 1 ELSE 9 + g END FROM generate_series(0, 9) g; \
+     ANALYZE skew";
+
+#[test]
+fn where_never_true_reads_the_rows_of_each_group_returned() {
+    let Some(live) = Live::new("wntskew", 1) else {
+        return;
+    };
+    live.exec(SKEW);
+    // Group 'b' has rows the condition is true on, however few of its rows the
+    // filter keeps.
+    let out = live.run_observed(
+        "skew | filter v < 10 | group k : n = count(), big = count() where v >= 10 | keep k, n, big",
+    );
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("1 of the 2 groups has 9 rows the condition is true on"),
+        "{out:#?}"
+    );
+    // One row is enough.
+    let out = live.run_observed(
+        "skew | filter v <> 18 | group k : n = count(), top = count() where v = 18 | keep k, n, top",
+    );
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("1 of the 2 groups has 1 row the condition is true on"),
+        "{out:#?}"
+    );
+    // Group 'a' alone has none: its zero is right.
+    let out = live.run_observed(
+        "skew | filter v < 10 | group k : n = count(), big = count() where v >= 10 | filter k = 'a' | keep k, n, big",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+#[test]
+fn where_never_true_reads_the_conditions_one_filter_contradicts_in_one_query() {
+    let Some(live) = Live::new("wntcases", 1) else {
+        return;
+    };
+    live.exec(SKEW);
+    live.exec(NK);
+    // Four conditions the one filter contradicts: one query, and a finding
+    // for each that the data shows.
+    let src = "skew | filter v < 10 | group k : n = count(), big = count() where v >= 10, top = count() where v = 18, neg = count() where v < -5, s = sum(v) where v > 100 | keep k, n, big, top, neg, s";
+    let out = live.run_observed(src);
+    assert_eq!(
+        failed_kinds(&out),
+        ["where_never_true", "where_never_true"],
+        "{out:#?}"
+    );
+    let at = |i: usize| &src[out.failures[i].span[0]..out.failures[i].span[1]];
+    assert!(at(0).contains("v >= 10"), "{}", at(0));
+    assert!(at(1).contains("v = 18"), "{}", at(1));
+    assert_eq!((out.failures[0].rows, out.failures[0].of), (1, Some(2)));
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("1 of the 2 groups has 9 rows the condition is true on"),
+        "{out:#?}"
+    );
+    assert!(
+        out.failures[1].message.contains(
+            "so `count() where v = 18` is 0 in every group; without that filter, 1 of the 2 groups has 1 row the condition is true on"
+        ),
+        "{out:#?}"
+    );
+    // Group 'a' alone has none.
+    let out = live.run_observed(&format!(
+        "{} | filter k = 'a' | keep k, n, big, top, neg, s",
+        src.split(" | keep").next().unwrap()
+    ));
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // The group of no key is counted like the others.
+    let out = live.run_observed(
+        "nk | filter v < 10 | group k nulls: group : n = count(), big = count() where v >= 10, top = count() where v >= 25, none = count() where v >= 100 | keep k, n, big, top, none",
+    );
+    assert_eq!(
+        failed_kinds(&out),
+        ["where_never_true", "where_never_true"],
+        "{out:#?}"
+    );
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("1 of the 3 groups has 21 rows the condition is true on"),
+        "{out:#?}"
+    );
+    assert!(
+        out.failures[1]
+            .message
+            .ends_with("1 of the 3 groups has 6 rows the condition is true on"),
+        "{out:#?}"
+    );
+    let out = live.run_observed(
+        "nk | filter v < 10 and k is not null | group k : n = count(), big = count() where v >= 10, top = count() where v >= 25 | keep k, n, big, top",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+#[test]
+fn a_list_beside_a_real_value_reads_every_item_as_a_real() {
+    let Some(live) = Live::new("reallist", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE m (id int PRIMARY KEY, k int NOT NULL, r real); \
+         INSERT INTO m VALUES (1, 1, 0.8), (2, 1, 0.5), (3, 2, 0.5), (4, 2, 1.5), (5, 1, 1.5), (6, 2, 0.1); \
+         ANALYZE m",
+    );
+    let def = live.read_catalog();
+    // A list reads 0.7 and 0.8 as reals, the first just below 0.7, which the
+    // filter's double keeps: no proof, and the zeros are the answer (no row
+    // holds the real 0.7), though the first row is the real 0.8.
+    let out = live.run_def_observed(
+        "m | derive p = r | filter p not between 0.7 and 0.9 | group k : x = count() where p in (0.7, 0.8) | sort k | keep k, x",
+        def.clone(),
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [
+            [Some("1".to_string()), Some("0".to_string())],
+            [Some("2".to_string()), Some("0".to_string())]
+        ]
+    );
+    // Items that are reals exactly are read as written.
+    let out = live.run_def_observed(
+        "m | derive p = r | filter p > 1 | group k : x = count() where p in (0.5, 0.25) | keep k, x",
+        def,
+    );
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("2 of the 2 groups have 2 rows the condition is true on"),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn a_where_probe_reports_a_condition_only_where_the_rows_read_never_meet_it() {
+    let Some(live) = Live::new("wntmet", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE COLLATION nk (provider = icu, locale = 'und-u-kn-true', deterministic = false); \
+         CREATE TABLE lie (id int PRIMARY KEY, k int NOT NULL, s text COLLATE nk); \
+         INSERT INTO lie VALUES (1, 1, '1'), (2, 1, '2'), (3, 2, '01'), (4, 2, '3'); \
+         ANALYZE lie",
+    );
+    // A catalog made before `--merge` wrote `"deterministic": false` says the
+    // collation is deterministic: then `s = '1'` and `s = '01'` hold no value
+    // together, but the server's collation compares the digits as numbers. A
+    // proof the rows read contradict makes no finding, alone or beside a
+    // condition they do not meet, and the answer stands.
+    let mut def = live.read_catalog();
+    for t in &mut def.tables {
+        for c in &mut t.columns {
+            if c.name == "s" {
+                assert!(!c.deterministic, "{c:?}");
+                c.deterministic = true;
+            }
+        }
+    }
+    let out = live.run_def_observed(
+        "lie | filter s = '1' | group k : x = count() where s = '01' | sort k | keep k, x",
+        def.clone(),
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [
+            [Some("1".to_string()), Some("1".to_string())],
+            [Some("2".to_string()), Some("1".to_string())]
+        ]
+    );
+    let src = "lie | filter s = '1' | group k : x = count() where s = '01', y = count() where s = '2' | keep k, x, y";
+    let out = live.run_def_observed(src, def);
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    let at = &src[out.failures[0].span[0]..out.failures[0].span[1]];
+    assert!(at.contains("s = '2'"), "{at}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("1 of the 2 groups has 1 row the condition is true on"),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn a_where_probe_reads_times_and_texts_as_the_server_compares_them() {
+    let Some(live) = Live::new("zonecoll", 1) else {
+        return;
+    };
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    let icu = db
+        .query("SELECT 1 FROM pg_catalog.pg_collation WHERE collprovider = 'i' LIMIT 1")
+        .is_ok_and(|r| !r.rows.is_empty());
+    let coll = if icu {
+        "CREATE COLLATION num_nd (provider = icu, locale = 'und-u-kn-true', deterministic = false);"
+    } else {
+        eprintln!("no ICU collation: the text half of zonecoll did not run");
+        ""
+    };
+    let code = if icu { "text COLLATE num_nd" } else { "text" };
+    live.exec(&format!(
+        "{coll} CREATE TABLE ev (id int PRIMARY KEY, k int NOT NULL, ts timestamptz NOT NULL, \
+         t timestamp NOT NULL, code {code} NOT NULL, code2 text NOT NULL); \
+         INSERT INTO ev VALUES (1, 0, '2024-03-10 10:15+00', '2024-03-10 02:15', '1', '1'), \
+         (2, 1, '2024-03-10 09:00+00', '2024-03-10 01:00', '2', '2'), \
+         (3, 0, '2024-03-10 12:00+00', '2024-03-10 04:00', '3', '3'), \
+         (4, 1, '2024-03-10 13:00+00', '2024-03-10 05:00', '3', '3'); \
+         INSERT INTO ev SELECT g, g % 2, timestamptz '2024-03-11 12:00+00', timestamp '2024-03-11 04:00', '3', '3' \
+         FROM generate_series(5, 16) g"
+    ));
+    let def = introspect(&mut db, &live.schema, 20).expect("introspect");
+    let col = |n: &str| {
+        def.tables
+            .iter()
+            .find(|t| t.name == "ev")
+            .and_then(|t| t.columns.iter().find(|c| c.name == n))
+            .cloned()
+            .expect("column")
+    };
+    // The catalog says what the server compares by.
+    assert_eq!(col("ts").ty, "timestamp with time zone");
+    assert_eq!(col("t").ty, "timestamp without time zone");
+    assert_eq!(col("code").deterministic, !icu);
+    assert!(col("code2").deterministic);
+    // Its values are not listed either: a literal spelled unlike them may match.
+    assert_eq!(col("code").values.is_none(), icu, "{:?}", col("code"));
+    assert!(col("code2").values.is_some(), "{:?}", col("code2"));
+    let catalog = Catalog::from_def(def.clone()).expect("catalog");
+    let ev = catalog.table("ev").expect("ev");
+    assert!(ev.column("ts").is_some_and(|c| c.zoned));
+    assert!(ev.column("t").is_some_and(|c| !c.zoned));
+    let run_in = |src: &str| {
+        let mut db = PgDatabase::connect(&live.conn).expect("connect");
+        // Where 02:30 on 2024-03-10 does not exist and is read as 10:30 UTC.
+        db.query("SET TimeZone = 'America/Los_Angeles'")
+            .expect("time zone");
+        let opts = RunOptions {
+            schema: Some(live.schema.clone()),
+            ..RunOptions::default()
+        };
+        run(&mut db, src, &catalog, &opts)
+    };
+    // 10:15 UTC is before 02:30 there and after 03:00: one row is both.
+    let out = run_in(
+        "ev | filter ts < timestamp '2024-03-10 02:30' | group k : late = count() where ts >= timestamp '2024-03-10 03:00' | sort k",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [
+            [Some("0".to_string()), Some("1".to_string())],
+            [Some("1".to_string()), Some("0".to_string())]
+        ]
+    );
+    // Without a zone the times are what they say: none is both.
+    let out = run_in(
+        "ev | filter t < timestamp '2024-03-10 02:30' | group k : late = count() where t >= timestamp '2024-03-10 03:00'",
+    );
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    // Under a numeric collation '01' is '1'.
+    if icu {
+        let out = run_in(
+            "ev | filter code in ('1', '2') | group k : n = count() where code in ('01', '3') | sort k",
+        );
+        assert_eq!(out.status, "ok", "{out:#?}");
+        assert_eq!(
+            out.rows,
+            [
+                [Some("0".to_string()), Some("1".to_string())],
+                [Some("1".to_string()), Some("0".to_string())]
+            ]
+        );
+    }
+    let out = run_in("ev | filter code2 in ('1', '2') | group k : n = count() where code2 = '3'");
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+}

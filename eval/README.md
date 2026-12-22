@@ -247,6 +247,13 @@ An arm is a JSON file in `arms/`:
   `{"status": "ok", "columns": [...], "rows": [[...]], "notes": [...]}` or
   `{"status": "error", "diagnostic": "..."}`. Cells are strings as the database
   prints them, or `null`. The diagnostic is what the model sees on a repair turn.
+- An executor may add `"feedback": {"kind": ..., "notes": [...]}` to an `ok` answer
+  that looks like nothing matched. With `empty_feedback` set, the arm's one
+  empty-result turn then also fires for it, with the notes under "What the data
+  says". `pipette_run.py` sets it from the runner's observations: an answer of one row
+  of zeros and nulls (`zero_answer`), a column null in every row (`null_column`), or a
+  filter value the column does not hold but another place does (`value_elsewhere`);
+  the notes add where the program's literals and ranges are in the data.
 - Optional: `repair_template` (text containing `{{DIAGNOSTIC}}`) and `env` (extra
   environment for the executor; setting `PGHOST`/`PGPORT` there points one arm at a
   different server while gold still runs on the main connection).
@@ -337,6 +344,29 @@ These sets were added to test small models trained on Pipette and on SQL
   answers for questions the teacher missed, and repairs of the model's own refused programs.
   `train/recheck.py` replays a teacher's captured conversations through a newer compiler,
   without calling the model.
+- **JSON training databases.** BIRD has no JSON. `train/json_repack.py` copies BIRD's training
+  databases (`bt_<db>` -> `bt_<db>_j`, by `CREATE DATABASE ... TEMPLATE`; the originals are not
+  touched) and moves groups of non-key columns of a few tables into 1-3 jsonb columns each, keyed by
+  the column names, sometimes nested one level (`figures.population.total`), a null as a missing key,
+  some numbers stored as strings. The data is the same, so the gold rows of the training questions
+  still hold; it checks this per table (rebuilt from the json paths, the rows equal the original's) and
+  per question, as `pipette_reader` (the gold query, with each repacked table replaced by that rebuild,
+  gives the gold rows on the new database, also with every LIMIT keeping its ties), and drops every
+  question that fails, with the reason in `dropped.jsonl`. Keys, foreign keys, indexed, joined-on
+  and nearly empty columns stay plain. Each new database gets a schema file whose
+  json columns carry their structure (`pipette catalog --merge`) and a description listing their keys
+  with the original columns' descriptions; questions name the new database and schema, and list the
+  paths their gold query names (`json_paths`). Output in `bird/train_json/` (ignored by git):
+
+  ```bash
+  eval "$(python3 bird/setup_bird.py env ROOT)"
+  python3 -I train/json_repack.py --questions bird/train/questions.jsonl --out bird/train_json \
+      --pipette-bin /path/to/pipette [--dbs movies_4,hockey] [--seed 1] [--recreate]
+  python3 run_eval.py --sets bird/train_json/questions.jsonl ...
+  ```
+
+  Databases over `--max-db-mb` (default 2000) are skipped. A database from the same plan is reused;
+  `--recreate` rebuilds one whose plan changed, `--rebuild` all; `--drop` removes the copies.
 - **Training and serving.** `train/sft.py` (LoRA fine-tuning, thinking off as in
   evaluation), `train/merge_lora.py` (merge for GGUF conversion). The trained arms
   (`trained_sql`, `trained_pipette`, `trained_sql_checks`) give the model only the schema
@@ -380,7 +410,8 @@ Not verified:
   `run_eval.py` uses all rows; anything that re-scores records must run the query again, as
   `bird/rescore_verified.py` does. `bird/rescore_column_tolerant.py` does not, and is kept only as
   the record of a rough check.
-- The empty-result turn (`empty_feedback`) also fires on a single all-NULL row. Where that is the
+- The empty-result turn (`empty_feedback`) also fires on a single all-NULL row (and, for the
+  Pipette executor, on the answers listed under "Add an arm"). Where that is the
   right answer (two BIRD questions) the model is asked to reconsider a correct answer: if it changes
   it, the question is scored wrong, and if it repeats it, `correct_after_repair`.
 - Above 20,000 rows the SQL executor reports an error (and the model gets a turn), while the Pipette

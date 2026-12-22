@@ -6,7 +6,8 @@
     python3 executors/pipette_catalog.py --describe # prints the schema text for a prompt
 
 The schema file is $PIPETTE_EVAL_SCHEMA (the harness sets it to the schema of the
-question being run), else fixture/schema.json. `--describe` reads the schema on
+question being run), else fixture/schema.json. A column's `json` (the key paths that
+`pipette catalog --conn ... --merge <schema file>` adds to json columns) is passed on. `--describe` reads the schema on
 stdin instead when stdin is not a terminal and not empty (the harness's
 schema_render_command contract). The text is
 `pipette describe` plus the column descriptions and the schema notes that every
@@ -63,7 +64,8 @@ def catalog(schema):
             "columns": [
                 {k: v for k, v in (("name", c["name"]), ("type", c["type"]),
                                    ("nullable", c.get("nullable", True)),
-                                   ("values", c.get("values"))) if v is not None}
+                                   ("values", c.get("values")),
+                                   ("json", c.get("json"))) if v is not None}
                 for c in t["columns"]],
             "primary_key": t.get("primary_key", []),
             "unique": t.get("unique", []),

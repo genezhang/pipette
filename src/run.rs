@@ -46,6 +46,11 @@ pub struct RunOptions {
     /// For SQL text (`run_sql`): the longest a probe may run, in milliseconds;
     /// a probe that takes longer is skipped with a warning. `None`: no limit.
     pub probe_timeout_ms: Option<u64>,
+    /// For a Pipette program: the longest an `optional` probe may run (a
+    /// rerun of the program in another form, a lookup of where a value
+    /// occurs), in milliseconds; one that takes longer is skipped with a note.
+    /// `None`: no limit beyond the session's.
+    pub optional_probe_timeout_ms: Option<u64>,
 }
 
 impl Default for RunOptions {
@@ -56,6 +61,7 @@ impl Default for RunOptions {
             begin: Some("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY".to_string()),
             schema: None,
             probe_timeout_ms: Some(10_000),
+            optional_probe_timeout_ms: Some(2_000),
         }
     }
 }
@@ -186,10 +192,29 @@ fn fill(message: &str, k: u64, n: Option<u64>) -> String {
 
 pub fn run(db: &mut dyn Database, src: &str, catalog: &Catalog, opts: &RunOptions) -> RunOutput {
     let out = compile(src, catalog, &opts.compile);
-    if out.fork.is_some() {
-        return run_fork(db, out, opts);
+    // A path read with skipped json keys filled in, or unchecked below a cut-off
+    // sample: said beside the answer.
+    let read_as: Vec<Observation> = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == "json_path" || d.kind == "json_unchecked")
+        .map(|d| Observation {
+            kind: d.kind.clone(),
+            span: d.span,
+            message: d.message.clone(),
+            rows: 0,
+            of: None,
+        })
+        .collect();
+    let mut result = if out.fork.is_some() {
+        run_fork(db, out, opts)
+    } else {
+        run_output(db, out, opts, false)
+    };
+    if !matches!(result.status.as_str(), "rejected" | "error") {
+        result.observations.extend(read_as);
     }
-    run_output(db, out, opts, false)
+    result
 }
 
 fn empty(status: &str, out: &crate::compile::Output) -> RunOutput {
@@ -626,67 +651,103 @@ fn execute(
             }
         }
     }
+    // Pipette mode: optional probes run under a short limit of their own,
+    // read when the first of them runs.
+    let mut short: Option<Option<u64>> = None;
     for p in &out.probes {
+        // Run after the answer, and only when it looks like nothing matched.
+        if p.on_hit == "explain" {
+            continue;
+        }
         // A probe the server refuses is skipped in SQL mode (an error in the
         // query is then reported by the query), and in both modes when it only
         // reports (`observe`): a count that would add a note never costs the
-        // answer. A check that can fail it stops the run.
-        let tolerant = sql_lang || p.on_hit == "observe";
+        // answer. A check that can fail it stops the run, unless it is
+        // `optional` (a rerun of the program in another form).
+        let tolerant = sql_lang || p.on_hit == "observe" || p.optional;
         let r = match tolerant {
             false => db
                 .query(&p.sql)
                 .map_err(|e| format!("probe {}: {e}", p.kind))?,
             true => {
-                if in_txn {
-                    db.query("SAVEPOINT pipette_probe")?;
-                }
-                match db.query(&p.sql) {
-                    Ok(r) => {
-                        if in_txn {
-                            db.query("RELEASE SAVEPOINT pipette_probe")?;
-                        }
-                        r
-                    }
+                let limit = optional_limit(db, opts, p, sql_lang, in_txn, &mut short);
+                match tolerant_probe(db, p, in_txn, limit)? {
+                    Ok(r) => r,
                     Err(e) => {
-                        if in_txn {
-                            db.query("ROLLBACK TO SAVEPOINT pipette_probe")?;
-                        }
-                        let why = if e.contains("57014") {
-                            format!("it ran longer than the probe limit ({e})")
-                        } else {
-                            e
-                        };
-                        let message =
-                            format!("the {} check could not run and was skipped: {why}", p.kind);
-                        if !sql_lang {
-                            // Where the answer is read: what it was not checked for.
-                            result.observations.push(Observation {
-                                kind: "probe_skipped".to_string(),
-                                span: p.span,
-                                message: format!(
-                                    "{message}; it only reports, so the answer is returned without its count"
-                                ),
-                                rows: 0,
-                                of: None,
-                            });
-                        }
-                        result.diagnostics.push(Diagnostic::warning(
-                            "probe_skipped",
-                            (p.span[0], p.span[1]),
-                            message,
-                        ));
+                        skipped(result, p, &e, sql_lang, limit);
                         continue;
                     }
                 }
             }
         };
+        if p.on_hit != "fail" && p.on_hit != "observe" {
+            return Err(format!("probe {}: unknown outcome '{}'", p.kind, p.on_hit));
+        }
+        // Several findings of one query: a row for each case found.
+        if !p.cases.is_empty() {
+            for row in &r.rows {
+                let (Some(k), Some(j)) = (count(row.first()), count(row.get(3))) else {
+                    return Err(format!(
+                        "probe {} did not return a count and a case",
+                        p.kind
+                    ));
+                };
+                let Some(case) = (j as usize).checked_sub(1).and_then(|j| p.cases.get(j)) else {
+                    return Err(format!(
+                        "probe {} returned case {j} of {}",
+                        p.kind,
+                        p.cases.len()
+                    ));
+                };
+                if k == 0 {
+                    continue;
+                }
+                let n = count(row.get(1));
+                let message = with_hint(fill(&case.message, k, n), Some(row));
+                if p.on_hit == "fail" {
+                    result.failures.push(Failure {
+                        kind: p.kind.clone(),
+                        span: case.span,
+                        message,
+                        rows: k,
+                        of: n,
+                        fixes: p.fixes.clone(),
+                    });
+                } else {
+                    result.observations.push(Observation {
+                        kind: p.kind.clone(),
+                        span: case.span,
+                        message,
+                        rows: k,
+                        of: n,
+                    });
+                }
+            }
+            continue;
+        }
         let row = r.rows.first();
         let Some(k) = count(row.and_then(|r| r.first())) else {
             return Err(format!("probe {} did not return a count", p.kind));
         };
         let n = count(row.and_then(|r| r.get(1)));
-        if p.on_hit != "fail" && p.on_hit != "observe" {
-            return Err(format!("probe {}: unknown outcome '{}'", p.kind, p.on_hit));
+        // A value null on every row that reaches it: withheld whatever the
+        // stated policy, observed or not.
+        if let (Some(message), Some(n)) = (&p.all_null, n) {
+            if n >= crate::compile::ALL_NULL_ROWS && k == n {
+                result.failures.push(Failure {
+                    kind: "all_null".to_string(),
+                    span: p.span,
+                    message: message.replace("all n rows", &format!("all {n} rows")),
+                    rows: k,
+                    of: Some(n),
+                    fixes: vec![
+                        "read the value from the column or json path that holds it (the catalog lists a json column's key paths)".to_string(),
+                        "if no row has a value here and that is the answer, test it with `is null` instead".to_string(),
+                        "or give the null rows the value meant for them: `(x ?? 0) > 5`".to_string(),
+                    ],
+                });
+                continue;
+            }
         }
         if p.on_hit == "fail" {
             if k > 0 {
@@ -738,7 +799,212 @@ fn execute(
     };
     result.rows = r.rows.iter().take(opts.max_rows).cloned().collect();
     result.status = "ok".to_string();
+    if !sql_lang {
+        if let Some((kind, message)) = answer_shape(&result.columns, &r.rows) {
+            result.observations.push(Observation {
+                kind: kind.to_string(),
+                span: [0, 0],
+                message,
+                rows: r.rows.len() as u64,
+                of: None,
+            });
+            explain(db, out, opts, result, in_txn, &mut short)?;
+        }
+    }
     Ok(r.rows)
+}
+
+/// An answer that looks like nothing matched: no rows, one row of nulls, one
+/// row of zeros and nulls (a count or a sum over no rows), or a column that is
+/// null in every row. The kind and what to say.
+fn answer_shape(
+    columns: &[OutColumn],
+    rows: &[Vec<Option<String>>],
+) -> Option<(&'static str, String)> {
+    let numeric = |i: usize| {
+        columns
+            .get(i)
+            .is_none_or(|c| matches!(c.ty.as_str(), "int" | "numeric" | "unknown"))
+    };
+    let zero = |i: usize, c: &Option<String>| {
+        numeric(i) && c.as_deref().and_then(|s| decimal(s.trim())).as_deref() == Some("0")
+    };
+    match rows {
+        [] => Some(("empty_answer", "the answer has no rows".to_string())),
+        [row] if !row.is_empty() && row.iter().all(Option::is_none) => Some((
+            "null_answer",
+            "the answer is one row in which every value is null".to_string(),
+        )),
+        [row] if !row.is_empty()
+            && row.iter().enumerate().all(|(i, c)| c.is_none() || zero(i, c)) =>
+        {
+            Some((
+                "zero_answer",
+                "the answer is one row in which every value is 0 or null, which a count or a sum over no rows gives".to_string(),
+            ))
+        }
+        _ => {
+            let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+            let empty: Vec<String> = (0..width)
+                .filter(|&i| rows.iter().all(|r| r.get(i).is_none_or(Option::is_none)))
+                .map(|i| {
+                    columns
+                        .get(i)
+                        .map_or_else(|| format!("column {}", i + 1), |c| format!("'{}'", c.name))
+                })
+                .collect();
+            (!empty.is_empty()).then(|| {
+                (
+                    "null_column",
+                    format!(
+                        "{} {} null in every one of the {} rows",
+                        empty.join(", "),
+                        if empty.len() == 1 { "is" } else { "are" },
+                        rows.len()
+                    ),
+                )
+            })
+        }
+    }
+}
+
+/// After an answer that looks like nothing matched, the `explain` probes say
+/// what the data holds where the program's literals looked (a value no row
+/// has, a column's range). Each only reports; one the server refuses is skipped.
+fn explain(
+    db: &mut dyn Database,
+    out: &crate::compile::Output,
+    opts: &RunOptions,
+    result: &mut RunOutput,
+    in_txn: bool,
+    short: &mut Option<Option<u64>>,
+) -> Result<(), String> {
+    for p in out.probes.iter().filter(|p| p.on_hit == "explain") {
+        // A value located elsewhere was reported already, with more.
+        let located = result
+            .observations
+            .iter()
+            .any(|o| o.kind == "value_elsewhere" && o.span == p.span);
+        if p.kind == "value_absent" && located {
+            continue;
+        }
+        let limit = optional_limit(db, opts, p, false, in_txn, short);
+        let r = match tolerant_probe(db, p, in_txn, limit)? {
+            Ok(r) => r,
+            Err(e) => {
+                skipped(result, p, &e, false, limit);
+                continue;
+            }
+        };
+        let row = r.rows.first();
+        let k = count(row.and_then(|r| r.first())).unwrap_or(0);
+        if k > 0 {
+            let n = count(row.and_then(|r| r.get(1)));
+            result.observations.push(Observation {
+                kind: p.kind.clone(),
+                span: p.span,
+                message: with_hint(fill(&p.message, k, n), row),
+                rows: k,
+                of: n,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The limit an `optional` probe runs under in Pipette mode: the short one,
+/// where it tightens the limit in force (read once, into `cache`).
+fn optional_limit(
+    db: &mut dyn Database,
+    opts: &RunOptions,
+    p: &crate::compile::Probe,
+    sql_lang: bool,
+    in_txn: bool,
+    cache: &mut Option<Option<u64>>,
+) -> Option<u64> {
+    if sql_lang || !in_txn || !p.optional {
+        return None;
+    }
+    *cache.get_or_insert_with(|| {
+        opts.optional_probe_timeout_ms.filter(|&ms| {
+            db.query("SHOW statement_timeout")
+                .ok()
+                .and_then(|r| {
+                    r.rows
+                        .first()
+                        .and_then(|row| row.first().cloned().flatten())
+                })
+                .as_deref()
+                .and_then(timeout_ms)
+                .is_some_and(|b| b == 0 || b > ms)
+        })
+    })
+}
+
+/// Run a probe whose failure does not stop the run, inside a savepoint so
+/// that an error leaves the snapshot usable. With `limit`, the probe runs
+/// under `SET LOCAL statement_timeout`, which the rollback to the savepoint
+/// undoes. The outer error is the database's; the inner one, the probe's.
+fn tolerant_probe(
+    db: &mut dyn Database,
+    p: &crate::compile::Probe,
+    in_txn: bool,
+    limit: Option<u64>,
+) -> Result<Result<QueryResult, String>, String> {
+    if !in_txn {
+        return Ok(db.query(&p.sql));
+    }
+    db.query("SAVEPOINT pipette_probe")?;
+    let limited = match limit {
+        Some(ms) => db
+            .query(&format!("SET LOCAL statement_timeout = {ms}"))
+            .is_ok(),
+        None => false,
+    };
+    let r = db.query(&p.sql);
+    if limited || r.is_err() {
+        // The probe only reads: rolling back keeps its rows and drops the limit.
+        db.query("ROLLBACK TO SAVEPOINT pipette_probe")?;
+    } else {
+        db.query("RELEASE SAVEPOINT pipette_probe")?;
+    }
+    Ok(r)
+}
+
+/// A probe that could not run: a warning, and in Pipette mode a note on the
+/// answer saying what it was not checked for.
+fn skipped(
+    result: &mut RunOutput,
+    p: &crate::compile::Probe,
+    e: &str,
+    sql_lang: bool,
+    limit: Option<u64>,
+) {
+    let why = match (e.contains("57014"), limit) {
+        (true, Some(ms)) => format!("it ran longer than its limit of {ms} ms"),
+        (true, None) => format!("it ran longer than the probe limit ({e})"),
+        _ => e.to_string(),
+    };
+    let message = format!("the {} check could not run and was skipped: {why}", p.kind);
+    if !sql_lang {
+        // Where the answer is read: what it was not checked for.
+        result.observations.push(Observation {
+            kind: "probe_skipped".to_string(),
+            span: p.span,
+            message: if p.on_hit == "fail" {
+                format!("{message}; the answer is returned unchecked for it")
+            } else {
+                format!("{message}; it only reports, so the answer is returned without it")
+            },
+            rows: 0,
+            of: None,
+        });
+    }
+    result.diagnostics.push(Diagnostic::warning(
+        "probe_skipped",
+        (p.span[0], p.span[1]),
+        message,
+    ));
 }
 
 /// A `statement_timeout` as `SHOW` prints it (`0`, `250ms`, `10s`, `2min`,

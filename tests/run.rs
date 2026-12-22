@@ -187,10 +187,14 @@ fn the_catalogs_schema_is_selected_inside_the_snapshot() {
 #[test]
 fn a_probe_can_carry_a_hint_into_its_message() {
     let mut db = Fake {
-        rules: vec![(
-            "lower(btrim(CAST(region AS text)))",
-            Ok(vec![vec!["1", "", "'east'"]]),
-        )],
+        rules: vec![
+            // Where else the value occurs: nowhere (it only reports).
+            ("cardinality(x.nv)", Ok(vec![vec!["0"]])),
+            (
+                "lower(btrim(CAST(region AS text)))",
+                Ok(vec![vec!["1", "", "'east'"]]),
+            ),
+        ],
         log: vec![],
     };
     let out = run(
