@@ -6,7 +6,7 @@ two readings that give different answers on the data, false for a control with o
 records are one run's records.jsonl. For the answer each question ended with (its last turn):
 
 - flagged: the share of ambiguous questions answered with `readings` whose answers differ;
-- covered: the share of ambiguous questions whose readings' answers include the answer of every
+- covered: the share of ambiguous questions flagged whose answers include the answer of every
   intended reading (run_eval.py records which intended readings some answer matched);
 - noticed: the share of ambiguous questions answered with `readings` at all (they may agree);
 - false flags: the share of controls answered with `readings` at all;

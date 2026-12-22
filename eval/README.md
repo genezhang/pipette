@@ -344,6 +344,11 @@ These sets were added to test small models trained on Pipette and on SQL
   answers for questions the teacher missed, and repairs of the model's own refused programs.
   `train/recheck.py` replays a teacher's captured conversations through a newer compiler,
   without calling the model.
+- **Ambiguity set.** `train/gen_ambiguity.py` asks a model for questions on BIRD's training
+  databases that have two reasonable readings with different answers, and for as many clear
+  controls (`docs/design/fork_and_save.md` §5). A run on them records which intended readings its
+  `readings` answers cover, and `ambiguity_report.py` reports flagged, covered and false-flag
+  rates. Output in `bird/ambiguity/` (ignored by git).
 - **JSON training databases.** BIRD has no JSON. `train/json_repack.py` copies BIRD's training
   databases (`bt_<db>` -> `bt_<db>_j`, by `CREATE DATABASE ... TEMPLATE`; the originals are not
   touched) and moves groups of non-key columns of a few tables into 1-3 jsonb columns each, keyed by
@@ -379,7 +384,7 @@ Verified on PostgreSQL 17:
 
 - `verify_gold.py` passes: all 122 gold queries run, are deterministic and non-empty;
   all 63 alternative formulations agree with gold; all 63 wrong queries differ from gold.
-- `selftest.py` passes (11 tests): generated files are reproducible; scoring rules;
+- `selftest.py` passes (12 tests): generated files are reproducible; scoring rules; ambiguity coverage;
   executor guards; a question's own schema reaches the prompt and the executor; `--dry-run gold` scores 100% `correct_first_try` on both sets and
   both arms; `--dry-run wrong` scores 0% correct on traps; the repair loop, the turn
   limit, `--resume`; the `claude-cli` backend against a fake `claude` script and the

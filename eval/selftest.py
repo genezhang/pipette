@@ -111,6 +111,45 @@ def t_scoring(env, tmp):
     assert c([[None, "x", "1.5"]], [["1.5000001", None, "x"]], False, float_tolerance=1e-5)[0]
 
 
+@test("ambiguity set: coverage of the intended readings")
+def t_ambiguity(env, tmp):
+    import types
+    import ambiguity_report
+    q = {"id": "a", "question": "?", "category": "ties", "ordered": False, "compare": "set", "ambiguous": True,
+         "gold_rows": [["1"]], "readings": [{"name": "exactly", "gold_rows": [["1"]]},
+                                            {"name": "with_ties", "gold_rows": [["1"], ["2"]]}]}
+    arm = types.SimpleNamespace(name="x", empty_feedback=False, repair="{{DIAGNOSTIC}}", executor=None)
+    backend = types.SimpleNamespace(name="stub", complete=lambda *a: {"text": "q"})
+    real = run_eval.run_executor
+
+    def ask(question, verdict, rows_by):
+        """One question answered with these readings (the first is the answer), as recorded."""
+        first = next(iter(rows_by.values()))
+        res = {"status": "ok", "columns": ["n"], "rows": first}
+        if verdict:
+            res["readings"] = {"verdict": verdict, "rows": rows_by}
+        run_eval.run_executor = lambda *a: res
+        try:
+            return run_eval.run_question(question, "s", arm, "", backend, question["gold_rows"], {}, 1)
+        finally:
+            run_eval.run_executor = real
+    both = ask(q, "differ", {"r": [["1"]], "s": [["2"], ["1"]]})
+    assert both["turns"][-1]["readings"] == {"verdict": "differ", "covered": ["exactly", "with_ties"]}, both
+    one = ask(q, "differ", {"r": [["1"]], "s": [["3"]]})
+    assert one["turns"][-1]["readings"]["covered"] == ["exactly"], one
+    single = ask(q, None, {"r": [["1"]]})
+    assert "readings" not in single["turns"][-1] and single["outcome"] == "correct_first_try", single
+    control = {**q, "id": "c", "ambiguous": False}
+    del control["readings"]
+    flagged = ask(control, "differ", {"r": [["1"]], "s": [["2"]]})
+    assert "covered" not in flagged["turns"][-1]["readings"], flagged
+    for rec, want in ((both, (1, 1)), (one, (0, 1)), (single, (0, 1))):
+        r = ambiguity_report.report([q], [rec])
+        assert r["covered"] == want, (rec, r)
+    r = ambiguity_report.report([q, control], [one, flagged])
+    assert r["flagged"] == (1, 1) and r["false_flags"] == (1, 1), r
+
+
 @test("executor: guards, errors, NULL")
 def t_executor(env, tmp):
     r = sql_psql.run("select 1 as a, null as b, '' as c, 'x;y' as d;", env)
@@ -421,6 +460,7 @@ def main():
             pg_scratch.load_fixture(env)
         t_generated(env, tmp)
         t_scoring(env, tmp)
+        t_ambiguity(env, tmp)
         t_executor(env, tmp)
         for t in (t_schema_per_question, t_gold, t_wrong, t_repair, t_resume, t_claude_cli, t_api, t_openai):
             t(env_args, tmp)

@@ -13,9 +13,11 @@ with one reference query. Training databases only: never BIRD dev, Mini-Dev or L
 
 An ambiguous question is kept only when both reference queries run (as the read-only role, with the
 statement timeout), each returns 1 to 200 rows that are not all NULL (nor a lone 0), and the two answers DIFFER on
-the data, compared as bags of rows with numbers by value. A control is kept when its query runs and
-returns 1 to 200 rows that are not all NULL. Nothing here checks that a control is really clear or
-that the readings are the ones a person would see; a later audit does.
+the data under the rule that scores them (sets of rows, numbers by value). A control is kept when its
+query runs and returns 1 to 200 rows that are not all NULL (nor a lone 0). A second call to the same
+model then checks each item: that every query computes what it says, and that both readings are
+reasonable or the control has only one. It is the same model, so this is not an independent audit.
+--no-audit skips it.
 
 Each question is in run_eval.py's format. An ambiguous one carries `ambiguous: true`, `readings`
 (a list of {"name", "meaning", "sql", "gold_rows"}, the more likely first) and `gold_rows` of the
@@ -275,8 +277,11 @@ def main():
                 if bad:
                     drop(bad)
                     continue
-                same, _ = scoring.compare(readings[0]["gold_rows"], readings[1]["gold_rows"], False,
-                                          as_set=False, float_tolerance=1e-05)
+                # The rule run_eval.py scores with: readings that differ only in repeated rows
+                # would both match either answer.
+                same, _ = scoring.compare(readings[0]["gold_rows"], readings[1]["gold_rows"], base["ordered"],
+                                          as_set=base["compare"] == "set",
+                                          float_tolerance=base["float_tolerance"])
                 if same:
                     drop("ambiguous: the readings agree on this data")
                     continue
