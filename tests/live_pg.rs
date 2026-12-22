@@ -1247,3 +1247,751 @@ fn json_column_probes_fixes_and_grouped_objects_read_the_rows_the_program_does()
         [[Some("{\"a\": 1}".to_string()), Some("15".to_string())]]
     );
 }
+
+/// Shelves (the six top-level ones hold only sub-shelves), the twelve products
+/// on them, and ten order lines of each: half the lines of products 1, 5 and 9
+/// are from February (15 lines), the other 105 from January, so every product
+/// was ordered in January and nine of them only then. No line has a discount.
+const SHELVES: &str = "CREATE TABLE shelf (id int PRIMARY KEY, name text NOT NULL, parent_id int REFERENCES shelf); \
+     CREATE TABLE product (id int PRIMARY KEY, shelf_id int NOT NULL REFERENCES shelf); \
+     CREATE TABLE line (id int PRIMARY KEY, product_id int NOT NULL REFERENCES product, qty int NOT NULL, placed date NOT NULL, discount numeric); \
+     INSERT INTO shelf SELECT g, 'top ' || g, NULL FROM generate_series(1, 6) g; \
+     INSERT INTO shelf SELECT 10 + g, 'sub ' || g, g FROM generate_series(1, 6) g; \
+     INSERT INTO product SELECT g, 10 + (g % 6) + 1 FROM generate_series(1, 12) g; \
+     INSERT INTO line SELECT g, (g % 12) + 1, 1 + g % 3, \
+       CASE WHEN g % 8 = 0 THEN date '2025-02-10' ELSE date '2025-01-10' END + (g % 9), NULL \
+     FROM generate_series(1, 120) g; ANALYZE shelf; ANALYZE product; ANALYZE line";
+
+const JAN: &str = "placed >= date '2025-01-01' and placed < date '2025-02-01'";
+const FEB: &str = "placed >= date '2025-02-01' and placed < date '2025-03-01'";
+
+#[test]
+fn an_aggregates_where_that_no_row_it_reads_meets_is_an_error() {
+    let Some(live) = Live::new("wherenever", 1) else {
+        return;
+    };
+    live.exec(SHELVES);
+    // The filter keeps January's lines; the aggregate counts February's. The
+    // answer would be all twelve products, three of which were ordered in
+    // February too.
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} | group product_id : feb = count() where {FEB} | filter feb = 0 | keep product_id"
+    ));
+    assert_eq!(out.status, "failed", "{out:#?}");
+    let f = &out.failures[0];
+    assert_eq!(f.kind, "where_never_true", "{f:#?}");
+    // The groups returned that have rows the condition is true on, of those returned.
+    assert_eq!((f.rows, f.of), (3, Some(12)), "{f:#?}");
+    assert!(
+        f.message.ends_with(
+            "without that filter, 3 of the 12 groups have 15 rows the condition is true on"
+        ),
+        "{}",
+        f.message
+    );
+    // A sum is null there.
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} | group product_id : q = sum(qty) where {FEB} | keep product_id, q"
+    ));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0].message.contains(&format!(
+            "so `sum(qty) where {FEB}` is null in every group; without that filter, 3 of the 12 groups have 15 rows"
+        )),
+        "{out:#?}"
+    );
+    // One group returned with such rows is enough: product 9 has five
+    // February lines.
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} and product_id = 9 | group product_id : feb = count() where {FEB} | keep product_id, feb"
+    ));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("its one group has 5 rows the condition is true on"),
+        "{out:#?}"
+    );
+    // Products ordered in January and not in February, asked of each product.
+    let out = live.run_observed(&format!(
+        "product | filter has(line | filter {JAN}) and lacks(line | filter {FEB}) | keep id"
+    ));
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows.len(), 9, "{out:#?}");
+    // Every aggregate reads every row: the condition is true on some.
+    let out = live.run_observed(&format!(
+        "line | group product_id : jan = count() where {JAN}, feb = count() where {FEB} | filter jan > 0 and feb = 0 | keep product_id"
+    ));
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows.len(), 9, "{out:#?}");
+    // Not checked: a condition on a column the filter does not test (one line
+    // has id 8), one group, a condition the filter contradicts that no line
+    // meets anyway (no line is from June: the zeros are right), a product
+    // without February lines, or a per-row aggregate, which reads each row's
+    // lines whatever the filters.
+    for src in [
+        format!("line | filter {JAN} | group product_id : last = count() where id = 8 | keep product_id, last"),
+        format!("line | filter {JAN} and product_id = 2 | group product_id : feb = count() where {FEB} | keep product_id, feb"),
+        format!("line | filter {JAN} | group : feb = count() where {FEB}"),
+        format!("line | filter {JAN} | group product_id : june = count() where placed > date '2025-06-01' | keep product_id, june"),
+        format!("product | filter has(line | filter {JAN}) | derive feb = count(line where {FEB}) | keep id, feb"),
+    ] {
+        let out = live.run_observed(&src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
+}
+
+/// The `all_fallback` note of an answer, if any.
+fn fallback_note(out: &RunOutput) -> Option<&pipette::run::Observation> {
+    out.observations.iter().find(|o| o.kind == "all_fallback")
+}
+
+#[test]
+fn an_answer_column_that_is_an_aggregates_fallback_in_every_row_is_a_note() {
+    let Some(live) = Live::new("allfallback", 1) else {
+        return;
+    };
+    live.exec(SHELVES);
+    // Products sit on the sub-shelves only, so a top shelf's own products sum to
+    // null: every row takes the default. The same numbers come from a filter
+    // that keeps the rows with none, which is a correct answer: a note.
+    let out = live.run_observed(
+        "shelf | filter parent_id is null | derive units = sum(product.line.qty) ?? 0 | keep name, units",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let f = fallback_note(&out).expect("all_fallback note");
+    assert!(
+        f.message.contains("any of the 6 rows here") && f.message.contains("a note"),
+        "{}",
+        f.message
+    );
+    // A group's aggregate reads its group's rows: a discount null on all of
+    // them is the right rows with an empty column, the stated policy's case.
+    let out =
+        live.run_observed("line | group product_id : d = sum(discount) ?? 0 | keep product_id, d");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(fallback_note(&out).is_none(), "{out:#?}");
+    // When the aggregate's `where` is true on no row, that is the error.
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} | group product_id : feb = (sum(qty) where {FEB}) ?? 0 | keep product_id, feb"
+    ));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    // On a join's right side: the answer is the left side's one row.
+    let out = live.run_observed(
+        "shelf | filter id = 11 | join (shelf | filter parent_id is null | derive units = sum(product.line.qty) ?? 0) via parent | keep units",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.rows.len(), 1, "{out:#?}");
+    assert!(fallback_note(&out).is_none(), "{out:#?}");
+    // The answer the question meant: the sub-shelves' products too.
+    let out = live.run_observed(
+        "shelf | filter parent_id is null \
+         | derive own = sum(product.line.qty) ?? 0, below = sum(shelf_by_parent.product.line.qty) ?? 0 \
+         | derive units = own + below | keep name, units",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(
+        out.rows.iter().any(|r| r[1].as_deref() != Some("0")),
+        "{out:#?}"
+    );
+    // Some rows have a value, too few rows, or the value itself: no such note.
+    for src in [
+        "shelf | derive units = sum(product.line.qty) ?? 0 | keep name, units",
+        "shelf | filter parent_id is null and id <= 2 | derive units = sum(product.line.qty) ?? 0 | keep name, units",
+        "shelf | filter parent_id is null | derive units = 0 | keep name, units",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        assert!(fallback_note(&out).is_none(), "{src}: {out:#?}");
+    }
+}
+
+/// Areas 1 to 3 have shops, 4 to 9 none. Every shop has four purchases; ten
+/// shops are in Lyon; shops 1 to 30 belong to a chain; a purchase's discount
+/// is 0 on a fifth of them. (The tables of `DATA` are named otherwise.)
+const STORES: &str = "CREATE TABLE area (id int PRIMARY KEY, name text NOT NULL); \
+     CREATE TABLE chain (id int PRIMARY KEY, name text NOT NULL); \
+     CREATE TABLE shop (id int PRIMARY KEY, area_id int NOT NULL REFERENCES area, chain_id int REFERENCES chain, city text NOT NULL, opened date NOT NULL); \
+     CREATE TABLE purchase (id int PRIMARY KEY, shop_id int NOT NULL REFERENCES shop, amount int NOT NULL, discount int NOT NULL, sold_on date NOT NULL); \
+     INSERT INTO area SELECT g, 'area ' || g FROM generate_series(1, 9) g; \
+     INSERT INTO chain SELECT g, 'chain ' || g FROM generate_series(1, 3) g; \
+     INSERT INTO shop SELECT g, 1 + g % 3, CASE WHEN g <= 30 THEN 1 + g % 3 END, \
+       CASE WHEN g <= 10 THEN 'Lyon' ELSE 'Paris' END, date '2020-01-01' + g FROM generate_series(1, 60) g; \
+     INSERT INTO purchase SELECT g, 1 + g % 60, 1 + g % 7, g % 5, date '2025-01-01' + g % 30 FROM generate_series(1, 240) g; \
+     ANALYZE area; ANALYZE chain; ANALYZE shop; ANALYZE purchase";
+
+#[test]
+fn where_never_true_leaves_alone_what_it_cannot_count_fairly() {
+    let Some(live) = Live::new("wntfair", 1) else {
+        return;
+    };
+    live.exec(STORES);
+    for src in [
+        // The condition reads a per-row aggregate, whose join holds only the
+        // rows the filter keeps: before the filter the others would read 0.
+        "shop | filter city = 'Lyon' | derive n = count(purchase) | group area_id : idle = count() where n = 0",
+        "shop | filter city = 'Lyon' | derive spent = sum(purchase.amount) ?? 0 | group area_id : low = count() where spent < 1",
+        // A condition that raises on rows the filter removed: the check is
+        // skipped, and the answer returned. (A shop's purchases share one
+        // discount, so by shop the filter keeps whole groups and nothing raises.)
+        "purchase | filter discount <> 0 | group amount : n = count(), huge = count() where 100 / discount > 1000",
+        "purchase | filter discount <> 0 | group shop_id : n = count(), huge = count() where 100 / discount > 1000",
+        // No filter written before the group: the group's own conditions (a
+        // key through a relationship that may be missing, `nulls: drop`) are not filters.
+        "shop | group chain.name : n = count(), late = count() where opened > date '2020-01-31'",
+        "shop | group chain_id nulls: drop : n = count(), late = count() where opened > date '2020-01-31'",
+        // With one, the rows before it still meet the group's own conditions:
+        // no shop of a chain opened after January.
+        "shop | filter area_id <> 3 | group chain.name : n = count(), late = count() where opened > date '2020-01-31'",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
+    let out = live.run_observed(
+        "purchase | filter discount <> 0 | group amount : n = count(), huge = count() where discount = 0 and 100 / discount > 1000",
+    );
+    assert!(
+        out.observations
+            .iter()
+            .any(|o| o.kind == "probe_skipped" && o.message.contains("where_never_true")),
+        "{out:#?}"
+    );
+    // One group: said so.
+    live.exec(SHELVES);
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} | group y = date_part('year', placed) : feb = count() where {FEB}"
+    ));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("is 0 in every group; without that filter, its one group has 15 rows the condition is true on"),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn all_fallback_notes_a_path_that_reaches_no_row_on_every_row_returned() {
+    let Some(live) = Live::new("affair", 1) else {
+        return;
+    };
+    live.exec(STORES);
+    // Areas 4 to 9 have no shops: their sums take the default on every row.
+    for src in [
+        "area | filter id > 3 | derive s = sum(shop.purchase.amount) ?? 0 | keep id, s",
+        // Through a plain copy, and on a second default written the same way.
+        "area | filter id > 3 | derive s = sum(shop.purchase.amount) ?? 0 | derive t = s | keep id, t",
+        "area | filter id > 3 | derive a = sum(shop.purchase.amount) ?? 0, b = sum(shop.purchase.amount) ?? 0 | keep id, b",
+        // A group of one row per area.
+        "area | filter id > 3 | group id : s = sum(shop.purchase.amount) ?? 0",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        assert_eq!(out.rows.len(), 6, "{src}: {out:#?}");
+        let n = fallback_note(&out).expect("all_fallback note");
+        assert!(n.message.contains("of the 6 "), "{src}: {out:#?}");
+    }
+    // Four rows: fewer than it takes to say.
+    let out = live.run_observed(
+        "area | filter id > 5 | derive s = sum(shop.purchase.amount) ?? 0 | keep id, s",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(fallback_note(&out).is_none(), "{out:#?}");
+    // The filter kept the areas without shops: their zeros are the answer, and
+    // no note says otherwise, also in a group of one row per area.
+    for src in [
+        "area | filter lacks(shop) | derive revenue = sum(shop.purchase.amount) ?? 0 | keep name, revenue",
+        "area | filter lacks(shop) | group id : revenue = sum(shop.purchase.amount) ?? 0",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        assert_eq!(out.rows.len(), 6, "{src}: {out:#?}");
+        assert!(fallback_note(&out).is_none(), "{src}: {out:#?}");
+    }
+    for src in [
+        // The default is not a literal: the column is not one value.
+        "shop | derive last = max(purchase.sold_on where amount > 1000) ?? opened | keep id, last",
+        "shop | derive last = coalesce(max(purchase.sold_on where amount > 1000), max(purchase.sold_on)) | keep id, last",
+        "area | filter id > 3 | derive s = coalesce(sum(shop.purchase.amount), 0, 1) | keep id, s",
+        // A later filter returns fewer rows than the default was counted on.
+        "area | filter id > 3 | derive s = sum(shop.purchase.amount) ?? 0 | filter id <= 5 | keep id, s",
+        // Rows were read: their values are null, or too few for the aggregate.
+        "shop | derive big = sum(purchase.amount where amount > 1000) ?? 0 | keep id, big",
+        "shop | derive sd = stddev_samp(purchase.amount where discount = 0 and amount = 1) ?? 0 | keep id, sd",
+        "purchase | group id : sd = stddev_samp(amount) ?? 0",
+    ] {
+        let out = live.run_observed(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
+}
+
+#[test]
+fn where_never_true_counts_the_rows_of_the_groups_the_filters_kept() {
+    let Some(live) = Live::new("wntgroups", 1) else {
+        return;
+    };
+    live.exec(SHELVES);
+    for src in [
+        // The products kept have no February line at all: their 0 is the data's.
+        format!("line | filter {JAN} and product_id not in (1, 5, 9) | group product_id : feb = count() where {FEB} | filter feb = 0 | keep product_id"),
+        // Filters that choose whole groups.
+        format!("line | filter product_id in (2, 4, 6, 8, 10, 12) | group product_id : lines = count(), feb = count() where {FEB} | keep product_id, lines, feb"),
+        format!("line | filter product.shelf_id in (11, 13, 15) | group product_id : lines = count(), feb = count() where {FEB} | keep product_id, lines, feb"),
+        // An aggregate nothing reads.
+        format!("line | filter {JAN} | group product_id : n = count(), feb = count() where {FEB} | keep product_id, n"),
+    ] {
+        let out = live.run_observed(&src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    }
+    let out = live.run_observed(&format!(
+        "line | filter {JAN} and product_id not in (1, 5, 9) | group product_id : feb = count() where {FEB} | filter feb = 0 | keep product_id"
+    ));
+    assert_eq!(out.rows.len(), 9, "{out:#?}");
+}
+
+/// Forty events in four kinds: kinds 1 and 2 have `v` 5 and a `w`, kinds 3
+/// and 4 have `v` 1 and no `w`.
+const EV: &str = "CREATE TABLE ev (id int PRIMARY KEY, k int NOT NULL, v int NOT NULL, w int); \
+     INSERT INTO ev SELECT g, 1 + g % 4, CASE WHEN 1 + g % 4 IN (1, 2) THEN 5 ELSE 1 END, \
+       CASE WHEN 1 + g % 4 IN (1, 2) THEN g END FROM generate_series(1, 40) g; ANALYZE ev";
+
+#[test]
+fn a_groups_null_probe_reads_the_groups_the_answer_returns() {
+    let Some(live) = Live::new("groupnulls", 1) else {
+        return;
+    };
+    live.exec(EV);
+    let def = live.read_catalog();
+    // Kinds 3 and 4 have no `w`: their `hi` is null.
+    let out = live.run_def(
+        "ev | group k : hi = max(w) nulls: skip > 30 | keep k, hi",
+        def.clone(),
+    );
+    assert_eq!(failed_kinds(&out), ["null_effect"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .starts_with("2 of 4 groups are null here"),
+        "{out:#?}"
+    );
+    // A filter after the group (SQL's HAVING) drops those groups; a value that
+    // raises on them (a division by their count of 0) is never computed.
+    for src in [
+        "ev | group k : n = count() where v > 2, hi = max(w) nulls: skip > 30 | filter n > 0 | keep k, hi",
+        "ev | group k : n = count() where v > 2, hi = sum(v) / (count() where v > 2) + max(w) nulls: skip > 0 | filter n > 0 | keep k, hi",
+    ] {
+        let out = live.run_def(src, def.clone());
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        assert_eq!(out.rows.len(), 2, "{src}: {out:#?}");
+    }
+    // With no stage after it, the division is the answer's, and raises there;
+    // the probe, which raises first, is skipped and does not end the run.
+    let out = live.run_def(
+        "ev | group k : hi = sum(v) / (count() where v > 2) + max(w) nulls: skip > 0 | keep k, hi",
+        def,
+    );
+    assert_eq!(out.status, "error", "{out:#?}");
+    assert!(
+        out.error
+            .as_deref()
+            .is_some_and(|e| !e.starts_with("probe")),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn where_never_true_needs_a_filter_on_what_its_condition_reads() {
+    let Some(live) = Live::new("wntoverlap", 1) else {
+        return;
+    };
+    live.exec(STORES);
+    // Shops 1 to 10 are in Lyon and all belong to a chain, while half of all
+    // shops belong to none: a rule of the data ties the city to the chain, and
+    // the zeros are right. The filter tests the city, the condition the chain.
+    let out = live.run_observed(
+        "shop | filter city = 'Lyon' | group area_id : n = count(), unchained = count() where chain_id is null",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(
+        out.rows.iter().all(|r| r[2].as_deref() == Some("0")),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn where_never_true_reads_the_groups_the_answer_returns() {
+    let Some(live) = Live::new("wnthaving", 1) else {
+        return;
+    };
+    live.exec(SHELVES);
+    let head = format!(
+        "line | filter {JAN} | group product_id : jan = count(), feb = count() where {FEB}"
+    );
+    // A later filter on the groups (SQL's HAVING) that leaves only products
+    // with no February line: the zeros are right.
+    let out = live.run_observed(&format!(
+        "{head} | filter product_id not in (1, 5, 9) | keep product_id, jan, feb"
+    ));
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(
+        !out.observations
+            .iter()
+            .any(|o| o.kind == "where_never_true"),
+        "{out:#?}"
+    );
+    // One that keeps them all, the trap's, counts the groups it returns.
+    let out = live.run_observed(&format!("{head} | filter feb = 0 | keep product_id"));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("3 of the 12 groups have 15 rows the condition is true on"),
+        "{out:#?}"
+    );
+    let out = live.run_observed(&format!(
+        "{head} | filter feb = 0 and product_id <= 6 | keep product_id"
+    ));
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("2 of the 6 groups have 10 rows the condition is true on"),
+        "{out:#?}"
+    );
+    // A stage that is not a filter on the groups: a note.
+    let out = live.run_observed(&format!(
+        "{head} | take 3 by product_id desc | keep product_id, jan, feb"
+    ));
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert!(
+        out.observations
+            .iter()
+            .any(|o| o.kind == "where_never_true"
+                && o.message.contains("before the stages after it")),
+        "{out:#?}"
+    );
+}
+
+/// Thirty rows with no `k`, `v` 1 to 30, and nine each in groups 'a' and 'b',
+/// `v` 1 to 9.
+const NK: &str = "CREATE TABLE nk (id int PRIMARY KEY, k text, v int NOT NULL); \
+     INSERT INTO nk SELECT g, NULL, g FROM generate_series(1, 30) g; \
+     INSERT INTO nk SELECT 100 + g, 'a', g FROM generate_series(1, 9) g; \
+     INSERT INTO nk SELECT 200 + g, 'b', g FROM generate_series(1, 9) g; ANALYZE nk";
+
+#[test]
+fn where_never_true_counts_the_group_of_no_key_like_the_others() {
+    let Some(live) = Live::new("wntnull", 1) else {
+        return;
+    };
+    live.exec(NK);
+    // The group of no `k` has 21 rows with `v` 10 or more, which the filter
+    // removed from its 30. Groups 'a' and 'b' have none.
+    let out = live.run_observed(
+        "nk | filter v < 10 | group k nulls: group : n = count(), big = count() where v >= 10 | keep k, n, big",
+    );
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    let f = &out.failures[0];
+    assert_eq!(f.rows, 1, "{f:#?}");
+    assert!(
+        f.message
+            .ends_with("1 of the 3 groups has 21 rows the condition is true on"),
+        "{f:#?}"
+    );
+    // Without the group of no key, none has such rows.
+    let out = live.run_observed(
+        "nk | filter v < 10 and k is not null | group k : n = count(), big = count() where v >= 10 | keep k, n, big",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+/// Group 'a': 100 rows, `v` 1 to 9, none 10 or more. Group 'b': one row with
+/// `v` 1 and nine with `v` 10 to 18.
+const SKEW: &str = "CREATE TABLE skew (id int PRIMARY KEY, k text NOT NULL, v int NOT NULL); \
+     INSERT INTO skew SELECT g, 'a', 1 + g % 9 FROM generate_series(1, 100) g; \
+     INSERT INTO skew SELECT 1000 + g, 'b', CASE WHEN g = 0 THEN 1 ELSE 9 + g END FROM generate_series(0, 9) g; \
+     ANALYZE skew";
+
+#[test]
+fn where_never_true_reads_the_rows_of_each_group_returned() {
+    let Some(live) = Live::new("wntskew", 1) else {
+        return;
+    };
+    live.exec(SKEW);
+    // Group 'b' has rows the condition is true on, however few of its rows the
+    // filter keeps.
+    let out = live.run_observed(
+        "skew | filter v < 10 | group k : n = count(), big = count() where v >= 10 | keep k, n, big",
+    );
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("1 of the 2 groups has 9 rows the condition is true on"),
+        "{out:#?}"
+    );
+    // One row is enough.
+    let out = live.run_observed(
+        "skew | filter v <> 18 | group k : n = count(), top = count() where v = 18 | keep k, n, top",
+    );
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("1 of the 2 groups has 1 row the condition is true on"),
+        "{out:#?}"
+    );
+    // Group 'a' alone has none: its zero is right.
+    let out = live.run_observed(
+        "skew | filter v < 10 | group k : n = count(), big = count() where v >= 10 | filter k = 'a' | keep k, n, big",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+#[test]
+fn where_never_true_reads_the_conditions_one_filter_contradicts_in_one_query() {
+    let Some(live) = Live::new("wntcases", 1) else {
+        return;
+    };
+    live.exec(SKEW);
+    live.exec(NK);
+    // Four conditions the one filter contradicts: one query, and a finding
+    // for each that the data shows.
+    let src = "skew | filter v < 10 | group k : n = count(), big = count() where v >= 10, top = count() where v = 18, neg = count() where v < -5, s = sum(v) where v > 100 | keep k, n, big, top, neg, s";
+    let out = live.run_observed(src);
+    assert_eq!(
+        failed_kinds(&out),
+        ["where_never_true", "where_never_true"],
+        "{out:#?}"
+    );
+    let at = |i: usize| &src[out.failures[i].span[0]..out.failures[i].span[1]];
+    assert!(at(0).contains("v >= 10"), "{}", at(0));
+    assert!(at(1).contains("v = 18"), "{}", at(1));
+    assert_eq!((out.failures[0].rows, out.failures[0].of), (1, Some(2)));
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("1 of the 2 groups has 9 rows the condition is true on"),
+        "{out:#?}"
+    );
+    assert!(
+        out.failures[1].message.contains(
+            "so `count() where v = 18` is 0 in every group; without that filter, 1 of the 2 groups has 1 row the condition is true on"
+        ),
+        "{out:#?}"
+    );
+    // Group 'a' alone has none.
+    let out = live.run_observed(&format!(
+        "{} | filter k = 'a' | keep k, n, big, top, neg, s",
+        src.split(" | keep").next().unwrap()
+    ));
+    assert_eq!(out.status, "ok", "{out:#?}");
+    // The group of no key is counted like the others.
+    let out = live.run_observed(
+        "nk | filter v < 10 | group k nulls: group : n = count(), big = count() where v >= 10, top = count() where v >= 25, none = count() where v >= 100 | keep k, n, big, top, none",
+    );
+    assert_eq!(
+        failed_kinds(&out),
+        ["where_never_true", "where_never_true"],
+        "{out:#?}"
+    );
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("1 of the 3 groups has 21 rows the condition is true on"),
+        "{out:#?}"
+    );
+    assert!(
+        out.failures[1]
+            .message
+            .ends_with("1 of the 3 groups has 6 rows the condition is true on"),
+        "{out:#?}"
+    );
+    let out = live.run_observed(
+        "nk | filter v < 10 and k is not null | group k : n = count(), big = count() where v >= 10, top = count() where v >= 25 | keep k, n, big, top",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+}
+
+#[test]
+fn a_list_beside_a_real_value_reads_every_item_as_a_real() {
+    let Some(live) = Live::new("reallist", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE m (id int PRIMARY KEY, k int NOT NULL, r real); \
+         INSERT INTO m VALUES (1, 1, 0.8), (2, 1, 0.5), (3, 2, 0.5), (4, 2, 1.5), (5, 1, 1.5), (6, 2, 0.1); \
+         ANALYZE m",
+    );
+    let def = live.read_catalog();
+    // A list reads 0.7 and 0.8 as reals, the first just below 0.7, which the
+    // filter's double keeps: no proof, and the zeros are the answer (no row
+    // holds the real 0.7), though the first row is the real 0.8.
+    let out = live.run_def_observed(
+        "m | derive p = r | filter p not between 0.7 and 0.9 | group k : x = count() where p in (0.7, 0.8) | sort k | keep k, x",
+        def.clone(),
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [
+            [Some("1".to_string()), Some("0".to_string())],
+            [Some("2".to_string()), Some("0".to_string())]
+        ]
+    );
+    // Items that are reals exactly are read as written.
+    let out = live.run_def_observed(
+        "m | derive p = r | filter p > 1 | group k : x = count() where p in (0.5, 0.25) | keep k, x",
+        def,
+    );
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("2 of the 2 groups have 2 rows the condition is true on"),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn a_where_probe_reports_a_condition_only_where_the_rows_read_never_meet_it() {
+    let Some(live) = Live::new("wntmet", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE COLLATION nk (provider = icu, locale = 'und-u-kn-true', deterministic = false); \
+         CREATE TABLE lie (id int PRIMARY KEY, k int NOT NULL, s text COLLATE nk); \
+         INSERT INTO lie VALUES (1, 1, '1'), (2, 1, '2'), (3, 2, '01'), (4, 2, '3'); \
+         ANALYZE lie",
+    );
+    // A catalog made before `--merge` wrote `"deterministic": false` says the
+    // collation is deterministic: then `s = '1'` and `s = '01'` hold no value
+    // together, but the server's collation compares the digits as numbers. A
+    // proof the rows read contradict makes no finding, alone or beside a
+    // condition they do not meet, and the answer stands.
+    let mut def = live.read_catalog();
+    for t in &mut def.tables {
+        for c in &mut t.columns {
+            if c.name == "s" {
+                assert!(!c.deterministic, "{c:?}");
+                c.deterministic = true;
+            }
+        }
+    }
+    let out = live.run_def_observed(
+        "lie | filter s = '1' | group k : x = count() where s = '01' | sort k | keep k, x",
+        def.clone(),
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [
+            [Some("1".to_string()), Some("1".to_string())],
+            [Some("2".to_string()), Some("1".to_string())]
+        ]
+    );
+    let src = "lie | filter s = '1' | group k : x = count() where s = '01', y = count() where s = '2' | keep k, x, y";
+    let out = live.run_def_observed(src, def);
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    let at = &src[out.failures[0].span[0]..out.failures[0].span[1]];
+    assert!(at.contains("s = '2'"), "{at}");
+    assert!(
+        out.failures[0]
+            .message
+            .ends_with("1 of the 2 groups has 1 row the condition is true on"),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn a_where_probe_reads_times_and_texts_as_the_server_compares_them() {
+    let Some(live) = Live::new("zonecoll", 1) else {
+        return;
+    };
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    let icu = db
+        .query("SELECT 1 FROM pg_catalog.pg_collation WHERE collprovider = 'i' LIMIT 1")
+        .is_ok_and(|r| !r.rows.is_empty());
+    let coll = if icu {
+        "CREATE COLLATION num_nd (provider = icu, locale = 'und-u-kn-true', deterministic = false);"
+    } else {
+        eprintln!("no ICU collation: the text half of zonecoll did not run");
+        ""
+    };
+    let code = if icu { "text COLLATE num_nd" } else { "text" };
+    live.exec(&format!(
+        "{coll} CREATE TABLE ev (id int PRIMARY KEY, k int NOT NULL, ts timestamptz NOT NULL, \
+         t timestamp NOT NULL, code {code} NOT NULL, code2 text NOT NULL); \
+         INSERT INTO ev VALUES (1, 0, '2024-03-10 10:15+00', '2024-03-10 02:15', '1', '1'), \
+         (2, 1, '2024-03-10 09:00+00', '2024-03-10 01:00', '2', '2'), \
+         (3, 0, '2024-03-10 12:00+00', '2024-03-10 04:00', '3', '3'), \
+         (4, 1, '2024-03-10 13:00+00', '2024-03-10 05:00', '3', '3'); \
+         INSERT INTO ev SELECT g, g % 2, timestamptz '2024-03-11 12:00+00', timestamp '2024-03-11 04:00', '3', '3' \
+         FROM generate_series(5, 16) g"
+    ));
+    let def = introspect(&mut db, &live.schema, 20).expect("introspect");
+    let col = |n: &str| {
+        def.tables
+            .iter()
+            .find(|t| t.name == "ev")
+            .and_then(|t| t.columns.iter().find(|c| c.name == n))
+            .cloned()
+            .expect("column")
+    };
+    // The catalog says what the server compares by.
+    assert_eq!(col("ts").ty, "timestamp with time zone");
+    assert_eq!(col("t").ty, "timestamp without time zone");
+    assert_eq!(col("code").deterministic, !icu);
+    assert!(col("code2").deterministic);
+    // Its values are not listed either: a literal spelled unlike them may match.
+    assert_eq!(col("code").values.is_none(), icu, "{:?}", col("code"));
+    assert!(col("code2").values.is_some(), "{:?}", col("code2"));
+    let catalog = Catalog::from_def(def.clone()).expect("catalog");
+    let ev = catalog.table("ev").expect("ev");
+    assert!(ev.column("ts").is_some_and(|c| c.zoned));
+    assert!(ev.column("t").is_some_and(|c| !c.zoned));
+    let run_in = |src: &str| {
+        let mut db = PgDatabase::connect(&live.conn).expect("connect");
+        // Where 02:30 on 2024-03-10 does not exist and is read as 10:30 UTC.
+        db.query("SET TimeZone = 'America/Los_Angeles'")
+            .expect("time zone");
+        let opts = RunOptions {
+            schema: Some(live.schema.clone()),
+            ..RunOptions::default()
+        };
+        run(&mut db, src, &catalog, &opts)
+    };
+    // 10:15 UTC is before 02:30 there and after 03:00: one row is both.
+    let out = run_in(
+        "ev | filter ts < timestamp '2024-03-10 02:30' | group k : late = count() where ts >= timestamp '2024-03-10 03:00' | sort k",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows,
+        [
+            [Some("0".to_string()), Some("1".to_string())],
+            [Some("1".to_string()), Some("0".to_string())]
+        ]
+    );
+    // Without a zone the times are what they say: none is both.
+    let out = run_in(
+        "ev | filter t < timestamp '2024-03-10 02:30' | group k : late = count() where t >= timestamp '2024-03-10 03:00'",
+    );
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+    // Under a numeric collation '01' is '1'.
+    if icu {
+        let out = run_in(
+            "ev | filter code in ('1', '2') | group k : n = count() where code in ('01', '3') | sort k",
+        );
+        assert_eq!(out.status, "ok", "{out:#?}");
+        assert_eq!(
+            out.rows,
+            [
+                [Some("0".to_string()), Some("1".to_string())],
+                [Some("1".to_string()), Some("0".to_string())]
+            ]
+        );
+    }
+    let out = run_in("ev | filter code2 in ('1', '2') | group k : n = count() where code2 = '3'");
+    assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
+}

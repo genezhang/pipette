@@ -1065,6 +1065,7 @@ impl<'a> Ck<'a> {
             sql: format!("{prefix}{sql}"),
             optional: false,
             all_null: None,
+            cases: Vec::new(),
         };
         if let Some(col) = defer {
             self.deferred.push((col, p));

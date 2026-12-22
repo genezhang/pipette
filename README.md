@@ -81,6 +81,11 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   There a foreign-key name used on two tables cannot be attributed and is left out.
 - A foreign key to another schema is left out, and so are the keys of an inheritance
   parent, which its children's rows do not obey.
+- Each column's type is the one PostgreSQL reports (`timestamp with time zone`, `real`),
+  and a text column whose collation is nondeterministic (an ICU collation declared
+  `deterministic = false`, under which texts that differ can be equal) is marked
+  `"deterministic": false`: `where_never_true` reads a literal only as the server
+  compares it.
 - A text column with few distinct values over many rows gets its values listed
   (`--values N`, default 20), so a mistyped literal is caught. `char(n)`, `uuid` and
   `citext` columns get none. The list is every distinct value at the time it is read,
@@ -120,10 +125,13 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   paths each), under the same limits as the sampling (5 s a column, 60 s in all); a
   column whose query does not finish gets no lists, with a note, since a partial list
   would refuse correct literals.
-  `pipette catalog --conn ... --merge <file>` prints `<file>` with the structure put into
-  its json columns (matched by table and column name) and everything else kept, so a
-  catalog with descriptions can be enriched; what it cannot match goes to stderr. A
-  catalog without structure reads as before.
+  `pipette catalog --conn ... --merge <file>` prints `<file>` refreshed from the server,
+  tables and columns matched by name, and everything else kept, so a catalog with
+  descriptions can be enriched: the structure put into its json columns, a column's
+  `"deterministic": false` written (or removed) as its collation now is, and its type
+  replaced where the server's reads otherwise (a `timestamp without time zone` that is now
+  `timestamp with time zone`, a `numeric` now `real`; `int` for `integer` is kept). What it
+  changes or cannot match goes to stderr. A catalog without structure reads as before.
 
 Limits: the catalog is read just before the snapshot opens, not inside it; `--max-rows`
 limits what is printed, not what the server sends. Library:
@@ -411,6 +419,184 @@ These checks exist because of answers that were silently wrong in evaluation run
   keys (in any order, filters between allowed) that counts, sums or averages its rows
   gets 1, or the row's own value, in every group. The fix is to aggregate in the first
   group (`group k : n = count()`).
+- **An aggregate's `where` that the filters before its group contradict**
+  (`where_never_true`, fails, also with `--observe-nulls`). `order_items | filter <January>
+  | group product_id : feb = count() where <February> | filter feb = 0` keeps January's
+  lines and then counts the February ones among them: there are none, so every count is 0
+  and the answer is every product ordered in January. A probe is made only where the
+  compiler proves that no row can meet both the filters written before the `group` and the
+  aggregate's `where`, on any database: for some expression that both compare with literals,
+  the values the filters allow it and those the condition asks for share none
+  (`order.placed_at` in [2025-01-01, 2025-02-01) and in [2025-02-01, 2025-03-01)). Where they
+  only overlap (`filter amount > 100 | group c : small = count() where amount < 150`, or a
+  gap in the data: `filter placed >= <2024> | group c : q1 = count() where placed <
+  <April 2024>`), or read different expressions, there is no probe: a rule of the data often
+  ties the two (`orders | filter status = 'delivered' | group rep_id : missing = count() where
+  delivered_at is null` counts what should be none, and 0 is the answer). What it reasons
+  about:
+  - Atoms are `x <op> literal` (`=`, `<>`, `<`, `<=`, `>`, `>=`, either way round), `x [not]
+    between a and b`, `x [not] in (literals)` and `x is [not] null`. An `and` meets its
+    sides' sets; an `or` joins the sets of an expression both branches constrain. A
+    condition that is an `or` needs every branch disproved.
+  - A literal is read only as PostgreSQL compares it:
+    - Numbers are compared exactly. On a value that is not an integer, a literal may have
+      at most 6 significant digits and 2 decimals, because a `real` or `money` column
+      rounds one with more and two such literals could round to one value. `floor`,
+      `ceil`, `round` and `trunc` of an integer are doubles in PostgreSQL, which round
+      above 2^53, so any function's value but `abs`, `length`, `mod`, `coalesce`,
+      `nullif`, `greatest` and `least` counts as not an integer, as does a column whose
+      table column is not known (one of a joined pipeline).
+    - Beside a `real` column a comparison reads a decimal literal as a `real` (the compiler
+      writes `CAST(0.1 AS real)`) but `between` reads it as a double, so 0.1 is two values.
+      A list of two or more items reads every item at the type it shares with the left
+      side, which is `real` beside any value that may be one: the column, a column derived
+      from it (`derive p = r`), what a function, an operator, a `case` or `??` makes of it
+      (`coalesce(r, 0)`, `abs(r)`, `-r`, `r + r`), or a value whose columns are not known;
+      integers too (`r in (0.5, 1000150000)` reads 1000150016). A literal read as a `real`
+      is taken only where it is one exactly (0.5, 2.25, 1000). A list of one is `=`, which
+      reads a double, and a cast is never a `real` (`cast(x as real)` is a double).
+    - Dates and timestamps are compared as times (a date is its midnight). Only the
+      full-width ISO form is read (`date '2024-04-01'`, `timestamp '2024-04-01 10:30[:00[.5]]'`);
+      PostgreSQL reads `date '04-01-24'` as 2024-04-01 under its default `DateStyle`.
+      Beside a `timestamp with time zone` (or a `timestamp` the catalog does not say is
+      `without time zone`, or a function's time: `date_trunc` of a date is one), a local
+      time is converted in the session's zone, and in the hour a spring change skips,
+      02:30 comes after 03:00 (Los Angeles, 2024-03-10: 10:30 and 10:00 UTC). There only
+      midnights are read, which keep their order; a time of day proves nothing. `pipette
+      catalog` writes the type PostgreSQL reports, so a catalog it made says which. Two
+      gaps remain, where a proof can be wrong and a correct answer refused: a zone that
+      skips a whole day, whose midnight is then the next one's instant (Pacific/Apia skipped
+      2011-12-30, so `ts <= date '2011-12-30'` and `ts >= date '2011-12-31'` meet there),
+      and a POSIX zone a session may set (`SET TimeZone = 'AAA+23BBB-23,M3.2.0,M11.1.0'`)
+      whose change moves the clock by more than a day, where two midnights cross.
+    - Texts are compared for equality only, since a range of texts depends on the
+      collation, and two literals that a case- or accent-insensitive collation, `char(n)`
+      padding or a uuid's spelling could make one value are taken as equal. A column whose
+      collation is nondeterministic (ICU, `deterministic = false`: under numeric ordering
+      '01' is '1') may make any two texts one value: `pipette catalog` marks one
+      `"deterministic": false`, and no text is read beside a value made from it (`lower(code)`
+      too), nor, while the catalog has one, beside a value whose columns are not known. A
+      catalog without the field (all made before it) reads as deterministic, as
+      PostgreSQL's collations are unless declared otherwise.
+  - Nothing is compared across types: a date with a string, or a json path read as a number
+    with the same path read as text. A json object or array is compared as `jsonb`, where
+    `[7]` is `[7.0]` and an object's keys have no order: such a literal proves nothing.
+  - An expression is the compiler's, compared as a tree, not as SQL text. A derived column is
+    its expression, and a relationship's column read through the join a filter made is that
+    column (`order.placed_at` in both). Each json path is its own value (`doc ->> 'kind'` is
+    `doc.kind`). A function call is opaque and equal only to the same call:
+    `date_part('month', placed) = 1` and `= 2` contradict, but `date_part('year', placed) =
+    2024` and `date_part('quarter', placed) = 1` do not, nor do `placed < <February>` and
+    `date_part('month', placed) = 2`.
+  - A condition that reads a sub-query (`has`, `lacks`, `scalar`, `in (pipeline)`, or a
+    to-one lookup it makes for itself) is not proven.
+  - A filter is split at its own top-level `and`s; `between ... and ...`, a `case`, a
+    literal and a quoted name each stay inside one conjunct. Each conjunct is the SQL the
+    compiler made of it, json casts included.
+
+  The data then says whether the empty value could be other than the answer. In the same
+  snapshot, over the groups the answer returns (a filter on the groups after the `group`,
+  SQL's HAVING, is applied), the probe first checks that the condition is true on none of
+  the rows the aggregate reads. If so, it counts each group's rows of the same tables
+  without the conjuncts that contradict the condition, keeping the other filters and the
+  conditions the group adds itself (a key's link that must be there, `nulls: drop`). It
+  fails when a returned group has a row the condition is true on: "the filter keeps
+  `order.placed_at` in [2025-01-01, 2025-02-01) and the condition asks for `order.placed_at`
+  in [2025-02-01, 2025-03-01), so `count() where ...` is 0 in every group; without that
+  filter, 94 of the 103 groups have 237 rows the condition is true on". A contradicted condition that no row meets
+  even then (no line is from June) gives the zero the data holds, and the answer is returned.
+  The groups read and their rows before the filters are matched by one GROUP BY over both,
+  so the group of no key (`nulls: group`) is counted like the others.
+
+  The fixes: give the filter's condition to the aggregates that need it as their own `where`
+  (`group product_id : jan = count() where <January>, feb = count() where <February> |
+  filter jan > 0 and feb = 0`), or ask it of each row with `has(...)` and `lacks(...)`
+  (`products | filter has(order_items | filter <January>) and lacks(order_items | filter
+  <February>)`); where the 0 (or null) is the answer, write that value instead of the
+  aggregate. The conditions of one group that contradict the same filter conjuncts are read
+  by one probe query, in which the filters (a list of thousands too) are written once, with
+  a finding for each condition the data shows. Aggregates with the same `where` share a
+  finding, which names each aggregate the answer reaches and its empty value (0 for a
+  count, null for a sum).
+
+  A probe is made only for an aggregate whose column the answer reaches: an answer column,
+  or a filter, sort, take, join or group key that shapes the answer's rows, along what the
+  answer uses (an aggregate dropped by a `keep`, read only by a `derive` that is dropped, or
+  held in a `let` that the answer does not use, changes no answer). After a stage other than
+  a filter on the groups that changes which rows are returned (a `take`, a `join`, a
+  `distinct`, or a filter after a sub-query, which is what a filter on a column derived after
+  the `group` is: `group ... | derive y = x + 1 | filter y = 1` reads the group as a
+  sub-query), or for a group in a `let`, the groups counted are not known to be those
+  returned. The finding is then a note, which says whether the filters on the groups were
+  applied. The probe is `optional`: a condition that raises on a row the filters removed
+  (`discount = 0 and 100 / discount > 1000` where a filter drops the zero discounts), or a
+  count past the short probe limit, skips it with a `probe_skipped` note and the answer is
+  returned. Its own aliases are chosen to be none of the program's tables.
+
+  Not checked:
+  - a `group` without keys (its answer is the value itself, reported as an answer of zeros
+    or nulls);
+  - a `group` with no filter written before it on the same rows (a filter held in a `let`,
+    or put behind a `sort | take`, a window `derive` or a `distinct`, counts as none: the
+    group then reads a sub-query);
+  - a condition, a key or a filter that reads a window or a per-row aggregate computed for
+    the filtered rows (`derive n = count(sale) | group k : idle = count() where n = 0`, `group
+    n = count(ord) : ...`, whose join holds only the rows the filters keep);
+  - a per-row aggregate over a relationship (`count(orders where status = 'open')` reads each
+    row's related rows whatever the filters before it);
+  - a window;
+  - anything inside a sub-pipeline (`scalar(...)`, `has(...)`);
+  - a contradiction whose groups a filter after the `group` removes (`... | filter feb >
+    0`): the answer is then empty, and the probe reads only the groups it returns;
+  - past 8 different sets of contradicted conjuncts in one group (aggregates that each
+    contradict another part of the filters), the further sets.
+- **An answer column that is a path's default on every row** (`all_fallback`, a note).
+  `categories | filter parent_category_id is null | derive units =
+  sum(products.order_items.quantity) ?? 0` when products sit only in the sub-categories:
+  from no top-level category does the path reach a product, so every row gets 0. When a
+  column of the answer is a `??` default of a literal (or `coalesce(<aggregate>,
+  <literal>)`) of an aggregate over a relationship path, alone or with literals
+  (`round(x ?? 0, 2)`; renamed by `keep`, or copied by `derive t = s`), and from none of at
+  least 5 rows does the path reach a related row, the answer is returned with a note:
+  "`sum(products.order_items.quantity)` reaches no related row from any of the 6 rows here,
+  so every one took `?? 0` and the answer's column `units` is 0 on every one (a note: right
+  when these rows have none, ...; if they should have some, the path reads the wrong rows,
+  ...)". It is a note, not a failure, because the data cannot tell the wrong path from a
+  filter that picks rows with none: `employees | filter department = 'support' | derive
+  sold = sum(orders.shipping_fee) ?? 0` is 16 correct zeros and looks the same. The probe
+  counts the related rows whatever the aggregate's `where`: rows that are there but that
+  the `where` passes over, or whose values are null, are the data's (a sum of `discount`
+  null on every row of the right rows is the stated policy's case, as `all_null` has it).
+  Fewer rows are not noted. Not noted either: a default that is not a literal (`?? opened`,
+  `coalesce(max(a), max(b))`, a `coalesce` of three); one that is one part of the answer's
+  value (`own + below`, where `own` may well be 0 everywhere), or read only by a filter or
+  a sort; a later stage that changes which rows are returned (a `filter`, `join`, `group`,
+  `distinct` or `take` after it); a default outside the pipeline whose rows are the answer:
+  on a join's right side, in a sub-pipeline, or a derive held in a `let` (a fork's branch
+  is a program of its own and is checked as one); a default after a filter that keeps only
+  rows without the path, or without its first steps (`area | filter lacks(shop) | derive
+  revenue = sum(shop.purchase.amount) ?? 0`, or `not has(shop)`, alone or among `and`s,
+  until a `join` or a `group`, the group's own one-row aggregates included: the zeros are
+  the rows the program chose). That exemption reads the filter's form only: a filter that
+  says the same another way (`filter count(shop) = 0`, `filter (sum(shop.purchase.amount)
+  ?? 0) = 0`) still gets the note. A default of a group's plain aggregate (its group has
+  rows; a `where` true on none is `where_never_true`'s question), of a window's, of a
+  `scalar(...)` (a count there is never null), of a column that holds an aggregate (`derive
+  t = sum(...) | derive u = t ?? 0`), or of a plain column (`manager ?? 'none'`) is not
+  noted. A path aggregate among a group's aggregates where each group is one row (`group
+  id : s = sum(shop.purchase.amount) ?? 0`, by the table's key) reads each row's related
+  rows, and is noted like a `derive`'s, counted in groups. Its `null_policy` note is as
+  before, with two changes: for a group's aggregate (`group k : s = sum(x) ?? 0`) the note,
+  and the null check of an aggregate compared among a group's aggregates, count the groups
+  and say so (they counted one total over all rows before), and `coalesce(<aggregate>, d)`
+  is reported like `?? d`. Those group probes count every group, and a later stage may
+  return fewer: a `filter` after the group (SQL's HAVING) may drop the very groups whose
+  value is null or raises (a division by a count of 0). So they are `optional` (one that
+  raises is skipped with a `probe_skipped` note, never the end of the run), and where a
+  stage after the group changes which rows are returned, or the group is not in the
+  answer's own pipeline, a null found there is a note, not a failure, and `all_null` does
+  not withhold the answer for it. The `all_fallback` probe is `optional`, as
+  `where_never_true`'s is.
 - **Nulls in a descending sort go last** unless `nulls: first` is written. SQL's default
   puts them first, so `take 1 by total desc` would return a row with no total.
 

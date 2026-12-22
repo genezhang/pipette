@@ -6,7 +6,8 @@
 //! per stage, the columns in scope, the entities they came from, the keys
 //! (grain) and whether a to-many join multiplied an entity's rows.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use serde::Serialize;
 
@@ -14,6 +15,7 @@ use crate::ast::*;
 use crate::catalog::{Catalog, JsonPathDef, JsonShape, Relationship, Type};
 use crate::diag::{near, nearest, Diagnostic, Severity, Span};
 use crate::parser::{parse, AGGS};
+use crate::prove::{parse_time, Dec, Dom, Lit, VSet, Val};
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -60,10 +62,29 @@ pub struct Probe {
     /// path or column far more often than a stated choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub all_null: Option<String>,
+    /// Several findings one query reads (`where_never_true`: a group's
+    /// aggregates whose conditions the same filter conjuncts contradict). The
+    /// query then returns a row for each case found, in order, its fourth
+    /// column the case's number (from 1), and the row's finding has that
+    /// case's span and message; no row, none found.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<ProbeCase>,
+}
+
+/// One finding of a probe with [`Probe::cases`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProbeCase {
+    pub span: [usize; 2],
+    pub message: String,
 }
 
 /// The fewest rows on which a value null everywhere fails the answer (`all_null`).
 pub const ALL_NULL_ROWS: u64 = 5;
+
+/// The fewest rows an answer column must have for an aggregate's default taken
+/// on every one, its path reaching no related row from any, to be noted
+/// (`all_fallback`).
+pub const ALL_FALLBACK_ROWS: u64 = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Output {
@@ -294,6 +315,45 @@ fn compile_program(
         reversed_at,
         parent_aggs: Vec::new(),
         parent_agg_cols: HashMap::new(),
+        agg_null_cols: HashSet::new(),
+        agg_defaults: HashSet::new(),
+        fallback_cols: HashMap::new(),
+        fallback_probes: Vec::new(),
+        row_changes: 0,
+        site_unit: "rows",
+        answer: false,
+        group_probes: Vec::new(),
+        where_probes: Vec::new(),
+        atoms: Vec::new(),
+        col_atoms: HashMap::new(),
+        conj_spans: None,
+        conj_parts: Vec::new(),
+        filter_parts: HashMap::new(),
+        span_types: HashMap::new(),
+        path_keys: HashMap::new(),
+        nav_leaf: None,
+        key_ids: HashMap::new(),
+        col_keys: HashMap::new(),
+        key_flags: Vec::new(),
+        path_flags: HashMap::new(),
+        real_lits: HashSet::new(),
+        json_lits: HashSet::new(),
+        nondet_cat: cat
+            .tables
+            .iter()
+            .any(|t| t.columns.iter().any(|c| !c.deterministic)),
+        wheres_ahead: false,
+        source_ahead: false,
+        where_group: None,
+        groups_info: Vec::new(),
+        reads: Vec::new(),
+        deps: Vec::new(),
+        roots: Vec::new(),
+        let_uses: Vec::new(),
+        ctx_name: String::new(),
+        pipe_level: 0,
+        copies: Vec::new(),
+        lacked: Vec::new(),
         fraction_cols: HashSet::new(),
         chasm_lets: HashMap::new(),
         last_chasm: None,
@@ -314,7 +374,9 @@ fn compile_program(
             continue;
         }
         cx.last_chasm = None;
+        cx.ctx_name = name.clone();
         let rel = cx.pipeline(&l.pipeline, None);
+        cx.ctx_name = String::new();
         if let Some(j) = cx.last_chasm.take() {
             cx.chasm_lets.insert(name.clone(), j);
         }
@@ -355,7 +417,10 @@ fn compile_program(
             nullable: c.nullable,
         })
         .collect();
-    let mut probes = cx.probes;
+    cx.where_probes_answered(&rel);
+    let mut probes = std::mem::take(&mut cx.probes);
+    group_probes_answered(&mut probes, &cx);
+    fallback_answers(&mut probes, &cx, &rel, &names, src);
     for p in &mut probes {
         p.sql = format!("{with}{}", p.sql);
     }
@@ -378,6 +443,96 @@ fn compile_program(
         diagnostics: cx.diags,
         fork: None,
     }
+}
+
+/// A group's null probes count every group. Where a stage after the group
+/// changes which rows there are (a `filter` is SQL's HAVING), or the group is
+/// not in the answer's own pipeline, the groups counted are not the ones
+/// returned: a failure there is a note, and a value null on every group
+/// counted no reason to withhold the answer.
+fn group_probes_answered(probes: &mut [Probe], cx: &Cx) {
+    for p in probes.iter_mut() {
+        let Some((_, after)) = cx.group_probes.iter().find(|(sql, _)| *sql == p.sql) else {
+            continue;
+        };
+        if *after == Some(cx.row_changes) {
+            continue;
+        }
+        p.all_null = None;
+        if p.on_hit == "fail" {
+            p.on_hit = "observe".to_string();
+            p.message.push_str(match after {
+                Some(_) => " (counted over every group, before the stages after the `group` choose the rows returned: a note)",
+                None => " (counted over every group of a binding, or of a pipeline inside the program, which the answer may not return in full: a note)",
+            });
+        }
+    }
+}
+
+/// The `all_fallback` probes, once the answer's columns are known: a probe
+/// stays where a default it counts is the value of an answer column (alone or
+/// with literals) and no stage after it changed which rows there are; it then
+/// says which column. The others go.
+fn fallback_answers(probes: &mut Vec<Probe>, cx: &Cx, rel: &Rel, names: &[String], src: &str) {
+    let defaults: HashMap<Span, (String, Span, bool)> = rel
+        .cols
+        .iter()
+        .zip(names)
+        .filter_map(|(c, n)| {
+            let (l, r, whole, at) = cx.fallback_cols.get(&c.id)?;
+            (*at == cx.row_changes).then(|| (*l, (n.clone(), *r, *whole)))
+        })
+        .collect();
+    probes.retain_mut(|p| {
+        if p.kind != "all_fallback" {
+            return true;
+        }
+        let Some(&(span, unit)) = p
+            .message
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| cx.fallback_probes.get(i))
+        else {
+            return false;
+        };
+        let Some((name, r, whole)) = defaults.get(&span).cloned() else {
+            return false;
+        };
+        let value = src.get(span.0..span.1).unwrap_or("").trim();
+        let given = src.get(r.0..r.1).unwrap_or("").trim();
+        let policy = if src.get(span.1..r.0).is_some_and(|t| t.contains("??")) {
+            format!("?? {given}")
+        } else {
+            format!("coalesce(..., {given})")
+        };
+        let name = name_text(&name);
+        // `round(x ?? 0, 2)` is 0 too, but `(x ?? 0) + 1` is not.
+        let value_of = if whole {
+            given.to_string()
+        } else {
+            format!("<what it comes to with {given}>")
+        };
+        let same = if whole {
+            format!("is {given} on every one")
+        } else {
+            format!("is the same on every one: what its expression makes of {given}")
+        };
+        // A group's column is written in the group.
+        let write = if unit == "groups" {
+            format!("`{name} = {value_of}` in the group, in place of the aggregate")
+        } else {
+            format!("`derive {name} = {value_of}`")
+        };
+        p.span = [span.0, span.1];
+        p.message = format!(
+            "`{value}` reaches no related row from any of the {{hint}} {unit} here, so every one took `{policy}` and the answer's column `{name}` {same} (a note: right when these {unit} have none, as a filter that keeps the ones without may mean; if they should have some, the path reads the wrong rows, as a parent's rows reached only through its children)"
+        );
+        p.fixes = vec![
+            "check the path: from these rows it reaches no related row at all (they may be reached another way, as a parent's rows through its children), or a filter before it may have kept only rows that have none".to_string(),
+            format!("if none of these rows has any and {given} is the answer for every one, the value itself says so: {write}"),
+        ];
+        true
+    });
 }
 
 /// `take n by k ties: break(id)` where rows tie on `k` at the cut: does the
@@ -527,6 +682,7 @@ fn tie_variant_probe(
         sql: probe_sql,
         optional: true,
         all_null: None,
+        cases: Vec::new(),
     })
 }
 
@@ -707,6 +863,15 @@ struct CExpr {
     /// field as json (`doc -> 'label'`), for the error when it is compared with
     /// json text, whose spelling its text need not share.
     json_mixed: Option<JsonMixed>,
+    /// Null where an aggregate found no value: a group's or a window's
+    /// aggregate other than `count`, one over a relationship path or a
+    /// sub-pipeline, a `scalar(...)` of one, or a column holding one (and,
+    /// while nullable, what is computed from them): `coalesce(<it>, d)` is
+    /// then a stated default, noted like `?? d`.
+    agg_null: bool,
+    /// An aggregate over a relationship path: SQL true where the path reaches
+    /// a related row from this row (see [`Site::present`]).
+    present: Option<String>,
 }
 
 /// A json path whose sampled values are objects or arrays in some rows and plain
@@ -774,6 +939,8 @@ impl CExpr {
             cast_of: None,
             json_value: None,
             json_mixed: None,
+            agg_null: false,
+            present: None,
         }
     }
 
@@ -788,6 +955,7 @@ impl CExpr {
             self.has_agg |= p.has_agg;
             if p.nullable {
                 self.nullable = true;
+                self.agg_null |= p.agg_null;
                 self.ncols = match (self.ncols.take(), &p.ncols) {
                     (Some(mut a), Some(b)) => {
                         a.extend(b.iter().copied());
@@ -810,6 +978,26 @@ fn read_as_text(c: &mut CExpr) {
         let ncols = c.ncols.take();
         *c = *raw;
         c.ncols = ncols;
+    }
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
+/// The top-level `and` conjuncts of a condition, in order.
+fn and_leaves<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match &e.kind {
+        ExprKind::Binary(BinOp::And, a, b) => {
+            and_leaves(a, out);
+            and_leaves(b, out);
+        }
+        _ => out.push(e),
     }
 }
 
@@ -850,6 +1038,15 @@ struct Site {
     /// Its operand's nulls are the data's (`CExpr::null_src`) and no policy is
     /// stated for them: a value null on every row there is checked (`all_null`).
     data: bool,
+    /// Its operand holds an aggregate of a group's rows: counted over the
+    /// groups, not the rows.
+    agg: bool,
+    /// A `??` default (or `coalesce`).
+    default: bool,
+    /// For a default of an aggregate over a relationship path: SQL true where
+    /// the path reaches a related row (whatever the aggregate's `where`).
+    /// Such a default is checked (`all_fallback`) when it is an answer column.
+    present: Option<String>,
 }
 
 struct Ctx {
@@ -957,6 +1154,106 @@ struct Cx<'a> {
     parent_aggs: Vec<(Span, String)>,
     /// Columns a `derive` made of one of those.
     parent_agg_cols: HashMap<u32, String>,
+    /// Columns holding an aggregate's value that can be null (`CExpr::agg_null`).
+    agg_null_cols: HashSet<u32>,
+    /// The left operands of `??` (and first arguments of a two-argument
+    /// `coalesce`) that are an aggregate over a relationship path.
+    agg_defaults: HashSet<Span>,
+    /// Columns whose value is such a default (of a literal) and literals only:
+    /// the default's two operands, whether the default is the whole value, and
+    /// [`Cx::row_changes`] when it was computed.
+    fallback_cols: HashMap<u32, (Span, Span, bool, usize)>,
+    /// The `all_fallback` probes made so far: the span of the default each
+    /// counts, and whether it counts rows or groups. A probe's message names
+    /// its entry until the answer's columns are known.
+    fallback_probes: Vec<(Span, &'static str)>,
+    /// Stages of the answer's own pipeline ([`Cx::answer`]) that change which
+    /// rows there are: a filter, a join, a group, a distinct, a take. A default
+    /// probed before one of them is not checked on the answer.
+    row_changes: usize,
+    /// What a null probe's rows are called: "groups" for a group's aggregates.
+    site_unit: &'static str,
+    /// Compiling the stages of the pipeline whose rows are the answer: the
+    /// program's body (a fork's branch is a program of its own), not a
+    /// binding, a join's right side or any other sub-pipeline.
+    answer: bool,
+    /// The null probes of a group's aggregates, which count every group: their
+    /// SQL, and [`Cx::row_changes`] after the group when it is in the answer's
+    /// pipeline. Where a later stage changes which rows there are, or the group
+    /// is elsewhere, the groups counted may not be those returned: a failure
+    /// becomes a note ([`group_probes_answered`]).
+    group_probes: Vec<(String, Option<usize>)>,
+    /// The aggregates whose `where` a filter before their group may have left
+    /// no row to be true on ([`Cx::where_never_true`]); probed, once the answer
+    /// is known, where the answer reaches their column ([`Cx::where_probes_answered`]).
+    where_probes: Vec<WhereProbe>,
+    /// What each expression compiled so far reads, in order: an expression
+    /// reads the atoms pushed while it was compiled ([`Atom`]).
+    atoms: Vec<Atom>,
+    /// What a derived column's expression read, which reading it reads.
+    col_atoms: HashMap<u32, Vec<Atom>>,
+    /// The spans of the top-level `and` conjuncts of the filter being compiled,
+    /// and each one's SQL and atoms once compiled.
+    conj_spans: Option<Vec<Span>>,
+    conj_parts: Vec<(Span, String, Vec<Atom>)>,
+    /// A filter's `wheres` entry (at the top level): its conjuncts.
+    filter_parts: HashMap<String, Vec<Part>>,
+    /// The type each expression compiled to, by its span: the outermost
+    /// expression of a span, compiled last, is the one.
+    span_types: HashMap<Span, Type>,
+    /// What each path compiled to, by its span.
+    path_keys: HashMap<Span, PathKey>,
+    /// A relationship's column read through a join the block holds, as
+    /// [`Cx::navigate`] found it.
+    nav_leaf: Option<String>,
+    /// Expression keys: equal trees, their columns resolved, get one number
+    /// ([`Cx::expr_key`]).
+    key_ids: HashMap<String, u32>,
+    /// A derived column's key, its expression's (`None`: it has none).
+    col_keys: HashMap<u32, Option<u32>>,
+    /// What each key's values are, by key ([`KeyFlags`]).
+    key_flags: Vec<KeyFlags>,
+    /// What each path's value is, by its span: its key's flags.
+    path_flags: HashMap<Span, KeyFlags>,
+    /// Literals read as a `real` (`CAST(0.1 AS real)`) beside a `real` column.
+    real_lits: HashSet<Span>,
+    /// Literals compared as json (`CAST('[1]' AS jsonb)`).
+    json_lits: HashSet<Span>,
+    /// The catalog has a text column whose collation is nondeterministic.
+    nondet_cat: bool,
+    /// A `group` after the stage being compiled has an aggregate with a
+    /// `where`, which the filter's conjuncts may contradict: only then are
+    /// their values worked out ([`Cx::where_never_true`]).
+    wheres_ahead: bool,
+    /// The pipeline about to be compiled is the source of one with such a
+    /// `group` (`(t | filter ...) | group ...`), whose rows are its own: set
+    /// just before the source, taken as its pipeline begins.
+    source_ahead: bool,
+    /// The last group's filters as [`Cx::where_group`] worked them out: its
+    /// [`GroupScope::gid`], the conditions read, and what they allow (`None`:
+    /// nothing a probe can read).
+    where_group: Option<(usize, Vec<String>, Option<Rc<WhereGroup>>)>,
+    /// Each `group` compiled, by [`GroupScope::gid`].
+    groups_info: Vec<GroupInfo>,
+    /// The columns expressions read, in order, until a stage or a column takes
+    /// them: a column made by `derive` or `group` depends on what its value
+    /// read (`deps`); what a stage of a binding's or the answer's own pipeline
+    /// reads otherwise (a filter, a sort, a take, a group key, a join) shapes
+    /// that pipeline's rows (`roots`, by binding name, "" for the answer).
+    reads: Vec<u32>,
+    deps: Vec<(u32, Vec<u32>)>,
+    roots: Vec<(String, Vec<u32>)>,
+    /// Bindings used (by name), and by which binding ("" the answer).
+    let_uses: Vec<(String, String)>,
+    /// The binding being compiled, "" for the answer.
+    ctx_name: String,
+    /// Pipelines open: 1 in a binding's or the answer's own.
+    pipe_level: usize,
+    /// A binding's columns and the columns of each place it is used, in order.
+    copies: Vec<(u32, u32)>,
+    /// Relationship paths an earlier filter of the answer's pipeline keeps the
+    /// rows without (`lacks(shop)`), until a join or a group.
+    lacked: Vec<Vec<String>>,
     /// Columns computed as a fraction: a division and no 100.
     fraction_cols: HashSet<u32>,
     /// Bindings whose rows are the unreduced pairs of a `many_to_many` join:
@@ -986,6 +1283,235 @@ struct GroupScope {
     keys_sql: Vec<String>,
     /// The keys include a key of the rows: each group is one row.
     one_row: bool,
+    /// The conditions of the block the program wrote (its filters), before
+    /// those the group adds for its keys (a link that must be there, `nulls:
+    /// drop`): the first this many of its `wheres`.
+    user_wheres: usize,
+    /// The group's index in [`Cx::groups_info`].
+    gid: usize,
+    /// A key reads a value over other rows (a per-row aggregate, a window).
+    keys_agg: bool,
+}
+
+/// What an expression reads besides the row's own columns, as the compiler
+/// resolved it (see [`Cx::atoms`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Atom {
+    /// A sub-query of its own (`has`, `lacks`, `scalar`, `in (pipeline)`, a
+    /// to-one lookup made for this expression): its columns are not the row's.
+    Sub,
+    /// A value over other rows (an aggregate, a window), whose rows may be
+    /// those the filters keep.
+    Agg,
+}
+
+/// Functions whose value is not fixed by their arguments: two calls with
+/// the same arguments are two values (by part of the name).
+const VOLATILE: [&str; 8] = [
+    "random",
+    "clock_",
+    "timeofday",
+    "statement_timestamp",
+    "nextval",
+    "setval",
+    "uuid",
+    "now",
+];
+
+/// A literal operand: a number, a string, a typed date or timestamp, and
+/// whether it is negated (`-5`).
+fn literal(e: &Expr) -> Option<(bool, &ExprKind)> {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Num(_) | ExprKind::Str(_) | ExprKind::Typed(..) => {
+            Some((false, &e.kind))
+        }
+        ExprKind::Neg(x) => match &x.kind {
+            ExprKind::Int(_) | ExprKind::Num(_) => Some((true, &x.kind)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `(x)` as `x`, where the parentheses hold all of it.
+fn unparen(t: &str) -> &str {
+    let Some(inner) = t.strip_prefix('(').and_then(|t| t.strip_suffix(')')) else {
+        return t;
+    };
+    // Every `(` inside closes inside, in order: `(a) + (b)` is not wrapped.
+    let mut depth = 0i32;
+    let mut quote = false;
+    for c in inner.chars() {
+        match c {
+            '\'' => quote = !quote,
+            '(' if !quote => depth += 1,
+            ')' if !quote => {
+                depth -= 1;
+                if depth < 0 {
+                    return t;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        unparen(inner.trim())
+    } else {
+        t
+    }
+}
+
+/// Each atom once.
+fn dedup_atoms(atoms: &[Atom]) -> Vec<Atom> {
+    let mut out = Vec::new();
+    for a in atoms {
+        if !out.contains(a) {
+            out.push(*a);
+        }
+    }
+    out
+}
+
+/// The values a condition lets each expression it compares take: by the
+/// expression's key ([`Cx::expr_key`]), the set and the expression as the
+/// program wrote it.
+type Cons = BTreeMap<u32, (VSet, String)>;
+
+/// A filter's top-level conjunct: its SQL, what it reads besides the row's
+/// columns, and the values it allows (worked out only where a `group` after
+/// it has an aggregate with a `where`, [`Cx::wheres_ahead`]).
+#[derive(Debug, Clone)]
+struct Part {
+    sql: String,
+    atoms: Vec<Atom>,
+    cons: Option<Cons>,
+}
+
+/// What an expression's values are, beyond its type, as far as comparing
+/// them with a literal goes ([`Cx::lit`]). Each says what is safe; unknown is
+/// unsafe.
+#[derive(Debug, Clone, Copy)]
+struct KeyFlags {
+    /// A time compared without a zone: a date, a `timestamp without time
+    /// zone`, or one of them plus or minus a duration. Otherwise a local time
+    /// compared with it may be read in the session's zone, where the hour a
+    /// daylight-saving change skips or repeats does not keep its order.
+    plain: bool,
+    /// Text under a collation that may make different texts equal.
+    nondet: bool,
+    /// An integer PostgreSQL may compute as a double (`floor(i)`), or a value
+    /// of unknown origin.
+    inexact: bool,
+    /// May be a `real`: made from a `real` column (`p` of `derive p = r`,
+    /// `coalesce(r, 0)`, `-r`), or of unknown origin. A list of two or more
+    /// items reads every one at the type it shares with the left side, a
+    /// `real` here (`r in (0.5, 1000150000)` reads 1000150016), where a
+    /// comparison and `between` read a double.
+    real: bool,
+}
+
+impl KeyFlags {
+    const LITERAL: KeyFlags = KeyFlags {
+        plain: true,
+        nondet: false,
+        inexact: false,
+        real: false,
+    };
+
+    fn and(self, o: KeyFlags) -> KeyFlags {
+        KeyFlags {
+            plain: self.plain && o.plain,
+            nondet: self.nondet || o.nondet,
+            inexact: self.inexact || o.inexact,
+            real: self.real || o.real,
+        }
+    }
+}
+
+/// What a path compiled to, for its key ([`Cx::expr_key`]).
+#[derive(Debug, Clone)]
+enum PathKey {
+    /// A column of the row, by id: a derived one is its expression.
+    Col(u32),
+    /// A json path's or a relationship column's own name.
+    Leaf(String),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The longest list of atoms a derived column was given.
+    static LONGEST_ATOMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// An aggregate with a `where` among a group's ([`Cx::where_never_true`]).
+#[derive(Debug, Clone)]
+struct WhereProbe {
+    gid: usize,
+    span: Span,
+    text: String,
+    /// What it is on no row: "0" for a count, "null" otherwise.
+    empty: &'static str,
+    cond: String,
+    keys: Vec<String>,
+    /// The group's rows and filters.
+    group: Rc<WhereGroup>,
+    /// The filter conjuncts that contradict the condition (by index in
+    /// [`WhereGroup::parts`], in order), lifted for the probe.
+    lifted: Vec<usize>,
+    /// What those conjuncts allow and what the condition asks for.
+    contra: String,
+    /// The column it makes, and its name.
+    col: Option<(u32, String)>,
+}
+
+/// What a group's filters allow, worked out once for all its aggregates
+/// ([`Cx::where_group`]).
+#[derive(Debug)]
+struct WhereGroup {
+    /// The rows the aggregates read (before the group).
+    rows: Block,
+    /// The conjuncts of the filters written before the group: the first
+    /// `written` of `rows.wheres`, split.
+    parts: Vec<Part>,
+    written: usize,
+    /// The values the conjuncts allow each expression, by key: their sets
+    /// met, its text, and which conjuncts gave it.
+    allowed: BTreeMap<u32, (VSet, String, Vec<usize>)>,
+    /// What each says of them, for a message ("`i` in (0, 2, … and 5994
+    /// more)"): said once, not for each aggregate.
+    phrases: std::cell::RefCell<HashMap<u32, String>>,
+}
+
+impl WhereGroup {
+    /// The rows' conditions without the conjuncts `lifted`.
+    fn kept(&self, lifted: &[usize]) -> Vec<String> {
+        let mut kept: Vec<String> = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| lifted.binary_search(i).is_err())
+            .map(|(_, p)| p.sql.clone())
+            .collect();
+        kept.extend(self.rows.wheres[self.written..].iter().cloned());
+        kept
+    }
+}
+
+/// The most probes `where_never_true` makes for one group: one for each set
+/// of filter conjuncts its aggregates' conditions contradict, the
+/// conditions that contradict the same ones read by one query. A group whose
+/// aggregates contradict more sets than this, each a different part of its
+/// filters, is a program written to be one, and its further sets are not read.
+const WHERE_PROBE_SETS: usize = 8;
+
+/// A `group`: its block when made (keys, joins and the program's and its own
+/// conditions), the filters on its groups after it (SQL's HAVING), and
+/// [`Cx::row_changes`] after it in the answer's pipeline.
+#[derive(Debug, Clone, Default)]
+struct GroupInfo {
+    block: Option<Block>,
+    havings: Vec<String>,
+    after: Option<usize>,
 }
 
 const RESERVED: [&str; 102] = [
@@ -1590,6 +2116,17 @@ fn wrapped(src: &str, span: Span) -> bool {
         }
     }
     false
+}
+
+/// An aggregate with a `where` in `e` (outside sub-pipelines).
+fn has_agg_where(e: &Expr) -> bool {
+    matches!(
+        &e.kind,
+        ExprKind::Agg {
+            filter: Some(_),
+            ..
+        }
+    ) || sub_exprs(e).into_iter().any(has_agg_where)
 }
 
 /// The expressions directly inside `e`, aggregate arguments and conditions
@@ -3162,6 +3699,8 @@ impl<'a> Cx<'a> {
     }
 
     fn instantiate(&mut self, name: &str, qual: &str) -> Rel {
+        self.let_uses
+            .push((self.ctx_name.clone(), name.to_string()));
         let mut r = self.lets[name].clone();
         // What a binding's last `keep` dropped lived in its own block, not here.
         r.hidden.clear();
@@ -3176,6 +3715,7 @@ impl<'a> Cx<'a> {
         for c in &mut r.cols {
             let id = self.col_id();
             map.insert(c.id, id);
+            self.copies.push((c.id, id));
             c.id = id;
             c.sql = format!("{}.{}", qi(&alias), qi(&c.sql));
             c.qual = Some(qual.to_string());
@@ -4215,6 +4755,9 @@ impl<'a> Cx<'a> {
                     observe: Some("join: rows with no match are left out".into()),
                     case_else: None,
                     data: false,
+                    agg: false,
+                    default: false,
+                    present: None,
                 };
                 self.flush_sites(&left.block, vec![site]);
             }
@@ -4566,7 +5109,9 @@ impl<'a> Cx<'a> {
             }
             return;
         }
-        if table_only && self.probes.iter().any(|p| p.kind == kind && p.sql == sql) {
+        // One probe of each: two `where`s alike over the same rows ask one question.
+        let once = table_only || kind == "where_never_true";
+        if once && self.probes.iter().any(|p| p.kind == kind && p.sql == sql) {
             return;
         }
         self.probes.push(Probe {
@@ -4578,11 +5123,19 @@ impl<'a> Cx<'a> {
             sql,
             // Lookups of where a value occurs and reruns in another form:
             // a refusal or a timeout skips them instead of stopping the run.
+            // And the aggregate checks, which count rows the query does not
+            // read (a condition may raise there) or many more than it does.
             optional: matches!(
                 kind,
-                "value_elsewhere" | "value_absent" | "value_range" | "parent_over_children"
+                "value_elsewhere"
+                    | "value_absent"
+                    | "value_range"
+                    | "parent_over_children"
+                    | "where_never_true"
+                    | "all_fallback"
             ),
             all_null: None,
+            cases: Vec::new(),
         });
     }
 
@@ -4602,6 +5155,11 @@ impl<'a> Cx<'a> {
     fn flush_sites(&mut self, block: &Block, sites: Vec<Site>) {
         let mut seen: Vec<(String, bool)> = Vec::new();
         for s in sites {
+            // Each default of an aggregate over a path, also one written the
+            // same way twice (whose null probe is the first one's).
+            if let (0, true, Some(present)) = (self.depth, s.default, &s.present) {
+                self.fallback_probe(block, s.span, present, s.agg);
+            }
             let key = (s.sql.clone(), s.observe.is_some());
             if seen.contains(&key) {
                 continue;
@@ -4627,7 +5185,10 @@ impl<'a> Cx<'a> {
             // Only where no policy is stated, and the nulls are the data's.
             let check_all_null = s.data && s.observe.is_none();
             if self.opts.observe_nulls && s.observe.is_none() {
-                s.observe = Some(format!("no policy stated: those rows {}", s.effect));
+                s.observe = Some(format!(
+                    "no policy stated: those {} {}",
+                    self.site_unit, s.effect
+                ));
             }
             if self.opts.static_nulls && s.observe.is_none() {
                 let d = Diagnostic::error(
@@ -4658,7 +5219,10 @@ impl<'a> Cx<'a> {
                     "null_policy",
                     "observe",
                     s.span,
-                    format!("k of n rows were null here and took the stated policy `{policy}`"),
+                    format!(
+                        "k of n {} were null here and took the stated policy `{policy}`",
+                        self.site_unit
+                    ),
                     vec![],
                     sql,
                 ),
@@ -4667,8 +5231,9 @@ impl<'a> Cx<'a> {
                     "fail",
                     s.span,
                     format!(
-                        "k of n rows are null here and no policy is stated; those rows {}",
-                        s.effect
+                        "k of n {unit} are null here and no policy is stated; those {unit} {}",
+                        s.effect,
+                        unit = self.site_unit
                     ),
                     s.fixes.clone(),
                     sql,
@@ -4680,6 +5245,32 @@ impl<'a> Cx<'a> {
                 }
             }
         }
+    }
+
+    /// `sum(products.order_items.quantity) ?? 0` on rows from none of which the
+    /// path reaches a related row: every row takes the default. The probe
+    /// counts the rows (or groups, `groups`) and those the path reaches a row
+    /// from (`present`); it is noted, with the rows, when there are at least
+    /// [`ALL_FALLBACK_ROWS`] and the path reaches nothing from any (a note, not
+    /// a failure: a filter that keeps rows with none gives the same numbers).
+    /// Kept only where the default is an answer column ([`fallback_answers`]).
+    fn fallback_probe(&mut self, block: &Block, span: Span, present: &str, groups: bool) {
+        let sql = format!(
+            "SELECT CASE WHEN COUNT(*) >= {ALL_FALLBACK_ROWS} AND COUNT(*) FILTER (WHERE p) = 0 THEN COUNT(*) ELSE 0 END AS k, \
+             COUNT(*) AS n, CAST(COUNT(*) AS text) AS hint FROM ({}) q",
+            block.render(&format!("{present} AS p"), " ")
+        );
+        let unit = if groups { "groups" } else { "rows" };
+        self.fallback_probes.push((span, unit));
+        let id = self.fallback_probes.len() - 1;
+        self.probe(
+            "all_fallback",
+            "observe",
+            span,
+            id.to_string(),
+            Vec::new(),
+            sql,
+        );
     }
 
     /// `case when x > 5 then 'high' else 'low' end` over rows where `x` is null:
@@ -4722,13 +5313,32 @@ impl<'a> Cx<'a> {
             std::mem::take(&mut self.window_ok),
             std::mem::take(&mut self.saw_window),
         );
+        let answer = std::mem::replace(&mut self.answer, top);
+        let lacked = std::mem::take(&mut self.lacked);
+        self.pipe_level += 1;
+        let ahead = self.wheres_ahead;
         let rel = self.pipeline_stages(p, encl, top);
+        self.wheres_ahead = ahead;
+        self.pipe_level -= 1;
         (self.window_ok, self.saw_window) = (ok, saw);
+        self.answer = answer;
+        self.lacked = lacked;
         rel
     }
 
     fn pipeline_stages(&mut self, p: &Pipeline, encl: Option<&Rel>, top: bool) -> Rel {
+        // A `group` with an aggregate's `where` after stage `i`, here or, for a
+        // source in parentheses, in the pipeline it is the source of.
+        let outer = std::mem::take(&mut self.source_ahead);
+        let ahead = |i: usize| {
+            outer
+                || p.stages[i..].iter().any(|s| {
+                    matches!(&s.kind, StageKind::Group { aggs, .. } if aggs.iter().any(|(_, e)| has_agg_where(e)))
+                })
+        };
+        self.source_ahead = ahead(0);
         let mut rel = self.source(&p.source, encl);
+        self.source_ahead = false;
         // A join stated `many_to_many` (its text), until a `group` or a
         // `distinct` reduces its pairs; a binding made of such pairs carries it.
         // With it, what identifies each side's rows (`sides`), when known: a
@@ -4823,6 +5433,7 @@ impl<'a> Cx<'a> {
                 }
             }
             let ents_before = rel.ents.len();
+            self.wheres_ahead = ahead(i + 1);
             rel = self.stage(rel, st);
             match &st.kind {
                 // The right side's rows: those of a table the join brought in.
@@ -4863,7 +5474,65 @@ impl<'a> Cx<'a> {
         rel
     }
 
-    fn stage(&mut self, mut rel: Rel, st: &Stage) -> Rel {
+    fn stage(&mut self, rel: Rel, st: &Stage) -> Rel {
+        let top = self.answer && self.depth == 0;
+        if top {
+            if matches!(
+                st.kind,
+                StageKind::Distinct
+                    | StageKind::Filter(_)
+                    | StageKind::Group { .. }
+                    | StageKind::Join(_)
+                    | StageKind::Take(_)
+            ) {
+                self.row_changes += 1;
+            }
+            if let StageKind::Filter(e) = &st.kind {
+                lacked_paths(e, &rel, &mut self.lacked);
+            }
+        }
+        // A filter on a group's groups: its HAVING.
+        let grouped = (rel.block.phase == Phase::Grouped).then(|| {
+            (
+                rel.block.from.clone(),
+                rel.block.group_by.clone(),
+                rel.block.havings.len(),
+            )
+        });
+        let mark = self.reads.len();
+        let out = self.stage_body(rel, st);
+        // A group's one-row aggregates read the rows the filters kept; after
+        // the group or a join, the paths are another relation's.
+        if top && matches!(st.kind, StageKind::Group { .. } | StageKind::Join(_)) {
+            self.lacked.clear();
+        }
+        if let (StageKind::Filter(_), Some((from, by, n))) = (&st.kind, grouped) {
+            if out.block.phase == Phase::Grouped
+                && out.block.from == from
+                && out.block.group_by == by
+                && out.block.havings.len() == n + 1
+            {
+                let found = self.groups_info.iter().rposition(|g| {
+                    g.block
+                        .as_ref()
+                        .is_some_and(|b| b.from == from && b.group_by == by)
+                });
+                if let Some(i) = found {
+                    self.groups_info[i]
+                        .havings
+                        .push(out.block.havings[n].clone());
+                }
+            }
+        }
+        // What this stage of the pipeline read and no column took shapes its rows.
+        if self.pipe_level == 1 {
+            let read = self.reads.split_off(mark.min(self.reads.len()));
+            self.roots.push((self.ctx_name.clone(), read));
+        }
+        out
+    }
+
+    fn stage_body(&mut self, mut rel: Rel, st: &Stage) -> Rel {
         // `keep text | sort date desc`: the order may use what the keep dropped.
         let hidden = std::mem::take(&mut rel.hidden);
         let hidden_keys = std::mem::take(&mut rel.hidden_keys);
@@ -5068,7 +5737,36 @@ impl<'a> Cx<'a> {
                 // wrong there.
                 let outer = self.positive;
                 self.positive = rel.block.phase == Phase::Rows || rel.block.phase == Phase::Grouped;
+                // Its conjuncts, as the program wrote them: each one's SQL and atoms.
+                let mut leaves = Vec::new();
+                and_leaves(e, &mut leaves);
+                let spans: Vec<Span> = leaves.iter().map(|l| l.span).collect();
+                let saved_spans = self.conj_spans.replace(spans);
+                let saved_parts = std::mem::take(&mut self.conj_parts);
                 let c = self.hosting(&rel, |cx| cx.expr(&rel, e, &mut ctx));
+                let parts = std::mem::replace(&mut self.conj_parts, saved_parts);
+                self.conj_spans = saved_spans;
+                // Each conjunct compiled, in order, with the values it allows
+                // (only at the top level, where they are read).
+                let parts: Option<Vec<Part>> = leaves
+                    .iter()
+                    .map(|l| {
+                        let (_, sql, atoms) = parts.iter().find(|(s, ..)| *s == l.span)?;
+                        Some(Part {
+                            sql: sql.clone(),
+                            atoms: atoms.clone(),
+                            cons: None,
+                        })
+                    })
+                    .collect();
+                let parts = parts.filter(|_| self.depth == 0).map(|mut ps| {
+                    if self.wheres_ahead {
+                        for (p, l) in ps.iter_mut().zip(&leaves) {
+                            p.cons = self.constraints(l);
+                        }
+                    }
+                    ps
+                });
                 self.take_joins(&mut rel.block);
                 self.positive = outer;
                 self.filter_rejects = saved_rejected;
@@ -5082,6 +5780,17 @@ impl<'a> Cx<'a> {
                 self.bool_site(&mut ctx, e, &c);
                 self.flush_sites(&rel.block, std::mem::take(&mut ctx.sites));
                 let piece = paren(&c, 1);
+                // Else the filter is one part that allows anything.
+                if self.depth == 0 {
+                    let parts = parts.unwrap_or_else(|| {
+                        vec![Part {
+                            sql: piece.clone(),
+                            atoms: vec![Atom::Sub],
+                            cons: None,
+                        }]
+                    });
+                    self.filter_parts.insert(piece.clone(), parts);
+                }
                 if rel.block.phase == Phase::Grouped {
                     rel.block.havings.push(piece);
                 } else {
@@ -5119,6 +5828,8 @@ impl<'a> Cx<'a> {
                     }
                     let mut ctx = Ctx::row("make the comparison unknown");
                     self.window_ok = !in_place;
+                    let mark = self.reads.len();
+                    let atoms_mark = self.atoms.len();
                     self.percent_fraction(name, e, &rel);
                     let fraction = self.fraction(e, &rel);
                     let c = self.hosting(&rel, |cx| cx.expr(&rel, e, &mut ctx));
@@ -5156,6 +5867,15 @@ impl<'a> Cx<'a> {
                     if let Some(ops) = self.int_divs.get(&e.span).cloned() {
                         self.int_div_cols.insert(id, ops);
                     }
+                    let read = self.reads.split_off(mark.min(self.reads.len()));
+                    self.deps.push((id, read));
+                    let atoms = dedup_atoms(&self.atoms[atoms_mark.min(self.atoms.len())..]);
+                    #[cfg(test)]
+                    LONGEST_ATOMS.with(|l| l.set(l.get().max(atoms.len())));
+                    self.col_atoms.insert(id, atoms);
+                    let key = self.expr_key(e);
+                    self.col_keys.insert(id, key);
+                    self.aggregate_value(id, e, &c);
                     // The count itself, or a linear function of it (`n + 0`,
                     // `n * 2`), of a per-row parent aggregate or of a column made
                     // of one; not a flag computed from it.
@@ -5530,6 +6250,9 @@ impl<'a> Cx<'a> {
                     ),
                     case_else: None,
                     data: false,
+                    agg: false,
+                    default: false,
+                    present: None,
                 });
             }
             if c.nullable && k.nulls.is_none() {
@@ -5549,6 +6272,9 @@ impl<'a> Cx<'a> {
                         observe: None,
                         case_else: None,
                         data: false,
+                        agg: false,
+                        default: false,
+                        present: None,
                     });
                 }
             }
@@ -5793,6 +6519,10 @@ impl<'a> Cx<'a> {
             ));
             return rel;
         }
+        // The program's filters; the group adds conditions of its own below.
+        let user_wheres = rel.block.wheres.len();
+        let gid = self.groups_info.len();
+        self.groups_info.push(GroupInfo::default());
         let mut new_cols: Vec<Col> = Vec::new();
         let mut group_by = Vec::new();
         let mut group_ids = HashSet::new();
@@ -5804,10 +6534,13 @@ impl<'a> Cx<'a> {
         let mut link_probes: Vec<(Span, String, String)> = Vec::new();
         // Keys that divide two ints: (span, operands).
         let mut fractional: Vec<(Span, String, String)> = Vec::new();
+        let mut keys_agg = false;
         for k in keys {
             let mut ctx = Ctx::row("make the comparison unknown");
             let errs_before = self.diags.len();
+            let atoms_mark = self.atoms.len();
             let c = self.hosting(&rel, |cx| cx.expr(&rel, &k.expr, &mut ctx));
+            keys_agg |= self.atoms[atoms_mark..].contains(&Atom::Agg);
             self.take_joins(&mut rel.block);
             let key_failed = self.diags[errs_before..]
                 .iter()
@@ -5893,6 +6626,9 @@ impl<'a> Cx<'a> {
                         observe: None,
                         case_else: None,
                         data: false,
+                        agg: false,
+                        default: false,
+                        present: None,
                     }),
                     Some(GroupNulls::Group) => sites.push(Site {
                         span: k.expr.span,
@@ -5903,6 +6639,9 @@ impl<'a> Cx<'a> {
                         observe: Some("nulls: group".into()),
                         case_else: None,
                         data: false,
+                        agg: false,
+                        default: false,
+                        present: None,
                     }),
                     Some(GroupNulls::Same) => {}
                     Some(GroupNulls::Drop) => {
@@ -5915,6 +6654,9 @@ impl<'a> Cx<'a> {
                             observe: Some("nulls: drop".into()),
                             case_else: None,
                             data: false,
+                            agg: false,
+                            default: false,
+                            present: None,
                         });
                         drops.push(format!("{} IS NOT NULL", paren(&c, 4)));
                         nullable = false;
@@ -5995,6 +6737,9 @@ impl<'a> Cx<'a> {
                 .collect(),
             keys_sql: group_by.clone(),
             one_row,
+            user_wheres,
+            gid,
+            keys_agg,
         };
         // `group k | group k : n = count()`: the first group left one row per `k`,
         // so every group here is one row and every count is 1.
@@ -6015,8 +6760,10 @@ impl<'a> Cx<'a> {
         ctx.no_keys = keys.is_empty();
         for (name, e) in aggs {
             let before = self.diags.len();
+            let mark = self.reads.len();
             self.percent_fraction(name, e, &rel);
             let fraction = self.fraction(e, &rel);
+            let pending = self.where_probes.len();
             let c = self.expr(&rel, e, &mut ctx);
             if !c.has_agg && self.diags.len() == before {
                 self.err(
@@ -6030,12 +6777,19 @@ impl<'a> Cx<'a> {
                     name.span,
                     format!("a column '{}' already exists", name.name),
                 ));
+                self.where_probes.truncate(pending);
                 continue;
             }
             let id = self.col_id();
             if fraction {
                 self.fraction_cols.insert(id);
             }
+            for w in &mut self.where_probes[pending..] {
+                w.col = Some((id, name.name.clone()));
+            }
+            let read = self.reads.split_off(mark.min(self.reads.len()));
+            self.deps.push((id, read));
+            self.aggregate_value(id, e, &c);
             new_cols.push(Col {
                 id,
                 qual: None,
@@ -6050,7 +6804,28 @@ impl<'a> Cx<'a> {
                 json_mixed: None,
             });
         }
-        self.flush_sites(&rel.block, std::mem::take(&mut ctx.sites));
+        // A null of an aggregate (`sum(x) ?? 0`) is one per group: counted over
+        // the groups. Its argument's are counted over the rows.
+        let (per_group, per_row): (Vec<Site>, Vec<Site>) = std::mem::take(&mut ctx.sites)
+            .into_iter()
+            .partition(|s| s.agg);
+        self.flush_sites(&rel.block, per_row);
+        let mut groups = rel.block.clone();
+        groups.group_by = Some(group_by.clone());
+        groups.phase = Phase::Grouped;
+        let unit = std::mem::replace(&mut self.site_unit, "groups");
+        let first = self.probes.len();
+        self.flush_sites(&groups, per_group);
+        self.site_unit = unit;
+        // A value that raises on some group skips its probe, never the run: a
+        // later `filter` (SQL's HAVING) may drop the groups it raises on.
+        let after = (self.answer && self.depth == 0).then_some(self.row_changes);
+        for p in &mut self.probes[first..] {
+            if p.kind != "all_fallback" {
+                p.optional = true;
+                self.group_probes.push((p.sql.clone(), after));
+            }
+        }
         if let (Some(first), true) = (&regrouped, self.group_row_aggs > aggs_before) {
             let what = if written { "group" } else { "distinct" };
             let keys_text = self.group.keys_text.join(", ");
@@ -6082,6 +6857,8 @@ impl<'a> Cx<'a> {
         }
         rel.block.group_by = Some(group_by);
         rel.block.phase = Phase::Grouped;
+        self.groups_info[gid].block = Some(rel.block.clone());
+        self.groups_info[gid].after = (self.answer && self.depth == 0).then_some(self.row_changes);
         rel.cols = new_cols;
         rel.keys = vec![key_ids];
         for i in 0..rel.ents.len() {
@@ -6234,6 +7011,763 @@ impl<'a> Cx<'a> {
         );
     }
 
+    /// A column made by `derive` or `group`: whether it holds an aggregate's
+    /// value that can be null, and whether it is a `??` default of one (with
+    /// literals only), which the `all_fallback` check reads when the column is
+    /// in the answer.
+    fn aggregate_value(&mut self, id: u32, e: &Expr, c: &CExpr) {
+        if c.nullable && c.agg_null {
+            self.agg_null_cols.insert(id);
+        }
+        // Only a column of the answer's own pipeline can be the answer's.
+        if !self.answer || self.depth > 0 {
+            return;
+        }
+        if let Some((l, r)) = fallback_only(e).filter(|(l, _)| self.agg_defaults.contains(l)) {
+            let whole = matches!(&e.kind, ExprKind::Binary(BinOp::Default, ..))
+                || matches!(&e.kind, ExprKind::Call { name, .. } if name.name == "coalesce");
+            self.fallback_cols
+                .insert(id, (l, r, whole, self.row_changes));
+        } else if let (ExprKind::Path(_), Some(from)) = (&e.kind, c.col) {
+            // `derive t = s`: the same value, probed where `s` was.
+            if let Some(v) = self.fallback_cols.get(&from).copied() {
+                self.fallback_cols.insert(id, v);
+            }
+        }
+    }
+
+    /// `filter jan | group product_id : feb = count() where feb`: the filter left
+    /// the aggregate's `where` no row to be true on, so every group gets 0 (a
+    /// `sum` null). Made only where the conjuncts of the filters written before
+    /// the group provably contradict the condition: for some expression both
+    /// compare with literals, the values the filters allow it and those the
+    /// condition asks for share none, on every database ([`Cx::prove`]). Where
+    /// they only overlap (`amount > 100` and `amount < 150`), or read other
+    /// columns, a rule of the data may tie the two (delivered orders have a
+    /// delivery date), and a count of none is the answer. The conjuncts that
+    /// contradict it are lifted for the probe, the others kept. Recorded here
+    /// and probed once the answer is known ([`Cx::where_probes_answered`]). Not
+    /// made: inside a sub-pipeline; where the condition reads a sub-query;
+    /// where it, a key or a filter reads a value over other rows (a per-row
+    /// aggregate's join holds only the rows the filters keep, a window is
+    /// computed over them).
+    fn where_never_true(
+        &mut self,
+        f: &str,
+        e: &Expr,
+        (cond, cond_e): (&str, &Expr),
+        cond_atoms: &[Atom],
+        rows: &Block,
+        keys: &[String],
+    ) {
+        let written = self.group.user_wheres.min(rows.wheres.len());
+        if self.depth > 0 || written == 0 || self.group.keys_agg || !cond_atoms.is_empty() {
+            return;
+        }
+        let Some(group) = self.where_group(rows, written) else {
+            return;
+        };
+        let allowed = &group.allowed;
+        let Some(proof) = self.prove(cond_e, allowed) else {
+            return;
+        };
+        let mut lifted: Vec<usize> = proof
+            .iter()
+            .flat_map(|k| allowed[k].2.iter().copied())
+            .collect();
+        lifted.sort_unstable();
+        lifted.dedup();
+        let keeps: Vec<String> = proof
+            .iter()
+            .map(|k| {
+                let mut said = group.phrases.borrow_mut();
+                let phrase = said.entry(*k).or_insert_with(|| allowed[k].0.phrase());
+                format!("`{}` {phrase}", allowed[k].1)
+            })
+            .collect();
+        let asked = self.constraints(cond_e).unwrap_or_default();
+        let asks: Option<Vec<String>> = proof
+            .iter()
+            .map(|k| {
+                asked
+                    .get(k)
+                    .map(|(set, t)| format!("`{t}` {}", set.phrase()))
+            })
+            .collect();
+        let contra = format!(
+            "the filter keeps {}{} and the condition asks for {}",
+            and_list(&keeps),
+            if keeps.len() > 1 { "," } else { "" },
+            match asks {
+                Some(a) => and_list(&a),
+                None => "other values in each of its branches".to_string(),
+            }
+        );
+        let mut text = unparen(self.src.get(e.span.0..e.span.1).unwrap_or(f).trim()).to_string();
+        // A list of thousands is not quoted whole.
+        if text.chars().count() > 120 {
+            text = text.chars().take(100).collect::<String>() + " …";
+        }
+        self.where_probes.push(WhereProbe {
+            gid: self.group.gid,
+            span: e.span,
+            text,
+            empty: if f == "count" { "0" } else { "null" },
+            cond: cond.to_string(),
+            keys: keys.to_vec(),
+            group: Rc::clone(&group),
+            lifted,
+            contra,
+            col: None,
+        });
+    }
+
+    /// The current group's filters, conjunct by conjunct, and what they allow
+    /// each expression: worked out at its first aggregate with a `where` and
+    /// kept for the others (a group of a thousand aggregates against a list of
+    /// thousands reads the list once). `None` where a probe cannot read them:
+    /// a filter not split into conjuncts, or one that reads a value over other
+    /// rows (a per-row aggregate, a window).
+    fn where_group(&mut self, rows: &Block, written: usize) -> Option<Rc<WhereGroup>> {
+        let gid = self.group.gid;
+        if let Some((id, wheres, group)) = &self.where_group {
+            if *id == gid && wheres[..] == rows.wheres[..written] {
+                return group.clone();
+            }
+        }
+        let group = (|| {
+            let mut parts: Vec<Part> = Vec::new();
+            for w in &rows.wheres[..written] {
+                let ps = self.filter_parts.get(w)?;
+                if ps.iter().any(|p| p.atoms.contains(&Atom::Agg)) {
+                    return None;
+                }
+                parts.extend(ps.iter().cloned());
+            }
+            // What the filters allow each expression: the conjuncts' sets met,
+            // and which conjuncts gave it.
+            let mut allowed: BTreeMap<u32, (VSet, String, Vec<usize>)> = BTreeMap::new();
+            for (i, p) in parts.iter().enumerate() {
+                for (k, (set, text)) in p.cons.iter().flatten() {
+                    match allowed.get_mut(k) {
+                        None => {
+                            allowed.insert(*k, (set.clone(), text.clone(), vec![i]));
+                        }
+                        Some(a) => {
+                            // Read as another type: the first one stands.
+                            if let Some(x) = a.0.intersect(set) {
+                                a.0 = x;
+                                a.2.push(i);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(Rc::new(WhereGroup {
+                rows: rows.clone(),
+                parts,
+                written,
+                allowed,
+                phrases: Default::default(),
+            }))
+        })();
+        self.where_group = Some((gid, rows.wheres[..written].to_vec(), group.clone()));
+        group
+    }
+
+    /// The keys of the expressions whose allowed values (`allowed`, by
+    /// [`Cx::constraints`]) the condition `e` asks for none of: proof that no
+    /// row meets both, and every such expression. An `or` needs each branch
+    /// disproved, an `and` one of its sides (or the two together on one
+    /// expression). Anything else proves nothing.
+    fn prove(
+        &mut self,
+        e: &Expr,
+        allowed: &BTreeMap<u32, (VSet, String, Vec<usize>)>,
+    ) -> Option<Vec<u32>> {
+        if let ExprKind::Binary(BinOp::Or, a, b) = &e.kind {
+            let mut x = self.prove(a, allowed)?;
+            for k in self.prove(b, allowed)? {
+                if !x.contains(&k) {
+                    x.push(k);
+                }
+            }
+            return Some(x);
+        }
+        let mut keys: Vec<u32> = Vec::new();
+        for (k, (set, _)) in self.constraints(e).iter().flatten() {
+            if let Some((a, ..)) = allowed.get(k) {
+                if a.disjoint(set) == Some(true) {
+                    keys.push(*k);
+                }
+            }
+        }
+        if let ExprKind::Binary(BinOp::And, a, b) = &e.kind {
+            for k in [self.prove(a, allowed), self.prove(b, allowed)]
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+        (!keys.is_empty()).then_some(keys)
+    }
+
+    /// The values a condition lets each expression it compares with literals
+    /// take, where it is true: more than it lets, never fewer. An atom is
+    /// `x <op> literal` (either way round), `x between a and b`, `x in (a, b)`
+    /// and `x is [not] null`, `x` an expression with a key ([`Cx::expr_key`])
+    /// compiled already, and its type one the literal is of. An `and` meets
+    /// its sides' sets, an `or` joins those of an expression both constrain.
+    fn constraints(&mut self, e: &Expr) -> Option<Cons> {
+        match &e.kind {
+            ExprKind::Binary(BinOp::And, a, b) => {
+                match (self.constraints(a), self.constraints(b)) {
+                    (Some(mut x), Some(y)) => {
+                        for (k, (set, text)) in y {
+                            match x.get_mut(&k) {
+                                None => {
+                                    x.insert(k, (set, text));
+                                }
+                                Some(o) => {
+                                    if let Some(m) = o.0.intersect(&set) {
+                                        o.0 = m;
+                                    }
+                                }
+                            }
+                        }
+                        Some(x)
+                    }
+                    (x, None) | (None, x) => x,
+                }
+            }
+            ExprKind::Binary(BinOp::Or, a, b) => {
+                let x = self.constraints(a)?;
+                let y = self.constraints(b)?;
+                let out: Cons = x
+                    .into_iter()
+                    .filter_map(|(k, (set, text))| {
+                        let (o, _) = y.get(&k)?;
+                        set.union(o).map(|u| (k, (u, text)))
+                    })
+                    .collect();
+                (!out.is_empty()).then_some(out)
+            }
+            ExprKind::Binary(
+                op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
+                a,
+                b,
+            ) => {
+                let flip = |op: &BinOp| match op {
+                    BinOp::Lt => ">",
+                    BinOp::Le => ">=",
+                    BinOp::Gt => "<",
+                    BinOp::Ge => "<=",
+                    BinOp::Eq => "=",
+                    _ => "<>",
+                };
+                let sym = match op {
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                    BinOp::Eq => "=",
+                    _ => "<>",
+                };
+                let (x, lit, sym) = if literal(b).is_some() {
+                    (a, b, sym)
+                } else {
+                    (b, a, flip(op))
+                };
+                let (k, dom, text) = self.keyed(x)?;
+                let set = VSet::compare(dom, sym, self.lit(dom, x, k, lit, false)?)?;
+                Some(BTreeMap::from([(k, (set, text))]))
+            }
+            ExprKind::Call { name, args }
+                if name.name == "between" || name.name == "not between" =>
+            {
+                let [x, lo, hi] = args.as_slice() else {
+                    return None;
+                };
+                let (k, dom, text) = self.keyed(x)?;
+                let (lo, hi) = (
+                    self.lit(dom, x, k, lo, false)?,
+                    self.lit(dom, x, k, hi, false)?,
+                );
+                let set = VSet::between(dom, lo, hi, name.name == "not between")?;
+                Some(BTreeMap::from([(k, (set, text))]))
+            }
+            ExprKind::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let (k, dom, text) = self.keyed(expr)?;
+                // A list of one is `=`; of more, an array of the items' and the
+                // left side's common type.
+                let listed = list.len() >= 2;
+                let lits: Option<Vec<Lit>> = list
+                    .iter()
+                    .map(|l| self.lit(dom, expr, k, l, listed))
+                    .collect();
+                let set = VSet::one_of(dom, lits?, *negated)?;
+                Some(BTreeMap::from([(k, (set, text))]))
+            }
+            ExprKind::IsNull { expr, negated } => {
+                let (k, dom, text) = self.keyed(expr)?;
+                Some(BTreeMap::from([(k, (VSet::null(dom, !*negated), text))]))
+            }
+            _ => None,
+        }
+    }
+
+    /// An expression a constraint can be on: its key, the domain its type
+    /// compares in, and its text as written.
+    fn keyed(&mut self, x: &Expr) -> Option<(u32, Dom, String)> {
+        if literal(x).is_some() {
+            return None;
+        }
+        let dom = match self.span_types.get(&x.span)? {
+            Type::Int | Type::Num => Dom::Num,
+            Type::Date | Type::Timestamp => Dom::Time,
+            Type::Text => Dom::Text,
+            Type::Unknown => return None,
+            _ => Dom::Any,
+        };
+        let k = self.expr_key(x)?;
+        let text = self.src.get(x.span.0..x.span.1)?.trim().to_string();
+        Some((k, dom, text))
+    }
+
+    /// A literal compared with `x` (key `k`), in `x`'s domain: a number with
+    /// a number, a date or timestamp with a time, a string with a text; never
+    /// across them. Only one PostgreSQL compares as it is read here: not one
+    /// compared as json; a number read as a `real` only where it is one
+    /// exactly (`between` reads it as a double): a decimal cast to one, and
+    /// every item of a list of two or more (`listed`) beside a value that may
+    /// be one; a time of day only beside a time without a zone; a text only
+    /// under a deterministic collation.
+    fn lit(&self, dom: Dom, x: &Expr, k: u32, l: &Expr, listed: bool) -> Option<Lit> {
+        if self.json_lits.contains(&l.span) {
+            return None;
+        }
+        let flags = self.key_flags[k as usize];
+        let text = self.src.get(l.span.0..l.span.1)?.trim().to_string();
+        let exact = self.span_types.get(&x.span) == Some(&Type::Int) && !flags.inexact;
+        let real = self.real_lits.contains(&l.span) || (listed && flags.real);
+        let num = |d: Dec| (!real || d.is_real()).then(|| Lit::Val(Val::Num(d), text.clone()));
+        match (dom, literal(l)?) {
+            (Dom::Num, (neg, ExprKind::Int(v))) => num(Dec::parse(
+                neg != (*v < 0),
+                &v.unsigned_abs().to_string(),
+                exact,
+            )?),
+            (Dom::Num, (neg, ExprKind::Num(n))) => num(Dec::parse(neg, n, exact)?),
+            (Dom::Time, (false, ExprKind::Typed(kind, t))) => {
+                let v = parse_time(kind, t)?;
+                let midnight = v[3..].iter().all(|x| *x == 0);
+                (midnight || flags.plain).then(|| Lit::Val(Val::Time(v), t.clone()))
+            }
+            (Dom::Text, (false, ExprKind::Str(s))) if !flags.nondet => Some(Lit::Text(s.clone())),
+            _ => None,
+        }
+    }
+
+    /// A number for the expression `e`'s tree, the same for equal trees: a
+    /// column resolved (a derived one is its expression's), a json path or a
+    /// relationship's column as [`Cx::path_keys`] holds it, a literal, an
+    /// operator or a function of keyed operands. `None` for what has no fixed
+    /// value per row: an aggregate, a window, a sub-query, a volatile function.
+    /// What its values are ([`KeyFlags`]) is kept with it, from its paths up.
+    fn expr_key(&mut self, e: &Expr) -> Option<u32> {
+        let (text, flags) = match &e.kind {
+            ExprKind::Path(_) => {
+                let flags = self
+                    .path_flags
+                    .get(&e.span)
+                    .copied()
+                    .unwrap_or_else(|| self.unknown_flags());
+                match self.path_keys.get(&e.span)? {
+                    PathKey::Col(id) => match self.col_keys.get(id) {
+                        Some(k) => return *k,
+                        None => (format!("c{id}"), flags),
+                    },
+                    PathKey::Leaf(l) => (l.clone(), flags),
+                }
+            }
+            ExprKind::Int(v) => (format!("i{v}"), KeyFlags::LITERAL),
+            ExprKind::Num(n) => (format!("n{n}"), KeyFlags::LITERAL),
+            ExprKind::Str(t) => (format!("s{t:?}"), KeyFlags::LITERAL),
+            ExprKind::Bool(b) => (format!("b{b}"), KeyFlags::LITERAL),
+            ExprKind::Null => ("null".to_string(), KeyFlags::LITERAL),
+            ExprKind::Duration(n, u) => (format!("d{n}{u}"), KeyFlags::LITERAL),
+            ExprKind::Typed(k, t) => (format!("t{k}:{t:?}"), KeyFlags::LITERAL),
+            ExprKind::Not(x) => {
+                let k = self.expr_key(x)?;
+                (format!("not({k})"), self.key_flags[k as usize])
+            }
+            ExprKind::Neg(x) => {
+                let k = self.expr_key(x)?;
+                (format!("neg({k})"), self.key_flags[k as usize])
+            }
+            ExprKind::Binary(op, a, b) => {
+                let (a, b) = (self.expr_key(a)?, self.expr_key(b)?);
+                let f = self.key_flags[a as usize].and(self.key_flags[b as usize]);
+                (format!("{op:?}({a},{b})"), f)
+            }
+            ExprKind::IsNull { expr, negated } => {
+                let k = self.expr_key(expr)?;
+                (format!("isnull{negated}({k})"), self.key_flags[k as usize])
+            }
+            ExprKind::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let k = self.expr_key(expr)?;
+                let mut f = self.key_flags[k as usize];
+                let mut t = format!("in{negated}({k}");
+                for l in list {
+                    let k = self.expr_key(l)?;
+                    f = f.and(self.key_flags[k as usize]);
+                    t.push_str(&format!(",{k}"));
+                }
+                (t + ")", f)
+            }
+            ExprKind::Call { name, args } => {
+                if (name.name == "->" || name.name == "->>") && self.path_keys.contains_key(&e.span)
+                {
+                    let PathKey::Leaf(l) = &self.path_keys[&e.span] else {
+                        return None;
+                    };
+                    let flags = self
+                        .path_flags
+                        .get(&e.span)
+                        .copied()
+                        .unwrap_or_else(|| self.unknown_flags());
+                    (l.clone(), flags)
+                } else {
+                    let f = name.name.to_ascii_lowercase();
+                    if VOLATILE.iter().any(|v| f.contains(v)) {
+                        return None;
+                    }
+                    let mut flags = KeyFlags::LITERAL;
+                    let mut t = format!("f{f}(");
+                    for a in args {
+                        let k = self.expr_key(a)?;
+                        flags = flags.and(self.key_flags[k as usize]);
+                        t.push_str(&format!("{k},"));
+                    }
+                    // A function's time may have a zone of its own (`date_trunc`
+                    // of a date is a `timestamptz`); a few keep their arguments'.
+                    if !matches!(f.as_str(), "coalesce" | "nullif" | "greatest" | "least") {
+                        flags.plain = false;
+                    }
+                    // `floor(i)` of an integer is a double, rounded past 2^53;
+                    // only these keep an integer an integer.
+                    if !matches!(
+                        f.as_str(),
+                        "coalesce" | "nullif" | "greatest" | "least" | "abs" | "length" | "mod"
+                    ) {
+                        flags.inexact = true;
+                    }
+                    // A cast is to `bigint`, `numeric`, `double precision` or a
+                    // type that is no number; any other function of a `real`
+                    // may be one (`abs(r)`).
+                    if f.starts_with("cast ") {
+                        flags.real = false;
+                    }
+                    (t + ")", flags)
+                }
+            }
+            ExprKind::Case { arms, otherwise } => {
+                let mut flags = KeyFlags::LITERAL;
+                let mut t = "case(".to_string();
+                for (w, v) in arms {
+                    let (w, v) = (self.expr_key(w)?, self.expr_key(v)?);
+                    flags = flags
+                        .and(self.key_flags[w as usize])
+                        .and(self.key_flags[v as usize]);
+                    t.push_str(&format!("{w},{v};"));
+                }
+                if let Some(o) = otherwise {
+                    let o = self.expr_key(o)?;
+                    flags = flags.and(self.key_flags[o as usize]);
+                    t.push_str(&format!("else {o}"));
+                }
+                (t + ")", flags)
+            }
+            ExprKind::InLast { .. }
+            | ExprKind::Agg { .. }
+            | ExprKind::Window { .. }
+            | ExprKind::Exists { .. }
+            | ExprKind::Scalar(_) => return None,
+        };
+        let n = self.key_ids.len() as u32;
+        let k = *self.key_ids.entry(text).or_insert(n);
+        if k == n {
+            self.key_flags.push(flags);
+        } else {
+            // The same tree: what is unsafe in either reading stays unsafe.
+            let f = &mut self.key_flags[k as usize];
+            *f = f.and(flags);
+        }
+        Some(k)
+    }
+
+    /// An alias of a probe's own that no table, binding or alias of `sqls` is.
+    fn fresh_alias(&self, base: &str, sqls: &[&str]) -> String {
+        let mut name = base.to_string();
+        let mut n = 0;
+        while self.cat.table(&name).is_some()
+            || self.lets.contains_key(&name)
+            || sqls.iter().any(|s| s.contains(&name))
+        {
+            n += 1;
+            name = format!("{base}_{n}");
+        }
+        name
+    }
+
+    /// The columns the answer reaches: its own, and those a column it reaches
+    /// or a stage that shapes its rows (or a used binding's) was computed from.
+    fn used_cols(&self, rel: &Rel) -> HashSet<u32> {
+        let mut live: HashSet<&str> = HashSet::from([""]);
+        loop {
+            let before = live.len();
+            for (by, name) in &self.let_uses {
+                if live.contains(by.as_str()) {
+                    live.insert(name.as_str());
+                }
+            }
+            if live.len() == before {
+                break;
+            }
+        }
+        let mut from: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (id, read) in &self.deps {
+            from.entry(*id).or_default().extend(read);
+        }
+        for (old, new) in &self.copies {
+            from.entry(*new).or_default().push(*old);
+        }
+        let mut stack: Vec<u32> = rel.cols.iter().map(|c| c.id).collect();
+        stack.extend(&self.reads);
+        for (ctx, read) in &self.roots {
+            if live.contains(ctx.as_str()) {
+                stack.extend(read);
+            }
+        }
+        let mut used = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if used.insert(id) {
+                if let Some(next) = from.get(&id) {
+                    stack.extend(next);
+                }
+            }
+        }
+        used
+    }
+
+    /// The `where_never_true` probes, once the answer is known: one for each
+    /// group and condition, for the aggregates whose column the answer reaches.
+    /// The probe counts, in the groups the answer returns (the group's, with
+    /// the filters on its groups after it, SQL's HAVING), the rows read and
+    /// those the condition is true on; when that is none, it counts per group
+    /// the rows of the same tables without the filter conjuncts that contradict
+    /// the condition (keeping the others and the group's own conditions) and
+    /// those the condition is true on. It fails, with the groups that have one,
+    /// when a group returned has such a row. A condition true on no row of the
+    /// groups even then (a year with no rows) gives the zero the data holds.
+    /// The groups read and their rows before the filters are
+    /// matched by one GROUP BY over both, so the group of no key is one too.
+    /// After any other stage that changes which rows there are (a `take`, a
+    /// `join`), or in a binding, the groups returned are not known: a note.
+    /// `optional`: a condition that raises on a row the filters removed, or a
+    /// count past the short limit, skips it.
+    fn where_probes_answered(&mut self, rel: &Rel) {
+        let used = self.used_cols(rel);
+        // A probe for each group and set of conjuncts lifted, with a case for
+        // each condition, which its aggregates alike share.
+        let mut probes: Vec<Vec<Vec<WhereProbe>>> = Vec::new();
+        let mut sets: HashMap<usize, usize> = HashMap::new();
+        for w in std::mem::take(&mut self.where_probes) {
+            if !w.col.as_ref().is_some_and(|(id, _)| used.contains(id)) {
+                continue;
+            }
+            match probes
+                .iter_mut()
+                .find(|p| p[0][0].gid == w.gid && p[0][0].lifted == w.lifted)
+            {
+                Some(p) => match p.iter_mut().find(|c| c[0].cond == w.cond) {
+                    Some(c) => c.push(w),
+                    None => p.push(vec![w]),
+                },
+                None => {
+                    let n = sets.entry(w.gid).or_default();
+                    if *n < WHERE_PROBE_SETS {
+                        *n += 1;
+                        probes.push(vec![vec![w]]);
+                    }
+                }
+            }
+        }
+        for p in probes {
+            self.where_probe(p);
+        }
+    }
+
+    /// One probe for the conditions `cases` of a group that contradict the
+    /// same filter conjuncts: the rows are read once for all of them, and the
+    /// lists of thousands a filter may hold are written once.
+    fn where_probe(&mut self, cases: Vec<Vec<WhereProbe>>) {
+        let first = &cases[0][0];
+        let Some(info) = self.groups_info.get(first.gid).cloned() else {
+            return;
+        };
+        let Some(mut read) = info.block.clone() else {
+            return;
+        };
+        read.havings.extend(info.havings.iter().cloned());
+        let rows = &first.group.rows;
+        let g: Vec<String> = (0..first.keys.len()).map(|i| format!("g{i}")).collect();
+        let keyed: Vec<String> = first
+            .keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| format!("{k} AS g{i}"))
+            .collect();
+        let texts = [read.render("1", " "), rows.render("1", " ")];
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let rd = self.fresh_alias("pipette_read", &texts);
+        let ex = self.fresh_alias("pipette_expect", &texts);
+        let mut before = Block::new(rows.from.clone());
+        before.joins = rows.joins.clone();
+        before.wheres = first.group.kept(&first.lifted);
+        before.group_by = Some(first.keys.clone());
+        before.phase = Phase::Grouped;
+        let mut returned = read.clone();
+        let hint = format!(
+            "concat(CASE WHEN {rd}.g = 1 THEN 'its one group has ' \
+             ELSE concat({ex}.hit, ' of the ', {rd}.g, CASE WHEN {ex}.hit = 1 THEN ' groups has ' ELSE ' groups have ' END) END, \
+             {ex}.r, CASE WHEN {ex}.r = 1 THEN ' row' ELSE ' rows' END, ' the condition is true on') AS hint"
+        );
+        // Proof that no row meets the filters and the condition is static: the
+        // data only says whether the answer could be other than the empty
+        // value, i.e. whether a group returned has rows the condition is true
+        // on once the conjuncts that contradict it are lifted. Counted only
+        // when the condition is true on none of the rows read: the gate is
+        // one-time, no scan otherwise.
+        let sql = if let [case] = cases.as_slice() {
+            let cond = &case[0].cond;
+            let gate = [format!("{rd}.m = 0"), format!("{rd}.n > 0")];
+            let totals = read.render(
+                &format!("COUNT(*) FILTER (WHERE {cond}) AS m, COUNT(*) AS c"),
+                " ",
+            );
+            returned.wheres.extend(gate.iter().cloned());
+            before.wheres.extend(gate.iter().cloned());
+            format!(
+                "SELECT {ex}.hit AS k, {rd}.g AS n, {hint} \
+                 FROM (SELECT COALESCE(SUM(m), 0) AS m, COALESCE(SUM(c), 0) AS n, COUNT(*) AS g FROM ({totals}) x) {rd} \
+                 CROSS JOIN LATERAL (SELECT COUNT(*) FILTER (WHERE r > 0) AS hit, COALESCE(SUM(r), 0) AS r \
+                 FROM (SELECT SUM(r) AS r FROM ({} UNION ALL {}) u GROUP BY {} HAVING SUM(c) > 0) v) {ex}",
+                returned.render(&format!("{}, COUNT(*) AS c, 0 AS r", keyed.join(", ")), " "),
+                before.render(
+                    &format!("{}, 0 AS c, COUNT(*) FILTER (WHERE {cond}) AS r", keyed.join(", ")),
+                    " "
+                ),
+                g.join(", "),
+            )
+        } else {
+            // Each condition's counts in an array, in the cases' order: per
+            // condition `j`, the rows read it is true on (`ms[j]`), and over
+            // the groups returned, those its rows before the filters meet.
+            let counts = cases
+                .iter()
+                .map(|c| format!("COUNT(*) FILTER (WHERE {})", c[0].cond))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let gate = [format!("{rd}.n > 0"), format!("0 = ANY({rd}.ms)")];
+            let totals = read.render(&format!("ARRAY[{counts}] AS m, COUNT(*) AS c"), " ");
+            returned.wheres.extend(gate.iter().cloned());
+            before.wheres.extend(gate.iter().cloned());
+            format!(
+                "SELECT {ex}.hit AS k, {rd}.g AS n, {hint}, {ex}.j AS j \
+                 FROM (SELECT array_agg(m ORDER BY j) AS ms, MAX(n) AS n, MAX(g) AS g \
+                 FROM (SELECT t.j, SUM(t.m) AS m, SUM(x.c) AS n, COUNT(*) AS g FROM ({totals}) x \
+                 CROSS JOIN LATERAL unnest(x.m) WITH ORDINALITY AS t(m, j) GROUP BY t.j) s) {rd} \
+                 CROSS JOIN LATERAL (SELECT t.j, COUNT(*) FILTER (WHERE t.r > 0) AS hit, COALESCE(SUM(t.r), 0) AS r \
+                 FROM (SELECT MAX(r) AS r FROM ({} UNION ALL {}) u GROUP BY {} HAVING SUM(c) > 0) v \
+                 CROSS JOIN LATERAL unnest(v.r) WITH ORDINALITY AS t(r, j) \
+                 WHERE {rd}.ms[t.j] = 0 GROUP BY t.j) {ex} \
+                 WHERE {ex}.hit > 0 ORDER BY {ex}.j",
+                returned.render(
+                    &format!("{}, COUNT(*) AS c, CAST(NULL AS bigint[]) AS r", keyed.join(", ")),
+                    " "
+                ),
+                before.render(
+                    &format!("{}, 0 AS c, ARRAY[{counts}] AS r", keyed.join(", ")),
+                    " "
+                ),
+                g.join(", "),
+            )
+        };
+        let fail = info
+            .after
+            .is_some_and(|a| a + info.havings.len() == self.row_changes);
+        let note = match info.after {
+            _ if fail => "",
+            Some(_) if !info.havings.is_empty() => " (counted over the groups the filters after the `group` keep, before the later stages choose the rows returned: a note)",
+            Some(_) => " (counted over every group the `group` makes, before the stages after it choose the rows returned: a note)",
+            None => " (counted over every group of a binding, or of a pipeline inside the program, which the answer may not return in full: a note)",
+        };
+        let message = |case: &[WhereProbe]| {
+            let mut texts: Vec<String> = Vec::new();
+            for w in case {
+                let t = format!("`{}` is {}", w.text, w.empty);
+                if !texts.contains(&t) {
+                    texts.push(t);
+                }
+            }
+            format!(
+                "{}, so {} in every group; without that filter, {{hint}}{note}",
+                case[0].contra,
+                and_list(&texts)
+            )
+        };
+        let empties: BTreeSet<&str> = cases.iter().flatten().map(|w| w.empty).collect();
+        let empty = empties.into_iter().collect::<Vec<_>>().join(" or ");
+        let made = self.probes.len();
+        self.probe(
+            "where_never_true",
+            if fail { "fail" } else { "observe" },
+            first.span,
+            message(&cases[0]),
+            vec![
+                "a filter before the `group` removes rows from every aggregate: to count rows it removes, give its condition to the aggregates that need it as their own `where` instead (`group k : a = count() where <that filter>, b = count() where <this condition>`)".to_string(),
+                "or ask it of each row's related rows with `has(...)` and `lacks(...)`, which no earlier filter narrows (`<table> | filter has(<rows> | filter ...) and lacks(<rows> | filter <this condition>)`)".to_string(),
+                format!("if no row the filters keep can meet the condition and {empty} is the answer for every group, write that value itself (in a `derive` after the group), or leave the aggregate out"),
+            ],
+            sql,
+        );
+        if cases.len() > 1 && self.probes.len() > made {
+            let cases = cases
+                .iter()
+                .map(|c| ProbeCase {
+                    span: [c[0].span.0, c[0].span.1],
+                    message: message(c),
+                })
+                .collect();
+            if let Some(p) = self.probes.last_mut() {
+                p.cases = cases;
+            }
+        }
+    }
+
     /// `min(time)` / `max(time)` over a text column: per group (`keys`: the
     /// group's keys, or the link to the row a per-row aggregate is for), the
     /// probe reads each value as a number (digits with an optional fraction) or
@@ -6325,6 +7859,9 @@ impl<'a> Cx<'a> {
             observe: None,
             case_else: None,
             data: operand.null_src && !operand.has_agg,
+            agg: operand.has_agg,
+            default: false,
+            present: None,
         });
     }
 
@@ -6867,19 +8404,50 @@ impl<'a> Cx<'a> {
         );
     }
 
+    /// The table column `c` is the value of, if it is one.
+    fn column_of(&self, rel: &Rel, c: &CExpr) -> Option<&crate::catalog::Column> {
+        let (t, col) = match (&c.base, &c.origin) {
+            (Some((t, col)), _) => (t.as_str(), col.as_str()),
+            (None, Some((e, col))) => (rel.ents.get(*e)?.table.as_str(), col.as_str()),
+            _ => return None,
+        };
+        self.cat.table(t)?.columns.iter().find(|x| x.name == col)
+    }
+
     /// The value of a column declared `real`.
     fn single(&self, rel: &Rel, c: &CExpr) -> bool {
-        let at = match (&c.base, &c.origin) {
-            (Some((t, col)), _) => Some((t.as_str(), col.as_str())),
-            (None, Some((e, col))) => rel.ents.get(*e).map(|en| (en.table.as_str(), col.as_str())),
-            _ => None,
-        };
-        at.is_some_and(|(t, col)| {
-            self.cat
-                .table(t)
-                .and_then(|t| t.columns.iter().find(|x| x.name == col))
-                .is_some_and(|x| x.single)
-        })
+        self.column_of(rel, c).is_some_and(|x| x.single)
+    }
+
+    /// What a value of unknown origin is: none of what [`KeyFlags`] says is safe.
+    fn unknown_flags(&self) -> KeyFlags {
+        KeyFlags {
+            plain: false,
+            nondet: self.nondet_cat,
+            inexact: true,
+            real: true,
+        }
+    }
+
+    /// What a path's value `c` is: its table column's, else unknown. A json
+    /// field read as text has the database's collation.
+    fn path_flags_of(&self, rel: &Rel, c: &CExpr, json: bool) -> KeyFlags {
+        match self.column_of(rel, c) {
+            // `coalesce(i, f)` is a double if `f` is one, whatever its type here.
+            Some(x) => KeyFlags {
+                plain: !x.zoned,
+                nondet: !x.deterministic,
+                inexact: x.ty != Type::Int,
+                real: x.single,
+            },
+            // A json field is read as text, `numeric` or `jsonb`, never a `real`.
+            None if json => KeyFlags {
+                nondet: false,
+                real: false,
+                ..self.unknown_flags()
+            },
+            None => self.unknown_flags(),
+        }
     }
 
     fn comparable(&mut self, a: &CExpr, b: &CExpr, span: Span) {
@@ -6976,7 +8544,12 @@ impl<'a> Cx<'a> {
         self.outer_tables
             .push(rel.ents.iter().map(|e| e.table.clone()).collect());
         self.depth += 1;
+        // What the sub-query reads is its own: one marker for the expression
+        // that holds it, and none of its columns.
+        let atoms = self.atoms.len();
         let r = self.pipeline(p, Some(rel));
+        self.atoms.truncate(atoms);
+        self.atoms.push(Atom::Sub);
         self.depth -= 1;
         self.outer.pop();
         self.outer_tables.pop();
@@ -7007,7 +8580,45 @@ impl<'a> Cx<'a> {
         if !decides {
             self.positive = false;
         }
+        let start = self.atoms.len();
+        if matches!(e.kind, ExprKind::Agg { .. } | ExprKind::Window { .. }) {
+            self.atoms.push(Atom::Agg);
+        }
+        // What this compile finds, not an earlier one of the same span.
+        self.path_keys.remove(&e.span);
+        self.path_flags.remove(&e.span);
         let c = self.expr_at(rel, e, ctx);
+        // A json path read as a typed field compiles its `->>` chain first,
+        // under the same span: the outermost expression, compiled last, is the
+        // one recorded.
+        self.span_types.insert(e.span, c.ty);
+        // `doc ->> 'k'`: the path is its own value, not `doc`.
+        if let ExprKind::Call { name, .. } = &e.kind {
+            if name.name == "->" || name.name == "->>" {
+                if let Some(id) = json_field_id(rel, e) {
+                    self.path_keys
+                        .insert(e.span, PathKey::Leaf(format!("j{id}")));
+                    let f = self.path_flags_of(rel, &c, true);
+                    self.path_flags.insert(e.span, f);
+                }
+            }
+        }
+        if let Some(k) = self.path_keys.get(&e.span) {
+            if matches!(e.kind, ExprKind::Path(_)) {
+                let json = matches!(k, PathKey::Leaf(l) if l.starts_with('j'));
+                let f = self.path_flags_of(rel, &c, json);
+                self.path_flags.insert(e.span, f);
+            }
+        }
+        if self
+            .conj_spans
+            .as_ref()
+            .is_some_and(|s| s.contains(&e.span))
+        {
+            let atoms = dedup_atoms(&self.atoms[start..]);
+            self.conj_parts.retain(|(s, ..)| *s != e.span);
+            self.conj_parts.push((e.span, paren(&c, 1), atoms));
+        }
         self.positive = positive;
         c
     }
@@ -7107,6 +8718,14 @@ impl<'a> Cx<'a> {
             }
             ExprKind::Path(path) => match self.lookup(rel, path) {
                 Found::Col(c, outer) => {
+                    self.reads.push(c.id);
+                    if let Some(a) = self.col_atoms.get(&c.id) {
+                        let a = a.clone();
+                        self.atoms.extend(a);
+                    }
+                    if !outer {
+                        self.path_keys.insert(e.span, PathKey::Col(c.id));
+                    }
                     if let Some(keys) = &ctx.group_cols {
                         if !ctx.in_agg && (outer || !keys.contains(&c.id)) {
                             self.err(
@@ -7127,6 +8746,7 @@ impl<'a> Cx<'a> {
                     }
                     let mut x = CExpr::new(c.sql.clone(), 7, c.ty);
                     x.nullable = c.nullable;
+                    x.agg_null = c.nullable && self.agg_null_cols.contains(&c.id);
                     x.values = c.values.clone();
                     x.json_composite = c.json_composite.as_deref().cloned();
                     x.json_mixed = c.json_mixed.as_deref().cloned();
@@ -7184,17 +8804,33 @@ impl<'a> Cx<'a> {
                         if c.nullable {
                             c.ncols = tested_col(rel, path).map(|id| BTreeSet::from([id]));
                         }
+                        match tested_col(rel, path) {
+                            Some(id) => {
+                                self.path_keys
+                                    .insert(e.span, PathKey::Leaf(format!("j{id}")));
+                            }
+                            None => self.atoms.push(Atom::Sub),
+                        }
                         return c;
                     }
-                    match self.navigate(rel, path, ctx) {
+                    let saved = self.nav_leaf.take();
+                    let found = self.navigate(rel, path, ctx);
+                    if let Some(leaf) = std::mem::replace(&mut self.nav_leaf, saved) {
+                        self.path_keys.insert(e.span, PathKey::Leaf(leaf));
+                    }
+                    match found {
                         Some(x) => x,
-                        None => match self.json_complete(rel, path, ctx) {
-                            Some(x) => x,
-                            None => {
-                                self.unknown_column(rel, path);
-                                CExpr::unknown()
+                        None => {
+                            // A json path completed from its last key, or no column.
+                            self.atoms.push(Atom::Sub);
+                            match self.json_complete(rel, path, ctx) {
+                                Some(x) => x,
+                                None => {
+                                    self.unknown_column(rel, path);
+                                    CExpr::unknown()
+                                }
                             }
-                        },
+                        }
                     }
                 }
             },
@@ -7277,13 +8913,19 @@ impl<'a> Cx<'a> {
                     if self.single(rel, &a) && real_lit(r) {
                         b.sql = format!("CAST({} AS real)", b.sql);
                         b.prec = 7;
+                        self.real_lits.insert(r.span);
                     } else if self.single(rel, &b) && real_lit(l) {
                         a.sql = format!("CAST({} AS real)", a.sql);
                         a.prec = 7;
+                        self.real_lits.insert(l.span);
                     }
                 }
                 let json_pair = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Same)
                     && (as_json_pair(&mut a, &mut b) || as_json_pair(&mut b, &mut a));
+                if json_pair {
+                    // Compared as json, where 1 is 1.0 and keys have no order.
+                    self.json_lits.extend([l.span, r.span]);
+                }
                 if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Same) && !json_pair {
                     let o = match op {
                         BinOp::Eq => "=",
@@ -7423,7 +9065,13 @@ impl<'a> Cx<'a> {
                                 observe: Some(text),
                                 case_else: None,
                                 data: false,
+                                agg: a.has_agg,
+                                default: true,
+                                present: a.present.clone(),
                             });
+                            if a.present.is_some() {
+                                self.agg_defaults.insert(l.span);
+                            }
                         }
                         let ty = if a.ty == Type::Unknown { b.ty } else { a.ty };
                         let mut c = CExpr::new(format!("COALESCE({}, {})", a.sql, b.sql), 7, ty);
@@ -7636,10 +9284,12 @@ impl<'a> Cx<'a> {
                         v.prec = 7;
                         v.ty = Type::Json;
                         v.is_str_lit = None;
+                        self.json_lits.insert(item.span);
                     }
                     if self.single(rel, &c) && real_lit(item) {
                         v.sql = format!("CAST({} AS real)", v.sql);
                         v.prec = 7;
+                        self.real_lits.insert(item.span);
                     }
                     if !json_items {
                         self.comparable(&c, &v, item.span);
@@ -7796,6 +9446,8 @@ impl<'a> Cx<'a> {
                 c.nullable = true;
                 c.ncols = None;
                 c.json_mixed = sub.cols[0].json_mixed.as_deref().cloned();
+                // `scalar(orders | ... | group : m = max(total))`: an aggregate's value.
+                c.agg_null = self.agg_null_cols.contains(&sub.cols[0].id);
                 c
             }
             ExprKind::Case { arms, otherwise } => {
@@ -8002,6 +9654,9 @@ impl<'a> Cx<'a> {
                         observe: None,
                         case_else: Some(otherwise_text),
                         data: false,
+                        agg: false,
+                        default: false,
+                        present: None,
                     });
                 }
                 let refs: Vec<&CExpr> = parts.iter().collect();
@@ -8181,6 +9836,7 @@ impl<'a> Cx<'a> {
         {
             if let Some(c) = self.cat.table(&table).and_then(|t| t.column(&column)) {
                 nullable |= c.nullable;
+                self.nav_leaf = Some(format!("n{ent}:{key}:{column}"));
                 let mut x = CExpr::new(format!("{}.{}", qi(alias), qi(&column)), 7, c.ty);
                 x.values = c.values.clone();
                 x.null_src = c.nullable;
@@ -8197,6 +9853,7 @@ impl<'a> Cx<'a> {
         }
         // A missing link gives null either way; keeping the row makes that the
         // value's own nullability instead of a row dropped inside the lookup.
+        self.atoms.push(Atom::Sub);
         let errors = |d: &[Diagnostic]| d.iter().filter(|d| d.severity == Severity::Error).count();
         let before = errors(&self.diags);
         let sub = self.rel_from_hops(rel, ent, &hops, How::KeepLeft, span);
@@ -8915,6 +10572,32 @@ impl<'a> Cx<'a> {
             "mod" if cs.iter().any(|c| c.ty == Type::Num) => Type::Num,
             _ => ret.unwrap_or_else(|| cs.first().map(|c| c.ty).unwrap_or(Type::Unknown)),
         };
+        // `coalesce(sum(x), 0)` is `sum(x) ?? 0`: a stated default, reported
+        // where it applied, and with two arguments checked as one (`all_fallback`).
+        if let (true, Some(first), Some(rest)) = (fname == "coalesce", cs.first(), args.get(1..)) {
+            if first.nullable && first.agg_null && !rest.is_empty() {
+                let given: Vec<&str> = rest
+                    .iter()
+                    .map(|a| self.src.get(a.span.0..a.span.1).unwrap_or("").trim())
+                    .collect();
+                ctx.sites.push(Site {
+                    span: args[0].span,
+                    sql: first.sql.clone(),
+                    col: first.col,
+                    effect: String::new(),
+                    fixes: vec![],
+                    observe: Some(format!("coalesce(..., {})", given.join(", "))),
+                    case_else: None,
+                    data: false,
+                    agg: first.has_agg,
+                    default: true,
+                    present: first.present.clone().filter(|_| args.len() == 2),
+                });
+                if first.present.is_some() && args.len() == 2 {
+                    self.agg_defaults.insert(args[0].span);
+                }
+            }
+        }
         let refs: Vec<&CExpr> = cs.iter().collect();
         let mut out = CExpr::new(sql, 7, ty).with_parts(&refs);
         if !propagates {
@@ -9169,6 +10852,9 @@ impl<'a> Cx<'a> {
                                 observe: Some("nulls: skip".into()),
                                 case_else: None,
                                 data: false,
+                                agg: false,
+                                default: false,
+                                present: None,
                             });
                         } else if !acked {
                             ctx.sites.push(Site {
@@ -9183,6 +10869,9 @@ impl<'a> Cx<'a> {
                                 observe: None,
                                 case_else: None,
             data: false,
+            agg: false,
+            default: false,
+            present: None,
                             });
                         }
                     }
@@ -9256,6 +10945,9 @@ impl<'a> Cx<'a> {
                     observe: Some("rows with no partition key form one partition".into()),
                     case_else: None,
                     data: false,
+                    agg: false,
+                    default: false,
+                    present: None,
                 });
             }
             tie_items.push(c.sql.clone());
@@ -9294,6 +10986,9 @@ impl<'a> Cx<'a> {
                     observe: stated.map(str::to_string),
                     case_else: None,
                     data: false,
+                    agg: false,
+                    default: false,
+                    present: None,
                 });
             }
             let mut s = paren(&c, 4);
@@ -9417,6 +11112,7 @@ impl<'a> Cx<'a> {
         let mut out = CExpr::new(format!("{head}{filter} OVER ({})", over.join(" ")), 7, ty);
         out.nullable = nullable;
         out.ncols = None;
+        out.agg_null = nullable && matches!(kind, Kind::Agg);
         out.ranges = (0..rel.ents.len()).collect();
         out
     }
@@ -9709,12 +11405,18 @@ impl<'a> Cx<'a> {
                 ctx.in_agg = true;
                 let saved = ctx.effect;
                 ctx.effect = "are not counted";
+                let atoms_mark = self.atoms.len();
                 let cond = self.agg_condition(rel, x, ctx);
+                let reads = dedup_atoms(&self.atoms[atoms_mark..]);
                 ctx.effect = saved;
                 ctx.in_agg = false;
                 self.need_bool(&cond, x.span);
                 if c.ty != Type::Unknown {
                     c.sql.push_str(&format!(" FILTER (WHERE {})", cond.sql));
+                    if !cond.has_agg && !ctx.no_keys && ctx.group_cols.is_some() {
+                        let keys = self.group.keys_sql.clone();
+                        self.where_never_true(f, e, (&cond.sql, x), &reads, &rel.block, &keys);
+                    }
                 }
             }
             c.has_agg = true;
@@ -9803,6 +11505,8 @@ impl<'a> Cx<'a> {
                     self.prejoin(&mut sub, p);
                 }
             }
+            // The related rows whatever the `where`: whether the path reaches any.
+            let reach = sub.block.clone();
             if let Some(cond) = filter {
                 let mut fctx = Ctx::row("are not aggregated");
                 null_tests(cond, &sub, &mut fctx.ack);
@@ -9869,6 +11573,9 @@ impl<'a> Cx<'a> {
                             observe: None,
                             case_else: None,
                             data: false,
+                            agg: false,
+                            default: false,
+                            present: None,
                         });
                     }
                     if dup_sensitive
@@ -9943,6 +11650,7 @@ impl<'a> Cx<'a> {
             // there (a cast, a division by zero) would fail the whole query where
             // the subquery never meets it. Only what cannot raise goes into it.
             let safe = filter.is_none_or(cannot_raise) && over.as_ref().is_none_or(cannot_raise);
+            let mut joined_as: Option<String> = None;
             let joined = match host {
                 Some(host) if safe && !reads_row && !ties.is_empty() && rel_path.is_some() => {
                     let mut b = sub.block.clone();
@@ -9958,6 +11666,7 @@ impl<'a> Cx<'a> {
                     items.push(format!("{inner} AS v"));
                     let alias = self.alias(&format!("{last_hop}_agg"));
                     self.agg_aliases.push(alias.clone());
+                    joined_as = Some(alias.clone());
                     let on: Vec<String> = ties
                         .iter()
                         .enumerate()
@@ -9993,6 +11702,36 @@ impl<'a> Cx<'a> {
             if f != "count" {
                 c.nullable = true;
                 c.ncols = None;
+                c.agg_null = true;
+                // Null on a row whose path reaches no related row: `?? 0` there is
+                // what `all_fallback` counts (a related row with a null value,
+                // or one the `where` passes over, is the data's).
+                // With no `where`, the grouped pass has a row for exactly the
+                // rows the path reaches a row from: its key says so at no cost.
+                // After `filter lacks(shop)`, `sum(shop.purchase.amount) ?? 0` is
+                // the default by the program's own choice of rows: not counted.
+                let lacked = rel_path.as_ref().is_some_and(|(_, hops, _)| {
+                    self.lacked.iter().any(|l| {
+                        !l.is_empty()
+                            && l.len() <= hops.len()
+                            && l.iter().zip(hops.iter()).all(|(a, h)| *a == h.name)
+                    })
+                });
+                c.present = match (
+                    &joined_as,
+                    filter,
+                    rel_path.is_some() && !ties.is_empty() && !lacked,
+                ) {
+                    (_, _, false) => None,
+                    (Some(a), None, true) => Some(format!("{}.k0 IS NOT NULL", qi(a))),
+                    _ => {
+                        let mut b = reach;
+                        let t: Vec<String> =
+                            ties.iter().map(|(i, o)| format!("{i} = {o}")).collect();
+                        b.wheres.splice(0..0, t);
+                        Some(format!("EXISTS ({})", b.render("1", " ")))
+                    }
+                };
             }
             return c;
         }
@@ -10043,6 +11782,7 @@ impl<'a> Cx<'a> {
         let n1 = ctx.sites.len();
         ctx.ack = saved_ack;
         self.filter_rejects = saved_rejects;
+        let atoms_mark = self.atoms.len();
         let cond = filter.map(|x| {
             let saved = ctx.effect;
             ctx.effect = "are not aggregated";
@@ -10050,6 +11790,15 @@ impl<'a> Cx<'a> {
             ctx.effect = saved;
             c
         });
+        let reads = dedup_atoms(&self.atoms[atoms_mark..]);
+        // A `where` true on none of the rows the aggregate reads, because a
+        // filter before the group removed them: every group gets the same empty
+        // value. With no keys the answer is that value, which is reported as an
+        // answer of zeros or nulls.
+        if let (Some(c), Some(x)) = (cond.as_ref().filter(|c| !c.has_agg && !ctx.no_keys), filter) {
+            let keys = self.group.keys_sql.clone();
+            self.where_never_true(f, e, (&c.sql, x), &reads, &rel.block, &keys);
+        }
         // A `case` in the argument is probed on the rows the `where` keeps.
         if let Some(c) = cond.as_ref().filter(|c| !c.has_agg) {
             for s in &mut ctx.sites[n0..n1] {
@@ -10139,6 +11888,9 @@ impl<'a> Cx<'a> {
                     observe: Some("nulls: skip".into()),
                     case_else: None,
                     data: false,
+                    agg: false,
+                    default: false,
+                    present: None,
                 });
             }
             if a.nullable && !nulls_skip && !a.is_null_lit {
@@ -10160,6 +11912,9 @@ impl<'a> Cx<'a> {
                         observe: None,
                         case_else: None,
                         data: false,
+                        agg: false,
+                        default: false,
+                        present: None,
                     });
                 }
             }
@@ -10226,8 +11981,92 @@ impl<'a> Cx<'a> {
         {
             out.nullable = true;
             out.ncols = None;
+            out.agg_null = true;
         }
         out
+    }
+}
+
+/// The relationship paths a filter keeps only the rows without: `lacks(shop)`
+/// or `not has(shop)`, alone or among `and`s, with no stage inside (a row
+/// that lacks some of its shops may have others). A leading name of the
+/// relation's rows (`lacks(area.shop)`) is left out.
+fn lacked_paths(e: &Expr, rel: &Rel, out: &mut Vec<Vec<String>>) {
+    let bare = |p: &Pipeline| match (&p.source.kind, p.stages.is_empty()) {
+        (SourceKind::Path(path), true) => {
+            let mut names: Vec<String> = path.iter().map(|i| i.name.clone()).collect();
+            if names.len() > 1 && rel.ents.iter().any(|en| en.qual == names[0]) {
+                names.remove(0);
+            }
+            Some(names)
+        }
+        _ => None,
+    };
+    match &e.kind {
+        ExprKind::Binary(BinOp::And, a, b) => {
+            lacked_paths(a, rel, out);
+            lacked_paths(b, rel, out);
+        }
+        ExprKind::Exists {
+            negated: true,
+            pipeline,
+        } => out.extend(bare(pipeline)),
+        ExprKind::Not(x) => {
+            if let ExprKind::Exists {
+                negated: false,
+                pipeline,
+            } = &x.kind
+            {
+                out.extend(bare(pipeline));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The `??` default of a literal (or `coalesce(x, <literal>)`) that, with
+/// literals only, makes `e`: the spans of its value and of its default. Where
+/// every row takes the default, such a column is the same on every row: the
+/// default, or what `e` makes of it.
+fn fallback_only(e: &Expr) -> Option<(Span, Span)> {
+    let literal = |x: &Expr| {
+        matches!(
+            x.kind,
+            ExprKind::Int(_)
+                | ExprKind::Num(_)
+                | ExprKind::Str(_)
+                | ExprKind::Bool(_)
+                | ExprKind::Null
+                | ExprKind::Duration(..)
+                | ExprKind::Typed(..)
+        )
+    };
+    // `-1` is a literal too.
+    let constant = |x: &Expr| literal(x) || matches!(&x.kind, ExprKind::Neg(y) if literal(y));
+    match &e.kind {
+        // The default a literal: with one taken on every row, the column is one
+        // value (`?? opened`, `coalesce(max(a), max(b))` are not).
+        ExprKind::Binary(BinOp::Default, l, r) => constant(r).then_some((l.span, r.span)),
+        ExprKind::Call { name, args }
+            if name.name == "coalesce" && args.len() == 2 && constant(&args[1]) =>
+        {
+            Some((args[0].span, args[1].span))
+        }
+        ExprKind::Call { name, .. } if name.name == "coalesce" => None,
+        ExprKind::Neg(x) => fallback_only(x),
+        ExprKind::Binary(_, a, b) => match (literal(a), literal(b)) {
+            (true, false) => fallback_only(b),
+            (false, true) => fallback_only(a),
+            _ => None,
+        },
+        ExprKind::Call { args, .. } => {
+            let mut rest = args.iter().filter(|a| !literal(a));
+            match (rest.next(), rest.next()) {
+                (Some(x), None) => fallback_only(x),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -10411,5 +12250,31 @@ fn eq_pairs<'e>(e: &'e Expr, out: &mut Vec<(&'e [Ident], &'e [Ident])>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_derived_columns_atoms_are_each_once() {
+        let cat = Catalog::from_json(
+            r#"{"tables": [{"name": "t", "primary_key": ["id"], "columns": [
+                {"name": "id", "type": "int", "nullable": false},
+                {"name": "v", "type": "int", "nullable": false}]}]}"#,
+        )
+        .expect("catalog");
+        // Each column reads the one before twice: without merging, the last
+        // one's list would hold 2^16 markers.
+        let mut src = "t | derive a0 = v + scalar(t | group : m = max(v))".to_string();
+        for i in 1..=16 {
+            src.push_str(&format!(" | derive a{i} = a{} + a{}", i - 1, i - 1));
+        }
+        src.push_str(" | keep id, a16");
+        LONGEST_ATOMS.with(|l| l.set(0));
+        let out = compile(&src, &cat, &Options::default());
+        assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+        assert_eq!(LONGEST_ATOMS.with(|l| l.get()), 1);
     }
 }

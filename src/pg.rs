@@ -1,7 +1,7 @@
 //! A PostgreSQL-compatible server as a [`Database`], and a catalog read from
 //! its `information_schema`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use tokio_postgres::{NoTls, SimpleQueryMessage};
 
@@ -108,12 +108,23 @@ pub fn introspect(
 ) -> Result<CatalogDef, String> {
     let sch = lit(schema);
     let cols = db.query(&format!(
-        "SELECT c.table_name, c.column_name, c.data_type, c.is_nullable \
+        "SELECT c.table_name, c.column_name, c.data_type, c.is_nullable, \
+                COALESCE(c.collation_schema, ''), COALESCE(c.collation_name, '') \
          FROM information_schema.columns c \
          JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name \
          WHERE c.table_schema = {sch} AND t.table_type = 'BASE TABLE' \
          ORDER BY c.table_name, c.ordinal_position"
     ))?;
+    // A nondeterministic collation (PostgreSQL 12 on) may make different texts
+    // equal; a server without the column has none.
+    let nondet: HashSet<(String, String)> = db
+        .query(
+            "SELECT n.nspname, c.collname FROM pg_catalog.pg_collation c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace \
+             WHERE NOT c.collisdeterministic",
+        )
+        .map(|r| r.rows.iter().map(|x| (cell(x, 0), cell(x, 1))).collect())
+        .unwrap_or_default();
     let mut tables: Vec<TableDef> = Vec::new();
     for r in &cols.rows {
         let name = cell(r, 0);
@@ -133,6 +144,7 @@ pub fn introspect(
                 nullable: !cell(r, 3).eq_ignore_ascii_case("NO"),
                 values: None,
                 json: None,
+                deterministic: !nondet.contains(&(cell(r, 4), cell(r, 5))),
             });
         }
     }
@@ -171,12 +183,14 @@ pub fn introspect(
             for c in &mut t.columns {
                 // A foreign key's values are another table's keys, not a code list.
                 let is_fk = t.foreign_keys.iter().any(|f| f.columns.contains(&c.name));
-                // Blank-padded and case-insensitive types compare equal to
-                // text that differs from what the server prints.
-                let exact = !matches!(
-                    c.ty.to_lowercase().as_str(),
-                    "character" | "char" | "bpchar" | "uuid" | "citext"
-                );
+                // Blank-padded and case-insensitive types, and nondeterministic
+                // collations, compare equal to text that differs from what the
+                // server prints.
+                let exact = c.deterministic
+                    && !matches!(
+                        c.ty.to_lowercase().as_str(),
+                        "character" | "char" | "bpchar" | "uuid" | "citext"
+                    );
                 if Type::parse(&c.ty) != Type::Text || is_fk || !exact {
                     continue;
                 }

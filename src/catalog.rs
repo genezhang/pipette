@@ -100,10 +100,20 @@ pub struct ColumnDef {
     /// A json / jsonb column's key paths, as a sample of its values showed them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json: Option<JsonShape>,
+    /// `false`: a text column whose collation is nondeterministic (an ICU
+    /// collation declared `deterministic = false`), under which texts that
+    /// differ can be equal ('01' and '1' with numeric ordering). Left out, as
+    /// PostgreSQL's collations are unless one is declared so: deterministic.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub deterministic: bool,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 /// The most values of a json column `pipette catalog` samples by default.
@@ -219,12 +229,40 @@ pub struct CatalogDef {
     pub relationships: Vec<RelationshipDef>,
 }
 
-/// Put the json structure `live` has (a catalog read from a server, with
-/// [`crate::pg::sample_json`]) into a catalog file's JSON, matching tables and
-/// columns by name, and leave everything else in the file as it was: descriptions
-/// and any other fields of its own. A column the server gave no structure keeps
-/// what the file has. Returns what could not be matched, for the caller to report.
+/// What the compiler reads from a declared type: the type, whether it is a
+/// `real` ([`Column::single`]), and whether it may hold instants
+/// ([`Column::zoned`]).
+fn type_reading(ty: &str) -> (Type, bool, bool) {
+    let t = Type::parse(ty);
+    let l = ty.to_lowercase();
+    let single = matches!(l.split('(').next().unwrap_or("").trim(), "real" | "float4");
+    let zoned = t == Type::Timestamp && !l.contains("without time zone");
+    (t, single, zoned)
+}
+
+/// The old name of [`merge_from_server`], which refreshes more than json
+/// structure.
+#[deprecated(note = "renamed `merge_from_server`")]
 pub fn merge_json_shapes(file: &mut serde_json::Value, live: &CatalogDef) -> Vec<String> {
+    merge_from_server(file, live)
+}
+
+/// Refresh a catalog file's JSON with what `live` (a catalog read from a
+/// server: [`crate::pg::introspect`], [`crate::pg::sample_json`]) says of the
+/// same tables and columns, matched by name, and leave everything else in the
+/// file as it was: descriptions, value lists and any other fields of its own.
+/// What is refreshed is what the server decides and the compiler reads to
+/// compare values, which a file kept by hand holds stale:
+/// - a json column's structure (one the server gave none keeps the file's);
+/// - whether its collation is deterministic (`"deterministic": false`
+///   written, or removed);
+/// - its type, where the server's reads otherwise (a `timestamp` that is now
+///   `timestamp with time zone`, a `numeric` now `real`); one spelled
+///   otherwise that reads the same (`int`, `integer`) is kept.
+///
+/// Returns what could not be matched and each type or collation changed, for
+/// the caller to report.
+pub fn merge_from_server(file: &mut serde_json::Value, live: &CatalogDef) -> Vec<String> {
     let mut notes = Vec::new();
     let Some(tables) = file.get_mut("tables").and_then(|t| t.as_array_mut()) else {
         notes.push("the file has no \"tables\" list".to_string());
@@ -253,16 +291,45 @@ pub fn merge_json_shapes(file: &mut serde_json::Value, live: &CatalogDef) -> Vec
                 notes.push(format!("column '{name}.{cname}' is not on the server"));
                 continue;
             };
+            let Some(obj) = c.as_object_mut() else {
+                continue;
+            };
+            let ty = obj.get("type").and_then(|t| t.as_str()).map(str::to_string);
+            if ty.as_deref().map(type_reading) != Some(type_reading(&lc.ty)) {
+                notes.push(format!(
+                    "column '{name}.{cname}': type '{}' in the file, '{}' on the server: the server's is written",
+                    ty.as_deref().unwrap_or(""),
+                    lc.ty
+                ));
+                obj.insert("type".to_string(), lc.ty.clone().into());
+            }
+            let det = obj
+                .get("deterministic")
+                .and_then(|d| d.as_bool())
+                .unwrap_or(true);
+            if det != lc.deterministic {
+                if lc.deterministic {
+                    obj.remove("deterministic");
+                    notes.push(format!(
+                        "column '{name}.{cname}': its collation is deterministic on the server: \"deterministic\": false removed"
+                    ));
+                } else {
+                    obj.insert("deterministic".to_string(), false.into());
+                    notes.push(format!(
+                        "column '{name}.{cname}': its collation is nondeterministic on the server: \"deterministic\": false written"
+                    ));
+                }
+            }
             if Type::parse(&lc.ty) != Type::Json {
                 continue;
             }
-            match (&lc.json, c.as_object_mut()) {
-                (Some(shape), Some(obj)) => {
+            match &lc.json {
+                Some(shape) => {
                     if let Ok(v) = serde_json::to_value(shape) {
                         obj.insert("json".to_string(), v);
                     }
                 }
-                _ => notes.push(format!(
+                None => notes.push(format!(
                     "json column '{name}.{cname}': no structure read (no rows, or too many key paths)"
                 )),
             }
@@ -280,6 +347,13 @@ pub struct Column {
     /// Declared `real`: a single-precision value, which a decimal literal
     /// equals only when the literal is read at the same precision.
     pub single: bool,
+    /// A timestamp column that may hold instants (`timestamp with time zone`,
+    /// or a type that does not say `without time zone`): a local time compared
+    /// with it is converted in the session's zone, where a time skipped or
+    /// repeated by a daylight-saving change does not keep its order.
+    pub zoned: bool,
+    /// Its collation compares texts by their characters ([`ColumnDef::deterministic`]).
+    pub deterministic: bool,
     /// A json column's sampled key paths; `None` when the catalog has none.
     pub json: Option<JsonShape>,
 }
@@ -353,10 +427,9 @@ impl Catalog {
                     ty: Type::parse(&c.ty),
                     nullable: c.nullable,
                     values: c.values.clone(),
-                    single: matches!(
-                        c.ty.to_lowercase().split('(').next().unwrap_or("").trim(),
-                        "real" | "float4"
-                    ),
+                    single: type_reading(&c.ty).1,
+                    zoned: type_reading(&c.ty).2,
+                    deterministic: c.deterministic,
                     // Structure only means something on a json column.
                     json: c.json.clone().filter(|_| Type::parse(&c.ty) == Type::Json),
                 })
