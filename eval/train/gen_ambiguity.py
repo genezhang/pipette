@@ -2,7 +2,7 @@
 """The ambiguity set: questions with two readings that give different answers, and clear controls.
 
     eval "$(python3 bird/setup_bird.py env ROOT)"
-    python3 train/gen_ambiguity.py --schemas bird/train/schemas --prefix bt_ --out bird/ambiguity \\
+    [PIPETTE_EVAL_DB_USER=pipette_reader] python3 train/gen_ambiguity.py --schemas bird/train/schemas --prefix bt_ --out bird/ambiguity \\
         --backend openai-compat --model qwen4-35b --openai-base-url http://HOST:PORT/v1 \\
         [--per-call 6] [--calls 1] [--only db1,db2] [--concurrency 2]
 
@@ -13,7 +13,9 @@ with one reference query. Training databases only: never BIRD dev, Mini-Dev or L
 
 An ambiguous question is kept only when both reference queries run (as the read-only role, with the
 statement timeout), each returns 1 to 200 rows that are not all NULL (nor a lone 0), and the two answers DIFFER on
-the data under the rule that scores them (sets of rows, numbers by value). A control is kept when its
+the data under the rule that scores them (sets of rows, numbers by value). Any question whose query
+rounds without the question saying so is dropped, and so is a tie at the top whose readings are not
+"exactly N" and "N and those tied with the last". A control is kept when its
 query runs and returns 1 to 200 rows that are not all NULL (nor a lone 0). A second call to the same
 model then checks each item: that every query computes what it says, and that both readings are
 reasonable or the control has only one. It is the same model, so this is not an independent audit.
@@ -79,7 +81,8 @@ Rules for both parts:
 - Ask in plain business language, without naming SQL constructs or column names in code form.
 - Prefer answers that are a number, a few numbers per group, or a short COMPLETE list (at most 30 rows) that needs no LIMIT. Use LIMIT only when the question itself asks for a top N, and then order by the value and a unique key, so that the cut is well defined.
 - Each query must compute exactly what its reading (or the clear question) says. Count each entity once: a join to a table with several rows per entity repeats it, so use EXISTS, COUNT(DISTINCT ...) or aggregate before joining, unless the reading is about the related rows themselves.
-- Return 1 to 3 columns.
+- Return 1 to 3 columns, and only what the question asks for: a question that wants a name and its count says so. This holds for the ambiguous questions too; only the reading is left open, never the columns.
+- Do not round in a query unless the question says how many decimal places it wants.
 - Use only tables and columns that exist above, and values that appear in the columns' listed values (spelled exactly as listed).
 
 Reply with one JSON object per line and nothing else, in this form:
@@ -94,7 +97,7 @@ AUDIT = """Check one question written for this PostgreSQL database.
 {item}
 
 Answer three things, strictly:
-1. faithful: does each query compute exactly what its stated meaning (or the question) says, on this schema? A query that repeats rows through a join, filters on a wrong value, or answers something else is not faithful.
+1. faithful: does each query compute exactly what its stated meaning (or the question) says, on this schema, and return exactly the columns the question asks for? A query that repeats rows through a join, filters on a wrong value, returns a column nobody asked for, or answers something else is not faithful.
 2. {kind_check}
 3. reason: one sentence.
 
@@ -103,7 +106,10 @@ Reply with one JSON object and nothing else:
 
 
 def audit(backend, schema_text, rec):
-    """A second call that checks the item; returns (ok, verdict)."""
+    """A second call that checks the item: (ok, verdict). A verdict with "error" is a call that failed
+    or gave no answer, not a judgement of the item."""
+    def judged(v):
+        return v.get("faithful") is True and v.get(kind_key) is True, v
     if rec["ambiguous"]:
         item = "Question: %s\n" % rec["question"] + "\n".join(
             "Reading '%s': %s\nQuery: %s\nFirst rows: %s" % (
@@ -130,35 +136,58 @@ def audit(backend, schema_text, rec):
                 v = json.loads(line)
             except ValueError:
                 continue
-            return bool(v.get("faithful")) and bool(v.get(kind_key)), v
+            return judged(v)
     m = re.search(r"\{.*\}", r["text"], re.S)
     if m:
         try:
-            v = json.loads(m.group(0))
-            return bool(v.get("faithful")) and bool(v.get(kind_key)), v
+            return judged(json.loads(m.group(0)))
         except ValueError:
             pass
     return False, {"error": "no verdict"}
 
 
 def parse(text):
-    out = []
+    """The well-formed items of a reply, and how many lines looked like an item and were not one.
+    An item has either `sql` (a clear question) or two `readings`, whatever its `kind` says."""
+    def filled(d, *keys):
+        return isinstance(d, dict) and all(isinstance(d.get(k), str) and d[k].strip() for k in keys)
+    out, bad = [], 0
     for line in text.splitlines():
         line = line.strip().strip(",")
-        if not line.startswith("{"):
+        if not line or line.startswith("```"):
             continue
         try:
             d = json.loads(line)
         except ValueError:
+            bad += line[0] in "{[}]\""
             continue
-        if not isinstance(d, dict) or not d.get("question"):
-            continue
-        if d.get("kind") == "clear" and d.get("sql"):
+        rs = d.get("readings") if isinstance(d, dict) else None
+        if filled(d, "question") and (
+                (rs is None and d.get("kind") == "clear" and filled(d, "sql"))
+                or (isinstance(rs, list) and len(rs) == 2 and d.get("kind") != "clear"
+                    and all(filled(r, "name", "sql") for r in rs))):
             out.append(d)
-        elif isinstance(d.get("readings"), list) and len(d["readings"]) == 2 and all(
-                isinstance(r, dict) and r.get("sql") and r.get("name") for r in d["readings"]):
-            out.append(d)
-    return out
+        else:
+            bad += 1
+    return out, bad
+
+
+def rounds_unasked(question, sql):
+    """The query rounds and the question does not say so: a right, unrounded answer would not match."""
+    return (re.search(r"\b(round|trunc)\s*\(", sql, re.I) is not None
+            and re.search(r"round|decimal|nearest|whole (number|percent)|truncat", question, re.I) is None)
+
+
+def tie_readings_ok(readings):
+    """For `ties_at_top`: one reading cuts at exactly N rows (it ends in LIMIT n) and the other adds
+    the rows tied at the cut, so the second answer contains the first. A query that returns only the
+    rows at the cut value fails this; DENSE_RANK takes the top N values, not N rows and their ties."""
+    cut = [re.search(r"\blimit\s+\d+\s*$", r["sql"], re.I) is not None for r in readings]
+    if sorted(cut) != [False, True] or any(re.search(r"\bdense_rank\b", r["sql"], re.I) for r in readings):
+        return False
+    exact, tied = (readings if cut[0] else readings[::-1])
+    x, y = ({tuple(map(scoring.canon, row)) for row in r["gold_rows"]} for r in (exact, tied))
+    return x <= y
 
 
 def name_of(s, used):
@@ -177,7 +206,7 @@ def main():
     ap.add_argument("--prefix", required=True, help="PostgreSQL database name prefix, e.g. bt_")
     ap.add_argument("--out", required=True)
     ap.add_argument("--per-call", type=int, default=6, help="ambiguous questions per call (and as many clear ones)")
-    ap.add_argument("--calls", type=int, default=1, help="calls per database, each with other kinds")
+    ap.add_argument("--calls", type=int, default=1, help="calls per database, each with its own random choice of kinds")
     ap.add_argument("--backend", choices=["claude-cli", "openai-compat"], default="openai-compat")
     ap.add_argument("--model", default="qwen4-35b")
     ap.add_argument("--openai-base-url")
@@ -200,8 +229,8 @@ def main():
                                                extra_body=json.loads(a.extra_body) if a.extra_body else None)
     gold_cmd = ["python3", "executors/sql_psql.py"]
     base_env = dict(os.environ)
-    if os.environ.get("PIPETTE_EVAL_DB_USER"):
-        base_env["PGUSER"] = os.environ["PIPETTE_EVAL_DB_USER"]
+    # Model-written SQL never runs as the cluster owner, whom a read-only transaction does not hold.
+    base_env["PGUSER"] = os.environ.get("PIPETTE_EVAL_DB_USER") or "pipette_reader"
     only = set(filter(None, a.only.split(",")))
     dbs = sorted(f[:-5] for f in os.listdir(a.schemas) if f.endswith(".json") and (not only or f[:-5] in only))
     rnd = random.Random(a.seed)
@@ -212,7 +241,8 @@ def main():
     lock = threading.Lock()
     kept = []
     report = {"model": a.model, "calls": 0, "call_errors": 0, "proposed_ambiguous": 0, "proposed_clear": 0,
-              "kept_ambiguous": 0, "kept_clear": 0, "dropped": {}}
+              "kept_ambiguous": 0, "kept_clear": 0, "malformed_lines": 0, "truncated_replies": 0,
+              "audit_errors": 0, "dropped": {}}
 
     def drop(why):
         with lock:
@@ -247,17 +277,22 @@ def main():
                 report["call_errors"] += 1
             print("call failed", db, c, str(e)[:200], flush=True)
             return
-        items = parse(r["text"])
+        items, malformed = parse(r["text"])
         env = dict(base_env, PGDATABASE=a.prefix + db)
         with lock:
             report["calls"] += 1
+            report["malformed_lines"] += malformed
+            report["truncated_replies"] += r.get("stop_reason") in ("length", "max_tokens")
         base = {"set": db, "schema": os.path.relpath(spath, HARNESS), "dbname": a.prefix + db,
                 "ordered": False, "compare": "set", "float_tolerance": 1e-05}
         n_amb = n_clear = 0
         for k, d in enumerate(items):
             q = d["question"].strip()
-            if d.get("kind") == "clear":
+            if "readings" not in d:
                 n_clear += 1
+                if rounds_unasked(q, d["sql"]):
+                    drop("clear: rounds without saying so")
+                    continue
                 rows, why = answer(d["sql"], env)
                 if why:
                     drop("clear: " + why)
@@ -266,6 +301,9 @@ def main():
                            ambiguous=False, gold_sql=d["sql"].strip().rstrip(";"), gold_rows=rows)
             else:
                 n_amb += 1
+                if any(rounds_unasked(q, rd["sql"]) for rd in d["readings"]):
+                    drop("ambiguous: rounds without saying so")
+                    continue
                 readings, used, bad = [], set(), None
                 for rd in d["readings"]:
                     rows, why = answer(rd["sql"], env)
@@ -285,12 +323,20 @@ def main():
                 if same:
                     drop("ambiguous: the readings agree on this data")
                     continue
+                if d.get("kind") == "ties_at_top" and not tie_readings_ok(readings):
+                    drop("ambiguous: the tie readings are not N rows and N rows with ties")
+                    continue
                 rec = dict(base, id="amb_%s_%d_a%d" % (db, c, k), category=str(d.get("kind", "?")), question=q,
                            ambiguous=True, readings=readings, gold_sql=readings[0]["sql"],
                            gold_rows=readings[0]["gold_rows"])
             if not a.no_audit:
                 ok, verdict = audit(backend, schema_text, rec)
                 rec["audit"] = verdict
+                if "error" in verdict:
+                    with lock:
+                        report["audit_errors"] += 1
+                    drop(("ambiguous" if rec["ambiguous"] else "clear") + ": the audit gave no verdict")
+                    continue
                 if not ok:
                     drop(("ambiguous" if rec["ambiguous"] else "clear") + ": failed the audit")
                     with lock:

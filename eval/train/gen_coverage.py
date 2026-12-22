@@ -125,8 +125,8 @@ def main():
     backend = run_eval.ClaudeCliBackend(a.model)
     gold_cmd = ["python3", "executors/sql_psql.py"]
     base_env = dict(os.environ)
-    if os.environ.get("PIPETTE_EVAL_DB_USER"):
-        base_env["PGUSER"] = os.environ["PIPETTE_EVAL_DB_USER"]
+    # Model-written SQL never runs as the cluster owner, whom a read-only transaction does not hold.
+    base_env["PGUSER"] = os.environ.get("PIPETTE_EVAL_DB_USER") or "pipette_reader"
     only = set(filter(None, a.only.split(",")))
     dbs = sorted(f[:-5] for f in os.listdir(a.schemas) if f.endswith(".json") and (not only or f[:-5] in only))
     rnd = random.Random(a.seed)

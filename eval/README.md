@@ -384,7 +384,7 @@ Verified on PostgreSQL 17:
 
 - `verify_gold.py` passes: all 122 gold queries run, are deterministic and non-empty;
   all 63 alternative formulations agree with gold; all 63 wrong queries differ from gold.
-- `selftest.py` passes (12 tests): generated files are reproducible; scoring rules; ambiguity coverage;
+- `selftest.py` passes (13 tests): generated files are reproducible; scoring rules; ambiguity coverage and generation;
   executor guards; a question's own schema reaches the prompt and the executor; `--dry-run gold` scores 100% `correct_first_try` on both sets and
   both arms; `--dry-run wrong` scores 0% correct on traps; the repair loop, the turn
   limit, `--resume`; the `claude-cli` backend against a fake `claude` script and the

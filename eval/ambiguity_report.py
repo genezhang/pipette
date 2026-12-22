@@ -34,10 +34,14 @@ def report(questions, records, arm=None):
     amb = {q["id"]: bool(q.get("ambiguous")) for q in questions}
     nreadings = {q["id"]: len(q.get("readings") or []) or 2 for q in questions}
     rows = {True: [], False: []}
+    harness_errors = 0
     for r in records:
         if arm and r.get("arm") != arm:
             continue
         if r["id"] not in amb:
+            continue
+        if r["outcome"] == "harness_error":     # the model backend failed: not a model outcome
+            harness_errors += 1
             continue
         t = last_answer(r)
         rd = (t or {}).get("readings") or {}
@@ -58,6 +62,8 @@ def report(questions, records, arm=None):
         "primary_accuracy_ambiguous": share(rows[True], lambda x: x[0]),
         "primary_accuracy_controls": share(rows[False], lambda x: x[0]),
     }
+    if harness_errors:
+        out["harness_errors"] = harness_errors
     missing = sorted(set(amb) - {r["id"] for r in records if not arm or r.get("arm") == arm})
     if missing:
         out["not_run"] = len(missing)

@@ -422,6 +422,28 @@ def extract_query(reply):
     return (blocks[-1] if blocks else reply).strip()
 
 
+def covered_readings(q, answers, as_set):
+    """The names of the intended readings matched by some answer, each answer used for one reading only
+    (within the float tolerance one number can match two). As many readings as possible are matched."""
+    answers = list(answers)
+    fits = [[i for i, rows in enumerate(answers)
+             if scoring.compare(g["gold_rows"], rows, q["ordered"], as_set=as_set,
+                                float_tolerance=q.get("float_tolerance"))[0]] for g in q["readings"]]
+    owner = {}
+
+    def place(k, tried):
+        for i in fits[k]:
+            if i not in tried:
+                tried.add(i)
+                if i not in owner or place(owner[i], tried):
+                    owner[i] = k
+                    return True
+        return False
+    for k in range(len(fits)):
+        place(k, set())
+    return [g["name"] for k, g in enumerate(q["readings"]) if k in owner.values()]
+
+
 def run_question(q, set_name, arm, system, backend, gold_rows, env, max_turns):
     messages = [{"role": "user", "content": "Question: " + q["question"]}]
     rec = OrderedDict(id=q["id"], set=set_name, arm=arm.name, category=q["category"],
@@ -473,11 +495,7 @@ def run_question(q, set_name, arm, system, backend, gold_rows, env, max_turns):
                 rows_by = t["readings"].pop("rows", None) or {}
                 if q.get("readings"):
                     # An ambiguity-set question: which intended readings some answer matches.
-                    t["readings"]["covered"] = [
-                        g["name"] for g in q["readings"]
-                        if any(scoring.compare(g["gold_rows"], r, q["ordered"], as_set=as_set,
-                                               float_tolerance=q.get("float_tolerance"))[0]
-                               for r in rows_by.values())]
+                    t["readings"]["covered"] = covered_readings(q, rows_by.values(), as_set)
             rec["turns"].append(t)
             outcome = ("correct_first_try" if turn == 1 else "correct_after_repair") if same else "wrong_silent"
             break

@@ -146,8 +146,53 @@ def t_ambiguity(env, tmp):
     for rec, want in ((both, (1, 1)), (one, (0, 1)), (single, (0, 1))):
         r = ambiguity_report.report([q], [rec])
         assert r["covered"] == want, (rec, r)
+    # one answer within the tolerance of both readings covers one of them; two answers cover both
+    near = {**q, "float_tolerance": 1e-5, "gold_rows": [["250000"]],
+            "readings": [{"name": "x", "gold_rows": [["250000"]]}, {"name": "y", "gold_rows": [["250001"]]}]}
+    for rows_by, want in (({"r": [["250000.0"]], "s": [["7"]]}, ["x"]),
+                          ({"r": [["250000.0"]], "s": [["250000"]]}, ["x", "y"])):
+        got = ask(near, "differ", rows_by)["turns"][-1]["readings"]["covered"]
+        assert got == want, (rows_by, got)
+    down = {"id": "a", "arm": "x", "outcome": "harness_error", "turns": []}
+    r = ambiguity_report.report([q], [down])
+    assert r["ambiguous"] == 0 and r["harness_errors"] == 1, r
     r = ambiguity_report.report([q, control], [one, flagged])
     assert r["flagged"] == (1, 1) and r["false_flags"] == (1, 1), r
+
+
+@test("ambiguity generator: malformed items, rounding, ties")
+def t_gen_ambiguity(env, tmp):
+    sys.path.insert(0, os.path.join(HERE, "train"))
+    import gen_ambiguity as g
+    two = [{"name": "a", "sql": "select 1"}, {"name": "b", "sql": "select 2"}]
+    good = [{"kind": "clear", "question": "q", "sql": "select 1"}, {"kind": "period", "question": "q", "readings": two}]
+    bad = [{"kind": "clear", "question": "q", "readings": two}, {"kind": "clear", "question": ["q"], "sql": "s"},
+           {"kind": "clear", "question": "q", "sql": ["s"]}, {"kind": "period", "question": "q", "readings": two[:1]},
+           {"kind": "period", "question": "q", "readings": [{"name": "a", "sql": 1}, two[1]]}, ["x"]]
+    text = "```\n" + "\n".join(json.dumps(x) for x in good + bad) + '\n{"kind": "clear", "quest\n```\nDone.'
+    items, malformed = g.parse(text)
+    assert items == good and malformed == len(bad) + 1, (items, malformed)
+    assert g.rounds_unasked("What share were late?", "select round(avg(x), 2) from t")
+    assert not g.rounds_unasked("What share were late, to 2 decimals?", "select round(avg(x), 2) from t")
+    assert not g.rounds_unasked("How many rounds?", "select count(*) from ground")
+    exact = {"sql": "select x from t order by n desc, x limit 2", "gold_rows": [["a"], ["b"]]}
+    tied = {"sql": "select x from t where n >= (select n from t order by n desc offset 1 limit 1)",
+            "gold_rows": [["a"], ["b"], ["c"]]}
+    assert g.tie_readings_ok([exact, tied]) and g.tie_readings_ok([tied, exact])
+    assert not g.tie_readings_ok([exact, {**tied, "gold_rows": [["b"]]}])           # only the rows at the cut
+    assert not g.tie_readings_ok([exact, {**tied, "sql": "select dense_rank() over (order by n) from t"}])
+    assert not g.tie_readings_ok([exact, exact])
+
+    def verdict(reply):
+        class B:
+            def complete(self, *a):
+                if reply is None:
+                    raise run_eval.BackendError("down")
+                return {"text": reply}
+        return g.audit(B(), "", {"ambiguous": False, "question": "q", "gold_sql": "s", "gold_rows": [["1"]]})
+    assert verdict('{"faithful": true, "clear": true, "reason": ""}')[0]
+    assert not verdict('{"faithful": "false", "clear": true, "reason": ""}')[0]
+    assert "error" in verdict(None)[1] and "error" in verdict("no idea")[1]
 
 
 @test("executor: guards, errors, NULL")
@@ -461,6 +506,7 @@ def main():
         t_generated(env, tmp)
         t_scoring(env, tmp)
         t_ambiguity(env, tmp)
+        t_gen_ambiguity(env, tmp)
         t_executor(env, tmp)
         for t in (t_schema_per_question, t_gold, t_wrong, t_repair, t_resume, t_claude_cli, t_api, t_openai):
             t(env_args, tmp)
