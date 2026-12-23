@@ -55,7 +55,7 @@ design's intention, not a measurement.
 ## 2. Facts about columns
 
 Additions to the catalog file, next to `values` and `json`. A person writes or approves them. A catalog
-without them behaves as it does now.
+without them behaves as it does now, apart from A-1 (§2.5), which needs no declaration.
 
 ```json
 {"name": "gl_line",
@@ -280,21 +280,32 @@ On six orders from three customers over three months, all of these run today wit
 | | average of each order's margin | 36.7% | 32.9% |
 | average order value | average of each customer's average | 300.00 | 233.33 |
 
-**Rule A-1.** The answer gets a note when a program
+**Rule A-1.** The answer gets a note in two cases:
 
-- takes `sum` of a `count(distinct x)` over groups that can share an `x`. Customers counted by region add up when
-  each customer has one region; the same customers counted by month do not;
-- takes `avg` or `sum` of an `avg`, or of a ratio of aggregates.
+- **A distinct count added up** over groups that can share the thing counted. Customers counted by region add up when
+  the customer's key decides the region; the same customers counted by month do not. `count()` over rows that
+  `distinct` or `group` made unique is a distinct count too, or the same mistake written in two steps would escape:
+  `keep m, customer_id | distinct | group m : n = count() | group : v = sum(n)` also gives 6.
+- **An average of averages,** or of ratios of aggregates.
 
-`avg`, `min` or `max` of a distinct count is fine: "average monthly active customers" is a real metric.
+What it leaves alone, because these are usually right:
+
+- **shares added up** (the top three regions' share of sales), and any other `sum` of ratios or averages;
+- **a weighted average,** `sum(a * n) / sum(n)`;
+- **an average over a balance.** B-1 decides there, since the plain average is the wrong one;
+- **`avg`, `min` or `max` of a distinct count:** "average monthly active customers" is a real metric. (A month with
+  no orders has no row, so it is missing from that average. `fill_gaps` is the fix.)
 
 It is a note and not a refusal, because the second step is sometimes what was asked ("the average of the departments'
-averages"). In our past evaluation runs, final programs that averaged or added up an average again were wrong 16
-times out of 24 (matched by pattern; it does not show that this was the cause). Where the first step's rows are all
-still in use, a data check computes the direct figure as well: if the two agree there is no note, and if not the note
-gives both, "6 as added up; 3 distinct customers overall".
+averages"). When nothing between the two steps removes or repeats rows, a data check computes the direct figure as
+well. If the two agree to six significant digits there is no note (PostgreSQL's `numeric` averages differ in the
+last digits even when equal in theory). If not, the note gives both: "6 as added up; 3 distinct customers overall".
+Otherwise the note has no figure.
 
-The average of each order's margin is a single step. U-1's note on ratios covers it once the amounts have units.
+We do not know yet how often models make these mistakes. Our past runs hold about 17 such programs, too few to tell.
+
+**A ratio computed per row,** such as each order's margin, is a single step, so A-1 does not see it. U-1 does: when
+units cancel, the result is a `ratio`, and its `avg` gets U-1's note. Where both apply, only A-1's is given.
 
 ### 2.6 Checking the declarations
 
@@ -309,7 +320,7 @@ The average of each order's margin is a single step. U-1's note on ratios covers
 
 ## 3. Definitions
 
-The three kinds of `pipette.md` §6.1, in the format of §6.2 with two *new* fields, `kind` and `unit`. A
+The three kinds of `pipette.md` §6.1, in the format of §6.2 with three *new* fields, `kind`, `unit` and `also_called`. A
 definition expands to core Pipette before checking, so every check applies to the result.
 
 ```
@@ -346,7 +357,7 @@ leaving closing entries out of retained earnings makes them wrong. Applying a pr
   A semantic layer elsewhere scored 0% outside its model while plain SQL kept working (survey S9), so
   the model can always fall back to core Pipette, still under §2's rules.
 - **A word with several meanings is flagged.** "Revenue" can be orders, invoices or income in the books. A measure may
-  list such words (*new* field), and an answer that uses it then says what else the word could have meant:
+  list such words, and an answer that uses it then says what it is not:
 
   ```
   measure booked_sales on sale_order
@@ -354,8 +365,16 @@ leaving closing entries out of retained earnings makes them wrong. Applying a pr
     also_called  "revenue", "sales"
   ```
 
-  `note: revenue here is booked_sales. It can also mean invoiced_sales, net_revenue.` A program that calls
-  `revenue()` itself is refused with the list. `business_analytics.md` §2 has the example this comes from.
+  `note: booked_sales is confirmed orders before tax. It is not invoiced_sales or net_revenue.`
+
+  - A program that computes its own `revenue = sum(...)` without a measure gets a note too, naming the three measures
+    that share the word. Without this, the mistake would be flagged only for programs that already use definitions.
+  - A program that calls `revenue()` is refused with the list, unless the catalog defines a measure of that name, which
+    then wins. If only one loaded measure lists the word, there is no note.
+  - The compiler does not see the question, so the note also appears when the wording was clear. §4 counts how often
+    a note changes a right answer.
+
+  `business_analytics.md` §2 has the example this comes from.
 - **Changes are visible.** An answer records the catalog's version, since a changed definition changes
   past answers.
 
@@ -400,11 +419,15 @@ year however easy the trap is. We go on for a model if S1 is silently wrong on a
 - *Traps*, written by someone who has not read this note (`pipette.md` §11.2), from a description of the
   databases and not from §1's list. Traps no rule covers stay in. Some ask for drafts to be included, since that
   is where a default can mislead.
-- *Which revenue.* A trap has one right answer, so these say which is meant in business words: "orders confirmed in
-  March", "what we billed", "revenue in the books".
+- *Which revenue.* A trap has one right answer, so these say which is meant in business words, including whether
+  credit notes, tax and other income count: "orders confirmed in March, before tax", "what we billed in March less
+  credit notes, before tax". "What we billed" alone would not do. The ten are also reported apart, and the 15% is
+  given with and without them: S1 has been told the definitions, so they may turn out to be simple lookups. The rule
+  aimed at them, `also_called`, arrives in F3, so P3 against P2 is their comparison.
 - *Open questions*, about ten more that do not say ("what was March revenue?"). No single number is right, so they are
-  scored apart and do not count towards the 15%: did the answer say which revenue it used, or give the readings
-  (`fork_and_save.md`)?
+  scored apart and do not count towards the 15%. For these, every arm ends with one line saying what its number
+  counts, and the score is whether that line is there and true. Pipette may also give the readings
+  (`fork_and_save.md`).
 - *Ordinary questions*, to find what the rules cost. The margin is 2 points, close to the 1.7 that strict null
   checks cost. Showing a smaller loss takes about 770 questions if 5% of pairs differ between two arms and 1,550
   if 10% do (one-sided 5% test, 80% power, no true loss), and more once templates are counted. That is affordable
@@ -426,8 +449,8 @@ year however easy the trap is. We go on for a model if S1 is silently wrong on a
 | P2r | Pipette | text | yes, but with no defaults: S-1 always refuses |
 | P3 | Pipette | `measure`, `pred` and `op` entries | yes |
 
-**Scoring.** An answer is correct, wrong without a note, wrong with a note, or failed. The default, B-2, A-1 and the
-calendar only add notes, so the two kinds of wrong are reported separately and *both* count as wrong in every
+**Scoring.** An answer is correct, wrong without a note, wrong with a note, or failed. The default, B-2, A-1, `also_called`, the
+calendar, U-1 on ratios and B-1 on averages only add notes, so the two kinds of wrong are reported separately and *both* count as wrong in every
 comparison: a note does not excuse a wrong number. The model sees the notes in every arm that has them, and may use
 one of its turns to answer them.
 

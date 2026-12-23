@@ -26,7 +26,7 @@ against the ledger, and more and more often a model writes that SQL.
 
 Read from the source of Odoo 19.0 (`addons/account`, `addons/stock`) and its documentation, then checked against the
 official image with its demo data: the columns below exist (`amount_total` was not looked up). The demo company has one currency and no
-drafts, so how those behave is still from the source only.
+draft entries, so how those behave is still from the source only.
 
 | Odoo column | Fact declared | Why it matters |
 |---|---|---|
@@ -34,6 +34,7 @@ drafts, so how those behave is still from the source only.
 | `account_move_line.amount_currency` | in the line's `currency_id` | adding it up mixes currencies |
 | `account_move_line.parent_state`, `account_move.state` | must be stated; default `posted` | the other values are `draft` and `cancel`; Odoo's own reports default to posted entries only |
 | `account_move.amount_total`, `amount_untaxed` | in the invoice's `currency_id` | the `..._signed` versions are in company currency, with credit notes negative |
+| `account_move.move_type` | must be stated; no default | invoices, credit notes, supplier bills and plain entries share the table, and `amount_untaxed` has no sign |
 | `account_move_line.amount_residual` | a balance as of **now**, no history | what is still owed today; it cannot say what was owed on 31 March |
 | `account_bank_statement.balance_end_real` | a balance by `date`, per `journal_id` | statements come on different days per bank, so a date often has no row |
 | `res_currency_rate.rate` | foreign units per one of the company's | converting to company currency means dividing |
