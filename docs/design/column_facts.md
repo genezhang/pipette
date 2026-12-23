@@ -13,7 +13,8 @@ Neither knows about accounting. Balances, units and rows that need a decision ar
 inventory, headcount, subscriptions and orders. Accounting is the worked example here, because its mistakes
 are easy to state and its answers can be checked. What is specific to it (statements, account roles, ageing,
 checks on the books) is a separate, optional add-on: `accounting.md`. `business_analytics.md` covers sales metrics,
-which draw on the same transactions.
+which draw on the same transactions. `time.md` gathers what is special about time: whole days, main dates, time zones,
+tables with history, and missing periods.
 
 ## 0. Terms used in the example
 
@@ -385,10 +386,10 @@ in `pipette.md`. That rule keeps domains out of the core. `accounting.md` is the
 ## 4. How we will know it works
 
 **Pilot first.** Frontier models scored 95–100% in plain SQL on our earlier traps (`pipette.md` §14.3), where no
-difference between languages could show. So step F1 runs S0 and S1 (below) on about 80 traps, with one frontier
+difference between languages could show. So step F1 runs S0 and S1 (below) on about 95 traps, with one frontier
 model (Sonnet 5.6) and Qwen4-35B. The decision rests on S1, SQL that has been *told* the definitions: S0 will miss a fiscal
-year however easy the trap is. We go on for a model if S1 is silently wrong on at least 15% of the traps (12 of
-80). If neither model reaches that, writing the definitions down is enough, and we stop and say so.
+year however easy the trap is. We go on for a model if S1 is silently wrong on at least 15% of the traps (15 of
+95). If neither model reaches that, writing the definitions down is enough, and we stop and say so.
 
 **Data: a real schema, and more than one domain.**
 
@@ -397,6 +398,7 @@ year however easy the trap is. We go on for a model if S1 is silently wrong on a
 | Accounting | about 25, ten of them on bank balances | Odoo 19 Community, whose ledger is open source and runs on PostgreSQL |
 | Sales | about 25, ten of them on which revenue is meant | the same Odoo database: quotations, orders, invoices, credit notes, point of sale |
 | Inventory | about 15 | the same Odoo database: stock on hand, stock moves, units of measure |
+| Time | about 15 | both databases (`time.md` §5) |
 | Subscriptions | about 15 | a small generated schema, since Odoo's open-source repository has no subscriptions app |
 
 - Odoo's schema is one we did not design, so it cannot be shaped to our rules. Its *data* is ours: scripts enter

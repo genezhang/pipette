@@ -1324,7 +1324,7 @@ was run by the reviewer and re-run separately on a fresh instance.
   interaction with the OCC/SSI conflict index.
 - **OQ8. Names vs. short handles** for identifiers (token cost vs. semantic prior).
 - **OQ9. Time semantics.** `last(90d)`: fixed 90×24h or calendar? Time zones? `now` pinned per
-  program (§5.2) is a start.
+  program (§5.2) is a start. `time.md` proposes answers.
 - **OQ10. Required arguments vs. asking.** T1 and the other required arguments make the model
   choose where the question did not say. `observations` report when the choice mattered (P12).
   Should the model also be able to return "ask the person" instead of a program?
