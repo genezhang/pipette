@@ -753,6 +753,9 @@ compile to core:
    have a natural-language template, pass the §6.4 admission rule, and **beat its equivalent
    operator form on M1, M2 and M4** (run as a variant of the A3/A4 arms in §11.3).
 
+Proposals that make this concrete: `column_facts.md` (facts about columns and definitions, in the core) and
+`accounting.md` (the first pack, optional and outside the core).
+
 A pack can also declare a **profile**: the subset of operators it exposes (for example a read-only
 analytics profile with no writes, or a time-series profile with `as_of` and `rolling`). A smaller
 grammar means a shorter prompt and tighter constrained decoding (§7.3).

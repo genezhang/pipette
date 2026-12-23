@@ -1,11 +1,11 @@
 # Pipette: Survey of Query Languages and the LLM Evidence
 
-**Status:** DRAFT 0.1 (2026-12-11). Companion to `docs/design/pipette.md`.
+**Status:** DRAFT 0.2 (2026-12-22; §3.5 and §3.6 added). Companion to `docs/design/pipette.md`.
 **Method:** five research passes (pipelines and friendlier SQL; semantic layers and relationship
 navigation; logic and relational theory; graph, time-series and plan formats; evidence on LLM
 query generation). Each was told to look for evidence *against* the design as readily as for it.
 **Reliability:** the entries are the research passes' readings of the sources (the main ones are
-linked in §8). I did not re-open the primary sources. Items marked *(unverified)* came from memory or
+linked in §8). I did not re-open the primary sources, except for §3.5 and §3.6, which say what was read. Items marked *(unverified)* came from memory or
 a search snippet. Benchmarks run by a vendor are marked *(vendor)*. Model generations matter:
 **[old]** = pre-2024, **[24-25]** = GPT-4o/o1 class, **[26]** = current frontier. A 2024 result may
 not carry over.
@@ -124,6 +124,65 @@ not carry over.
 | **SQLGlot** | `unsupported_level=RAISE` turns best-effort into an error | default is warn and translate; "not a validator" | LLM dialect translation 56.3% vs SQLGlot 35.2% |
 | **DataFusion plan / Ibis IR** | `RecursiveQuery`, semi/anti/mark joins; explicit `semi_join`, `asof_join(tolerance)` | tied to one engine; Ibis asof bug (S11) | BIRD-Python reaches parity with SQL once context gaps close |
 
+### 3.5 Balances, units and calendars
+
+Read for `column_facts.md`. We ran none of these products.
+
+**A balance adds up over accounts and not over time.** Tools call such a measure *semi-additive*.
+
+| System | How it is declared | A missing last row | Source |
+|---|---|---|---|
+| **XBRL 2.1** (company filings) | every item has `periodType` `instant` or `duration`; monetary items may state a debit or credit side | not applicable | specification |
+| **Snowflake** semantic views | `NON ADDITIVE BY (year, month, day)` on the metric | dropped. The documentation's example: the checking account has no row on the last day of 2024 with data, so the customer's balance is the savings account's 210 | documentation |
+| **dbt MetricFlow** | `non_additive_dimension` with `window_choice: min` or `max` | dropped by default; `window_groupings` keeps each entity's own last row | settings from the documentation, behaviour from a secondary article |
+| **Databricks** metric views | `semiadditive: last` or `first` | dropped in the documented pattern | secondary article |
+| **Analysis Services** cubes | `LastChild`, `LastNonEmpty` and others | the choice is in the function's name | secondary article |
+| **Apache Ossie** (open interchange format) | nothing in the draft yet; under discussion since November 2026 | | secondary article |
+
+- **Both answers can be right.** In the article's example, three days of subscription revenue for four customers,
+  the total on the last day is 370, each customer's last value adds up to 450, and adding every row gives 1,100. A
+  cancelled subscription should drop out; a warehouse that did not report should not. *Effect:* `missing` is a
+  required argument (P5).
+- **The fact gets lost between tools.** A dbt-to-Ossie converter dropped the setting and exported a plain `SUM`,
+  with no error (reported 24 November 2026, fixed 1 December). One reported case: monthly recurring revenue of 24,200
+  came out as 695,900. *Effect:* the fact belongs to the column, not to one metric, and follows its value.
+- **The rule protects the metric only.** In all of these a query on the underlying table can still add the balances
+  up. *Effect:* Pipette checks every program, whether or not it uses a definition.
+
+### 3.6 Accounting systems
+
+**Drafts: posted only, with a switch.**
+
+| System | Convention | Source |
+|---|---|---|
+| **Odoo 19** | reports have an entries filter whose default is "Posted Entries Only"; drafts can be included | documentation |
+| **NetSuite** | journal entries are not posted until they are approved | documentation |
+| **SAP** | parked documents are not in account balances; line-item reports can show them *(unverified)* | community forum, from a search result |
+| **ERPNext** | the ledger report leaves cancelled entries out unless `show_cancelled_entries` is set | source code |
+| **Oracle Fusion** | one balance table holds actual, budget and encumbrance rows, told apart by `ACTUAL_FLAG` | documentation |
+
+*Effect:* a column that must be stated may have a default, which a person declares and the answer shows. Closing
+entries get none: ERPNext's financial statements have an option to leave them out, because it depends on the
+statement.
+
+**What they are written in, and how they read the ledger.**
+
+| System | Main language | Ledger queries |
+|---|---|---|
+| **Odoo** | Python | SQL on PostgreSQL, partly generated |
+| **ERPNext** | Python | hand-written SQL and a query builder |
+| **SAP S/4HANA** | ABAP | ABAP SQL and database views, pushing work to the database |
+| **GnuCash** | C, C++ and Scheme | not read |
+| **Beancount** | Python | its own SQL-like tool, `beanquery` |
+| **hledger** | Haskell | not read |
+
+SQL does the reading, and application code does the posting, approvals and tax. *Effect:* accounting is an optional
+add-on for questions about the books, not part of the core and not a replacement for the application.
+
+**BookSQL** (NAACL 2024): 100,000 question and SQL pairs over the books of 27 businesses, from 183 seed questions.
+Its schema has no currency, fiscal period, draft status or account hierarchy, and the paper gives no licence for the
+data.
+
 ## 4. Catalog of silent defaults
 
 Each row is a default that silently changes an answer. The last column is how Pipette avoids it.
@@ -218,3 +277,14 @@ Primary sources are linked in the research passes' reports; the ones most relied
   https://docs.getdbt.com/docs/build/join-logic ; https://docs.cube.dev/reference/data-modeling/joins
 - As-of: https://code.kx.com/q/ref/aj/ ; https://docs.snowflake.com/en/sql-reference/constructs/asof-join
 - Plan IRs: https://substrait.io/relations/logical_relations/ ; https://calcite.apache.org/docs/history.html
+- Balances (§3.5): https://www.xbrl.org/Specification/XBRL-2.1/REC-2003-12-31/XBRL-2.1-REC-2003-12-31+corrected-errata-2013-02-20.html
+  (§5.1.1.1) ; https://docs.snowflake.com/en/user-guide/views-semantic/sql ; https://docs.getdbt.com/docs/build/measures ;
+  secondary: https://datalakehousehub.com/blog/semi-additive-measures-semantic-model-portability/
+- Accounting systems (§3.6): https://www.odoo.com/documentation/19.0/applications/finance/accounting/reporting.html ;
+  https://www.odoo.com/documentation/19.0/applications/finance/accounting/reporting/year_end.html ;
+  https://github.com/odoo/odoo/tree/19.0/addons/account/models ;
+  https://github.com/frappe/erpnext/tree/develop/erpnext/accounts/report ;
+  https://docs.oracle.com/en/cloud/saas/netsuite/ns-online-help/section_163164516146.html ;
+  https://docs.oracle.com/en/cloud/saas/financials/25d/oedmf/glbalances-25110.html ;
+  https://archive.sap.com/discussions/thread/3279706 (search result only) ;
+  https://github.com/beancount/beanquery ; https://arxiv.org/abs/2406.07860 (BookSQL)
