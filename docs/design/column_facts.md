@@ -85,7 +85,8 @@ as the answer, as today's checks do.
 ### 2.1 Balance or flow
 
 **The name proves nothing.** Odoo's journal lines have a column called `balance` that is a flow: the line's
-debit minus its credit. That is why a person declares the fact and the compiler does not guess it.
+debit minus its credit. That is why a person declares which columns are balances and the compiler does not
+guess. A column with no `balance` fact is treated as a flow.
 
 A flow (sales, payments) adds up over time. A balance (cash, stock on hand, headcount) does not: it adds
 up over accounts on one date. XBRL, the standard for company filings, makes the same split and requires
@@ -141,11 +142,14 @@ case. Kilograms and boxes are the same problem, with `"unit": {"of": "product_uo
 |---|---|
 | `a + b`, `a - b`, `a < b`, `sum`, `avg`, `min`, `max`, `sort`, `take` | one unit per group or row pair |
 | `a * b`, `a / b` | allowed; the result has the combined unit (USD per kg times kg is USD), and equal units cancel |
-| an amount times a rate column (`"unit": {"rate_from": "from_currency", "to": "USD"}`) | the result is in USD, so conversion written by hand works |
+| an amount and a rate column, whose unit is a ratio such as EUR per USD | EUR divided by "EUR per USD" is USD; multiplied, it is refused as an answer in dollars. So conversion written by hand works, and one written the wrong way round does not |
 | compared with a bare literal (`amount > 1000`) | allowed when the column's unit is single, and always for 0 |
 | a percentage or ratio column (`"unit": "ratio"`) | `sum` and `avg` get a note: 10% and 20% do not add to a margin, but shares may add to 100% |
 
-- `currency_from` names a column or a to-one path (`invoice.currency`).
+- `currency_from` and `of` name a column or a to-one path (`invoice.currency`, `product_id.uom_id`).
+- A rate declares both sides: `"unit": {"currency_from": "currency_id", "per": {"currency_from":
+  "company_id.currency_id"}}`. The direction matters: Odoo stores foreign units per one unit of the company's
+  currency, so EUR 2,000 at 0.909 is 2,200 when divided and 1,818 when multiplied.
 - The unit is single when the currency is fixed by an equality or is a group key. Otherwise the data
   decides: one currency per group passes, two are refused. So `group entry_id : sum(debit - credit)`
   works when each entry has one currency.
@@ -159,8 +163,9 @@ convert(amount, to: 'USD', rates: fx_rate, rate: average(month), on: entry.poste
 convert(balance, to: 'USD', rates: fx_rate, rate: closing,       on: as_of)
 ```
 
-An average belongs to a period, so the period is part of it. A missing rate is an error, never a dropped
-row.
+An average belongs to a period, so the period is part of it. `spot` and `closing` use the last rate on or before the
+date, since most tables have no row for weekends. If there is no earlier rate either, that is an error, never a
+dropped row.
 
 ### 2.3 Rows that need a decision
 
@@ -172,38 +177,57 @@ and including drafts is a switch (survey §3.6). So a listed column may have a `
 Where no single choice is right, it has none: an income statement leaves closing entries out, and a balance
 sheet needs them.
 
-**Rule S-1**, for each listed column and each read of its table:
+**Rule S-1.** The rule looks at the whole program and at the column itself, `gl_entry.status`, whichever path leads
+to it.
 
 | The program | What happens |
 |---|---|
-| states the column | the program's choice is used |
-| never mentions it, and it has a default | the default is applied, and the answer says so |
+| never mentions the column, and it has a default | the default is applied to every read, and the answer says so |
 | never mentions it, and it has no default | refused, with the values and what they mean |
-| mentions it without settling it | refused: guessing which part was meant is worse than asking |
+| states it for every read | the program's choices are used |
+| states it for some reads and not others | refused: guessing which part was meant is worse than asking |
 
-A read **states** a column in one of these ways:
+A read **states** the column in one of these ways:
 
 - a condition that every row it uses is known to satisfy: a filter before the aggregate, or the aggregate's own
   `where`, joined by `and`. The condition may sit on the row the path leads to, in an inner join to a filtered
   `entry`, in `has(entry | filter ...)` or in `entry_id in (...)`;
-- a group key, since the answer then shows the split;
-- an equality on the table's key, or on the entry's. So looking up entry 8 shows it although it is a draft;
-- naming every value, `entry.status in ('posted', 'draft')`, which is how a program includes drafts.
+- a group key, or a column shown in a row-by-row answer, since the reader then sees the split;
+- a lookup: an equality or a list of values on the table's key or another unique column. So looking up entries 7
+  and 8 shows both, although 8 is a draft;
+- naming every value, `entry.status in ('posted', 'draft')`, which is how a program includes drafts;
+- **a link to a row that states it.** With `entry | filter status in ('posted', 'draft') | derive total =
+  sum(line.usd_debit)`, the lines are those of entries already chosen, so the choice carries over from an entry to
+  its lines and back.
 
-A test under `or` does not settle it. Nor does a test in only one of several aggregates: with
-`posted = sum(x) where entry.status = 'posted', total = sum(x)`, `total` holds the drafts too (11,700 and 18,700
-on the toy ledger), and applying the default to it would hide what the program was comparing.
+A test under `or` does not count.
 
-**How the default is applied.** As a filter on that read, before any join, so an outer join keeps the rows of its
-other side. It applies wherever the table's rows are read: as the source, in a join, in `has` or in a
-sub-pipeline. Following a to-one path (`line.entry.memo`) is not such a read. The answer carries a note:
+**Why the whole program.** Judging each read alone gives wrong answers. "What share of sales is still in draft?"
+needs one read with `status = 'draft'` and a second for the total. A default applied to the second alone gives 60%
+on the toy ledger; the right answer is 37%. In the example above, the draft entry would show no total instead of
+7,000. The same holds for two aggregates over one read: with `posted = sum(x) where entry.status = 'posted',
+total = sum(x)`, `total` is 18,700 with the draft, and the program has to say whether that was meant.
+
+**How the default is applied.** As a filter on each read, before any join, so an outer join keeps the rows of its
+other side. The answer carries a note:
 
 ```
 default applied: entry.status = 'posted' (left out 2 lines of gl_line). To include them, state entry.status.
 ```
 
+- With `lacks(...)` or `not in`, leaving rows out can *add* rows to the answer: a customer with only a draft
+  invoice now "has no invoices". The note says that instead.
+- When the default leaves an empty answer, the note comes first.
+- A stated choice wider than the default gets a note too: `status != 'cancel'` includes drafts, perhaps by accident.
+- A default may be a list, for example `["internal", "transit"]` for stock locations.
+
+**Values reached through a path.** `payment | group : v = sum(invoice.amount)` reads invoices without reading their
+table. An aggregate or a `take` on such a value needs the invoice's columns stated, and no default is applied, since
+filtering payments by their invoice is a different question. A filter or a sort on one gets a note, and showing one
+is free.
+
 **This is not the silent default P5 forbids.** A person chose it for this database, the program's canonical text
-shows it, and every answer it touched says so with the number of rows left out. A default nobody declared is
+shows it, and every answer it touched says so. A default nobody declared is
 still not applied.
 
 **It has a cost.** If the question says "including pending entries" and the program forgets to, the answer is
@@ -233,6 +257,8 @@ From a table of periods, or from a rule:
 "calendars": {"fiscal": {"year_starts": "02-01", "named_for": "start", "date": "gl_entry.posted_on"}}
 ```
 
+- A calendar may differ by company: `"per": "company_id"` makes the program choose the company first.
+
 - `named_for` is required: February 2025 to January 2026 is FY2025 to some companies and FY2026 to others.
 - `entry_period` is used where the books have it. An adjustment dated 10 February 2026 can belong to
   FY2025, often to a 13th period, and a date range would miss it.
@@ -249,7 +275,8 @@ is not refused, since the question may mean the calendar year.
 - each amount has a unit, and rates exist for the dates in use;
 - fiscal periods leave no gaps and do not overlap, except adjustment periods;
 - a default is one of the column's values, and leaves some rows;
-- a table with rows that need a decision has its own `must_state`, not only the tables that point to it.
+- when a table has `must_state`, the tables that point to it and the tables it is reached from are listed if they have
+  none, so that lines are covered as well as entries.
 
 ## 3. Definitions
 
@@ -258,7 +285,7 @@ definition expands to core Pipette before checking, so every check applies to th
 
 ```
 measure net_revenue on gl_line
-  says     "sales less returns, discounts and allowances, in USD"
+  says     "all revenue accounts, less returns, in USD"
   kind     flow over entry
   unit     USD
   expands  sum(usd_credit - usd_debit) where account.type = 'revenue'
@@ -284,8 +311,8 @@ thirteenth month.
 leaving closing entries out of retained earnings makes them wrong. Applying a predicate to a to-one path
 (`posted(entry)`) is *new*.
 
-- **A definition's text is shown with the answer**, so the reader sees "sales less returns, discounts
-  and allowances" and not only a number.
+- **A definition's text is shown with the answer**, so the reader sees "all revenue accounts, less returns"
+  and not only a number. (A real definition would leave out other income; the toy ledger has none.)
 - **A miss is loud.** Asking for a measure the catalog lacks returns `not_modeled` with the nearest names.
   A semantic layer elsewhere scored 0% outside its model while plain SQL kept working (survey S9), so
   the model can always fall back to core Pipette, still under §2's rules.
@@ -308,18 +335,21 @@ year however easy the trap is. We go on for a model if S1 is silently wrong on a
 
 | Domain | Traps | Database |
 |---|---|---|
-| Accounting | about 30 | Odoo 19 Community, whose ledger is open source and runs on PostgreSQL |
+| Accounting | about 30, a third of them on bank balances | Odoo 19 Community, whose ledger is open source and runs on PostgreSQL |
 | Inventory | about 15 | the same Odoo database: stock on hand, stock moves, units of measure |
-| Subscriptions | about 15 | a small generated schema, since Odoo's subscriptions app is not in the Community edition |
+| Subscriptions | about 15 | a small generated schema, since Odoo's open-source repository has no subscriptions app |
 
 - Odoo's schema is one we did not design, so it cannot be shaped to our rules. Its *data* is ours: scripts enter
   a year of business through Odoo's own API, so the entries are ones Odoo accepts, with drafts, cancelled
   entries, credit notes, two currencies and a fiscal year that is not the calendar year.
+- The balance rules get a real table too: Odoo's bank statements store an ending balance per bank account and
+  date. Banks issue statements on different days, so "total cash on 30 April" meets a missing row naturally.
 - Odoo's standard books have no closing entries (`accounting.md` §2), so that mistake stays on the toy ledger.
 - Expected answers come from the script's own totals, computed in Python, with a separately written SQL query that
   must agree.
 - We commit our scripts and questions, and none of Odoo's code or data (it is LGPL-3).
-- Results are reported by domain. If a rule helps in accounting only, it belongs in the add-on and not in the core.
+- Results are reported by domain. The pilot is too small to compare domains. The main run has at least 50 fresh traps
+  in each, none reused from the pilot, and a rule that then helps in one domain only moves out of the core.
 
 **Questions.**
 
@@ -347,7 +377,12 @@ year however easy the trap is. We go on for a model if S1 is silently wrong on a
 | P2r | Pipette | text | yes, but with no defaults: S-1 always refuses |
 | P3 | Pipette | `measure`, `pred` and `op` entries | yes |
 
-The main comparison, named in advance, is silent errors on traps for P2 against P1. The rest are secondary.
+**Scoring.** An answer is correct, wrong without a note, wrong with a note, or failed. The default, B-2 and the
+calendar only add notes, so the two kinds of wrong are reported separately and *both* count as wrong in every
+comparison: a note does not excuse a wrong number. The model sees the notes in every arm that has them, and may use
+one of its turns to answer them.
+
+The main comparison, named in advance, is wrong answers on traps for P2 against P1. The rest are secondary.
 
 | Question | Compare |
 |---|---|
@@ -356,6 +391,10 @@ The main comparison, named in advance, is silent errors on traps for P2 against 
 | Default or refusal? | P2 with P2r |
 | Do named definitions help beyond text and rules? | P3 with P2 |
 | Does the *language* help, all else equal? | P1 with S1, P2 with S2, P3 with S3 |
+
+P2 against P2r depends on the mix of questions: a default wins where "posted" was meant, a refusal where drafts were to
+be included. The two groups are reported apart, and in the pilot, with 10 to 15 such questions, the result is only a
+direction.
 
 If S2 and S3 do as well as P2 and P3, the value is in the facts and definitions, which SQL can have too. We would
 say so and ship them for SQL. A published study found +17 to +23 points from written definitions alone (survey
@@ -366,9 +405,9 @@ default by reading the table through a filtered subquery), and the share of quer
 
 | Step | What | Go on when |
 |---|---|---|
-| F1 | The three databases, blind questions, pilot of S0 and S1 | S1 is silently wrong on at least 15% of traps for some model |
-| F2 | The facts, with B-1, B-2, U-1 and S-1, for Pipette and the SQL checker | P2 and S2 have fewer silent errors, within the 2-point margin on ordinary questions |
-| F3 | Fiscal calendar, `convert`, `measure`, `pred`, `op`, packs | P3 has fewer silent errors than P2, or as few with fewer tokens |
+| F1 | The three databases, blind questions, pilot of S0 and S1 | S1 is wrong without a warning on at least 15% of traps for some model |
+| F2 | The facts, with B-1, B-2, U-1 and S-1, for Pipette and the SQL checker | P2 and S2 give fewer wrong answers, within the 2-point margin on ordinary questions |
+| F3 | Fiscal calendar, `convert`, `measure`, `pred`, `op`, packs | P3 gives fewer wrong answers than P2, or as few with fewer tokens |
 | F4 | Training examples for a small model | F2 and F3 held up |
 
 The accounting add-on starts after F3 (`accounting.md` §6).
