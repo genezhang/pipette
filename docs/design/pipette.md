@@ -753,6 +753,10 @@ compile to core:
    have a natural-language template, pass the §6.4 admission rule, and **beat its equivalent
    operator form on M1, M2 and M4** (run as a variant of the A3/A4 arms in §11.3).
 
+Proposals that make this concrete: `column_facts.md` (facts about columns and definitions, in the core),
+`accounting.md` (the first pack, optional and outside the core) and `business_analytics.md` (sales metrics, and what a
+second SQL dialect needs).
+
 A pack can also declare a **profile**: the subset of operators it exposes (for example a read-only
 analytics profile with no writes, or a time-series profile with `as_of` and `rolling`). A smaller
 grammar means a shorter prompt and tighter constrained decoding (§7.3).
@@ -1320,7 +1324,7 @@ was run by the reviewer and re-run separately on a fresh instance.
   interaction with the OCC/SSI conflict index.
 - **OQ8. Names vs. short handles** for identifiers (token cost vs. semantic prior).
 - **OQ9. Time semantics.** `last(90d)`: fixed 90×24h or calendar? Time zones? `now` pinned per
-  program (§5.2) is a start.
+  program (§5.2) is a start. `time.md` proposes answers.
 - **OQ10. Required arguments vs. asking.** T1 and the other required arguments make the model
   choose where the question did not say. `observations` report when the choice mattered (P12).
   Should the model also be able to return "ask the person" instead of a program?
