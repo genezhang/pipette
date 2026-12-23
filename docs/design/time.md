@@ -40,28 +40,29 @@ the check has to look at the data and not only at the program, and the pilot nee
 
 ### TM-1 Whole days
 
-`<= D`, `between .. and D`, `= D` and `> D`, where `D` has no time of day, mean "at midnight" to the database and "that
-day" to a person. `D` is a date: a literal (typed or not), a date column (`sold_at <= promo.ends_on`), or date
-arithmetic (`date '2025-01-01' + 1mo - 1d`). It matters only where the other side is a timestamp.
+A timestamp compared with a bare day `D` using `<=`, `>`, `=`, `!=`, `in` or `between` means "at midnight" to the
+database and usually "that day" to a person. `D` is a date: a literal (typed or not), a date column
+(`sold_at <= promo.ends_on`), or date arithmetic (`date '2025-01-01' + 1mo - 1d`).
 
-**The check runs the program both ways,** as written and with `D` as a whole day, and compares the answers. A cheap
-probe comes first: if the column has no value after midnight on day `D`, there is nothing to compare. If the two
-answers are equal, nothing happens. If they differ, the answer is refused:
+**Pipette does not guess which was meant.** It runs the program both ways, with `D` as midnight and as the whole day,
+moving every such comparison together. If the answers are equal, nothing happens. If they differ, the program is refused
+with both answers, and has to say which it means:
 
 ```
-sold_at <= date '2025-01-31' stops at midnight. Later sales on that day change the answer from 100 to 300.
-Write: sold_at < date '2025-02-01'      -- or, to stop at midnight: sold_at <= timestamp '2025-01-31 00:00:00'
+sold_at <= date '2025-01-31': 100 if the day stops at midnight, 300 if all of 31 January counts. Write one of
+  sold_at < date '2025-02-01'                      -- all of 31 January
+  sold_at <= timestamp '2025-01-31 00:00:00'       -- up to midnight
 ```
 
-Comparing answers, and not rows, is what keeps it quiet under an `or` that lets the afternoon in anyway, inside a `has`
-that another row already satisfies, and in a `min`.
-
-- `< D` and `>= D` are right as they stand. A literal with a written time says midnight and is accepted.
-- **Validity ranges are left alone.** `valid_from <= D and (valid_to is null or valid_to > D)` asks what held at one
-  moment. Moving one edge and not the other would find two versions for a customer who moved that afternoon.
-- **Dates stored as timestamps are left alone.** If every value is midnight, or midnight in UTC, the column is a date in
-  disguise, and "fixing" the cut-off would bring in the next day. The answer carries a note that the column looks like
-  a date.
+- `< D` and `>= D` are right as they stand, and a literal with a written time is never questioned.
+- **There are no exceptions,** because each one we tried hid a wrong answer. "Orders not shipped at the end of 31
+  January" has the same shape as a validity range, `ordered_at <= D and (shipped_at is null or shipped_at > D)`, and
+  is wrong at midnight. `between date '2025-01-01' and date '2025-02-01'` means January to many people, so there
+  midnight is right. The cost of asking is one turn, and only when the choice changes the answer.
+- **A cheap probe comes first:** no value after midnight on day `D`, no second run.
+- **Comparing:** all rows and not only those shown, in any order, to six significant digits. If the second run fails,
+  for example because a `scalar` now finds two rows, that counts as different. If it runs out of time, the answer is
+  given with a note that this was not checked.
 - Dates kept as text are out of scope.
 
 **Periods in the language** (*new*), so that the model never writes the edges:
@@ -76,8 +77,7 @@ group m = month_of(sold_at)    group w = week_of(sold_at)
 Each range is "from the start, up to but not including the next start". `fiscal(...)` (`column_facts.md` §2.4) is one
 more. `in last(90d)` stays what it is, the 90 days up to now, and is not "the last three months". A week needs a first
 day: `"week_starts": "monday"` in the catalog, for filters and groups alike. PostgreSQL uses Monday, and many reports in
-the US use Sunday. TM-1's message suggests a period only once this exists, and only when the program has both edges:
-`<= 31 January` alone also covers last year.
+the US use Sunday.
 
 ### TM-2 The main date
 
@@ -116,11 +116,17 @@ when it does not say:
   The invoice date beside it is a plain date and needs nothing.
 - **The two ship together.** Setting a zone while such a column is undeclared makes things worse: PostgreSQL compares it
   with `now` in the session's zone, and in a test `in last(1h)` over five fresh UTC rows went from 5 to 0. So once a
-  catalog has a `time_zone`, an undeclared column that is cut into days or compared with `now` gives a note, and
-  `pipette catalog check` lists them.
+  catalog has a `time_zone`, an undeclared column gives a note wherever it is cut into days or meets a moment in time:
+  `now`, or a `timestamp with time zone` in a comparison or a subtraction. `pipette catalog check` lists them.
 - **One conversion, at the column.** A column with `stored_in` is read as a moment in time from then on. Filters, groups,
   casts and displayed values all follow from that, and the difference between two of them is right across a clock
-  change. The compiler may move the conversion to a filter's edges so that an index works, but only for that filter.
+  change. The compiler may move the conversion to a filter's edges so that an index works, but only for that filter. In SQL
+  checked by Pipette, a column that the query already converts (`at time zone`) is left alone.
+- **Dates stored as timestamps.** Some loads write a date as midnight UTC. In Los Angeles that is the afternoon before,
+  so even a correct filter for January picks up 1 February (70 instead of 30 in a test). `"date_in": "UTC"` declares such
+  a column, of either timestamp type, and it is then read as that date everywhere. `pipette catalog` suggests this when
+  (nearly) all values are midnight in one zone, and until it is declared an answer that cuts the column into days
+  carries a note.
 
 ### TM-4 Versions
 
@@ -149,16 +155,25 @@ who left.
 | `valid_at(customer_version, sale.sold_at)` | valid when the sale was made | North 350, South 300 |
 | `every(customer_version)` | all of them, for questions about the changes themselves | |
 
-These also count as a choice, so that hand-written programs and plain SQL can make one: the two range conditions
-written out, `valid_to` compared with its `open_end`, and a join or an equality on `key`.
+Hand-written programs and plain SQL can choose too, in three forms:
+
+- **`valid_to` equal to its `open_end`** counts as `current`. The check confirms on the data that both pick the same rows,
+  since a move entered in advance is open but not yet current.
+- **Both range conditions written out** count as `valid_at`, if the ends agree with `to_is`. Otherwise the program is
+  refused with `valid_at` as the fix. With inclusive end dates, `sold_at <= valid_to` loses the last afternoon (450
+  instead of 650 in a test).
+- **A join or an equality on `key`.**
+
+About the choices:
 
 - Both of the first two are right, for different questions, and both total 650. So a program that names none is refused,
   unless a person has declared a `default`. A default is then applied and shown, like the one for drafts
   (`column_facts.md` §2.3): "region is the customer's current one".
-- **A sale that stores the version's `key`** already points at the version of its time. `current(...)` joined on that key
-  is refused: it would drop every sale made under an older version (550 instead of 650 in the example). Today's region
+- **A sale that stores the version's `key`** already points at the version of its time. Choosing current versions, in any form,
+  and also joining on that key is refused: it would drop every sale made under an older version (550 instead of 650 in the example). Today's region
   needs a join on `of`.
-- **`current_copy`:** a program that groups past sales by `customer.region` gets a note that this is today's region.
+- **`current_copy`:** a program that uses `customer.region` with dated rows, in a filter or a group, gets a note that this is
+  today's region.
 - **Checked on the data.** Two versions of one customer valid at the same moment, for example because a load did not
   close the old one, are refused with the customer named. If none overlap, there is one row per customer and the join is
   safe, so the `expect many_to_one` that such a join needs today is no longer necessary.
@@ -167,16 +182,18 @@ written out, `valid_to` compared with its `open_end`, and a join or an equality 
 - **A repeated start** (`of` with `from`) is refused as a row loaded twice if the rows are the same. If they differ, two
   changes were recorded for one day, and the message says that.
 
-**Dated snapshots** are another shape: a full copy per date and not a row per change. B-1 protects only a sum of a balance
-there, while counting customers over three month-ends also triples them. So `"snapshot": {"as_of": "...", "of": [...]}`
-brings the same rule: fix the date, group by it, or write `every(...)`.
+**Dated snapshots** are another shape: a full copy per date and not a row per change. B-1 protects a sum of a balance
+there, but counting customers over three month-ends triples them too. `"snapshot": {"as_of": "...", "of": [...]}`
+applies B-1's own test to counts and joins: each entity at most once per group. So a fixed date, a group by date,
+`rank() ... = 1` and `balance_as_of(...)` all pass. As with a balance, the fact follows a count by date into a second step,
+and adding those counts up is refused.
 
 ### TM-5 Missing and unfinished periods
 
 **Missing.** Grouping by month gives no row for a month without sales. A plain sum does not care. An `avg`, a `min`, a
 count of months, a `lag`, and a rolling sum or average over those rows do. For these, a data check looks for periods
 with no row, **separately for each other group key**: a region with sales in January and April averages 175 over two
-months and 87.50 over four, even if another region sold in between.
+months and 87.50 over the four, even if another region sold in between.
 
 ```
 note: 2025-03 has no rows and is not in this average (3 of 4 months). fill_gaps(month, with: ...) would count it.
@@ -184,7 +201,8 @@ note: 2025-03 has no rows and is not in this average (3 of 4 months). fill_gaps(
 
 - The range runs between the edges the program states (comparisons with dates, periods, `date_part('year', ...) = 2025`),
   and never past `now`, so months still to come are not reported. With no stated edge it runs from the first to
-  the last period in the data, and the note says so, because an empty month at either end cannot be seen.
+  the last period in the data, and the note says so, because an empty month at either end cannot be seen. A group starts
+  at its own first row: a region that opened in March is not missing January.
 - With many groups the note gives a count: "in 41 of 60 customers at least one month has no rows".
 - `fill_gaps` (`pipette.md` §6.3) must say what to fill with. Zero is right for sales, the last known value for a
   balance, and nothing for a price. The note does not suggest one. Until it exists, the fix shown is a `series`,
@@ -237,7 +255,7 @@ program, and not only for those that use a declared metric.
 - **P1 runs with all five rules off,** including those built before the pilot, so that P2 against P1 still measures them.
 - **False alarms** are counted on ordinary questions. TM-1 can be measured as soon as it is built, by replaying past
   programs with no model calls, though they hold only 19 cases. The figure that matters is how many right answers it
-  would refuse.
+  would send back for a choice, and whether the model then keeps the right one.
 
 ## 6. Order of work
 
@@ -255,7 +273,7 @@ program, and not only for those that use a declared metric.
 
 ## 8. Decisions
 
-1. **TM-1: refuse or note?** Pick: refuse, and only when the answer changes.
+1. **TM-1: refuse or note?** Pick: refuse, with both answers, and only when they differ.
 2. **No time zone declared?** Pick: a note that names the zone used. Refusing would stop every catalog written so far.
 3. **Versions with no choice made?** Pick: refuse, unless a person has declared a default. "Current" is the usual habit,
    but it silently rewrites history: last year's sales move when a customer moves.
