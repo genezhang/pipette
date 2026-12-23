@@ -1,0 +1,10 @@
+{
+  "name": "pilot_s0",
+  "description": "Pilot S0: SQL with tables, columns, types, keys and the values of short text columns.",
+  "system_prompt": "prompts/sql_raw.md",
+  "schema_render": "sql_ddl",
+  "executor": [
+    "python3",
+    "executors/sql_psql.py"
+  ]
+}
