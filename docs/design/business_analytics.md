@@ -61,7 +61,7 @@ with the answer, and `also_called` (`column_facts.md` §3) names the other measu
 | Active customers in a quarter | monthly distinct counts added up | A-1 |
 | Recurring revenue, stock, open pipeline | added up over months | B-1, where a table of dated snapshots exists. Recurring revenue worked out from start and end dates is not covered |
 | Churn, retention | customers with no later row dropped; the wrong starting group | B-2 in part; the `cohort` operator (`pipette.md` §6.3) |
-| Growth on last year | a partial month against a whole one | nothing yet; `period_over_period` could note it |
+| Growth on last year | a partial month against a whole one | TM-5 (`time.md`) notes it |
 | Sales by region, in several currencies | amounts added as they are | U-1 |
 | Overdue receivables, days to pay | today's open amount for a past date | the accounting add-on |
 

@@ -56,7 +56,8 @@ design's intention, not a measurement.
 ## 2. Facts about columns
 
 Additions to the catalog file, next to `values` and `json`. A person writes or approves them. A catalog
-without them behaves as it does now, apart from A-1 (§2.5), which needs no declaration.
+without them behaves as it does now, apart from A-1 (§2.5) and two rules on
+time (`time.md`, TM-1 and TM-5), which need no declaration.
 
 ```json
 {"name": "gl_line",
@@ -452,7 +453,7 @@ year however easy the trap is. We go on for a model if S1 is silently wrong on a
 | P3 | Pipette | `measure`, `pred` and `op` entries | yes |
 
 **Scoring.** An answer is correct, wrong without a note, wrong with a note, or failed. The default, B-2, A-1, `also_called`, the
-calendar, U-1 on ratios and B-1 on averages only add notes, so the two kinds of wrong are reported separately and *both* count as wrong in every
+calendar, U-1 on ratios, B-1 on averages, TM-2 and TM-5 only add notes, so the two kinds of wrong are reported separately and *both* count as wrong in every
 comparison: a note does not excuse a wrong number. The model sees the notes in every arm that has them, and may use
 one of its turns to answer them.
 
@@ -480,7 +481,7 @@ default by reading the table through a filtered subquery), and the share of quer
 | Step | What | Go on when |
 |---|---|---|
 | F1 | The two databases, blind questions, pilot of S0 and S1 | S1 is wrong without a warning on at least 15% of traps for some model |
-| F2 | The rules B-1, B-2, U-1, S-1 and A-1, for Pipette and the SQL checker | P2 and S2 give fewer wrong answers, within the 2-point margin on ordinary questions |
+| F2 | The rules B-1, B-2, U-1, S-1 and A-1, and TM-2, TM-4 and TM-5 of `time.md`, for Pipette and the SQL checker | P2 and S2 give fewer wrong answers, within the 2-point margin on ordinary questions |
 | F3 | Fiscal calendar, `convert`, `measure`, `pred`, `op`, packs | P3 gives fewer wrong answers than P2, or as few with fewer tokens |
 | F4 | Training examples for a small model | F2 and F3 held up |
 
