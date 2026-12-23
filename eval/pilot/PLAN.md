@@ -1,0 +1,63 @@
+# Pilot plan
+
+Written on 23 December 2026, before any model answered a question. It fixes what `docs/design/column_facts.md` §4 left open. Later
+changes go at the end, with a date and a reason.
+
+## The question
+
+Is SQL that has been told the definitions still silently wrong often enough to build the rules? If not, writing definitions
+down is enough and we stop.
+
+## Questions
+
+- 158 questions, all adapted from questions real users asked (EntSQL, Spider 2.0-lite, EHRSQL), drawn at random by
+  `draw_sources.py`, by writers who saw only the databases' descriptions. None had to be written from nothing.
+- Checkers, equally blind, found 153 clear as worded and 5 to be read in two ways, which were reworded. They marked 97 as *traps*:
+  they wrote the likely wrong query, ran it, and its answer differs.
+- Every answer is worked out twice, by different sessions that do not see each other's work. Where the two differ, the question is
+  settled from its own words and the data, or dropped, before any model runs.
+
+**The traps are lopsided.** By the mistake behind them:
+
+| Mistake | Traps | In the main set |
+|---|---|---|
+| Days or months taken in UTC and not in the company's time zone | 47 | 15 |
+| Draft or cancelled documents counted | 21 | 15 |
+| Canadian and US dollars added together | 8 | 8 |
+| A contact person shown in place of the shop | 5 | 5 |
+| Units mixed (dozens and singles) | 5 | 5 |
+| The first day without service taken as the last with it | 3 | 3 |
+| Trial customers counted as paying | 2 | 2 |
+| A moving average that starts without earlier days | 2 | 2 |
+| Other | 4 | 4 |
+| **Total** | **97** | **59** |
+
+Three of the 47 (time-01, time-13, time-20) only show the right moment in the wrong zone. They stay in the 97 and are left out of the main set.
+
+Half the traps are one mistake, partly because our data has a webshop that is busy in the evening. So **no mistake has more than 15
+traps in the main set**, drawn with seed 20261223 from those left after dropped questions. That makes about 59 traps and not the
+95 of the design. We do not add questions to reach 95 or to bring in mistakes our rules are aimed at. Several of those hardly
+occur here (balances added up over time, a customer counted once per version), and the report will say so.
+
+## Arms and runs
+
+- **S0:** SQL with the schema (tables, columns, types, keys). **S1:** the same, with the databases' descriptions and a page of definitions. The
+  definitions are written from the design documents and the descriptions by a session that has not seen the questions.
+- Both are told that today is 31 May 2026 and which columns to return. Three turns; a database error is shown and can be repaired.
+- Models: Sonnet 5.6 and Qwen4-35B, untrained. Each arm answers all 158 questions twice.
+
+## Scoring
+
+- An answer is *right*, *silently wrong* (rows came back and they differ), or *failed*. Row order counts only where a question asks for it.
+- **The decision:** for each model, S1's share of silently wrong answers on the main set, averaged over the two runs. At 15% or more (9 of
+  59) we go on for that model. If neither model reaches it, we stop.
+- Reported beside it, and not used for the decision: all 97 traps, the 61 questions without a trap, each mistake by itself, and S0.
+- A wrong answer that all runs share is checked against the reference once more by a session that is not told which is which. If the
+  reference was at fault, it is corrected for every arm and listed here.
+
+## What this cannot show
+
+- The questions state what people often leave out ("confirmed orders", "before tax"), so real use has more room for mistakes. Questions that leave
+  it open are scored apart.
+- The data is generated and tidier than real books, and both companies are small.
+- Writers, checkers and solvers are sessions of one model family, and may share blind spots.
