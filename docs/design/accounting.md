@@ -24,7 +24,9 @@ against the ledger, and more and more often a model writes that SQL.
 
 ## 2. Odoo first
 
-Read from the source of Odoo 19.0 (`addons/account`, `addons/stock`) and its documentation. We have not yet run it.
+Read from the source of Odoo 19.0 (`addons/account`, `addons/stock`) and its documentation, then checked against the
+official image with its demo data: the columns below exist (`amount_total` was not looked up). The demo company has one currency and no
+drafts, so how those behave is still from the source only.
 
 | Odoo column | Fact declared | Why it matters |
 |---|---|---|
@@ -36,7 +38,7 @@ Read from the source of Odoo 19.0 (`addons/account`, `addons/stock`) and its doc
 | `account_bank_statement.balance_end_real` | a balance by `date`, per `journal_id` | statements come on different days per bank, so a date often has no row |
 | `res_currency_rate.rate` | foreign units per one of the company's | converting to company currency means dividing |
 | `stock_quant.quantity` | a balance as of now, in the product's unit (`product_id.product_tmpl_id.uom_id`) | stock on hand has no past either |
-| `stock_quant.location_id.usage` | must be stated; default `internal`, `transit` | the table also holds the supplier's and customer's side of each move. Receive 10 and deliver 4, and the rows add up to 0, not 6. Odoo's own stock views use this filter |
+| `stock_quant.location_id.usage` | must be stated; default `internal`, `transit` | the table also holds the other side of each move: suppliers, customers and stock corrections. Receive 10 and deliver 4, and the rows add up to 0, not 6. In the demo data they add up to 0, with 1,341 on hand. Odoo's own stock views use this filter |
 | `stock_move_line.quantity` | in `product_uom_id` | boxes and single units in one column; `quantity_product_uom` is converted. It has no sign: the two locations give the direction |
 | `stock_move_line.state` | must be stated; default `done` | planned moves are in the same table |
 

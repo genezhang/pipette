@@ -12,7 +12,8 @@ catalog (§6) of `pipette.md`, which is not implemented either. Syntax marked *n
 Neither knows about accounting. Balances, units and rows that need a decision are just as common in
 inventory, headcount, subscriptions and orders. Accounting is the worked example here, because its mistakes
 are easy to state and its answers can be checked. What is specific to it (statements, account roles, ageing,
-checks on the books) is a separate, optional add-on: `accounting.md`.
+checks on the books) is a separate, optional add-on: `accounting.md`. `business_analytics.md` covers sales metrics,
+which draw on the same transactions.
 
 ## 0. Terms used in the example
 
@@ -267,7 +268,35 @@ Programs write `entry in fiscal(2025)` or `in fiscal(2025, q: 2)` (*new*). When 
 calendar and a program's date range is a whole calendar year or quarter, the answer carries a note. It
 is not refused, since the question may mean the calendar year.
 
-### 2.5 Checking the declarations
+### 2.5 Numbers that do not add up again
+
+Some results cannot be combined a second time. This needs no declaration, because the compiler sees both steps.
+On six orders from three customers over three months, all of these run today with no warning:
+
+| Question | Second step | Answer | Right |
+|---|---|---|---|
+| customers who ordered this quarter | monthly distinct customers, added up | 6 | 3 |
+| gross margin | average of the monthly margins | 30.0% | 32.9% |
+| | average of each order's margin | 36.7% | 32.9% |
+| average order value | average of each customer's average | 300.00 | 233.33 |
+
+**Rule A-1.** The answer gets a note when a program
+
+- takes `sum` of a `count(distinct x)` over groups that can share an `x`. Customers counted by region add up when
+  each customer has one region; the same customers counted by month do not;
+- takes `avg` or `sum` of an `avg`, or of a ratio of aggregates.
+
+`avg`, `min` or `max` of a distinct count is fine: "average monthly active customers" is a real metric.
+
+It is a note and not a refusal, because the second step is sometimes what was asked ("the average of the departments'
+averages"). In our past evaluation runs, final programs that averaged or added up an average again were wrong 16
+times out of 24 (matched by pattern; it does not show that this was the cause). Where the first step's rows are all
+still in use, a data check computes the direct figure as well: if the two agree there is no note, and if not the note
+gives both, "6 as added up; 3 distinct customers overall".
+
+The average of each order's margin is a single step. U-1's note on ratios covers it once the amounts have units.
+
+### 2.6 Checking the declarations
 
 `pipette catalog check` (*new*) tests the facts against the data when they are written and when they change:
 
@@ -316,6 +345,17 @@ leaving closing entries out of retained earnings makes them wrong. Applying a pr
 - **A miss is loud.** Asking for a measure the catalog lacks returns `not_modeled` with the nearest names.
   A semantic layer elsewhere scored 0% outside its model while plain SQL kept working (survey S9), so
   the model can always fall back to core Pipette, still under §2's rules.
+- **A word with several meanings is flagged.** "Revenue" can be orders, invoices or income in the books. A measure may
+  list such words (*new* field), and an answer that uses it then says what else the word could have meant:
+
+  ```
+  measure booked_sales on sale_order
+    says         "confirmed orders before tax, by the date they were confirmed"
+    also_called  "revenue", "sales"
+  ```
+
+  `note: revenue here is booked_sales. It can also mean invoiced_sales, net_revenue.` A program that calls
+  `revenue()` itself is refused with the list. `business_analytics.md` §2 has the example this comes from.
 - **Changes are visible.** An answer records the catalog's version, since a changed definition changes
   past answers.
 
@@ -326,16 +366,17 @@ in `pipette.md`. That rule keeps domains out of the core. `accounting.md` is the
 ## 4. How we will know it works
 
 **Pilot first.** Frontier models scored 95–100% in plain SQL on our earlier traps (`pipette.md` §14.3), where no
-difference between languages could show. So step F1 runs S0 and S1 (below) on about 60 traps, with one frontier
-model and Qwen4-35B. The decision rests on S1, SQL that has been *told* the definitions: S0 will miss a fiscal
-year however easy the trap is. We go on for a model if S1 is silently wrong on at least 15% of the traps (9 of
-60). If neither model reaches that, writing the definitions down is enough, and we stop and say so.
+difference between languages could show. So step F1 runs S0 and S1 (below) on about 80 traps, with one frontier
+model (Sonnet 5.6) and Qwen4-35B. The decision rests on S1, SQL that has been *told* the definitions: S0 will miss a fiscal
+year however easy the trap is. We go on for a model if S1 is silently wrong on at least 15% of the traps (12 of
+80). If neither model reaches that, writing the definitions down is enough, and we stop and say so.
 
 **Data: a real schema, and more than one domain.**
 
 | Domain | Traps | Database |
 |---|---|---|
-| Accounting | about 30, a third of them on bank balances | Odoo 19 Community, whose ledger is open source and runs on PostgreSQL |
+| Accounting | about 25, ten of them on bank balances | Odoo 19 Community, whose ledger is open source and runs on PostgreSQL |
+| Sales | about 25, ten of them on which revenue is meant | the same Odoo database: quotations, orders, invoices, credit notes, point of sale |
 | Inventory | about 15 | the same Odoo database: stock on hand, stock moves, units of measure |
 | Subscriptions | about 15 | a small generated schema, since Odoo's open-source repository has no subscriptions app |
 
@@ -344,6 +385,9 @@ year however easy the trap is. We go on for a model if S1 is silently wrong on a
   entries, credit notes, two currencies and a fiscal year that is not the calendar year.
 - The balance rules get a real table too: Odoo's bank statements store an ending balance per bank account and
   date. Banks issue statements on different days, so "total cash on 30 April" meets a missing row naturally.
+- Odoo's own demo company is not enough: none of its invoices is linked to one of its orders, and its orders are all in
+  one currency. Our scripts take orders through delivery, partial invoicing, credit notes and payment, so that
+  ordered, invoiced and posted amounts differ for real reasons and across month ends.
 - Odoo's standard books have no closing entries (`accounting.md` §2), so that mistake stays on the toy ledger.
 - Expected answers come from the script's own totals, computed in Python, with a separately written SQL query that
   must agree.
@@ -356,6 +400,11 @@ year however easy the trap is. We go on for a model if S1 is silently wrong on a
 - *Traps*, written by someone who has not read this note (`pipette.md` §11.2), from a description of the
   databases and not from §1's list. Traps no rule covers stay in. Some ask for drafts to be included, since that
   is where a default can mislead.
+- *Which revenue.* A trap has one right answer, so these say which is meant in business words: "orders confirmed in
+  March", "what we billed", "revenue in the books".
+- *Open questions*, about ten more that do not say ("what was March revenue?"). No single number is right, so they are
+  scored apart and do not count towards the 15%: did the answer say which revenue it used, or give the readings
+  (`fork_and_save.md`)?
 - *Ordinary questions*, to find what the rules cost. The margin is 2 points, close to the 1.7 that strict null
   checks cost. Showing a smaller loss takes about 770 questions if 5% of pairs differ between two arms and 1,550
   if 10% do (one-sided 5% test, 80% power, no true loss), and more once templates are counted. That is affordable
@@ -377,7 +426,7 @@ year however easy the trap is. We go on for a model if S1 is silently wrong on a
 | P2r | Pipette | text | yes, but with no defaults: S-1 always refuses |
 | P3 | Pipette | `measure`, `pred` and `op` entries | yes |
 
-**Scoring.** An answer is correct, wrong without a note, wrong with a note, or failed. The default, B-2 and the
+**Scoring.** An answer is correct, wrong without a note, wrong with a note, or failed. The default, B-2, A-1 and the
 calendar only add notes, so the two kinds of wrong are reported separately and *both* count as wrong in every
 comparison: a note does not excuse a wrong number. The model sees the notes in every arm that has them, and may use
 one of its turns to answer them.
@@ -405,12 +454,12 @@ default by reading the table through a filtered subquery), and the share of quer
 
 | Step | What | Go on when |
 |---|---|---|
-| F1 | The three databases, blind questions, pilot of S0 and S1 | S1 is wrong without a warning on at least 15% of traps for some model |
-| F2 | The facts, with B-1, B-2, U-1 and S-1, for Pipette and the SQL checker | P2 and S2 give fewer wrong answers, within the 2-point margin on ordinary questions |
+| F1 | The two databases, blind questions, pilot of S0 and S1 | S1 is wrong without a warning on at least 15% of traps for some model |
+| F2 | The rules B-1, B-2, U-1, S-1 and A-1, for Pipette and the SQL checker | P2 and S2 give fewer wrong answers, within the 2-point margin on ordinary questions |
 | F3 | Fiscal calendar, `convert`, `measure`, `pred`, `op`, packs | P3 gives fewer wrong answers than P2, or as few with fewer tokens |
 | F4 | Training examples for a small model | F2 and F3 held up |
 
-The accounting add-on starts after F3 (`accounting.md` §6).
+The accounting and sales packs start after F3 (`accounting.md` §6, `business_analytics.md` §5).
 
 **A related fix.** On §1's ledger this correct program is refused with `take_ties`:
 
@@ -429,7 +478,7 @@ should count columns fixed by an equality as part of the key. Until then `ties: 
 2. **Where do definitions live?** Pick: in the catalog file, under version control. An exporter to Apache Ossie
    (the open semantic interchange format) waits: its draft does not yet define a balance-type measure.
 3. **How much currency support first?** Pick: refusing to mix units and rate columns in F2, `convert` in F3.
-4. **Who writes the blind traps?** Pick: a person who knows accounting and stock, if one is available; otherwise a
+4. **Who writes the blind traps?** Pick: a person who knows accounting, sales and stock, if one is available; otherwise a
    model that sees only the databases' description, with its questions checked by a second one.
 
 Sources are in `pipette_survey.md` §3.5, §3.6 and §8.
