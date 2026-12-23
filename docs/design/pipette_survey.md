@@ -180,8 +180,13 @@ SQL does the reading, and application code does the posting, approvals and tax. 
 add-on for questions about the books, not part of the core and not a replacement for the application.
 
 **BookSQL** (NAACL 2024): 100,000 question and SQL pairs over the books of 27 businesses, from 183 seed questions.
-Its schema has no currency, fiscal period, draft status or account hierarchy, and the paper gives no licence for the
-data.
+Its schema has no currency, fiscal period, draft status or account hierarchy, and the data is
+licensed for non-commercial use only (CC BY-NC-SA 4.0).
+
+**EntSQL** (2026): 1,066 questions from the question-and-answer logs of a large company, over 15 areas of finance, treasury, management,
+HR and union work, each with a long document that holds the business rules. The paper's best system gets 15.9% right with
+those documents. Databases and questions are public (CC BY 4.0); the reference answers are not. *Effect:* the main source
+of questions for our pilot (`column_facts.md` §4).
 
 ## 4. Catalog of silent defaults
 
@@ -287,4 +292,7 @@ Primary sources are linked in the research passes' reports; the ones most relied
   https://docs.oracle.com/en/cloud/saas/netsuite/ns-online-help/section_163164516146.html ;
   https://docs.oracle.com/en/cloud/saas/financials/25d/oedmf/glbalances-25110.html ;
   https://archive.sap.com/discussions/thread/3279706 (search result only) ;
-  https://github.com/beancount/beanquery ; https://arxiv.org/abs/2406.07860 (BookSQL)
+  https://github.com/beancount/beanquery ; https://arxiv.org/abs/2406.07860 and
+  https://huggingface.co/datasets/Exploration-Lab/BookSQL (BookSQL) ;
+  https://arxiv.org/abs/2606.03363 and https://huggingface.co/datasets/XuWave/Rethinking_Enterprise_Text_to_SQL (EntSQL) ;
+  https://github.com/xlang-ai/Spider2 ; https://github.com/glee4810/EHRSQL

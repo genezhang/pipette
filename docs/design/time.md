@@ -1,17 +1,19 @@
 # Time
 
-**Status:** proposal, 2026-12-22, for review. Nothing here is implemented. It extends `column_facts.md` and answers
+**Status:** design agreed 2026-12-22. Nothing here is implemented. It extends `column_facts.md` and answers
 part of open question OQ9 in `pipette.md`.
 
 **In short.** Time is not one more column to filter on. It has an order, a "now", periods with edges, and gaps, and one
 table often has several dates that mean different things. Pipette handles some of this in separate places (balances,
-fiscal calendars, exchange rates). This note adds five rules for the rest:
+fiscal calendars, exchange rates). This note adds five rules for the rest. They belong to the core language, as do
+ordinary years, quarters, months, weeks and days. A fiscal calendar is the exception: it needs a definition
+(`column_facts.md` §2.4).
 
 | Rule | What it stops | Needs a declaration |
 |---|---|---|
-| TM-1 Whole days | a cut-off that loses the last day | no |
+| TM-1 A date is the whole day | a cut-off that loses the last day | no |
 | TM-2 The main date | filtering by the wrong date | the table's main date |
-| TM-3 The business's time zone | an answer that depends on a server setting | the zone |
+| TM-3 One fixed time zone | an answer that depends on a server setting | only for columns stored in another zone |
 | TM-4 Versions | counting a customer once per version, or using the wrong version | which tables keep history |
 | TM-5 Missing and unfinished periods | an average that skips an empty month; a half month against a whole one | no |
 
@@ -40,30 +42,32 @@ the check has to look at the data and not only at the program, and the pilot nee
 
 ### TM-1 Whole days
 
-A timestamp compared with a bare day `D` using `<=`, `>`, `=`, `!=`, `in` or `between` means "at midnight" to the
-database and usually "that day" to a person. `D` is a date: a literal (typed or not), a date column
-(`sold_at <= promo.ends_on`), or date arithmetic (`date '2025-01-01' + 1mo - 1d`).
+**In Pipette, a date means the whole day.** Nobody who says "up to 31 January" means to leave out the 31st. So when a
+timestamp meets a date, the comparison is by day:
 
-**Pipette does not guess which was meant.** It runs the program both ways, with `D` as midnight and as the whole day,
-moving every such comparison together. If the answers are equal, nothing happens. If they differ, the program is refused
-with both answers, and has to say which it means:
+| Written | Means |
+|---|---|
+| `sold_at <= date '2025-01-31'` | before 1 February 00:00 |
+| `sold_at > date '2025-01-31'` | from 1 February 00:00 |
+| `sold_at = date '2025-01-31'`, `!=`, `in (...)` | on that day, or not |
+| `sold_at between date '2025-01-01' and date '2025-01-31'` | all of January |
+| `sold_at < date '...'`, `>= date '...'` | from the start of the day, as in SQL |
 
-```
-sold_at <= date '2025-01-31': 100 if the day stops at midnight, 300 if all of 31 January counts. Write one of
-  sold_at < date '2025-02-01'                      -- all of 31 January
-  sold_at <= timestamp '2025-01-31 00:00:00'       -- up to midnight
-```
+- A date is a literal (typed or not), a date column (`sold_at <= promo.ends_on`), or date arithmetic in whole days,
+  months or years (`date '2025-01-01' + 1mo - 1d`), which stays a date.
+- **A time of day is exact.** `sold_at <= timestamp '2025-01-31 00:00:00'` stops at midnight. That is how a program says
+  so, in the rare case it means it.
+- **It holds together.** "Orders not shipped at the end of 31 January", `ordered_at <= D and (shipped_at is null or
+  shipped_at > D)`, moves both edges and gives the right two orders, where SQL's reading gives one wrong one. A customer who
+  changed region that afternoon has one version at the end of the day and not two. (Both run in SQL.)
+- **One habit it changes.** Some SQL is written `between date '2025-01-01' and date '2025-02-01'` to mean January. Here that
+  includes 1 February, as it reads. When the upper date is the first of a month and rows of that day are included,
+  the answer says so: "includes all of 1 February".
+- **SQL keeps its own meaning,** since Pipette cannot redefine it. When it checks SQL (`--lang sql`) and a bare date leaves
+  out rows later that day, it withholds the answer and gives the corrected condition.
 
-- `< D` and `>= D` are right as they stand, and a literal with a written time is never questioned.
-- **There are no exceptions,** because each one we tried hid a wrong answer. "Orders not shipped at the end of 31
-  January" has the same shape as a validity range, `ordered_at <= D and (shipped_at is null or shipped_at > D)`, and
-  is wrong at midnight. `between date '2025-01-01' and date '2025-02-01'` means January to many people, so there
-  midnight is right. The cost of asking is one turn, and only when the choice changes the answer.
-- **A cheap probe comes first:** no value after midnight on day `D`, no second run.
-- **Comparing:** all rows and not only those shown, in any order, to six significant digits. If the second run fails,
-  for example because a `scalar` now finds two rows, that counts as different. If it runs out of time, the answer is
-  given with a note that this was not checked.
-- Dates kept as text are out of scope.
+This changes programs that run today, so it is a new language version, and the past programs are replayed to see which
+answers move.
 
 **Periods in the language** (*new*), so that the model never writes the edges:
 
@@ -100,24 +104,24 @@ when it does not say:
   needs both dates. If a table has no `recorded` date, the question cannot be answered from it, and the model can see
   that.
 
-### TM-3 The business's time zone
+### TM-3 One fixed time zone
 
 ```json
 "time_zone": "America/Los_Angeles",
 "tables": [{"name": "sale_order", "columns": [{"name": "date_order", "stored_in": "UTC"}]}]
 ```
 
-- **`time_zone`** is where the business's days begin. Pipette sets it for the answer and its checks, so that days, months
-  and casts to a date no longer depend on the server. Without it everything stays as it is now, and a program that cuts
-  a `timestamp with time zone` into days gets a note naming the server's zone.
-- **`stored_in`** is for a `timestamp without time zone`: a zone, or `"local"` for values already in the business's own
-  time. Nothing in the database shows which it is. Odoo stores every timestamp in UTC this way: an order confirmed in
-  San Francisco at 20:00 on 31 January is stored as 04:00 on 1 February, so a plain filter puts it in the wrong month.
-  The invoice date beside it is a plain date and needs nothing.
-- **The two ship together.** Setting a zone while such a column is undeclared makes things worse: PostgreSQL compares it
-  with `now` in the session's zone, and in a test `in last(1h)` over five fresh UTC rows went from 5 to 0. So once a
-  catalog has a `time_zone`, an undeclared column gives a note wherever it is cut into days or meets a moment in time:
-  `now`, or a `timestamp with time zone` in a comparison or a subtraction. `pipette catalog check` lists them.
+- **One fixed zone per catalog, used by every program.** The business's days begin in that zone, whoever asks and from
+  wherever. `pipette catalog` writes down the server's zone when the catalog is made, which is what programs use today,
+  and a person corrects it if needed. After that a change to the server or the connection cannot change an answer.
+- **One zone is sound only if the data is in it too.** A `timestamp with time zone` always is, because the database
+  converts it. A `timestamp without time zone` is assumed to be. `stored_in` is for the ones that are not.
+- **Odoo is such a case.** It stores every timestamp in UTC without saying so. An order confirmed in San Francisco at 20:00
+  on 31 January is stored as 04:00 on 1 February. Reading it "in the same zone" puts it in the wrong month, along with
+  every other order after 16:00 on a month's last day. The Odoo mapping declares `stored_in: "UTC"` once, for everyone.
+- `pipette catalog check` lists the timestamps without a zone, so that a person looks at them once. Setting a zone that
+  differs from the server's while such a column is undeclared can break a program that works today: in a test,
+  `in last(1h)` over five fresh UTC rows went from 5 to 0.
 - **One conversion, at the column.** A column with `stored_in` is read as a moment in time from then on. Filters, groups,
   casts and displayed values all follow from that, and the difference between two of them is right across a clock
   change. The compiler may move the conversion to a filter's edges so that an index works, but only for that filter. In SQL
@@ -125,8 +129,7 @@ when it does not say:
 - **Dates stored as timestamps.** Some loads write a date as midnight UTC. In Los Angeles that is the afternoon before,
   so even a correct filter for January picks up 1 February (70 instead of 30 in a test). `"date_in": "UTC"` declares such
   a column, of either timestamp type, and it is then read as that date everywhere. `pipette catalog` suggests this when
-  (nearly) all values are midnight in one zone, and until it is declared an answer that cuts the column into days
-  carries a note.
+  (nearly) all values are midnight in one zone other than the catalog's.
 
 ### TM-4 Versions
 
@@ -145,15 +148,24 @@ repeats, and that is not an error in the data. It has to be told apart from a ro
 - `key` (optional) names a version, not a customer. Many warehouses store it on each sale.
 - `current_copy` (optional) lists columns elsewhere that hold today's value.
 
-**Rule.** *Every* read of such a table says which version: in a join, on its own, and inside `has`, `lacks`, `in` or a
-`count`. Otherwise "customers by region" counts a customer who moved twice, and "customers in the North" includes one
-who left.
+**Rule: time picks the version.** What was true of a customer is a question about a moment, so the version follows from
+the moment the question is about:
 
-| It writes (*new*) | Meaning | Sales by region in the example |
+| The program | Version used | In the example |
 |---|---|---|
-| `current(customer_version)` | valid now, the same as `valid_at(..., now)`. A move entered in advance does not count yet | North 250, South 400 |
-| `valid_at(customer_version, sale.sold_at)` | valid when the sale was made | North 350, South 300 |
-| `every(customer_version)` | all of them, for questions about the changes themselves | |
+| joins the table to dated rows, such as sales | the one valid at each row's main date (TM-2) | North 350, South 300 |
+| reads it with no dated rows: "customers in the North" | the current one | customer 1 South, customer 2 North |
+| says otherwise (*new*) | `current(...)`, `valid_at(..., <date>)` or `every(...)` | with `current`: North 250, South 400 |
+
+- **The answer says which:** "region is the one each customer had at the time of the sale". Sales by *today's* region is a
+  fair question too, with the same total of 650, so nothing in the numbers shows which was used. A question that says
+  "today's regions" needs `current(customer_version)`.
+- **Why not "current" throughout?** It rewrites history: last year's regional sales would move each time a customer does.
+- It applies to every read: in a join, on its own, and inside `has`, `lacks`, `in` or a `count`. Without it "customers by
+  region" counts a customer who moved twice.
+- `current` is `valid_at(..., now)`, so a move entered in advance does not count yet.
+- **Refused only when time does not settle it:** the rows have several dates and no declared main one, or the table is
+  joined to two kinds of dated rows at once.
 
 Hand-written programs and plain SQL can choose too, in three forms:
 
@@ -164,11 +176,8 @@ Hand-written programs and plain SQL can choose too, in three forms:
   instead of 650 in a test).
 - **A join or an equality on `key`.**
 
-About the choices:
+Also:
 
-- Both of the first two are right, for different questions, and both total 650. So a program that names none is refused,
-  unless a person has declared a `default`. A default is then applied and shown, like the one for drafts
-  (`column_facts.md` §2.3): "region is the customer's current one".
 - **A sale that stores the version's `key`** already points at the version of its time. Choosing current versions, in any form,
   and also joining on that key is refused: it would drop every sale made under an older version (550 instead of 650 in the example). Today's region
   needs a join on `of`.
@@ -247,15 +256,15 @@ program, and not only for those that use a declared metric.
 
 ## 5. Evaluation
 
-- **About 15 traps on time** join the pilot (`column_facts.md` §4), which makes 95. The rule for going on stays at 15%,
-  now 15 of 95. They cover the last day, the main date, the zone, versions, and missing or unfinished months.
+- **About 15 questions on time** join the pilot (`column_facts.md` §4), which makes 95. The rule for going on stays at 15%,
+  now 15 of 95. They cover the last day, the main date, the zone, versions, and missing or unfinished months. EHRSQL's
+  list of 43 kinds of time expression, drawn from a poll of hospital staff, is the checklist for how people phrase them.
 - **Data.** Odoo gives timestamps in UTC, several dates per document and, with our scripts, a month without sales. It
   keeps no versions, so the subscriptions schema gets a table with each customer's plan and region over time.
 - As everywhere, a question says what it means: "by the customer's region at the time of the sale".
 - **P1 runs with all five rules off,** including those built before the pilot, so that P2 against P1 still measures them.
-- **False alarms** are counted on ordinary questions. TM-1 can be measured as soon as it is built, by replaying past
-  programs with no model calls, though they hold only 19 cases. The figure that matters is how many right answers it
-  would send back for a choice, and whether the model then keeps the right one.
+- **What the rules cost** is counted on ordinary questions. TM-1 changes answers without asking, so what matters is how often
+  it turns a right answer wrong. Replaying past programs gives a first look, though they hold only 19 cases.
 
 ## 6. Order of work
 
@@ -273,10 +282,12 @@ program, and not only for those that use a declared metric.
 
 ## 8. Decisions
 
-1. **TM-1: refuse or note?** Pick: refuse, with both answers, and only when they differ.
-2. **No time zone declared?** Pick: a note that names the zone used. Refusing would stop every catalog written so far.
-3. **Versions with no choice made?** Pick: refuse, unless a person has declared a default. "Current" is the usual habit,
-   but it silently rewrites history: last year's sales move when a customer moves.
+Made with the project's owner on 22 December 2026:
+
+1. **A date is the whole day,** always. Earlier drafts refused, or showed both answers.
+2. **Time picks the version,** and the answer says which. Earlier drafts refused when a program did not choose.
+3. **One fixed time zone per catalog,** for every program, and a declaration only for columns stored in another zone.
+4. **Standard periods are in the core;** a fiscal calendar needs a definition.
 
 Sources: dbt documentation on [semantic models](https://docs.getdbt.com/docs/build/semantic-models),
 [dimensions](https://docs.getdbt.com/docs/build/dimensions),
@@ -284,4 +295,5 @@ Sources: dbt documentation on [semantic models](https://docs.getdbt.com/docs/bui
 [snapshots](https://docs.getdbt.com/docs/build/snapshots); Databricks on
 [change data capture](https://docs.databricks.com/aws/en/ldp/cdc); PostgreSQL 18,
 [CREATE TABLE](https://www.postgresql.org/docs/18/sql-createtable.html); Odoo 19,
-[ORM reference](https://www.odoo.com/documentation/19.0/developer/reference/backend/orm.html).
+[ORM reference](https://www.odoo.com/documentation/19.0/developer/reference/backend/orm.html);
+EHRSQL, https://arxiv.org/abs/2301.07695.

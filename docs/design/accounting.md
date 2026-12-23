@@ -137,5 +137,5 @@ One addition to that format is needed: a clause that only adds a note when it fa
 Odoo's built-in statements (`account_reports`) are not in its open-source repository, so in step 2 the comparison is with totals computed when the test
 company is generated, not with Odoo's own reports. Someone who runs that edition could check them there.
 
-**BookSQL** (survey §3.6) is the closest existing benchmark, and could be an outside check on ordinary questions once
-its licence is known.
+**BookSQL** (survey §3.6) is the closest existing accounting benchmark. Its licence is non-commercial, so it could serve as an
+outside check but not as a source of questions.

@@ -1,6 +1,6 @@
 # Facts about columns, and named definitions
 
-**Status:** proposal, 2026-12-22, for review. Nothing here is implemented. It makes concrete the operator
+**Status:** design agreed 2026-12-22. Nothing here is implemented. It makes concrete the operator
 catalog (§6) of `pipette.md`, which is not implemented either. Syntax marked *new* exists in neither.
 
 **In short.** Two additions to the core language:
@@ -419,9 +419,22 @@ year however easy the trap is. We go on for a model if S1 is silently wrong on a
 
 **Questions.**
 
-- *Traps*, written by someone who has not read this note (`pipette.md` §11.2), from a description of the
-  databases and not from §1's list. Traps no rule covers stay in. Some ask for drafts to be included, since that
-  is where a default can mislead.
+- **Harvested, not invented.** We have no outside author, so questions start from ones real users asked:
+
+  | Source | What it gives | Licence |
+  |---|---|---|
+  | **EntSQL** (2026) | 1,066 questions from the question-and-answer logs of a large company: 441 on treasury, 351 on finance, 100 on management. By keyword, about 460 name a fiscal period, 180 a balance, 170 an elimination or adjustment, 120 a currency | CC BY 4.0 |
+  | **Spider 2.0-lite** | 547 questions, about 140 of them on sales, orders and customers | MIT |
+  | **EHRSQL** | 43 kinds of time expression, from a poll of 222 hospital staff | CC BY 4.0 |
+
+  Their databases are not Odoo and EntSQL's answers are private, so a question is *adapted*: its wording and intent stay,
+  and the company, dates and names become ours. We compute the answers.
+- **Kept blind.** Source questions are drawn at random within each domain, not by whether a rule of ours would catch
+  them. A model that sees only the source question and the databases' description adapts them. A second one,
+  equally blind, checks that each has one right answer and marks as a *trap* any with a plausible wrong query, before
+  anything is run. Each question keeps its source's id. Where a domain runs short (stock, table versions), the first
+  model writes more, and results say which were harvested and which written.
+- *Traps* no rule covers stay in. Some ask for drafts to be included, since that is where a default can mislead.
 - *Which revenue.* A trap has one right answer, so these say which is meant in business words, including whether
   credit notes, tax and other income count: "orders confirmed in March, before tax", "what we billed in March less
   credit notes, before tax". "What we billed" alone would not do. The ten are also reported apart, and the 15% is
@@ -504,7 +517,7 @@ should count columns fixed by an equality as part of the key. Until then `ties: 
 2. **Where do definitions live?** Pick: in the catalog file, under version control. An exporter to Apache Ossie
    (the open semantic interchange format) waits: its draft does not yet define a balance-type measure.
 3. **How much currency support first?** Pick: refusing to mix units and rate columns in F2, `convert` in F3.
-4. **Who writes the blind traps?** Pick: a person who knows accounting, sales and stock, if one is available; otherwise a
-   model that sees only the databases' description, with its questions checked by a second one.
+4. **Who writes the questions?** Decided: harvested from public sets of real users' questions and adapted by a model that has
+   not seen this note, with a second one checking (§4).
 
 Sources are in `pipette_survey.md` §3.5, §3.6 and §8.
