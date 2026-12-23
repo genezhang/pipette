@@ -1,6 +1,6 @@
 # Pilot plan
 
-Written on 23 December 2026, before any model answered a question. It fixes what `docs/design/column_facts.md` §4 left open. Later
+Written on 22 December 2026, before any model answered a question. It fixes what `docs/design/column_facts.md` §4 left open. Later
 changes go at the end, with a date and a reason.
 
 ## The question
