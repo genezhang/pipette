@@ -954,6 +954,7 @@ column that holds only midnights.
   many rows the condition leaves out: when the second run is refused or takes longer than the probe limit, and when
   the answers differ but might at any rate (`random()`, `TABLESAMPLE` without `REPEATABLE`, `array_agg` or `string_agg`
   with no `ORDER BY`). In a correlated subquery, a window function or `ORDER BY` the rows are not counted.
+  Other answers that are not the same from one run to the next (a `LIMIT` whose order ties) can still be withheld for that.
 - Not asked: a list with a time of day in it, and `CASE t WHEN d`. A `LATERAL` subquery is not analysed; a
   date literal in one beside a timestamp column gets a warning.
 
