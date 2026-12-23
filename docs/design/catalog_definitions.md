@@ -235,7 +235,9 @@ to it would be a database whose definitions are missing or old, or a model that 
 | T1, T2 | with both pilot databases moved into catalog files |
 | D3 | `catalog check`, `catalog --tables`, `--merge` that keeps the order of fields |
 
-## 8. Decisions to make
+## 8. Decisions
+
+**Decided 23 December 2026:** all five as picked below. Work starts with TM-3.
 
 1. **Wait with the other rules, although the threshold was reached?** Pick: yes, for the reasons in §1.
 2. **Build TM-3 now?** Pick: yes, first (§5). Without it, definitions help SQL users more than Pipette users.
@@ -243,3 +245,8 @@ to it would be a database whose definitions are missing or old, or a model that 
    short paragraphs. A page is nicer to write, but much less of it can be checked, and it repeats table names that the catalog has already.
 4. **One language per definition, or both allowed?** Pick: both allowed, and the check compares them.
 5. **Enforce anything besides the time zone?** Pick: no. The model may ignore a description, and the answer will not say so.
+
+**Added after the decisions:** in the pilot's records, asking the model twice and holding back an answer when the two disagree would have
+cut Qwen4's (thinking on) silent errors on the main set from 26% to 10%, at the cost of about one right answer in ten. It found almost nothing
+for Sonnet without definitions, whose errors repeat. This was measured after the results were known, so it gets its own design note and a
+test with the threshold set in advance (`ask_twice.md`).
