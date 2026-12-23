@@ -13,9 +13,14 @@ use serde::Serialize;
 
 use crate::ast::*;
 use crate::catalog::{Catalog, JsonPathDef, JsonShape, Relationship, Type};
+use crate::day::{
+    date_sql, either_span, iso, loose_day, next_day, parse_day, reads_as_day, truncated, Day,
+    DaySpan,
+};
 use crate::diag::{near, nearest, Diagnostic, Severity, Span};
 use crate::parser::{parse, AGGS};
 use crate::prove::{parse_time, Dec, Dom, Lit, VSet, Val};
+use crate::rerun::{self, Answer, Late, Pick};
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -69,6 +74,9 @@ pub struct Probe {
     /// case's span and message; no row, none found.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cases: Vec<ProbeCase>,
+    /// `partial_day` reruns the program in another form: what is asked next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerun: Option<crate::rerun::Rerun>,
 }
 
 /// One finding of a probe with [`Probe::cases`].
@@ -147,7 +155,7 @@ pub fn compile(src: &str, cat: &Catalog, opts: &Options) -> Output {
         }
     };
     match &program.fork {
-        None => compile_program(&program, src, cat, opts, true, None),
+        None => compile_program(&program, src, cat, opts, true, &Form::default()),
         Some(f) => compile_fork(&program, f, src, cat, opts),
     }
 }
@@ -189,7 +197,7 @@ fn compile_fork(program: &Program, f: &Fork, src: &str, cat: &Catalog, opts: &Op
             },
             fork: None,
         };
-        let out = compile_program(&whole, src, cat, opts, true, None);
+        let out = compile_program(&whole, src, cat, opts, true, &Form::default());
         for d in out.diagnostics {
             push(d, &mut diagnostics);
         }
@@ -274,6 +282,15 @@ fn readings_mismatch(a: &[OutColumn], b: &[OutColumn]) -> Option<String> {
     None
 }
 
+/// What a form of the program that a data check compares it with changes.
+#[derive(Default)]
+struct Form {
+    /// The take whose tie-break this compilation reverses.
+    reversed_at: Option<Span>,
+    /// The comparisons with a computed midnight that take in its whole day.
+    whole_day: HashSet<Span>,
+}
+
 /// `variants`: also compile the forms of the program that data checks compare
 /// it with (`tie_changes_answer`); off when compiling such a form.
 fn compile_program(
@@ -282,8 +299,7 @@ fn compile_program(
     cat: &Catalog,
     opts: &Options,
     variants: bool,
-    // The take whose tie-break this compilation reverses.
-    reversed_at: Option<Span>,
+    form: &Form,
 ) -> Output {
     let mut cx = Cx {
         cat,
@@ -301,6 +317,8 @@ fn compile_program(
         derive_in_place: false,
         outer_tables: Vec::new(),
         positive: false,
+        negated: false,
+        day_spans: HashMap::new(),
         window_ok: false,
         saw_window: false,
         outer_hits: Vec::new(),
@@ -312,7 +330,10 @@ fn compile_program(
         int_div_cols: HashMap::new(),
         agg_aliases: Vec::new(),
         break_takes: Vec::new(),
-        reversed_at,
+        reversed_at: form.reversed_at,
+        whole_day: form.whole_day.clone(),
+        midnights: Vec::new(),
+        real_agg: false,
         parent_aggs: Vec::new(),
         parent_agg_cols: HashMap::new(),
         agg_null_cols: HashSet::new(),
@@ -407,7 +428,7 @@ fn compile_program(
     };
     let body = rel.block.render(&proj(&rel.cols, &names), "\n");
     let failed = cx.diags.iter().any(|d| d.severity == Severity::Error);
-    let columns = rel
+    let columns: Vec<OutColumn> = rel
         .cols
         .iter()
         .zip(&names)
@@ -431,6 +452,7 @@ fn compile_program(
                 probes.push(p);
             }
         }
+        probes.extend(midnight_probe(program, src, cat, opts, &cx, &columns));
     }
     Output {
         sql: if failed {
@@ -601,8 +623,11 @@ fn tie_variant_probe(
     let reversed = reversed?;
     // Reversed, the nulls of a nullable tie-break column go to the other end
     // too: otherwise both versions take the same null rows.
-    let reversed_at = (!rows_out).then_some(span);
-    let var_sql = compile_program(&variant, src, cat, opts, false, reversed_at).sql?;
+    let form = Form {
+        reversed_at: (!rows_out).then_some(span),
+        ..Form::default()
+    };
+    let var_sql = compile_program(&variant, src, cat, opts, false, &form).sql?;
     let text = src.get(span.0..span.1).unwrap_or("take");
     let head = text.find("ties:").map_or(text, |i| text[..i].trim_end());
     // Each version runs once (a CTE named twice is computed once); whole rows
@@ -683,7 +708,78 @@ fn tie_variant_probe(
         optional: true,
         all_null: None,
         cases: Vec::new(),
+        rerun: None,
     })
+}
+
+/// Ranges that end on a computed midnight ([`Midnight`]): does the answer change
+/// when they take in its whole day? The program is compiled in that form too.
+fn midnight_probe(
+    program: &Program,
+    src: &str,
+    cat: &Catalog,
+    opts: &Options,
+    cx: &Cx,
+    columns: &[OutColumn],
+) -> Option<Probe> {
+    let (outs, ins): (Vec<&Midnight>, Vec<&Midnight>) = cx.midnights.iter().partition(|m| m.out);
+    // `x > m` is that moment, unless the same one ends a range; `not (x <= m)` is not.
+    let ins: Vec<Span> = ins
+        .iter()
+        .filter(|m| m.negated || outs.iter().any(|o| o.end == m.end))
+        .map(|m| m.span)
+        .collect();
+    let late: Vec<Late> = outs
+        .iter()
+        .map(|m| Late {
+            span: m.span,
+            text: src
+                .get(m.span.0..m.span.1)
+                .unwrap_or("this")
+                .trim()
+                .to_string(),
+            negated: m.negated,
+            day: m.day.clone(),
+            fixes: m.fixes.clone(),
+            gate: m.gate.clone(),
+            rows: m.rows.clone(),
+        })
+        .collect();
+    let form = |pick: Pick| {
+        let outs = outs.iter().enumerate().filter(|(i, _)| match pick {
+            Pick::None | Pick::Ins => false,
+            Pick::All | Pick::Outs => true,
+            Pick::AllBut(n) => *i != n,
+            Pick::Only(n) => *i == n,
+        });
+        let mut whole_day: HashSet<Span> = outs.map(|(_, m)| m.span).collect();
+        if matches!(pick, Pick::All | Pick::Ins | Pick::AllBut(_)) {
+            whole_day.extend(&ins);
+        }
+        let form = Form {
+            whole_day,
+            ..Form::default()
+        };
+        let sql = compile_program(program, src, cat, opts, false, &form).sql?;
+        Some(crate::sqlcheck::placed(&sql).0)
+    };
+    if late.is_empty() {
+        return None;
+    }
+    let (_, placed, unstable) = crate::sqlcheck::placed(&form(Pick::None)?);
+    let numbers = [Type::Num.name(), Type::Unknown.name()];
+    let maybe = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| numbers.contains(&c.ty.as_str()));
+    let count = columns.len() + usize::from(placed);
+    let answer = Answer {
+        columns: Some((count, maybe.map(|(i, _)| i).collect())),
+        unstable,
+        serial: cx.real_agg,
+    };
+    let why = "it ends on a timestamp that is a midnight, the start of its day";
+    rerun::probe(&late, !ins.is_empty(), &answer, why, true, &form)
 }
 
 // ---- relations ------------------------------------------------------------
@@ -872,6 +968,10 @@ struct CExpr {
     /// An aggregate over a relationship path: SQL true where the path reaches
     /// a related row from this row (see [`Site::present`]).
     present: Option<String>,
+    /// Whether a duration is of whole days, months or years (`30d`, `n * 1mo`: a
+    /// date plus it is a date), and whether a timestamp may be a midnight that
+    /// stands for its day.
+    span: DaySpan,
 }
 
 /// A json path whose sampled values are objects or arrays in some rows and plain
@@ -941,6 +1041,7 @@ impl CExpr {
             json_mixed: None,
             agg_null: false,
             present: None,
+            span: DaySpan::None,
         }
     }
 
@@ -1047,6 +1148,37 @@ struct Site {
     /// the path reaches a related row (whatever the aggregate's `where`).
     /// Such a default is checked (`all_fallback`) when it is an answer column.
     present: Option<String>,
+    /// Not a null: a `between` that ends on the first of a month and takes in
+    /// that whole day. `sql` is 1 on a row of the day, else 0.
+    day: Option<DayEnd>,
+}
+
+/// The day a `between` ends on, for its note (`whole_day`).
+struct DayEnd {
+    /// The day's name, as SQL text.
+    name: String,
+    /// `(table, condition)`: the day's rows in the table the timestamp is a
+    /// column of, counted where the program's own rows cannot be.
+    table: (String, String),
+    /// The timestamp as written and the day, where that is known: a range that
+    /// also starts on it is that day alone.
+    ends: Option<(String, Day)>,
+}
+
+/// A comparison with a timestamp that may be a midnight standing for its day
+/// (`date_trunc('month', d) + 1mo - 1d`, `d + term`), which is compared as the
+/// moment it is.
+struct Midnight {
+    span: Span,
+    /// It leaves out the rest of that day (`x <= m`, not `x > m`).
+    out: bool,
+    negated: bool,
+    /// The midnight, as SQL.
+    end: String,
+    day: String,
+    fixes: Vec<String>,
+    gate: Option<String>,
+    rows: Option<(String, String)>,
 }
 
 struct Ctx {
@@ -1122,6 +1254,11 @@ struct Cx<'a> {
     /// Inside a `filter`'s top-level `and` chain: a comparison that matches
     /// nothing there empties the answer. Not under `not`, `or`, `case` or a function.
     positive: bool,
+    /// Under a `not`: what a condition takes in is left out.
+    negated: bool,
+    /// What is known of the columns that hold a duration or a midnight
+    /// ([`CExpr::span`]).
+    day_spans: HashMap<u32, DaySpan>,
     /// Tables the enclosing rows read, alongside `outer`.
     outer_tables: Vec<Vec<String>>,
     /// Ids of enclosing-row columns an expression has read, in order: a
@@ -1149,6 +1286,11 @@ struct Cx<'a> {
     /// The take whose tie-break is reversed (a `tie_changes_answer` variant):
     /// its nullable break columns put nulls first.
     reversed_at: Option<Span>,
+    /// The comparisons compiled to take in the whole day of a computed midnight.
+    whole_day: HashSet<Span>,
+    midnights: Vec<Midnight>,
+    /// A `real` is aggregated.
+    real_agg: bool,
     /// Per-row aggregates over a to-one parent's to-many rows (`count(molecule.atom)`
     /// on a bond): span, and what it is.
     parent_aggs: Vec<(Span, String)>,
@@ -3716,6 +3858,9 @@ impl<'a> Cx<'a> {
             let id = self.col_id();
             map.insert(c.id, id);
             self.copies.push((c.id, id));
+            if let Some(s) = self.day_spans.get(&c.id).copied() {
+                self.day_spans.insert(id, s);
+            }
             c.id = id;
             c.sql = format!("{}.{}", qi(&alias), qi(&c.sql));
             c.qual = Some(qual.to_string());
@@ -3744,26 +3889,6 @@ impl<'a> Cx<'a> {
 
     /// A value written in the program: no column of any row.
     fn constant(&mut self, e: &Expr) -> CExpr {
-        fn is_const(e: &Expr) -> bool {
-            match &e.kind {
-                ExprKind::Int(_)
-                | ExprKind::Num(_)
-                | ExprKind::Str(_)
-                | ExprKind::Bool(_)
-                | ExprKind::Typed(..)
-                | ExprKind::Duration(..) => true,
-                ExprKind::Neg(x) | ExprKind::Not(x) => is_const(x),
-                ExprKind::IsNull { expr, .. } => is_const(expr),
-                ExprKind::InList { expr, list, .. } => is_const(expr) && list.iter().all(is_const),
-                ExprKind::Case { arms, otherwise } => {
-                    arms.iter().all(|(c, v)| is_const(c) && is_const(v))
-                        && otherwise.as_ref().is_none_or(|o| is_const(o))
-                }
-                ExprKind::Binary(_, a, b) => is_const(a) && is_const(b),
-                ExprKind::Call { args, .. } => args.iter().all(is_const),
-                _ => false,
-            }
-        }
         if !is_const(e) {
             self.err(
                 Diagnostic::error(
@@ -4758,6 +4883,7 @@ impl<'a> Cx<'a> {
                     agg: false,
                     default: false,
                     present: None,
+                    day: None,
                 };
                 self.flush_sites(&left.block, vec![site]);
             }
@@ -4948,6 +5074,10 @@ impl<'a> Cx<'a> {
         let keeps_left = matches!(j.how, How::KeepLeft | How::KeepBoth);
         let keeps_right = matches!(j.how, How::KeepRight | How::KeepBoth);
         for mut s in std::mem::take(&mut ctx.sites) {
+            if s.day.is_some() {
+                self.null_site_unprobed(&s);
+                continue;
+            }
             if s.observe.is_none() {
                 s.observe = Some("join: rows with no match are left out".into());
             }
@@ -4974,10 +5104,18 @@ impl<'a> Cx<'a> {
             let ca = find(&both.cols, a);
             let cb = find(&both.cols, b);
             if let ([x], [y]) = (ca.as_slice(), cb.as_slice()) {
+                // A moment equal to a date is any of its day: a key of moments
+                // does not make it one row (a key of dates does).
+                let of_day =
+                    |c: &Col, other: &Col| c.ty == Type::Timestamp && other.ty == Type::Date;
                 for (p, q) in [(x, y), (y, x)] {
                     if left_ids.contains(&p.id) && !left_ids.contains(&q.id) {
-                        lset.insert(p.id);
-                        rset.insert(q.id);
+                        if !of_day(p, q) {
+                            lset.insert(p.id);
+                        }
+                        if !of_day(q, p) {
+                            rset.insert(q.id);
+                        }
                     }
                 }
             }
@@ -5088,10 +5226,10 @@ impl<'a> Cx<'a> {
         sql: String,
     ) {
         // These read only tables, never the program's rows, so they run from
-        // inside a sub-pipeline too.
+        // inside a sub-pipeline too (`whole_day` there does, [`Cx::day_probe`]).
         let table_only = matches!(
             kind,
-            "value_spelling" | "value_absent" | "value_elsewhere" | "value_range"
+            "value_spelling" | "value_absent" | "value_elsewhere" | "value_range" | "whole_day"
         );
         if self.depth > 0 && !table_only {
             if on_hit == "fail" {
@@ -5136,10 +5274,45 @@ impl<'a> Cx<'a> {
             ),
             all_null: None,
             cases: Vec::new(),
+            rerun: None,
         });
     }
 
+    /// `placed_at between date '2025-01-01' and date '2025-02-01'` takes in all
+    /// of 1 February, where some write it to mean January: noted when it does,
+    /// with the rows of that day counted among `block`'s, or (`None`: inside a
+    /// sub-pipeline, in a join's condition) among the table's.
+    fn day_probe(&mut self, block: Option<&Block>, s: &Site) {
+        let Some(day) = &s.day else { return };
+        let text = self.src.get(s.span.0..s.span.1).unwrap_or("this").trim();
+        let (count, of) = match (block, &day.table) {
+            (Some(b), _) => (
+                format!(
+                    "SELECT COUNT(*) FILTER (WHERE p = 1) AS k FROM ({}) q",
+                    b.render(&format!("{} AS p", s.sql), " ")
+                ),
+                String::new(),
+            ),
+            (None, (table, cond)) => (
+                format!("SELECT COUNT(*) AS k FROM {} WHERE {cond}", qi(table)),
+                format!(" of ''{}''", table.replace('\'', "''")),
+            ),
+        };
+        let sql = format!(
+            "SELECT x.k, NULL AS n, concat({}, ' (', x.k, CASE WHEN x.k = 1 THEN ' row' ELSE ' rows' END, '{of} on that day)') AS hint FROM ({count}) x",
+            day.name
+        );
+        let message = format!(
+            "`{text}` includes all of {{hint}}; if only the days before it are meant, end it at the day before"
+        );
+        self.probe("whole_day", "observe", s.span, message, vec![], sql);
+    }
+
     fn null_site_unprobed(&mut self, s: &Site) {
+        if s.day.is_some() {
+            self.day_probe(None, s);
+            return;
+        }
         if s.observe.is_some() {
             return;
         }
@@ -5171,6 +5344,10 @@ impl<'a> Cx<'a> {
                     continue;
                 }
                 self.null_site_unprobed(&s);
+                continue;
+            }
+            if s.day.is_some() {
+                self.day_probe(Some(block), &s);
                 continue;
             }
             let mut s = s;
@@ -5864,6 +6041,9 @@ impl<'a> Cx<'a> {
                     if fraction {
                         self.fraction_cols.insert(id);
                     }
+                    if c.span != DaySpan::None {
+                        self.day_spans.insert(id, c.span);
+                    }
                     if let Some(ops) = self.int_divs.get(&e.span).cloned() {
                         self.int_div_cols.insert(id, ops);
                     }
@@ -6253,6 +6433,7 @@ impl<'a> Cx<'a> {
                     agg: false,
                     default: false,
                     present: None,
+                    day: None,
                 });
             }
             if c.nullable && k.nulls.is_none() {
@@ -6275,6 +6456,7 @@ impl<'a> Cx<'a> {
                         agg: false,
                         default: false,
                         present: None,
+                        day: None,
                     });
                 }
             }
@@ -6629,6 +6811,7 @@ impl<'a> Cx<'a> {
                         agg: false,
                         default: false,
                         present: None,
+                        day: None,
                     }),
                     Some(GroupNulls::Group) => sites.push(Site {
                         span: k.expr.span,
@@ -6642,6 +6825,7 @@ impl<'a> Cx<'a> {
                         agg: false,
                         default: false,
                         present: None,
+                        day: None,
                     }),
                     Some(GroupNulls::Same) => {}
                     Some(GroupNulls::Drop) => {
@@ -6657,6 +6841,7 @@ impl<'a> Cx<'a> {
                             agg: false,
                             default: false,
                             present: None,
+                            day: None,
                         });
                         drops.push(format!("{} IS NOT NULL", paren(&c, 4)));
                         nullable = false;
@@ -6677,6 +6862,9 @@ impl<'a> Cx<'a> {
             }
             group_by.push(paren(&c, 4));
             let id = self.col_id();
+            if c.span != DaySpan::None {
+                self.day_spans.insert(id, c.span);
+            }
             new_cols.push(Col {
                 id,
                 qual,
@@ -7261,29 +7449,16 @@ impl<'a> Cx<'a> {
                 a,
                 b,
             ) => {
-                let flip = |op: &BinOp| match op {
-                    BinOp::Lt => ">",
-                    BinOp::Le => ">=",
-                    BinOp::Gt => "<",
-                    BinOp::Ge => "<=",
-                    BinOp::Eq => "=",
-                    _ => "<>",
-                };
-                let sym = match op {
-                    BinOp::Lt => "<",
-                    BinOp::Le => "<=",
-                    BinOp::Gt => ">",
-                    BinOp::Ge => ">=",
-                    BinOp::Eq => "=",
-                    _ => "<>",
-                };
-                let (x, lit, sym) = if literal(b).is_some() {
-                    (a, b, sym)
+                let (x, lit, op) = if literal(b).is_some() {
+                    (a, b, *op)
                 } else {
-                    (b, a, flip(op))
+                    (b, a, flip(*op))
                 };
                 let (k, dom, text) = self.keyed(x)?;
-                let set = VSet::compare(dom, sym, self.lit(dom, x, k, lit, false)?)?;
+                let set = match self.whole_day_lit(x, lit) {
+                    Some((day, next)) => VSet::whole_day(dom, op_sql(op), day, next)?,
+                    None => VSet::compare(dom, op_sql(op), self.lit(dom, x, k, lit, false)?)?,
+                };
                 Some(BTreeMap::from([(k, (set, text))]))
             }
             ExprKind::Call { name, args }
@@ -7293,11 +7468,30 @@ impl<'a> Cx<'a> {
                     return None;
                 };
                 let (k, dom, text) = self.keyed(x)?;
-                let (lo, hi) = (
-                    self.lit(dom, x, k, lo, false)?,
-                    self.lit(dom, x, k, hi, false)?,
-                );
-                let set = VSet::between(dom, lo, hi, name.name == "not between")?;
+                let not = name.name == "not between";
+                let set = match self.whole_day_lit(x, hi) {
+                    // Up to the end of the day `hi`.
+                    Some((_, next)) => {
+                        let lo = match self.whole_day_lit(x, lo) {
+                            Some((day, _)) => day,
+                            None => self.lit(dom, x, k, lo, false)?,
+                        };
+                        let (from, to) = if not { ("<", ">=") } else { (">=", "<") };
+                        let (a, b) = (VSet::compare(dom, from, lo)?, VSet::compare(dom, to, next)?);
+                        if not {
+                            a.union(&b)?
+                        } else {
+                            a.intersect(&b)?
+                        }
+                    }
+                    None => {
+                        let (lo, hi) = (
+                            self.lit(dom, x, k, lo, false)?,
+                            self.lit(dom, x, k, hi, false)?,
+                        );
+                        VSet::between(dom, lo, hi, not)?
+                    }
+                };
                 Some(BTreeMap::from([(k, (set, text))]))
             }
             ExprKind::InList {
@@ -7309,6 +7503,19 @@ impl<'a> Cx<'a> {
                 // A list of one is `=`; of more, an array of the items' and the
                 // left side's common type.
                 let listed = list.len() >= 2;
+                let days: Vec<Option<(Lit, Lit)>> =
+                    list.iter().map(|l| self.whole_day_lit(expr, l)).collect();
+                if days.iter().any(Option::is_some) {
+                    let mut moments = Vec::new();
+                    for (l, d) in list.iter().zip(&days) {
+                        if d.is_none() {
+                            moments.push(self.lit(dom, expr, k, l, listed)?);
+                        }
+                    }
+                    let days = days.into_iter().flatten().collect();
+                    let set = VSet::in_days(dom, moments, days, *negated)?;
+                    return Some(BTreeMap::from([(k, (set, text))]));
+                }
                 let lits: Option<Vec<Lit>> = list
                     .iter()
                     .map(|l| self.lit(dom, expr, k, l, listed))
@@ -7367,13 +7574,35 @@ impl<'a> Cx<'a> {
             )?),
             (Dom::Num, (neg, ExprKind::Num(n))) => num(Dec::parse(neg, n, exact)?),
             (Dom::Time, (false, ExprKind::Typed(kind, t))) => {
-                let v = parse_time(kind, t)?;
+                let mut v = parse_time(kind, t)?;
+                // A date compared with a moment is compared with its day.
+                if self.span_types.get(&x.span) == Some(&Type::Date) && kind == "timestamp" {
+                    v[3..].fill(0);
+                    return Some(Lit::Val(Val::Time(v), t[..10].to_string()));
+                }
                 let midnight = v[3..].iter().all(|x| *x == 0);
                 (midnight || flags.plain).then(|| Lit::Val(Val::Time(v), t.clone()))
             }
             (Dom::Text, (false, ExprKind::Str(s))) if !flags.nondet => Some(Lit::Text(s.clone())),
             _ => None,
         }
+    }
+
+    /// The day a literal date is to the timestamp `x` compared with it: its
+    /// start and the next day's, both midnights, which keep their order in any
+    /// zone ([`Cx::lit`]).
+    fn whole_day_lit(&self, x: &Expr, l: &Expr) -> Option<(Lit, Lit)> {
+        let ExprKind::Typed(kind, t) = &l.kind else {
+            return None;
+        };
+        if kind != "date" || self.span_types.get(&x.span) != Some(&Type::Timestamp) {
+            return None;
+        }
+        // Only the full-width form is read, as for any time.
+        parse_time(kind, t)?;
+        let day = |d: Day| Some(Lit::Val(Val::Time(parse_time("date", &iso(d))?), iso(d)));
+        let d = parse_day(t)?;
+        Some((day(d)?, day(next_day(d))?))
     }
 
     /// A number for the expression `e`'s tree, the same for equal trees: a
@@ -7862,6 +8091,7 @@ impl<'a> Cx<'a> {
             agg: operand.has_agg,
             default: false,
             present: None,
+            day: None,
         });
     }
 
@@ -8328,8 +8558,7 @@ impl<'a> Cx<'a> {
     /// `sold_on >= date '2013-09-01'` on a column of a table: after an answer
     /// that is empty, zero or null, the runner reports the column's range
     /// (`value_range`, explain) and how many rows the comparison alone keeps.
-    /// `around`: the SQL before and after the column in the comparison.
-    #[allow(clippy::too_many_arguments)]
+    /// `cond`: the comparison's SQL, given the column.
     fn range_site(
         &mut self,
         rel: &Rel,
@@ -8337,7 +8566,7 @@ impl<'a> Cx<'a> {
         col_expr: &Expr,
         lits: &[&Expr],
         text_span: Span,
-        around: (String, String),
+        cond: &dyn Fn(&CExpr) -> String,
     ) {
         if !lits.iter().all(|l| is_literal(l)) {
             return;
@@ -8388,7 +8617,7 @@ impl<'a> Cx<'a> {
             .unwrap_or("")
             .to_string();
         let c = qi(&column);
-        let cond = format!("{}{c}{}", around.0, around.1);
+        let cond = cond(&CExpr::new(c.clone(), 7, ty));
         let sql = format!(
             "SELECT CASE WHEN COUNT({c}) > 0 THEN 1 ELSE 0 END AS k, NULL AS n, \
              concat(MIN({c}), ' to ', MAX({c}), '; the comparison alone holds for ', COUNT(*) FILTER (WHERE {cond}), ' of its ', COUNT(*), ' rows') AS hint FROM {}",
@@ -8402,6 +8631,197 @@ impl<'a> Cx<'a> {
             vec![],
             sql,
         );
+    }
+
+    /// `x between lo and hi` or `x <= hi`, `x` a table's timestamp and `hi` a constant date
+    /// that is the first of a month: noted ([`Cx::day_probe`]) where rows of
+    /// that day are among those it takes in. Not where the range is that day.
+    fn day_end_site(
+        &mut self,
+        rel: &Rel,
+        span: Span,
+        (xe, x): (&Expr, &CExpr),
+        lo: Option<(&Expr, &CExpr)>,
+        (he, hi): (&Expr, &CExpr),
+        ctx: &mut Ctx,
+    ) {
+        if x.ty != Type::Timestamp || !is_date(he, hi) || !is_const(he) {
+            return;
+        }
+        let day = day_of(he);
+        if day.is_some_and(|d| d.2 != 1 || lo.and_then(|(e, _)| day_of(e)) == Some(d)) {
+            return;
+        }
+        let Some((table, raw)) = self.table_column(rel, x) else {
+            return;
+        };
+        let from = date_text(he, hi);
+        let (name, first) = match day {
+            Some((y, m, _)) => (
+                str_lit(&format!("1 {} {y}", MONTHS[m as usize - 1])),
+                String::new(),
+            ),
+            None => (
+                format!("to_char({from}, 'FMDD FMMonth YYYY')"),
+                format!(" AND date_part('day', {from}) = 1"),
+            ),
+        };
+        let on_day = |c: &CExpr, lo: Option<(&Expr, &CExpr)>| {
+            let c4 = paren(c, 4);
+            let day = format!("{c4} >= {from} AND {c4} < {}{first}", day_after(he, hi));
+            match lo {
+                Some((_, lo)) => {
+                    format!("{day} AND {}", between_sql((xe, c), lo, (he, hi), false).0)
+                }
+                None => day,
+            }
+        };
+        // A bound that reads a row cannot be compared in the table alone.
+        let cond = on_day(&raw, lo.filter(|(e, _)| is_const(e)));
+        ctx.sites.push(Site {
+            span,
+            sql: format!("CASE WHEN {} THEN 1 ELSE 0 END", on_day(x, lo)),
+            col: None,
+            effect: String::new(),
+            fixes: vec![],
+            observe: None,
+            case_else: None,
+            data: false,
+            agg: x.has_agg,
+            default: false,
+            present: None,
+            day: Some(DayEnd {
+                name,
+                table: (table, cond),
+                ends: day.map(|d| (self.text_of(xe), d)),
+            }),
+        });
+    }
+
+    fn text_of(&self, e: &Expr) -> String {
+        let text = self.src.get(e.span.0..e.span.1).unwrap_or("");
+        text.trim().to_string()
+    }
+
+    /// Whether `e` keeps only rows whose `x` is on or after `day`.
+    fn starts_on(&self, e: &Expr, x: &str, day: Day) -> bool {
+        match &e.kind {
+            ExprKind::Binary(BinOp::And, a, b) => {
+                self.starts_on(a, x, day) || self.starts_on(b, x, day)
+            }
+            ExprKind::Binary(BinOp::Ge, t, d) | ExprKind::Binary(BinOp::Le, d, t) => {
+                day_of(d) == Some(day) && self.text_of(t) == x
+            }
+            _ => false,
+        }
+    }
+
+    /// The table a value is a column of, and that column by itself.
+    fn table_column(&self, rel: &Rel, x: &CExpr) -> Option<(String, CExpr)> {
+        let column = self.column_of(rel, x)?.name.clone();
+        let table = match (&x.base, &x.origin) {
+            (Some((t, _)), _) => t.clone(),
+            (None, Some((e, _))) => rel.ents[*e].table.clone(),
+            _ => return None,
+        };
+        Some((table, CExpr::new(qi(&column), 7, x.ty)))
+    }
+
+    /// `x <= m`, `x > m` or `x [not] between lo and m`, `m` a [`Midnight`]: recorded
+    /// for [`midnight_probe`], and in the form of the program it compares with,
+    /// `c` is made to take in the whole day. `now()` and a `timestamp` literal are
+    /// moments as written.
+    #[allow(clippy::too_many_arguments)]
+    fn midnight(
+        &mut self,
+        rel: &Rel,
+        span: Span,
+        (xe, x): (&Expr, &CExpr),
+        lo: Option<(&Expr, &CExpr)>,
+        (me, m): (&Expr, &CExpr),
+        upto: bool,
+        c: &mut CExpr,
+    ) {
+        let midnight =
+            m.ty == Type::Timestamp && matches!(m.span, DaySpan::Midnight | DaySpan::Days);
+        // `x <= date_trunc('day', x)` asks whether `x` is a midnight.
+        let of_itself = matches!(&me.kind, ExprKind::Call { name, args }
+            if name.name == "date_trunc" && args.last().is_some_and(|a| self.text_of(a) == self.text_of(xe)));
+        if !midnight
+            || x.ty != Type::Timestamp
+            || x.span == DaySpan::Days
+            || of_itself
+            || (is_const(xe) && is_const(me))
+        {
+            return;
+        }
+        let m4 = paren(m, 4);
+        let rest = |c: &CExpr, lo: Option<(&Expr, &CExpr)>| {
+            let c = paren(c, 4);
+            let from = lo.map_or(String::new(), |(_, lo)| {
+                format!("{c} >= {} AND ", paren(lo, 4))
+            });
+            format!(
+                "{from}{m4} = date_trunc('day', {m4}) AND {c} > {m4} AND {c} < {m4} + interval '1 days'"
+            )
+        };
+        if self.whole_day.contains(&span) {
+            c.sql = match upto {
+                true => format!("({} OR ({}))", c.sql, rest(x, lo)),
+                false => format!("(({}) AND ({}) IS NOT TRUE)", c.sql, rest(x, lo)),
+            };
+            c.prec = 7;
+        }
+        let column = self.table_column(rel, x);
+        let gate = column.as_ref().map(|(t, raw)| {
+            format!(
+                "EXISTS (SELECT 1 FROM {} WHERE CAST({} AS time) <> TIME '00:00')",
+                qi(t),
+                raw.sql
+            )
+        });
+        let rows = column.filter(|_| is_const(me)).map(|(t, raw)| {
+            let cond = rest(&raw, lo.filter(|(e, _)| is_const(e)));
+            (
+                format!("SELECT COUNT(*) AS k FROM {} WHERE {cond}", qi(&t)),
+                format!(" of '{t}'"),
+            )
+        });
+        let (xt, mt) = (self.text_of(xe), self.text_of(me));
+        let from = lo.map_or(String::new(), |(e, _)| {
+            format!("{xt} >= {} and ", self.text_of(e))
+        });
+        let stops = format!("`{from}{xt} < {mt}` stops before that day");
+        let takes = format!("`{from}{xt} <= cast({mt} as date)` takes in all of it");
+        // `+ 1mo` from a stated day is as a rule the first day not meant, and
+        // `- 1d` the last that is, as is the day something is due (`billed_on + term`).
+        let added = is_const(me)
+            && match &me.kind {
+                ExprKind::Binary(op, _, _) => *op == BinOp::Add,
+                ExprKind::Call { .. } => true,
+                _ => false,
+            };
+        let mut fixes = if added {
+            vec![stops, takes]
+        } else {
+            vec![takes, stops]
+        };
+        fixes.push(format!(
+            "or, if midnight itself is meant, say so: `cast({mt} as timestamp)`"
+        ));
+        // An expression compiled twice is one comparison.
+        if self.midnights.iter().all(|m| m.span != span) {
+            self.midnights.push(Midnight {
+                span,
+                out: upto != self.negated,
+                negated: self.negated,
+                end: m.sql.clone(),
+                day: format!("the day `{mt}`"),
+                fixes,
+                gate,
+                rows,
+            });
+        }
     }
 
     /// The table column `c` is the value of, if it is one.
@@ -8455,6 +8875,31 @@ impl<'a> Cx<'a> {
         let timely = |t: Type| t.is_temporal() || t == Type::Time;
         let date_text =
             (timely(a.ty) && b.is_str_lit.is_some()) || (timely(b.ty) && a.is_str_lit.is_some());
+        // Beside a timestamp a quoted day is the whole day, where it is read as one:
+        // written another way the server would read it as its midnight.
+        for (x, y) in [(a, b), (b, a)] {
+            let (Type::Timestamp, Some(text)) = (x.ty, &y.is_str_lit) else {
+                continue;
+            };
+            if parse_day(text).is_some() || !reads_as_day(text) {
+                continue;
+            }
+            let fix = match (loose_day(text), text.trim().to_ascii_lowercase().as_str()) {
+                (Some(d), _) => format!("write `date '{}'`", iso(d)),
+                (None, "today") => "write `current_date`".to_string(),
+                (None, "yesterday") => "write `current_date - 1d`".to_string(),
+                (None, "tomorrow") => "write `current_date + 1d`".to_string(),
+                (None, _) => "write the day as `date 'YYYY-MM-DD'`".to_string(),
+            };
+            self.err(
+                Diagnostic::error(
+                    "bad_literal",
+                    span,
+                    format!("'{text}' beside a timestamp is a day written another way than 'YYYY-MM-DD'"),
+                )
+                .fix_strings(vec![fix]),
+            );
+        }
         if !a.ty.comparable(b.ty) && !date_text {
             // A json field read as text beside a number: say how to read it as one.
             let mut fixes = match (a.ty.is_numeric(), b.ty.is_numeric()) {
@@ -8547,7 +8992,9 @@ impl<'a> Cx<'a> {
         // What the sub-query reads is its own: one marker for the expression
         // that holds it, and none of its columns.
         let atoms = self.atoms.len();
+        let negated = std::mem::take(&mut self.negated);
         let r = self.pipeline(p, Some(rel));
+        self.negated = negated;
         self.atoms.truncate(atoms);
         self.atoms.push(Atom::Sub);
         self.depth -= 1;
@@ -8714,7 +9161,12 @@ impl<'a> Cx<'a> {
                     "mo" => "months",
                     _ => "years",
                 };
-                CExpr::new(format!("interval '{n} {word}'"), 7, Type::Interval)
+                let mut c = CExpr::new(format!("interval '{n} {word}'"), 7, Type::Interval);
+                c.span = match unit.as_str() {
+                    "d" | "w" | "mo" | "y" => DaySpan::Whole,
+                    _ => DaySpan::Part,
+                };
+                c
             }
             ExprKind::Path(path) => match self.lookup(rel, path) {
                 Found::Col(c, outer) => {
@@ -8747,6 +9199,7 @@ impl<'a> Cx<'a> {
                     let mut x = CExpr::new(c.sql.clone(), 7, c.ty);
                     x.nullable = c.nullable;
                     x.agg_null = c.nullable && self.agg_null_cols.contains(&c.id);
+                    x.span = self.day_spans.get(&c.id).copied().unwrap_or_default();
                     x.values = c.values.clone();
                     x.json_composite = c.json_composite.as_deref().cloned();
                     x.json_mixed = c.json_mixed.as_deref().cloned();
@@ -8836,7 +9289,9 @@ impl<'a> Cx<'a> {
             },
             ExprKind::Not(x) => {
                 let positive = std::mem::replace(&mut self.positive, false);
+                self.negated = !self.negated;
                 let c = self.expr(rel, x, ctx);
+                self.negated = !self.negated;
                 self.positive = positive;
                 self.need_bool(&c, x.span);
                 self.bool_site(ctx, x, &c);
@@ -8854,7 +9309,9 @@ impl<'a> Cx<'a> {
                         .fix_strings(self.as_number(&[&c])),
                     );
                 }
-                CExpr::new(format!("-{}", paren(&c, 7)), 6, c.ty).with_parts(&[&c])
+                let mut n = CExpr::new(format!("-{}", paren(&c, 7)), 6, c.ty).with_parts(&[&c]);
+                n.span = c.span;
+                n
             }
             ExprKind::Binary(op, l, r) => {
                 // Only `and` keeps its operands in a position where matching
@@ -8871,7 +9328,7 @@ impl<'a> Cx<'a> {
                 });
                 let n0 = ctx.sites.len();
                 let a = self.expr(rel, l, ctx);
-                let n1 = ctx.sites.len();
+                let mut n1 = ctx.sites.len();
                 if let Some(saved) = &saved_handled {
                     self.filter_rejects = saved.clone();
                     is_null_disjuncts(l, rel, &mut self.filter_rejects);
@@ -8886,6 +9343,18 @@ impl<'a> Cx<'a> {
                 // In a filter's `a and b`, what a `case` in one side gives matters
                 // only on rows where the other side is true: its probe counts only
                 // those. (Not under `not` or as a value: probed on every row.)
+                if *op == BinOp::And {
+                    // `at >= date '2025-02-01' and at <= date '2025-02-01'`: that day.
+                    for (range, other) in [(n1..ctx.sites.len(), l), (n0..n1, r)] {
+                        for i in range.rev() {
+                            let ends = ctx.sites[i].day.as_ref().and_then(|d| d.ends.as_ref());
+                            if ends.is_some_and(|(x, d)| self.starts_on(other, x, *d)) {
+                                ctx.sites.remove(i);
+                                n1 -= usize::from(i < n1);
+                            }
+                        }
+                    }
+                }
                 if *op == BinOp::And && positive {
                     let n2 = ctx.sites.len();
                     for (range, other) in [(n0..n1, &b), (n1..n2, &a)] {
@@ -8893,7 +9362,7 @@ impl<'a> Cx<'a> {
                             continue;
                         }
                         for s in &mut ctx.sites[range] {
-                            if s.case_else.is_some() {
+                            if s.case_else.is_some() || s.day.is_some() {
                                 s.sql =
                                     format!("CASE WHEN {} THEN {} ELSE 0 END", other.sql, s.sql);
                             }
@@ -9010,40 +9479,40 @@ impl<'a> Cx<'a> {
                         }
                         self.site(ctx, &a, l.span, &CMP_FIXES);
                         self.site(ctx, &b, r.span, &CMP_FIXES);
-                        let sym = match op {
-                            BinOp::Eq => "=",
-                            BinOp::Ne => "<>",
-                            BinOp::Lt => "<",
-                            BinOp::Le => "<=",
-                            BinOp::Gt => ">",
-                            _ => ">=",
-                        };
                         if positive && matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
                             if is_literal(r) {
-                                let around = (String::new(), format!(" {sym} {}", paren(&b, 4)));
-                                self.range_site(rel, &a, l, &[r], e.span, around);
+                                self.range_site(rel, &a, l, &[r], e.span, &|x| {
+                                    cmp_sql(*op, l, x, r, &b).0
+                                });
                             } else if is_literal(l) {
-                                let around = (format!("{} {sym} ", paren(&a, 4)), String::new());
-                                self.range_site(rel, &b, r, &[l], e.span, around);
+                                self.range_site(rel, &b, r, &[l], e.span, &|x| {
+                                    cmp_sql(*op, l, &a, r, x).0
+                                });
                             }
                         }
-                        CExpr::new(
-                            format!("{} {sym} {}", paren(&a, 4), paren(&b, 4)),
-                            3,
-                            Type::Bool,
-                        )
-                        .with_parts(&[&a, &b])
+                        // `t <= d` or `t > d`, whichever side it is written on.
+                        let ends = match op {
+                            BinOp::Le | BinOp::Gt => Some(((&**l, &a), (&**r, &b))),
+                            BinOp::Ge | BinOp::Lt => Some(((&**r, &b), (&**l, &a))),
+                            _ => None,
+                        };
+                        let upto = matches!(op, BinOp::Le | BinOp::Ge);
+                        let (sql, prec) = cmp_sql(*op, l, &a, r, &b);
+                        let mut c = CExpr::new(sql, prec, Type::Bool);
+                        if let Some((x, end)) = ends {
+                            if upto && !self.negated {
+                                self.day_end_site(rel, e.span, x, None, end, ctx);
+                            }
+                            self.midnight(rel, e.span, x, None, end, upto, &mut c);
+                        }
+                        c.with_parts(&[&a, &b])
                     }
                     BinOp::Same => {
                         self.scalar_cmp(&a, &b, l.span, r.span);
                         if !json_pair {
                             self.comparable(&a, &b, e.span);
                         }
-                        let mut c = CExpr::new(
-                            format!("{} IS NOT DISTINCT FROM {}", paren(&a, 4), paren(&b, 4)),
-                            3,
-                            Type::Bool,
-                        );
+                        let mut c = CExpr::new(same_sql(l, &a, r, &b), 3, Type::Bool);
                         c.ranges = a.ranges.union(&b.ranges).copied().collect();
                         c.has_agg = a.has_agg || b.has_agg;
                         c
@@ -9068,13 +9537,15 @@ impl<'a> Cx<'a> {
                                 agg: a.has_agg,
                                 default: true,
                                 present: a.present.clone(),
+                                day: None,
                             });
                             if a.present.is_some() {
                                 self.agg_defaults.insert(l.span);
                             }
                         }
-                        let ty = if a.ty == Type::Unknown { b.ty } else { a.ty };
+                        let ty = either_type(a.ty, b.ty);
                         let mut c = CExpr::new(format!("COALESCE({}, {})", a.sql, b.sql), 7, ty);
+                        c.span = span_of_any(&[&a, &b]);
                         c.ranges = a.ranges.union(&b.ranges).copied().collect();
                         c.has_agg = a.has_agg || b.has_agg;
                         c.nullable = b.nullable;
@@ -9130,6 +9601,18 @@ impl<'a> Cx<'a> {
                             (Type::Time, Type::Interval) if additive => Type::Time,
                             (Type::Interval, Type::Time) if *op == BinOp::Add => Type::Time,
                             (Type::Time, Type::Time) if *op == BinOp::Sub => Type::Interval,
+                            // A date moved by whole days, months or years is a date
+                            // (PostgreSQL's is a timestamp).
+                            (Type::Date, Type::Interval)
+                                if additive && b.span == DaySpan::Whole =>
+                            {
+                                Type::Date
+                            }
+                            (Type::Interval, Type::Date)
+                                if *op == BinOp::Add && a.span == DaySpan::Whole =>
+                            {
+                                Type::Date
+                            }
                             (x, Type::Interval) if additive && x.is_temporal() => Type::Timestamp,
                             (Type::Interval, x) if *op == BinOp::Add && x.is_temporal() => {
                                 Type::Timestamp
@@ -9175,6 +9658,24 @@ impl<'a> Cx<'a> {
                         // PostgreSQL adds only a 4-byte integer to a date; a wider count
                         // (a bigint column, a count) is narrowed, and fails loudly if too big.
                         let (mut a, mut b) = (a, b);
+                        // `d + 2w` is the date 14 days on; months are PostgreSQL's
+                        // (31 January and a month is the last of February).
+                        let mut moved = false;
+                        for (side, x) in [(&mut a, l), (&mut b, r)] {
+                            if ty != Type::Date || side.ty != Type::Interval {
+                                continue;
+                            }
+                            let days = match &x.kind {
+                                ExprKind::Duration(n, u) if u == "d" => Some(*n),
+                                ExprKind::Duration(n, u) if u == "w" => n.checked_mul(7),
+                                _ => None,
+                            };
+                            match days.filter(|n| *n <= i32::MAX as u64) {
+                                Some(n) => side.sql = n.to_string(),
+                                None => moved = true,
+                            }
+                        }
+                        let span = moved_span(*op, ty, &a, &b);
                         if ty == Type::Date {
                             for side in [&mut a, &mut b] {
                                 if side.ty == Type::Int {
@@ -9203,12 +9704,15 @@ impl<'a> Cx<'a> {
                             BinOp::Div => ("/", 5),
                             _ => ("%", 5),
                         };
-                        CExpr::new(
-                            format!("{} {sym} {}", paren(&a, prec), paren(&b, prec + 1)),
-                            prec,
-                            ty,
-                        )
-                        .with_parts(&[&a, &b])
+                        let sql = format!("{} {sym} {}", paren(&a, prec), paren(&b, prec + 1));
+                        let mut c = if moved {
+                            CExpr::new(format!("CAST({sql} AS date)"), 7, ty)
+                        } else {
+                            CExpr::new(sql, prec, ty)
+                        }
+                        .with_parts(&[&a, &b]);
+                        c.span = span;
+                        c
                     }
                 }
             }
@@ -9317,19 +9821,9 @@ impl<'a> Cx<'a> {
                     self.site(ctx, &v, item.span, &CMP_FIXES);
                     parts.push(v);
                 }
-                let items: Vec<String> = parts[1..].iter().map(|v| v.sql.clone()).collect();
+                let (sql, prec) = in_sql(expr, &c, list, &parts[1..], *negated);
                 let refs: Vec<&CExpr> = parts.iter().collect();
-                CExpr::new(
-                    format!(
-                        "{} {}IN ({})",
-                        paren(&c, 4),
-                        if *negated { "NOT " } else { "" },
-                        items.join(", ")
-                    ),
-                    3,
-                    Type::Bool,
-                )
-                .with_parts(&refs)
+                CExpr::new(sql, prec, Type::Bool).with_parts(&refs)
             }
             ExprKind::InLast { expr, duration } => {
                 let c = self.expr(rel, expr, ctx);
@@ -9356,12 +9850,14 @@ impl<'a> Cx<'a> {
                 }
                 self.site(ctx, &c, expr.span, &CMP_FIXES);
                 let x = paren(&c, 4);
-                CExpr::new(
-                    format!("{x} >= now() - {} AND {x} <= now()", paren(&d, 5)),
-                    1,
-                    Type::Bool,
-                )
-                .with_parts(&[&c])
+                // A date is in from the day the range starts on, as beside `now() - 90d`.
+                let from = format!("now() - {}", paren(&d, 5));
+                let from = match c.ty {
+                    Type::Date => format!("CAST({from} AS date)"),
+                    _ => from,
+                };
+                CExpr::new(format!("{x} >= {from} AND {x} <= now()"), 1, Type::Bool)
+                    .with_parts(&[&c])
             }
             ExprKind::Call { name, args } => self.call(rel, e, name, args, ctx),
             ExprKind::Window {
@@ -9448,6 +9944,11 @@ impl<'a> Cx<'a> {
                 c.json_mixed = sub.cols[0].json_mixed.as_deref().cloned();
                 // `scalar(orders | ... | group : m = max(total))`: an aggregate's value.
                 c.agg_null = self.agg_null_cols.contains(&sub.cols[0].id);
+                c.span = self
+                    .day_spans
+                    .get(&sub.cols[0].id)
+                    .copied()
+                    .unwrap_or_default();
                 c
             }
             ExprKind::Case { arms, otherwise } => {
@@ -9485,6 +9986,7 @@ impl<'a> Cx<'a> {
                         tested.insert(c.id);
                     }
                 }
+                let mut spans = Vec::new();
                 for (cond, val) in arms {
                     let c = self.expr(rel, cond, ctx);
                     self.need_bool(&c, cond.span);
@@ -9506,13 +10008,16 @@ impl<'a> Cx<'a> {
                         unknown.push((c.sql.clone(), cond, open, outer));
                     }
                     let v = self.expr(rel, val, ctx);
-                    if ty == Type::Unknown {
-                        ty = v.ty;
+                    let before = ty;
+                    if !v.is_null_lit {
+                        spans.push((v.ty, v.span));
                     }
+                    ty = either_type(ty, v.ty);
                     if branch_marks.is_none() {
                         branch_marks = v.json_mixed.clone();
                     }
-                    self.comparable(&CExpr::new("", 7, ty), &v, val.span);
+                    let first = if before == Type::Unknown { ty } else { before };
+                    self.comparable(&CExpr::new("", 7, first), &v, val.span);
                     sql.push_str(&format!(" WHEN {} THEN {}", c.sql, v.sql));
                     let mut cond_part = c;
                     cond_part.nullable = false;
@@ -9523,9 +10028,10 @@ impl<'a> Cx<'a> {
                 match otherwise {
                     Some(o) => {
                         let v = self.expr(rel, o, ctx);
-                        if ty == Type::Unknown {
-                            ty = v.ty;
+                        if !v.is_null_lit {
+                            spans.push((v.ty, v.span));
                         }
+                        ty = either_type(ty, v.ty);
                         if branch_marks.is_none() {
                             branch_marks = v.json_mixed.clone();
                         }
@@ -9657,10 +10163,12 @@ impl<'a> Cx<'a> {
                         agg: false,
                         default: false,
                         present: None,
+                        day: None,
                     });
                 }
                 let refs: Vec<&CExpr> = parts.iter().collect();
                 let mut c = CExpr::new(sql, 7, ty).with_parts(&refs);
+                c.span = either_span(&spans);
                 // A branch's value is the result: a mixed json path's text still.
                 if c.ty == Type::Text {
                     c.json_mixed = branch_marks;
@@ -10074,6 +10582,7 @@ impl<'a> Cx<'a> {
         if let ("in" | "not in", [x, sub]) = (name.name.as_str(), args) {
             if let ExprKind::Scalar(p) = &sub.kind {
                 self.no_test_in_group(ctx, e.span);
+                let xe = x;
                 let x = self.value_expr(rel, x, ctx);
                 self.scalar_use(&x, e.span);
                 let positive = self.positive;
@@ -10111,17 +10620,19 @@ impl<'a> Cx<'a> {
                         "`x is null or ...` keeps them",
                     ],
                 );
-                let sql = if name.name == "in" {
-                    format!(
-                        "{} IN (SELECT q.v FROM ({inner}) AS q WHERE q.v IS NOT NULL)",
-                        paren(&x, 4)
-                    )
+                // A moment among days, or a day among moments, is by its day.
+                let sub_ty = sub.cols[0].ty;
+                let (tested, value) = if x.ty == Type::Timestamp && sub_ty == Type::Date {
+                    (cast_date(&x), "q.v")
+                } else if sub_ty == Type::Timestamp && is_date(xe, &x) {
+                    (date_text(xe, &x), "CAST(q.v AS date)")
                 } else {
-                    format!(
-                        "{} NOT IN (SELECT q.v FROM ({inner}) AS q WHERE q.v IS NOT NULL)",
-                        paren(&x, 4)
-                    )
+                    (paren(&x, 4), "q.v")
                 };
+                let not = if name.name == "in" { "" } else { "NOT " };
+                let sql = format!(
+                    "{tested} {not}IN (SELECT {value} FROM ({inner}) AS q WHERE q.v IS NOT NULL)"
+                );
                 let mut c = CExpr::new(sql, 3, Type::Bool).with_parts(&[&x]);
                 c.values = None;
                 return c;
@@ -10144,29 +10655,22 @@ impl<'a> Cx<'a> {
             for v in [&x, &lo, &hi] {
                 self.site(ctx, v, e.span, &fixes);
             }
-            let op = if name.name == "between" {
-                "BETWEEN"
-            } else {
-                "NOT BETWEEN"
-            };
-            if self.positive && op == "BETWEEN" {
-                let around = (
-                    String::new(),
-                    format!(" BETWEEN {} AND {}", paren(&lo, 4), paren(&hi, 4)),
-                );
-                self.range_site(rel, &x, &args[0], &[&args[1], &args[2]], e.span, around);
+            let negated = name.name == "not between";
+            let ends = (&args[2], &hi);
+            if self.positive && !negated {
+                let lits = [&args[1], &args[2]];
+                self.range_site(rel, &x, &args[0], &lits, e.span, &|c| {
+                    between_sql((&args[0], c), &lo, ends, false).0
+                });
             }
-            let mut c = CExpr::new(
-                format!(
-                    "{} {op} {} AND {}",
-                    paren(&x, 4),
-                    paren(&lo, 4),
-                    paren(&hi, 4)
-                ),
-                3,
-                Type::Bool,
-            )
-            .with_parts(&[&x, &lo, &hi]);
+            let (sql, prec) = between_sql((&args[0], &x), &lo, ends, negated);
+            let mut c = CExpr::new(sql, prec, Type::Bool);
+            let (at, from) = ((&args[0], &x), Some((&args[1], &lo)));
+            if !negated && !self.negated {
+                self.day_end_site(rel, e.span, at, from, ends, ctx);
+            }
+            self.midnight(rel, e.span, at, from, ends, !negated, &mut c);
+            let mut c = c.with_parts(&[&x, &lo, &hi]);
             c.values = None;
             return c;
         }
@@ -10545,6 +11049,28 @@ impl<'a> Cx<'a> {
                 .fixes(&["read the field as text with `->>`: `col -> 'a' ->> 'b'`"]),
             );
         }
+        if let ("date_part", Some(x)) = (fname, cs.get(1)) {
+            if x.ty.is_numeric() {
+                let text = args
+                    .get(1)
+                    .and_then(|a| self.src.get(a.span.0..a.span.1))
+                    .unwrap_or("...")
+                    .trim();
+                self.err(
+                    Diagnostic::error(
+                        "type_mismatch",
+                        e.span,
+                        format!(
+                            "date_part reads a date, a time or a duration, not {}",
+                            x.ty.name()
+                        ),
+                    )
+                    .fix_strings(vec![format!(
+                        "the difference of two dates is a whole number of days already: drop date_part and write `{text}`"
+                    )]),
+                );
+            }
+        }
         // PostgreSQL has mod and two-argument log for integers and numeric only.
         let to_numeric = matches!(fname, "mod" | "log") && cs.iter().any(|c| c.ty == Type::Num);
         let rendered: Vec<String> = cs
@@ -10570,6 +11096,9 @@ impl<'a> Cx<'a> {
         let sql = format!("{fname_sql}({})", rendered.join(", "));
         let ty = match fname {
             "mod" if cs.iter().any(|c| c.ty == Type::Num) => Type::Num,
+            "coalesce" | "greatest" | "least" => {
+                cs.iter().fold(Type::Unknown, |ty, c| either_type(ty, c.ty))
+            }
             _ => ret.unwrap_or_else(|| cs.first().map(|c| c.ty).unwrap_or(Type::Unknown)),
         };
         // `coalesce(sum(x), 0)` is `sum(x) ?? 0`: a stated default, reported
@@ -10592,6 +11121,7 @@ impl<'a> Cx<'a> {
                     agg: first.has_agg,
                     default: true,
                     present: first.present.clone().filter(|_| args.len() == 2),
+                    day: None,
                 });
                 if first.present.is_some() && args.len() == 2 {
                     self.agg_defaults.insert(args[0].span);
@@ -10600,6 +11130,11 @@ impl<'a> Cx<'a> {
         }
         let refs: Vec<&CExpr> = cs.iter().collect();
         let mut out = CExpr::new(sql, 7, ty).with_parts(&refs);
+        out.span = match fname {
+            "coalesce" | "greatest" | "least" => span_of_any(&refs),
+            "date_trunc" => truncated(cs.first().and_then(|c| c.is_str_lit.as_deref())),
+            _ => DaySpan::None,
+        };
         if !propagates {
             match fname {
                 "concat" => {
@@ -10750,6 +11285,11 @@ impl<'a> Cx<'a> {
                         if d.ty != first_ty {
                             spec = Some((Kind::Offset, Type::Num, true));
                         }
+                    } else if matches!(
+                        (first_ty, d.ty),
+                        (Type::Date, Type::Timestamp) | (Type::Timestamp, Type::Date)
+                    ) {
+                        spec = Some((Kind::Offset, either_type(first_ty, d.ty), true));
                     } else if d.ty != first_ty && d.ty != Type::Unknown && first_ty != Type::Unknown
                     {
                         self.err(Diagnostic::error(
@@ -10855,6 +11395,7 @@ impl<'a> Cx<'a> {
                                 agg: false,
                                 default: false,
                                 present: None,
+                                day: None,
                             });
                         } else if !acked {
                             ctx.sites.push(Site {
@@ -10872,6 +11413,7 @@ impl<'a> Cx<'a> {
             agg: false,
             default: false,
             present: None,
+            day: None,
                             });
                         }
                     }
@@ -10948,6 +11490,7 @@ impl<'a> Cx<'a> {
                     agg: false,
                     default: false,
                     present: None,
+                    day: None,
                 });
             }
             tie_items.push(c.sql.clone());
@@ -10989,6 +11532,7 @@ impl<'a> Cx<'a> {
                     agg: false,
                     default: false,
                     present: None,
+                    day: None,
                 });
             }
             let mut s = paren(&c, 4);
@@ -11576,6 +12120,7 @@ impl<'a> Cx<'a> {
                             agg: false,
                             default: false,
                             present: None,
+                            day: None,
                         });
                     }
                     if dup_sensitive
@@ -11802,7 +12347,7 @@ impl<'a> Cx<'a> {
         // A `case` in the argument is probed on the rows the `where` keeps.
         if let Some(c) = cond.as_ref().filter(|c| !c.has_agg) {
             for s in &mut ctx.sites[n0..n1] {
-                if s.case_else.is_some() {
+                if s.case_else.is_some() || s.day.is_some() {
                     s.sql = format!("CASE WHEN {} THEN {} ELSE 0 END", c.sql, s.sql);
                 }
             }
@@ -11891,6 +12436,7 @@ impl<'a> Cx<'a> {
                     agg: false,
                     default: false,
                     present: None,
+                    day: None,
                 });
             }
             if a.nullable && !nulls_skip && !a.is_null_lit {
@@ -11915,6 +12461,7 @@ impl<'a> Cx<'a> {
                         agg: false,
                         default: false,
                         present: None,
+                        day: None,
                     });
                 }
             }
@@ -11972,6 +12519,12 @@ impl<'a> Cx<'a> {
             result_ty(a.as_ref().map(|a| a.ty).unwrap_or(Type::Int)),
         );
         out.has_agg = true;
+        if let Some(a) = &a {
+            self.real_agg |= self.single(rel, a);
+            if matches!(f, "min" | "max") {
+                out.span = a.span;
+            }
+        }
         // A sample standard deviation or variance is null for a group of one row.
         if f != "count"
             && (ctx.no_keys
@@ -12223,6 +12776,312 @@ fn not_null_conjuncts_b(e: &Expr, rel: &Rel, out: &mut BTreeSet<u32>) {
     let mut h = HashSet::new();
     not_null_conjuncts(e, rel, &mut h);
     out.extend(h);
+}
+
+/// Written in the program: literals, and calculations and functions of them
+/// (`current_date`). No column of any row.
+fn is_const(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Num(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Typed(..)
+        | ExprKind::Duration(..) => true,
+        ExprKind::Neg(x) | ExprKind::Not(x) => is_const(x),
+        ExprKind::IsNull { expr, .. } => is_const(expr),
+        ExprKind::InList { expr, list, .. } => is_const(expr) && list.iter().all(is_const),
+        ExprKind::Case { arms, otherwise } => {
+            arms.iter().all(|(c, v)| is_const(c) && is_const(v))
+                && otherwise.as_ref().is_none_or(|o| is_const(o))
+        }
+        ExprKind::Binary(_, a, b) => is_const(a) && is_const(b),
+        ExprKind::Call { args, .. } => args.iter().all(is_const),
+        _ => false,
+    }
+}
+
+// ---- a date means the whole day (docs/design/time.md TM-1) --------------------
+
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// The longest list of separate days a timestamp is compared with as ranges;
+/// a longer one is a list of dates, which the server looks up in a hash table.
+const DAY_RANGES: usize = 32;
+
+/// The day a literal writes, typed or not.
+fn day_of(e: &Expr) -> Option<Day> {
+    match &e.kind {
+        ExprKind::Typed(k, t) if k == "date" => parse_day(t),
+        ExprKind::Str(t) => parse_day(t),
+        _ => None,
+    }
+}
+
+/// A date where a timestamp is beside it: a value of that type, or an untyped
+/// literal that is a day.
+fn is_date(e: &Expr, c: &CExpr) -> bool {
+    c.ty == Type::Date || (c.is_str_lit.is_some() && day_of(e).is_some())
+}
+
+/// A date's SQL, an untyped literal's with its type.
+fn date_text(e: &Expr, c: &CExpr) -> String {
+    match (&c.is_str_lit, day_of(e)) {
+        (Some(_), Some(d)) => date_sql(d),
+        _ => paren(c, 4),
+    }
+}
+
+/// The start of the day after a date.
+fn day_after(e: &Expr, c: &CExpr) -> String {
+    match day_of(e) {
+        Some(d) => date_sql(next_day(d)),
+        None => format!("{} + 1", paren(c, 4)),
+    }
+}
+
+/// `CAST(<timestamp> AS date)`: its day.
+fn cast_date(c: &CExpr) -> String {
+    format!("CAST({} AS date)", c.sql)
+}
+
+/// A column by its name, which a range condition may name twice.
+fn bare(e: &Expr, c: &CExpr) -> bool {
+    matches!(e.kind, ExprKind::Path(_)) && !c.sql.contains('(')
+}
+
+fn op_sql(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Eq => "=",
+        BinOp::Ne => "<>",
+        BinOp::Lt => "<",
+        BinOp::Le => "<=",
+        BinOp::Gt => ">",
+        _ => ">=",
+    }
+}
+
+/// The operator with its sides exchanged.
+fn flip(op: BinOp) -> BinOp {
+    match op {
+        BinOp::Lt => BinOp::Gt,
+        BinOp::Le => BinOp::Ge,
+        BinOp::Gt => BinOp::Lt,
+        BinOp::Ge => BinOp::Le,
+        o => o,
+    }
+}
+
+/// `a <op> b` as SQL, and its precedence. Where one side is a timestamp and the
+/// other a date the comparison is of days: `<` and `>=` are as in SQL, and the
+/// others move to the day's end. The range is on the timestamp as it is, so an
+/// index on it serves and its nulls are what they were; an equality with a
+/// date that is not a constant is one of dates, which can be a hash join.
+fn cmp_sql(op: BinOp, l: &Expr, a: &CExpr, r: &Expr, b: &CExpr) -> (String, u8) {
+    let as_written = || (format!("{} {} {}", paren(a, 4), op_sql(op), paren(b, 4)), 3);
+    let (op, te, t, de, d) = if a.ty == Type::Timestamp && is_date(r, b) {
+        (op, l, a, r, b)
+    } else if b.ty == Type::Timestamp && is_date(l, a) {
+        (flip(op), r, b, l, a)
+    } else {
+        return as_written();
+    };
+    if matches!(op, BinOp::Lt | BinOp::Ge) {
+        return as_written();
+    }
+    // `due_on < now()`: the date is the column, left as it is.
+    if is_const(te) && !is_const(de) {
+        return (
+            format!("{} {} {}", paren(d, 4), op_sql(flip(op)), cast_date(t)),
+            3,
+        );
+    }
+    let x = paren(t, 4);
+    match op {
+        BinOp::Le => (format!("{x} < {}", day_after(de, d)), 3),
+        BinOp::Gt => (format!("{x} >= {}", day_after(de, d)), 3),
+        _ if bare(te, t) && is_const(de) => {
+            let (from, to) = (date_text(de, d), day_after(de, d));
+            if op == BinOp::Eq {
+                (format!("{x} >= {from} AND {x} < {to}"), 1)
+            } else {
+                (format!("{x} < {from} OR {x} >= {to}"), 0)
+            }
+        }
+        _ => (
+            format!("{} {} {}", cast_date(t), op_sql(op), date_text(de, d)),
+            3,
+        ),
+    }
+}
+
+/// `a same b`, by whole day where a timestamp meets a date.
+fn same_sql(l: &Expr, a: &CExpr, r: &Expr, b: &CExpr) -> String {
+    let (x, y) = if a.ty == Type::Timestamp && is_date(r, b) {
+        (cast_date(a), date_text(r, b))
+    } else if b.ty == Type::Timestamp && is_date(l, a) {
+        (date_text(l, a), cast_date(b))
+    } else {
+        (paren(a, 4), paren(b, 4))
+    };
+    format!("{x} IS NOT DISTINCT FROM {y}")
+}
+
+/// `x [not] between lo and hi`, each bound a day or a moment by what it is.
+fn between_sql(
+    (xe, x): (&Expr, &CExpr),
+    lo: &CExpr,
+    (he, hi): (&Expr, &CExpr),
+    negated: bool,
+) -> (String, u8) {
+    let (t, not) = (paren(x, 4), if negated { "NOT " } else { "" });
+    if x.ty == Type::Timestamp && is_date(he, hi) {
+        let (lo, next) = (paren(lo, 4), day_after(he, hi));
+        return if negated {
+            (format!("{t} < {lo} OR {t} >= {next}"), 0)
+        } else {
+            (format!("{t} >= {lo} AND {t} < {next}"), 1)
+        };
+    }
+    // A date from the day of a moment on (`<=` a moment is as in SQL).
+    let (t, from) = if is_date(xe, x) && lo.ty == Type::Timestamp {
+        (date_text(xe, x), cast_date(lo))
+    } else {
+        (t, paren(lo, 4))
+    };
+    (format!("{t} {not}BETWEEN {from} AND {}", paren(hi, 4)), 3)
+}
+
+/// `x [not] in (items)`, each item a day or a moment by what it is.
+fn in_sql(xe: &Expr, x: &CExpr, list: &[Expr], items: &[CExpr], negated: bool) -> (String, u8) {
+    let not = if negated { "NOT " } else { "" };
+    let listed = |x: &str, items: &[String]| format!("{x} {not}IN ({})", items.join(", "));
+    let pairs = || list.iter().zip(items);
+    if is_date(xe, x) && items.iter().any(|v| v.ty == Type::Timestamp) {
+        let vs: Vec<String> = items
+            .iter()
+            .map(|v| match v.ty {
+                Type::Timestamp => cast_date(v),
+                _ => v.sql.clone(),
+            })
+            .collect();
+        return (listed(&date_text(xe, x), &vs), 3);
+    }
+    let t = paren(x, 4);
+    if x.ty != Type::Timestamp || !pairs().any(|(e, v)| is_date(e, v)) {
+        let vs: Vec<String> = items.iter().map(|v| v.sql.clone()).collect();
+        return (listed(&t, &vs), 3);
+    }
+    let moments: Vec<String> = pairs()
+        .filter(|(e, v)| !is_date(e, v))
+        .map(|(_, v)| v.sql.clone())
+        .collect();
+    let days: Vec<(&Expr, &CExpr)> = pairs().filter(|(e, v)| is_date(e, v)).collect();
+    // Each day as `[start, next day's start)`, days in a row as one range.
+    let mut known: Vec<Day> = days.iter().filter_map(|(e, _)| day_of(e)).collect();
+    known.sort_unstable();
+    known.dedup();
+    let mut spans: Vec<(Day, Day)> = Vec::new();
+    for d in known {
+        match spans.last_mut() {
+            Some((_, end)) if *end == d => *end = next_day(d),
+            _ => spans.push((d, next_day(d))),
+        }
+    }
+    let mut ranges: Vec<(String, String)> = spans
+        .into_iter()
+        .map(|(a, b)| (date_sql(a), date_sql(b)))
+        .collect();
+    ranges.extend(
+        days.iter()
+            .filter(|(e, _)| day_of(e).is_none())
+            .map(|(e, v)| (date_text(e, v), day_after(e, v))),
+    );
+    let mut parts: Vec<(String, u8)> = Vec::new();
+    if !moments.is_empty() {
+        parts.push((listed(&t, &moments), 3));
+    }
+    if bare(xe, x) && days.iter().all(|(e, _)| is_const(e)) && ranges.len() <= DAY_RANGES {
+        parts.extend(ranges.iter().map(|(from, to)| {
+            if negated {
+                (format!("{t} < {from} OR {t} >= {to}"), 0)
+            } else {
+                (format!("{t} >= {from} AND {t} < {to}"), 1)
+            }
+        }));
+    } else {
+        let vs: Vec<String> = days.iter().map(|(e, v)| date_text(e, v)).collect();
+        parts.push((listed(&cast_date(x), &vs), 3));
+    }
+    if parts.len() == 1 {
+        return parts.remove(0);
+    }
+    let (word, prec) = if negated { (" AND ", 1) } else { (" OR ", 0) };
+    let parts: Vec<String> = parts
+        .into_iter()
+        .map(|(s, p)| if p < prec { format!("({s})") } else { s })
+        .collect();
+    (parts.join(word), prec)
+}
+
+/// What is known of one of these values, whichever it is.
+fn span_of_any(xs: &[&CExpr]) -> DaySpan {
+    let known: Vec<(Type, DaySpan)> = xs
+        .iter()
+        .filter(|x| !x.is_null_lit)
+        .map(|x| (x.ty, x.span))
+        .collect();
+    either_span(&known)
+}
+
+/// What a calculation with durations gives, `ty` its type: `date + 30d` is a date,
+/// `date + term`, `term` a column, a timestamp that may be a midnight.
+fn moved_span(op: BinOp, ty: Type, a: &CExpr, b: &CExpr) -> DaySpan {
+    use DaySpan as S;
+    let additive = matches!(op, BinOp::Add | BinOp::Sub);
+    let (x, d) = if a.ty == Type::Interval && b.ty != Type::Interval {
+        (b, a)
+    } else {
+        (a, b)
+    };
+    match (ty, x.ty) {
+        (Type::Interval, Type::Interval) if additive => match (x.span, d.span) {
+            (S::Whole, S::Whole) => S::Whole,
+            (S::Part, _) | (_, S::Part) => S::Part,
+            _ => S::None,
+        },
+        (Type::Interval, Type::Int) if op == BinOp::Mul => d.span,
+        (Type::Interval, _) if d.ty == Type::Interval && d.span == S::Part => S::Part,
+        (Type::Timestamp, Type::Date) if d.ty == Type::Interval && d.span != S::Part => S::Midnight,
+        (Type::Timestamp, Type::Timestamp) if d.ty == Type::Interval => match (x.span, d.span) {
+            (S::Days, S::Whole) => S::Days,
+            (S::Midnight | S::Days, S::Whole | S::None) => S::Midnight,
+            _ => S::None,
+        },
+        _ => S::None,
+    }
+}
+
+/// The type of a value that is one of two: a date beside a timestamp is read as
+/// one.
+fn either_type(a: Type, b: Type) -> Type {
+    match (a, b) {
+        (Type::Unknown, t) | (Type::Date, t @ Type::Timestamp) => t,
+        (t, _) => t,
+    }
 }
 
 fn is_literal(e: &Expr) -> bool {

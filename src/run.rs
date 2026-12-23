@@ -12,6 +12,7 @@ use serde::Serialize;
 use crate::catalog::Catalog;
 use crate::compile::{compile, Options, OutColumn};
 use crate::diag::Diagnostic;
+use crate::rerun::Rerun;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueryResult {
@@ -671,7 +672,14 @@ fn execute(
                 .map_err(|e| format!("probe {}: {e}", p.kind))?,
             true => {
                 let limit = optional_limit(db, opts, p, sql_lang, in_txn, &mut short);
-                match tolerant_probe(db, p, in_txn, limit)? {
+                if let Some(rerun) = &p.rerun {
+                    // Under the transaction's own limit in SQL mode.
+                    let own = restore.is_some().then_some(opts.probe_timeout_ms).flatten();
+                    let limits = (limit, limit.or(own));
+                    rerun_probe(db, p, rerun, in_txn, limits, sql_lang, result)?;
+                    continue;
+                }
+                match tolerant_probe(db, &p.sql, in_txn, limit)? {
                     Ok(r) => r,
                     Err(e) => {
                         skipped(result, p, &e, sql_lang, limit);
@@ -889,7 +897,7 @@ fn explain(
             continue;
         }
         let limit = optional_limit(db, opts, p, false, in_txn, short);
-        let r = match tolerant_probe(db, p, in_txn, limit)? {
+        let r = match tolerant_probe(db, &p.sql, in_txn, limit)? {
             Ok(r) => r,
             Err(e) => {
                 skipped(result, p, &e, false, limit);
@@ -941,27 +949,140 @@ fn optional_limit(
     })
 }
 
+/// `partial_day`: the program is run in another form and the answers compared
+/// ([`Rerun`]). Where they differ, which comparison makes them, or all of them
+/// together. Where that could not be found out the answer is returned, with a
+/// warning that says how many rows are left out.
+fn rerun_probe(
+    db: &mut dyn Database,
+    p: &crate::compile::Probe,
+    rerun: &Rerun,
+    in_txn: bool,
+    // What the probe is to be limited to here, and the limit it runs under.
+    (limit, runs_under): (Option<u64>, Option<u64>),
+    sql_lang: bool,
+    result: &mut RunOutput,
+) -> Result<(), String> {
+    let mut ask = |sql: &str, limit: Option<u64>, serial: bool| {
+        let serial = serial.then_some("max_parallel_workers_per_gather = 0");
+        let r = tolerant_with(db, sql, in_txn, limit, serial)?;
+        Ok::<_, String>(r.and_then(|r| {
+            count(r.rows.first().and_then(|r| r.first()))
+                .ok_or_else(|| format!("probe {} did not return a count", p.kind))
+        }))
+    };
+    let differ = ask(&p.sql, limit, rerun.serial)?;
+    let why = match &differ {
+        Ok(0) => return Ok(()),
+        Ok(_) if rerun.unstable => "it may give another answer each time it runs".to_string(),
+        Err(e) => probe_error(e, runs_under),
+        Ok(k) => {
+            // The parts share one more limit.
+            let n = rerun.each.len() as u64 + 1;
+            let part = runs_under.map(|ms| (ms / n).max(1));
+            let mut found = Vec::new();
+            let mut unknown = false;
+            for q in &rerun.each {
+                match ask(q.sql.as_deref().unwrap_or(&p.sql), part, rerun.serial)? {
+                    Ok(0) => {}
+                    Ok(rows) => found.push(Failure {
+                        kind: p.kind.clone(),
+                        span: q.span,
+                        message: q.message.clone(),
+                        rows,
+                        of: None,
+                        fixes: q.fixes.clone(),
+                    }),
+                    Err(_) => unknown = true,
+                }
+            }
+            // Not one by one: together, unless what makes the difference is only
+            // a comparison that takes the rest of the day in.
+            if unknown || found.is_empty() {
+                let alone = match &rerun.all {
+                    Some(sql) if found.is_empty() => ask(sql, part, rerun.serial)?.ok() == Some(0),
+                    _ => false,
+                };
+                if alone {
+                    return Ok(());
+                }
+                found = vec![Failure {
+                    kind: p.kind.clone(),
+                    span: p.span,
+                    message: p.message.clone(),
+                    rows: *k,
+                    of: None,
+                    fixes: p.fixes.clone(),
+                }];
+            }
+            result.failures.extend(found);
+            return Ok(());
+        }
+    };
+    for c in &rerun.count {
+        let rows = match &c.sql {
+            None => None,
+            Some(sql) => match ask(sql, limit, false)? {
+                Ok(0) => continue,
+                Ok(k) => Some(k),
+                Err(e) => {
+                    skipped(result, p, &e, sql_lang, runs_under);
+                    continue;
+                }
+            },
+        };
+        let k = rows.unwrap_or(0);
+        let unit = if k == 1 { "row" } else { "rows" };
+        let message = format!(
+            "could not check whether the answer changes with the whole day ({why}): {}",
+            c.message.replace("{rows}", &format!("{k} {unit}"))
+        );
+        result.observations.push(Observation {
+            kind: p.kind.clone(),
+            span: c.span,
+            message: message.clone(),
+            rows: k,
+            of: None,
+        });
+        result.diagnostics.push(
+            Diagnostic::warning(&p.kind, (c.span[0], c.span[1]), message)
+                .fix_strings(c.fixes.clone()),
+        );
+    }
+    Ok(())
+}
+
 /// Run a probe whose failure does not stop the run, inside a savepoint so
 /// that an error leaves the snapshot usable. With `limit`, the probe runs
 /// under `SET LOCAL statement_timeout`, which the rollback to the savepoint
 /// undoes. The outer error is the database's; the inner one, the probe's.
 fn tolerant_probe(
     db: &mut dyn Database,
-    p: &crate::compile::Probe,
+    sql: &str,
     in_txn: bool,
     limit: Option<u64>,
 ) -> Result<Result<QueryResult, String>, String> {
+    tolerant_with(db, sql, in_txn, limit, None)
+}
+
+/// [`tolerant_probe`] with a setting of its own.
+fn tolerant_with(
+    db: &mut dyn Database,
+    sql: &str,
+    in_txn: bool,
+    limit: Option<u64>,
+    setting: Option<&str>,
+) -> Result<Result<QueryResult, String>, String> {
     if !in_txn {
-        return Ok(db.query(&p.sql));
+        return Ok(db.query(sql));
     }
     db.query("SAVEPOINT pipette_probe")?;
-    let limited = match limit {
-        Some(ms) => db
-            .query(&format!("SET LOCAL statement_timeout = {ms}"))
-            .is_ok(),
-        None => false,
-    };
-    let r = db.query(&p.sql);
+    let mut limited = false;
+    let timeout = limit.map(|ms| format!("statement_timeout = {ms}"));
+    for set in timeout.as_deref().into_iter().chain(setting) {
+        limited |= db.query(&format!("SET LOCAL {set}")).is_ok();
+    }
+    let r = db.query(sql);
     if limited || r.is_err() {
         // The probe only reads: rolling back keeps its rows and drops the limit.
         db.query("ROLLBACK TO SAVEPOINT pipette_probe")?;
@@ -969,6 +1090,14 @@ fn tolerant_probe(
         db.query("RELEASE SAVEPOINT pipette_probe")?;
     }
     Ok(r)
+}
+
+fn probe_error(e: &str, limit: Option<u64>) -> String {
+    match (e.contains("57014"), limit) {
+        (true, Some(ms)) => format!("it ran longer than its limit of {ms} ms"),
+        (true, None) => format!("it ran longer than the probe limit ({e})"),
+        _ => e.to_string(),
+    }
 }
 
 /// A probe that could not run: a warning, and in Pipette mode a note on the
@@ -980,11 +1109,7 @@ fn skipped(
     sql_lang: bool,
     limit: Option<u64>,
 ) {
-    let why = match (e.contains("57014"), limit) {
-        (true, Some(ms)) => format!("it ran longer than its limit of {ms} ms"),
-        (true, None) => format!("it ran longer than the probe limit ({e})"),
-        _ => e.to_string(),
-    };
+    let why = probe_error(e, limit);
     let message = format!("the {} check could not run and was skipped: {why}", p.kind);
     if !sql_lang {
         // Where the answer is read: what it was not checked for.

@@ -1,6 +1,7 @@
 # Time
 
-**Status:** design agreed 2026-12-22. Nothing here is implemented. It extends `column_facts.md` and answers
+**Status:** design agreed 2026-12-22. The comparisons of TM-1 are implemented ("A date means the whole day" in the
+README); its period functions and TM-2 to TM-5 are not. It extends `column_facts.md` and answers
 part of open question OQ9 in `pipette.md`.
 
 **In short.** Time is not one more column to filter on. It has an order, a "now", periods with edges, and gaps, and one
@@ -63,6 +64,10 @@ timestamp meets a date, the comparison is by day:
 - **One habit it changes.** Some SQL is written `between date '2025-01-01' and date '2025-02-01'` to mean January. Here that
   includes 1 February, as it reads. When the upper date is the first of a month and rows of that day are included,
   the answer says so: "includes all of 1 February".
+- **A computed midnight is a moment, but not a silent one.** What `date_trunc` returns stays a timestamp: read as a date it
+  would break "this month" (`> date_trunc('month', ...)`) and "has a time of day" (`!= date_trunc('day', x)`). But where `<=`
+  or the end of a `between` meets one, or a date plus a duration not known to be whole days, and the answer is another
+  with the whole of that day in it, it is withheld until the program says `< ...` or `cast(... as date)`.
 - **SQL keeps its own meaning,** since Pipette cannot redefine it. When it checks SQL (`--lang sql`) and a bare date leaves
   out rows later that day, it withholds the answer and gives the corrected condition.
 

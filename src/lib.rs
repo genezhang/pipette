@@ -30,12 +30,14 @@
 pub mod ast;
 pub mod catalog;
 mod compile;
+mod day;
 pub mod diag;
 mod lexer;
 pub mod parser;
 #[cfg(feature = "runner")]
 pub mod pg;
 mod prove;
+mod rerun;
 pub mod run;
 mod sqlcheck;
 

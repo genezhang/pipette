@@ -1995,3 +1995,968 @@ fn a_where_probe_reads_times_and_texts_as_the_server_compares_them() {
     let out = run_in("ev | filter code2 in ('1', '2') | group k : n = count() where code2 = '3'");
     assert_eq!(failed_kinds(&out), ["where_never_true"], "{out:#?}");
 }
+
+/// The made-up shop of the design (`docs/design/time.md` §1): what a report
+/// means by a date, over orders that have a time of day.
+const SHOP: &str = "
+CREATE TABLE ord (id int PRIMARY KEY, amount numeric NOT NULL, placed_at timestamp NOT NULL, shipped_at timestamp, seen_at timestamptz NOT NULL, due_on date NOT NULL);
+INSERT INTO ord VALUES
+  (1, 100, '2025-01-10 09:00', '2025-01-12 08:00', '2025-01-10 09:00', '2025-01-12'),
+  (2, 200, '2025-01-31 15:30', '2025-02-01 10:00', '2025-01-31 15:30', '2025-01-31'),
+  (3, 400, '2025-02-01 00:00', NULL, '2025-02-01 00:00', '2025-02-03'),
+  (4, 800, '2025-02-01 11:00', '2025-02-03 09:00', '2025-02-01 11:00', '2025-02-02')";
+
+impl Live {
+    /// A program, or (`sql`) SQL text, in a time zone.
+    fn run_zone(&self, catalog: &Catalog, src: &str, zone: &str, sql: bool) -> RunOutput {
+        let mut db = PgDatabase::connect(&self.conn).expect("connect");
+        db.query(&format!("SET TimeZone = '{zone}'")).expect("zone");
+        let opts = RunOptions {
+            schema: Some(self.schema.clone()),
+            max_rows: 100_000,
+            ..RunOptions::default()
+        };
+        if sql {
+            pipette::run_sql(&mut db, src, catalog, &opts)
+        } else {
+            run(&mut db, src, catalog, &opts)
+        }
+    }
+
+    /// One value of a program that runs with nothing withheld.
+    fn value(&self, catalog: &Catalog, src: &str) -> String {
+        let out = self.run_zone(catalog, src, "UTC", false);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        out.rows[0][0].clone().unwrap_or_default()
+    }
+}
+
+#[test]
+fn a_date_means_the_whole_day_in_the_designs_examples() {
+    let Some(live) = Live::new("wholeday", 1) else {
+        return;
+    };
+    live.exec(SHOP);
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    for (src, want) in [
+        ("ord | filter placed_at between date '2025-01-01' and date '2025-01-31' | group : s = sum(amount)", "300"),
+        ("ord | filter placed_at between '2025-01-01' and '2025-01-31' | group : s = sum(amount)", "300"),
+        ("ord | filter placed_at between timestamp '2025-01-01 00:00' and timestamp '2025-01-31 00:00' | group : s = sum(amount)", "100"),
+        ("ord | filter placed_at = date '2025-01-31' | group : n = count()", "1"),
+        ("ord | filter placed_at > date '2025-01-31' | group : n = count()", "2"),
+        ("ord | filter placed_at != date '2025-01-31' | group : n = count()", "3"),
+        ("ord | filter placed_at <= date '2025-01-31' | group : n = count()", "2"),
+        ("ord | filter placed_at in (date '2025-01-10', date '2025-02-01') | group : n = count()", "3"),
+        ("ord | filter placed_at not in (date '2025-01-10', date '2025-02-01') | group : n = count()", "1"),
+        ("ord | filter placed_at <= due_on | group : n = count()", "4"),
+        ("ord | filter placed_at = due_on | group : n = count()", "1"),
+        // Not shipped at the end of 31 January: placed by then, shipped after.
+        ("ord | filter placed_at <= date '2025-02-01' and (shipped_at is null or shipped_at > date '2025-02-01') | group : n = count()", "2"),
+        ("ord | group : n = count() where placed_at <= date '2025-01-31'", "2"),
+        ("ord | derive jan = case when placed_at <= date '2025-01-31' then 1 else 0 end | group : n = sum(jan)", "2"),
+    ] {
+        assert_eq!(live.value(&catalog, src), want, "{src}");
+    }
+    // A date moved by whole days shows as a date.
+    assert_eq!(
+        live.value(
+            &catalog,
+            "ord | filter id = 1 | derive due = due_on + 30d | keep due"
+        ),
+        "2025-02-11"
+    );
+    assert_eq!(
+        live.value(
+            &catalog,
+            "ord | filter id = 2 | derive due = due_on + 1mo | keep due"
+        ),
+        "2025-02-28"
+    );
+    assert_eq!(
+        live.value(
+            &catalog,
+            "ord | filter id = 1 | derive n = (due_on + 30d) - due_on | keep n"
+        ),
+        "30"
+    );
+}
+
+#[test]
+fn between_up_to_a_first_of_the_month_says_what_it_includes() {
+    let Some(live) = Live::new("firstday", 1) else {
+        return;
+    };
+    live.exec(SHOP);
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let note = |src: &str| -> Option<String> {
+        let out = live.run_zone(&catalog, src, "UTC", false);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        out.observations
+            .into_iter()
+            .find(|o| o.kind == "whole_day")
+            .map(|o| o.message)
+    };
+    let m = note("ord | filter placed_at between date '2025-01-01' and date '2025-02-01' | group : s = sum(amount)");
+    assert!(
+        m.as_deref()
+            .is_some_and(|m| m.contains("includes all of 1 February 2025 (2 rows on that day)")),
+        "{m:?}"
+    );
+    for (src, said) in [
+        // Computed, in an aggregate, a branch, a sub-pipeline.
+        ("ord | filter placed_at between date '2025-01-01' and date '2025-01-01' + 1mo | keep id", true),
+        ("ord | group : n = count() where placed_at between date '2025-01-01' and date '2025-02-01'", true),
+        ("ord | derive j = case when placed_at between date '2025-01-01' and date '2025-02-01' then 1 else 0 end | keep id, j", true),
+        ("store | filter id in (ord | filter placed_at between date '2025-01-01' and date '2025-02-01' | keep id) | keep id", true),
+        // Computed to another day; no row of that day, or none that is kept.
+        ("ord | filter placed_at between date '2025-01-01' and date '2025-01-01' + 1mo - 1d | keep id", false),
+        ("ord | filter placed_at between date '2025-01-01' and date '2025-03-01' | keep id", false),
+        ("ord | filter amount < 300 and placed_at between date '2025-01-01' and date '2025-02-01' | keep id", false),
+    ] {
+        assert_eq!(note(src).is_some(), said, "{src}");
+    }
+}
+
+/// Every form of the comparison against `CAST(t AS date) <op> d`, on moments
+/// around each day's ends, in zones ahead of, behind and with a changed clock.
+#[test]
+fn every_whole_day_condition_is_the_comparison_of_dates() {
+    let Some(live) = Live::new("dayoracle", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE ev (id int PRIMARY KEY, t timestamp, z timestamptz, d date); \
+         INSERT INTO ev SELECT row_number() OVER (), a, a AT TIME ZONE 'UTC', b FROM \
+         (SELECT x::date + m AS a FROM unnest(ARRAY['2024-02-28','2024-02-29','2024-03-10','2024-03-11','2025-01-31','2025-02-01']::date[]) x, \
+          unnest(ARRAY['0 s','1 us','2 h 30 m','12 h','23 h 59 m 59.999999 s']::interval[]) m UNION ALL SELECT NULL) p, \
+         (SELECT * FROM unnest(ARRAY['2024-02-28','2024-02-29','2024-03-10','2025-01-31',NULL]::date[]) y) q(b)",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let mut wrong = Vec::new();
+    for zone in ["UTC", "America/New_York", "Asia/Tokyo"] {
+        let mut db = PgDatabase::connect(&live.conn).expect("connect");
+        db.query(&format!(
+            "SET TimeZone = '{zone}'; SET search_path TO {}",
+            live.schema
+        ))
+        .expect("zone");
+        let mut check = |program: String, oracle: String| {
+            let rows = db
+                .query(&format!("SELECT id FROM ev WHERE {oracle} ORDER BY id"))
+                .expect("oracle");
+            let want: Vec<String> = rows
+                .rows
+                .iter()
+                .map(|r| r[0].clone().unwrap_or_default())
+                .collect();
+            let src = format!("ev | filter {program} | keep id | sort id");
+            let mut out = live.run_zone(&catalog, &src, zone, false);
+            // Nulls are not the question here.
+            if !out.failures.is_empty() {
+                out = live.run_zone(&catalog, &format!("ev | filter t is not null and z is not null and d is not null and ({program}) | keep id | sort id"),
+                    zone,
+                    false,
+                );
+            }
+            let nulls = out
+                .sql
+                .as_deref()
+                .is_some_and(|s| s.contains("IS NOT NULL"));
+            let want: Vec<String> = if nulls {
+                let rows = db
+                    .query(&format!("SELECT id FROM ev WHERE ({oracle}) AND t IS NOT NULL AND z IS NOT NULL AND d IS NOT NULL ORDER BY id"))
+                    .expect("oracle");
+                rows.rows
+                    .iter()
+                    .map(|r| r[0].clone().unwrap_or_default())
+                    .collect()
+            } else {
+                want
+            };
+            if out.status != "ok" || ids(&out) != want {
+                wrong.push(format!(
+                    "{zone}: {program}: {} {:?} {} rows, not {}",
+                    out.status,
+                    out.error,
+                    out.rows.len(),
+                    want.len()
+                ));
+            }
+        };
+        for x in ["t", "z"] {
+            let day = format!("CAST({x} AS date)");
+            for (d, od) in [
+                ("date '2024-02-29'", "DATE '2024-02-29'"),
+                ("'2024-03-10'", "DATE '2024-03-10'"),
+                ("date '2025-01-01' + 1mo - 1d", "DATE '2025-01-31'"),
+                ("d", "d"),
+                ("d + 1d", "(d + 1)"),
+                ("cast(z as date)", "CAST(z AS date)"),
+            ] {
+                for (op, oop) in [
+                    ("<", "<"),
+                    ("<=", "<="),
+                    (">", ">"),
+                    (">=", ">="),
+                    ("=", "="),
+                    ("!=", "<>"),
+                ] {
+                    check(format!("{x} {op} {d}"), format!("{day} {oop} {od}"));
+                    check(
+                        format!("not ({x} {op} {d})"),
+                        format!("NOT ({day} {oop} {od})"),
+                    );
+                    let back = match oop {
+                        "<" => ">",
+                        "<=" => ">=",
+                        ">" => "<",
+                        ">=" => "<=",
+                        o => o,
+                    };
+                    check(format!("{d} {op} {x}"), format!("{day} {back} {od}"));
+                }
+                check(
+                    format!("{x} between date '2024-02-29' and {d}"),
+                    format!("{day} BETWEEN '2024-02-29' AND {od}"),
+                );
+                check(
+                    format!("{x} not between date '2024-02-29' and {d}"),
+                    format!("{day} NOT BETWEEN '2024-02-29' AND {od}"),
+                );
+                check(
+                    format!("{x} in ({d}, date '2025-02-01')"),
+                    format!("{day} IN ({od}, '2025-02-01')"),
+                );
+                check(
+                    format!("{x} not in ({d}, date '2025-02-01')"),
+                    format!("{day} NOT IN ({od}, '2025-02-01')"),
+                );
+                check(
+                    format!("{x} same {d}"),
+                    format!("{day} IS NOT DISTINCT FROM {od}"),
+                );
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+/// Where the compiler says no row can meet a filter and a condition, none does.
+#[test]
+fn a_whole_day_proof_holds_on_the_server() {
+    let Some(live) = Live::new("dayproof", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE ev (id int PRIMARY KEY, t timestamp NOT NULL, z timestamptz NOT NULL, d date NOT NULL); \
+         INSERT INTO ev SELECT row_number() OVER (), x::date + m, (x::date + m) AT TIME ZONE 'UTC', x::date FROM \
+         generate_series('2025-01-29'::date, '2025-02-03', '1 day') x, unnest(ARRAY['0 s','2 h 30 m','12 h','23 h 59 m 59.999999 s']::interval[]) m",
+    );
+    let lits = [
+        "date '2025-01-31'",
+        "date '2025-02-01'",
+        "timestamp '2025-01-31 00:00:00'",
+        "timestamp '2025-01-31 12:00:00'",
+        "timestamp '2025-02-01 00:00:00'",
+    ];
+    let def = live.read_catalog();
+    let catalog = Catalog::from_def(def).expect("catalog");
+    let (mut wrong, mut proofs) = (Vec::new(), 0);
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    db.query(&format!(
+        "SET TimeZone = 'America/New_York'; SET search_path TO {}",
+        live.schema
+    ))
+    .expect("zone");
+    for x in ["t", "z", "d"] {
+        let mut conds = Vec::new();
+        for l in lits {
+            for op in ["<", "<=", ">", ">=", "=", "!="] {
+                conds.push(format!("{x} {op} {l}"));
+            }
+            for m in lits {
+                conds.push(format!("{x} between {l} and {m}"));
+                conds.push(format!("{x} not between {l} and {m}"));
+                conds.push(format!("{x} in ({l}, {m})"));
+                conds.push(format!("{x} not in ({l}, {m})"));
+            }
+        }
+        for a in &conds {
+            for b in &conds {
+                let src = format!("ev | filter {a} | group id : n = count() where {b}");
+                let out = pipette::compile(&src, &catalog, &Options::default());
+                if !out.probes.iter().any(|p| p.kind == "where_never_true") {
+                    continue;
+                }
+                proofs += 1;
+                let sql = pipette::compile(
+                    &format!("ev | filter {a} | filter {b} | group : n = count()"),
+                    &catalog,
+                    &Options::default(),
+                )
+                .sql
+                .expect("sql");
+                let n = db.query(&sql).expect("count").rows[0][0].clone();
+                if n.as_deref() != Some("0") {
+                    wrong.push(format!("{src}: {n:?} rows meet both"));
+                }
+            }
+        }
+    }
+    assert!(proofs > 1000, "{proofs} proofs");
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+#[test]
+fn sql_that_loses_the_rest_of_a_day_is_withheld_with_the_whole_day_as_the_fix() {
+    let Some(live) = Live::new("sqlday", 1) else {
+        return;
+    };
+    live.exec(SHOP);
+    live.exec(
+        "CREATE TABLE line (id int PRIMARY KEY, ord_id int NOT NULL REFERENCES ord, qty int NOT NULL); \
+         INSERT INTO line VALUES (1, 1, 5), (2, 2, 6), (3, 3, 7)",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let lost = |sql: &str| -> Option<(String, Vec<String>)> {
+        let out = live.run_zone(&catalog, sql, "UTC", true);
+        let skipped: Vec<_> = out
+            .diagnostics
+            .iter()
+            .filter(|d| d.kind == "probe_skipped")
+            .collect();
+        assert!(skipped.is_empty(), "{sql}: {skipped:#?}");
+        out.failures
+            .iter()
+            .find(|f| f.kind == "partial_day")
+            .map(|f| (f.message.clone(), f.fixes.clone()))
+    };
+    for sql in [
+        "SELECT SUM(amount) FROM ord WHERE placed_at BETWEEN '2025-01-01' AND '2025-01-31'",
+        "SELECT SUM(amount) FROM ord WHERE placed_at <= DATE '2025-01-31'",
+        "SELECT COUNT(*) FROM ord WHERE placed_at = DATE '2025-02-01'",
+        "SELECT COUNT(*) FROM ord WHERE placed_at IN ('2025-01-31', '2025-02-01')",
+        "SELECT COUNT(*) FROM ord WHERE seen_at <= '2025-01-31'::date",
+        "SELECT COUNT(*) FROM ord WHERE placed_at <= due_on",
+        "SELECT COUNT(*) FROM ord WHERE placed_at <= DATE '2025-01-01' + INTERVAL '1 month' - INTERVAL '1 day'",
+        "SELECT COUNT(*) FILTER (WHERE placed_at <= '2025-01-31') FROM ord",
+        "SELECT SUM(CASE WHEN placed_at <= '2025-01-31' THEN amount ELSE 0 END) FROM ord",
+        "SELECT id, CASE WHEN placed_at <= '2025-01-31' THEN 'a' ELSE 'b' END FROM ord",
+        "SELECT CASE WHEN placed_at <= '2025-01-31' THEN 'a' ELSE 'b' END AS h, COUNT(*) FROM ord GROUP BY 1",
+        "SELECT due_on, CASE WHEN MAX(placed_at) <= '2025-01-31' THEN 'a' ELSE 'b' END FROM ord GROUP BY due_on",
+        "SELECT due_on FROM ord GROUP BY due_on HAVING MAX(placed_at) <= '2025-01-31'",
+        "SELECT SUM(l.qty) FROM line l JOIN ord o ON o.id = l.ord_id AND o.placed_at <= '2025-01-31'",
+        "SELECT l.id, o.id FROM line l LEFT JOIN ord o ON o.id = l.ord_id AND o.placed_at <= '2025-01-31'",
+        "WITH j AS (SELECT * FROM ord) SELECT COUNT(*) FROM j WHERE placed_at <= '2025-01-31'",
+        // Two bounds that both leave the row out.
+        "SELECT COUNT(*) FROM ord WHERE placed_at <= '2025-01-31' AND seen_at <= '2025-01-31'",
+    ] {
+        let hit = lost(sql);
+        assert!(hit.is_some(), "{sql}");
+        // The fix is not asked about in its turn.
+        let fix = hit.expect("a failure").1[0].clone();
+        let whole = fix.split('`').nth(1).expect("a condition").to_string();
+        let again = format!("SELECT COUNT(*) FROM line l, ord WHERE {whole}");
+        if !whole.contains("o.") && !whole.contains("MAX") {
+            assert_eq!(lost(&again), None, "{again}");
+        }
+    }
+    for sql in [
+        // No row later that day, or none the rest of the query uses.
+        "SELECT COUNT(*) FROM ord WHERE placed_at <= DATE '2025-01-30'",
+        "SELECT COUNT(*) FROM ord WHERE placed_at <= DATE '2025-01-31' AND amount < 150",
+        "SELECT SUM(CASE WHEN amount < 150 AND placed_at <= '2025-01-31' THEN 1 ELSE 0 END) FROM ord",
+        "SELECT SUM(l.qty) FROM line l JOIN ord o ON o.id = l.ord_id AND o.placed_at <= '2025-01-31' WHERE l.qty < 6",
+        "SELECT COUNT(*) FROM ord WHERE placed_at <= DATE '2025-01-31' OR amount > 150",
+        "SELECT COUNT(*) FROM ord WHERE date_trunc('day', placed_at) = DATE '2025-01-31'",
+        "SELECT COUNT(*) FROM ord WHERE placed_at <= TIMESTAMP '2025-01-31 00:00:00'",
+        "SELECT COUNT(*) FROM ord WHERE placed_at < DATE '2025-02-01'",
+        "SELECT COUNT(*) FROM ord WHERE placed_at > DATE '2025-01-31'",
+    ] {
+        assert_eq!(lost(sql), None, "{sql}");
+    }
+    let (message, _) =
+        lost("SELECT SUM(amount) FROM ord WHERE placed_at <= DATE '2025-01-31'").expect("a hit");
+    assert!(
+        message.starts_with("`placed_at <= DATE '2025-01-31'` leaves out what is later on 2025-01-31, and the answer is not the same with it"),
+        "{message}"
+    );
+}
+
+/// `tx`, `pay`, versioned rows whose end is the next one's start (`cv`) and ones whose
+/// end is their last day (`lastday`), invoices with a term.
+const REVIEW: &str = "
+CREATE TABLE tx (id int PRIMARY KEY, cust int NOT NULL, at timestamp NOT NULL, amount int NOT NULL);
+INSERT INTO tx VALUES (1,1,'2025-01-10 09:00',100),(2,1,'2025-01-31 15:30',200),(3,1,'2025-02-01 11:00',400),(4,2,'2025-02-01 15:00',800);
+CREATE TABLE pay (id int PRIMARY KEY, tx_id int NOT NULL, paid timestamp NOT NULL, amt int NOT NULL);
+INSERT INTO pay VALUES (1,1,'2025-01-11 09:00',100),(2,2,'2025-01-31 16:00',200),(3,3,'2025-02-02 09:00',400);
+CREATE TABLE cv (id int PRIMARY KEY, cust int NOT NULL, region text NOT NULL, valid_from date NOT NULL, valid_to date NOT NULL);
+INSERT INTO cv VALUES (1,1,'North','2025-01-01','2025-01-31'),(2,1,'South','2025-01-31','9999-12-31'),(3,2,'North','2025-01-01','9999-12-31');
+CREATE TABLE lastday (id int PRIMARY KEY, cust int NOT NULL, region text NOT NULL, valid_from date NOT NULL, valid_to date NOT NULL);
+INSERT INTO lastday VALUES (1,1,'North','2025-01-01','2025-01-31'),(2,1,'South','2025-02-01','9999-12-31'),(3,2,'North','2025-01-01','9999-12-31');
+CREATE TABLE inv (id int PRIMARY KEY, billed_on date NOT NULL, term interval NOT NULL, gold boolean NOT NULL, paid_at timestamp NOT NULL);
+INSERT INTO inv VALUES (1,'2025-01-01','30 days',true,'2025-01-31 15:30'),(2,'2025-01-01','30 days',true,'2025-01-20 10:00');
+CREATE TABLE due (id int PRIMARY KEY, due_on date NOT NULL);
+SET TimeZone = 'UTC'; INSERT INTO due VALUES (1, current_date - 1), (2, current_date), (3, current_date + 1)";
+
+/// The answer as sorted text rows, or the `partial_day` failures.
+fn answer(
+    live: &Live,
+    catalog: &Catalog,
+    src: &str,
+    sql: bool,
+) -> Result<String, Vec<pipette::run::Failure>> {
+    let out = live.run_zone(catalog, src, "UTC", sql);
+    let skipped = out.diagnostics.iter().any(|d| d.kind == "probe_skipped");
+    assert!(!skipped, "{src}: {out:#?}");
+    if out.status == "failed" {
+        assert!(
+            out.failures.iter().all(|f| f.kind == "partial_day"),
+            "{src}: {out:#?}"
+        );
+        return Err(out.failures);
+    }
+    assert_eq!(out.status, "ok", "{src}: {out:#?}");
+    let mut rows: Vec<String> = out
+        .rows
+        .iter()
+        .map(|r| {
+            let cells: Vec<&str> = r.iter().map(|c| c.as_deref().unwrap_or("null")).collect();
+            cells.join(",")
+        })
+        .collect();
+    rows.sort();
+    Ok(rows.join(" "))
+}
+
+#[test]
+fn sql_is_withheld_only_where_the_whole_day_changes_the_answer() {
+    let Some(live) = Live::new("sqlday2", 1) else {
+        return;
+    };
+    live.exec(REVIEW);
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let run = |sql: &str| answer(&live, &catalog, sql, true);
+    // The same answer either way, or one that must not be doubted.
+    for (sql, want) in [
+        // Each `valid_to` is the next `valid_from`.
+        ("SELECT c.region, SUM(t.amount) FROM tx t JOIN cv c ON c.cust = t.cust AND t.at BETWEEN c.valid_from AND c.valid_to GROUP BY c.region", "North,900 South,600"),
+        ("SELECT c.region, SUM(t.amount) FROM tx t, cv c WHERE c.cust = t.cust AND t.at >= c.valid_from AND t.at <= c.valid_to GROUP BY c.region", "North,900 South,600"),
+        ("SELECT c.region, SUM(t.amount) FROM tx t JOIN cv c USING (cust) WHERE t.at BETWEEN c.valid_from AND c.valid_to GROUP BY c.region", "North,900 South,600"),
+        ("SELECT id FROM (SELECT * FROM tx WHERE at <= DATE '2025-01-31') q WHERE amount < 150", "1"),
+        ("SELECT DISTINCT cust FROM tx WHERE at <= DATE '2025-01-31'", "1"),
+        ("SELECT MIN(at) FROM tx WHERE at <= DATE '2025-01-31'", "2025-01-10 09:00:00"),
+        ("SELECT cust FROM tx GROUP BY cust HAVING SUM(CASE WHEN at <= DATE '2025-01-31' THEN 1 ELSE 0 END) >= 1", "1"),
+        ("SELECT SUM(n) FROM (SELECT COUNT(*) AS n FROM tx WHERE at <= DATE '2025-01-31' UNION ALL SELECT COUNT(*) FROM tx WHERE at > DATE '2025-01-31') u", "4"),
+        ("SELECT id FROM tx WHERE at <= TIMESTAMP '2025-01-31'", "1"),
+        ("SELECT id FROM tx WHERE at <= now()", "1 2 3 4"),
+        ("SELECT id FROM tx WHERE at > date_trunc('month', DATE '2025-02-15')", "3 4"),
+        ("SELECT id FROM tx WHERE at <> date_trunc('day', at)", "1 2 3 4"),
+        ("SELECT id FROM tx WHERE at = date_trunc('day', at)", ""),
+        ("SELECT id FROM tx WHERE at <= date_trunc('month', DATE '2025-01-15') + INTERVAL '1 month' - INTERVAL '1 second'", "1 2"),
+        ("SELECT id FROM due WHERE due_on >= current_date", "2 3"),
+    ] {
+        assert_eq!(run(sql).as_deref().ok(), Some(want), "{sql}");
+    }
+    // Withheld; each fix, put in the place of the condition, runs and gives this.
+    for (sql, atom, first, second) in [
+        ("SELECT SUM(amount) FROM tx WHERE at >= DATE '2025-01-01' AND at <= DATE '2025-01-01' + INTERVAL '1 month'", "at <= DATE '2025-01-01' + INTERVAL '1 month'", "300", "1500"),
+        ("SELECT SUM(amount) FROM tx WHERE at BETWEEN DATE '2025-01-31' AND DATE '2025-01-31' + INTERVAL '1 day'", "at BETWEEN DATE '2025-01-31' AND DATE '2025-01-31' + INTERVAL '1 day'", "200", "1400"),
+        ("SELECT SUM(amount) FROM tx WHERE at <= DATE '2025-01-31' + 1", "at <= DATE '2025-01-31' + 1", "300", "1500"),
+        ("SELECT id FROM inv WHERE paid_at <= billed_on + term", "paid_at <= billed_on + term", "1 2", "2"),
+        ("SELECT id FROM inv WHERE paid_at <= billed_on + 30 * INTERVAL '1 day'", "paid_at <= billed_on + 30 * INTERVAL '1 day'", "1 2", "2"),
+        ("SELECT id FROM inv WHERE paid_at <= billed_on + make_interval(days => 30)", "paid_at <= billed_on + make_interval(days => 30)", "1 2", "2"),
+        ("SELECT id FROM inv WHERE paid_at <= billed_on + CASE WHEN gold THEN INTERVAL '30 days' ELSE INTERVAL '60 days' END", "paid_at <= billed_on + CASE WHEN gold THEN INTERVAL '30 days' ELSE INTERVAL '60 days' END", "1 2", "2"),
+        ("SELECT id FROM tx WHERE at <= date_trunc('month', DATE '2025-01-15') + INTERVAL '1 month'", "at <= date_trunc('month', DATE '2025-01-15') + INTERVAL '1 month'", "1 2", "1 2 3 4"),
+        ("SELECT id FROM tx WHERE at <= date_trunc('month', DATE '2025-01-15') + INTERVAL '1 month' - INTERVAL '1 day'", "at <= date_trunc('month', DATE '2025-01-15') + INTERVAL '1 month' - INTERVAL '1 day'", "1 2", "1"),
+        ("SELECT id FROM tx WHERE at BETWEEN '2025-01-01' AND '2025-02-01'", "at BETWEEN '2025-01-01' AND '2025-02-01'", "1 2 3 4", "1 2"),
+        // The end is the last day covered.
+        ("SELECT c.region, SUM(t.amount) FROM tx t JOIN lastday c ON c.cust = t.cust AND t.at BETWEEN c.valid_from AND c.valid_to GROUP BY c.region", "t.at BETWEEN c.valid_from AND c.valid_to", "North,1100 South,400", "North,900 South,400"),
+    ] {
+        let fails = run(sql).expect_err(sql);
+        assert_eq!(fails.len(), 1, "{sql}: {fails:#?}");
+        for (fix, want) in fails[0].fixes.iter().zip([first, second]) {
+            let new = fix.split('`').nth(1).expect("a condition");
+            let fixed = sql.replace(atom, new);
+            assert_eq!(run(&fixed).as_deref().ok(), Some(want), "{fixed}");
+        }
+        let exact = fails[0].fixes.last().and_then(|f| f.split('`').nth(1)).expect("a time");
+        if !exact.contains("c.valid") && atom.contains("<=") {
+            let fixed = sql.replace(atom, &format!("{} <= {exact}", atom.split(" <= ").next().unwrap()));
+            assert!(run(&fixed).is_ok(), "{fixed}");
+        }
+    }
+    // Withheld, one failure for each condition that matters.
+    for (sql, n) in [
+        // The late row is left out by both.
+        ("SELECT SUM(p.amt) FROM tx t JOIN pay p ON p.tx_id = t.id AND p.paid <= DATE '2025-01-31' WHERE t.at <= DATE '2025-01-31'", 2),
+        ("SELECT id FROM inv WHERE paid_at <= '2025/01/31'", 1),
+        ("SELECT id FROM inv WHERE paid_at <= 'Jan 31 2025'", 1),
+        ("SELECT id FROM due WHERE due_on >= now()", 1),
+        ("SELECT id FROM due WHERE due_on = now()", 1),
+        ("SELECT id FROM tx WHERE NOT (at > DATE '2025-01-31')", 1),
+        ("SELECT 'to' AS p, SUM(amount) FROM tx WHERE at <= DATE '2025-01-31' UNION ALL SELECT 'after', SUM(amount) FROM tx WHERE at > DATE '2025-01-31'", 1),
+        // In a correlated subquery; in the order alone.
+        ("SELECT id, (SELECT SUM(amount) FROM tx t WHERE t.cust = c.cust AND t.at <= DATE '2025-01-31') FROM cv c", 1),
+        ("SELECT amount FROM tx WHERE id < 3 ORDER BY (at <= DATE '2025-01-31'), id", 1),
+        // Through a column of a WITH.
+        ("WITH e AS (SELECT id, billed_on + term AS due FROM inv) SELECT i.id FROM inv i JOIN e USING (id) WHERE i.paid_at <= e.due", 1),
+        // Many: asked about once.
+        ("SELECT SUM(CASE WHEN at <= '2025-01-10' THEN 1 END) AS a, SUM(CASE WHEN at <= '2025-01-31' THEN 1 END) AS b, SUM(CASE WHEN at <= '2025-02-01' THEN 1 END) AS c, SUM(CASE WHEN at <= '2025-02-02' THEN 1 END) AS d, SUM(CASE WHEN at <= '2025-02-03' THEN 1 END) AS e FROM tx", 1),
+    ] {
+        let fails = run(sql).expect_err(sql);
+        assert_eq!(fails.len(), n, "{sql}: {fails:#?}");
+    }
+    let both = "SELECT SUM(p.amt) FROM tx t JOIN pay p ON p.tx_id = t.id AND p.paid < DATE '2025-02-01' WHERE t.at < DATE '2025-02-01'";
+    assert_eq!(run(both).as_deref().ok(), Some("300"));
+}
+
+#[test]
+fn a_range_that_ends_on_a_computed_midnight_is_checked() {
+    let Some(live) = Live::new("midnight", 1) else {
+        return;
+    };
+    live.exec(REVIEW);
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let run = |src: &str| answer(&live, &catalog, src, false);
+    let end = "date_trunc('month', date '2025-01-15') + 1mo - 1d";
+    for (src, want) in [
+        ("tx | filter at <= cast({end} as date) | keep id", "1 2"),
+        ("tx | filter at <= cast({end} as timestamp) | keep id", "1"),
+        ("tx | filter at < {end} | keep id", "1"),
+        ("tx | filter amount < 150 and at <= {end} | keep id", "1"),
+        ("tx | filter amount = 200 or at <= {end} | keep id", "1 2"),
+        ("tx | filter at <= now() | keep id", "1 2 3 4"),
+        ("tx | filter at > date_trunc('month', date '2025-02-15') | keep id", "3 4"),
+        ("tx | filter at != date_trunc('day', at) | keep id", "1 2 3 4"),
+        ("tx | filter date_trunc('day', at) <= {end} | keep id", "1 2"),
+        ("tx | filter at <= date_trunc('month', date '2025-01-15') + 1mo - 1s | keep id", "1 2"),
+        ("inv | filter paid_at <= billed_on + (case when gold then 30d else 60d end) | keep id", "1 2"),
+        ("inv | filter paid_at <= billed_on + coalesce(30d, 1d) | keep id", "1 2"),
+        ("inv | filter paid_at <= greatest(billed_on + 30d, billed_on) | keep id", "1 2"),
+        ("due | filter due_on in last(1d) | keep id", "1 2"),
+        ("due | filter due_on between now() - 1d and now() | keep id", "1 2"),
+        ("inv | filter id = 1 | derive p = lag(paid_at, 1, billed_on + 1d) over (sort id) | keep p", "2025-01-02 00:00:00"),
+        // A date or, by default, a timestamp: a timestamp.
+        ("inv | filter id = 1 | derive p = lag(billed_on, 1, paid_at) over (sort id) | derive e = p <= date '2025-01-31' | keep e", "t"),
+    ] {
+        let src = src.replace("{end}", end);
+        assert_eq!(run(&src).as_deref().ok(), Some(want), "{src}");
+    }
+    for (src, atom, first, second) in [
+        (
+            "tx | filter at <= {end} | keep id",
+            "at <= {end}",
+            "1 2",
+            "1",
+        ),
+        (
+            "tx | filter at between date '2025-01-01' and {end} | keep id",
+            "at between date '2025-01-01' and {end}",
+            "1 2",
+            "1",
+        ),
+        (
+            "tx | group : n = count() where at <= {end}",
+            "at <= {end}",
+            "2",
+            "1",
+        ),
+        (
+            "tx | derive e = {end} | filter e >= at | keep id",
+            "e >= at",
+            "1 2",
+            "1",
+        ),
+        (
+            "tx | filter not (at > {end}) | keep id",
+            "not (at > {end})",
+            "1 2",
+            "1",
+        ),
+        (
+            "inv | filter paid_at <= billed_on + term | keep id",
+            "paid_at <= billed_on + term",
+            "1 2",
+            "2",
+        ),
+        (
+            "tx | filter at <= date_trunc('month', date '2025-01-15') + 1mo | keep id",
+            "at <= date_trunc('month', date '2025-01-15') + 1mo",
+            "1 2",
+            "1 2 3 4",
+        ),
+    ] {
+        let (src, atom) = (src.replace("{end}", end), atom.replace("{end}", end));
+        let fails = run(&src).expect_err(&src);
+        assert_eq!(fails.len(), 1, "{src}: {fails:#?}");
+        for (fix, want) in fails[0].fixes.iter().zip([first, second]) {
+            let fixed = src.replace(&atom, fix.split('`').nth(1).expect("a condition"));
+            assert_eq!(run(&fixed).as_deref().ok(), Some(want), "{fixed}");
+        }
+    }
+}
+
+#[test]
+fn a_range_up_to_a_first_of_the_month_is_noted_however_it_is_written() {
+    let Some(live) = Live::new("upto", 1) else {
+        return;
+    };
+    live.exec(REVIEW);
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let note = |cond: &str| {
+        let src = format!("tx | filter {cond} | keep id");
+        let out = live.run_zone(&catalog, &src, "UTC", false);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        let mut notes = out
+            .observations
+            .into_iter()
+            .filter(|o| o.kind == "whole_day");
+        let note = notes.next().map(|o| o.message);
+        assert!(notes.next().is_none(), "{src}");
+        note
+    };
+    for cond in [
+        "at >= date '2025-01-01' and at <= date '2025-02-01'",
+        "date '2025-02-01' >= at",
+        "at <= date '2025-01-01' + 1mo",
+    ] {
+        let n = note(cond).unwrap_or_else(|| panic!("{cond}"));
+        assert!(
+            n.contains("includes all of 1 February 2025 (2 rows on that day)"),
+            "{n}"
+        );
+    }
+    for cond in [
+        "at <= date '2025-01-31'",
+        "at >= date '2025-02-01' and at <= date '2025-02-01'",
+        "at < date '2025-02-01'",
+        "not (at <= date '2025-02-01')",
+        "amount < 300 and at <= date '2025-02-01'",
+    ] {
+        assert_eq!(note(cond), None, "{cond}");
+    }
+}
+
+/// Prices by list, whose versions of one list end where the next starts, and sales.
+const PRICES: &str = "
+CREATE TABLE price2 (id int PRIMARY KEY, sku int NOT NULL, list text NOT NULL, from_on date NOT NULL, to_on date NOT NULL, p int NOT NULL);
+INSERT INTO price2 VALUES (1,1,'retail','2025-01-01','2025-01-31',10),(2,1,'wholesale','2025-01-01','2025-12-31',7),(3,1,'retail','2025-02-01','2025-12-31',12);
+CREATE TABLE sm (id int PRIMARY KEY, sku int NOT NULL, at timestamp NOT NULL, qty int NOT NULL);
+INSERT INTO sm VALUES (1,1,'2025-01-10 09:00',1),(2,1,'2025-01-31 15:30',2),(3,1,'2025-02-01 11:00',4)";
+
+#[test]
+fn a_version_the_query_leaves_out_covers_no_late_row() {
+    let Some(live) = Live::new("versions", 1) else {
+        return;
+    };
+    live.exec(PRICES);
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let run = |sql: &str| answer(&live, &catalog, sql, true);
+    let sum = "SELECT SUM(COALESCE(s.qty * p.p, 0)) FROM sm s";
+    for tail in [
+        "JOIN price2 p ON p.sku = s.sku AND s.at BETWEEN p.from_on AND p.to_on WHERE p.list = 'retail'",
+        "JOIN price2 p ON p.sku = s.sku AND s.at BETWEEN p.from_on AND p.to_on AND p.list = 'retail'",
+        "LEFT JOIN price2 p ON p.sku = s.sku AND s.at BETWEEN p.from_on AND p.to_on AND p.list = 'retail'",
+        "JOIN price2 p ON p.sku = s.sku AND s.at >= p.from_on AND (s.at <= p.to_on OR p.to_on IS NULL) WHERE p.list = 'retail'",
+        // `COALESCE` of a date and a time is a time.
+        "JOIN price2 p ON p.sku = s.sku AND s.at BETWEEN p.from_on AND COALESCE(p.to_on, now()) WHERE p.list = 'retail'",
+    ] {
+        let sql = format!("{sum} {tail}");
+        let fails = run(&sql).expect_err(&sql);
+        assert_eq!(fails.len(), 1, "{sql}: {fails:#?}");
+        assert_eq!(fails[0].kind, "partial_day", "{sql}");
+    }
+    let whole = format!("{sum} JOIN price2 p ON p.sku = s.sku AND s.at >= p.from_on AND s.at < p.to_on + 1 WHERE p.list = 'retail'");
+    assert_eq!(run(&whole).as_deref().ok(), Some("78"));
+}
+
+#[test]
+fn a_due_date_offers_the_whole_day_first() {
+    let Some(live) = Live::new("duefix", 1) else {
+        return;
+    };
+    live.exec(REVIEW);
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    for (src, atom, sql) in [
+        (
+            "SELECT id FROM inv WHERE paid_at <= billed_on + INTERVAL '30 days'",
+            "paid_at <= billed_on + INTERVAL '30 days'",
+            true,
+        ),
+        (
+            "SELECT id FROM inv WHERE paid_at <= billed_on + term",
+            "paid_at <= billed_on + term",
+            true,
+        ),
+        (
+            "inv | filter paid_at <= billed_on + term | keep id",
+            "paid_at <= billed_on + term",
+            false,
+        ),
+    ] {
+        let fails = answer(&live, &catalog, src, sql).expect_err(src);
+        assert_eq!(fails.len(), 1, "{src}: {fails:#?}");
+        let fixed = src.replace(
+            atom,
+            fails[0].fixes[0].split('`').nth(1).expect("a condition"),
+        );
+        assert_eq!(
+            answer(&live, &catalog, &fixed, sql).as_deref().ok(),
+            Some("1 2"),
+            "{fixed}"
+        );
+    }
+}
+
+#[test]
+fn a_sum_of_floats_is_the_same_whatever_its_last_digits() {
+    let Some(live) = Live::new("floats", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE wide (id int PRIMARY KEY, at timestamp NOT NULL, region text NOT NULL, x double precision NOT NULL, y real NOT NULL); \
+         INSERT INTO wide SELECT i, timestamp '2025-01-01' + (i * 37 % 3400000) * interval '1 s', CASE WHEN i % 5 = 0 THEN 'S' ELSE 'N' END, (i % 1000) / 7.0, (i % 1000) / 7.0 FROM generate_series(1, 300000) i; \
+         DELETE FROM wide WHERE region = 'N' AND at::date = '2025-01-31'; \
+         ANALYZE wide",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let run = |sql: &str| live.run_zone(&catalog, sql, "UTC", true).status;
+    for i in 0..8 {
+        for sql in [
+            "SELECT SUM(x) FROM wide WHERE at <= DATE '2025-01-31' AND region = 'N'",
+            "SELECT id % 3 AS g, COUNT(*), AVG(x), SUM(x) AS s FROM wide WHERE at <= DATE '2025-01-31' AND region = 'N' GROUP BY 1",
+            "SELECT SUM(y) FROM wide WHERE at <= DATE '2025-01-31' AND region = 'N'",
+        ] {
+            assert_eq!(run(sql), "ok", "run {i}: {sql}");
+        }
+    }
+    // The late rows of the other region: a change, if a small one.
+    for sql in [
+        "SELECT SUM(x) FROM wide WHERE at <= DATE '2025-01-31'",
+        "SELECT id % 3 AS g, SUM(x) FROM wide WHERE at <= DATE '2025-01-31' GROUP BY 1",
+        "SELECT id, x FROM wide WHERE at <= DATE '2025-01-31'",
+        "SELECT SUM(id) FROM wide WHERE at <= DATE '2025-01-31'",
+    ] {
+        assert_eq!(run(sql), "failed", "{sql}");
+    }
+}
+
+#[test]
+fn an_answer_that_could_not_be_rerun_is_given_with_a_warning() {
+    let Some(live) = Live::new("rerun", 1) else {
+        return;
+    };
+    live.exec(REVIEW);
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let run = |sql: &str| {
+        let mut db = PgDatabase::connect(&live.conn).expect("connect");
+        let opts = RunOptions {
+            schema: Some(live.schema.clone()),
+            probe_timeout_ms: Some(400),
+            ..RunOptions::default()
+        };
+        pipette::run_sql(&mut db, sql, &catalog, &opts)
+    };
+    for sql in [
+        // The rerun is too slow, is refused (a division by zero on the late row), or
+        // gives another answer each time.
+        "SELECT id, pg_sleep(0.3) FROM tx WHERE at <= DATE '2025-01-31'",
+        "SELECT id, 10 / (id - 2) AS d FROM tx WHERE at <= DATE '2025-01-31'",
+        "SELECT id FROM tx WHERE at <= DATE '2025-01-31' ORDER BY random()",
+        "SELECT array_agg(id) FROM tx WHERE at <= DATE '2025-01-31'",
+        "SELECT string_agg(CAST(id AS text), ',') FROM tx WHERE at <= DATE '2025-01-31'",
+        "SELECT COUNT(*) FROM tx TABLESAMPLE BERNOULLI (100) WHERE at <= DATE '2025-01-31'",
+    ] {
+        let out = run(sql);
+        assert_eq!(out.status, "ok", "{sql}: {out:#?}");
+        let note: Vec<_> = out
+            .observations
+            .iter()
+            .filter(|o| o.kind == "partial_day")
+            .collect();
+        assert_eq!(note.len(), 1, "{sql}: {out:#?}");
+        assert!(
+            note[0]
+                .message
+                .contains("could not check whether the answer changes")
+                && note[0]
+                    .message
+                    .contains("leaves out 1 row later on 2025-01-31")
+                && !note[0].message.contains("not the same"),
+            "{}",
+            note[0].message
+        );
+    }
+    for sql in [
+        // In an order of its own an aggregate is the same each time.
+        "SELECT array_agg(id ORDER BY id) FROM tx WHERE at <= DATE '2025-01-31'",
+        "SELECT COUNT(*) FROM tx TABLESAMPLE BERNOULLI (100) REPEATABLE (1) WHERE at <= DATE '2025-01-31'",
+    ] {
+        assert_eq!(run(sql).status, "failed", "{sql}");
+    }
+    // Each value of the answer is computed once in each of the two runs.
+    let sub = "SELECT c.id, (SELECT SUM(t.amount) FROM tx t WHERE t.cust = c.cust AND t.at <= DATE '2025-01-31') AS s FROM cv c";
+    let probes = pipette::check_sql(sub, &catalog, &Options::default()).probes;
+    let probe = probes
+        .iter()
+        .find(|p| p.kind == "partial_day")
+        .expect("a probe");
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    let plan = db
+        .query(&format!(
+            "SET search_path TO {}; EXPLAIN {}",
+            live.schema, probe.sql
+        ))
+        .expect("a plan");
+    let scans = plan
+        .rows
+        .iter()
+        .filter(|r| r[0].as_deref().is_some_and(|l| l.contains(" on tx t")));
+    assert_eq!(scans.count(), 2, "{:#?}", plan.rows);
+    // The same either way: nothing to say.
+    let out = run("SELECT array_agg(id) FROM tx WHERE at <= DATE '2025-01-31' AND amount < 150");
+    assert_eq!(
+        (out.status.as_str(), out.observations.len()),
+        ("ok", 0),
+        "{out:#?}"
+    );
+}
+
+#[test]
+fn a_computed_midnight_is_judged_by_the_whole_program() {
+    let Some(live) = Live::new("midnight2", 1) else {
+        return;
+    };
+    live.exec(REVIEW);
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let end = "date_trunc('month', date '2025-01-15') + 1mo - 1d";
+    let run = |src: &str| answer(&live, &catalog, &src.replace("{end}", end), false);
+    for (src, want) in [
+        (
+            "tx | filter at <= {end} | filter amount < 150 | keep id",
+            "1",
+        ),
+        (
+            "tx | filter at <= {end} | group : first = min(at)",
+            "2025-01-10 09:00:00",
+        ),
+        ("tx | filter at <= {end} | keep cust | distinct", "1"),
+        (
+            "cv | filter has(tx | filter tx.cust = cv.cust and at <= {end}) | keep id",
+            "1 2",
+        ),
+        (
+            "tx | derive early = at <= {end}, late = at > {end} | filter early or late | keep id",
+            "1 2 3 4",
+        ),
+        ("tx | filter at <= date_trunc('day', at) | keep id", ""),
+        // Not up to a day, and up to the same day, written in two ways: none, by
+        // whole days too.
+        (
+            "tx | filter not (at <= {end}) and at <= date_trunc('month', date '2025-01-20') + 1mo - 1d | keep id",
+            "",
+        ),
+    ] {
+        assert_eq!(run(src).as_deref().ok(), Some(want), "{src}");
+    }
+    for src in [
+        "tx | filter at <= {end} | filter amount < 250 | keep id",
+        "tx | filter at <= {end} | group cust : last = max(at)",
+        // The order alone, by what is not shown; a float beside it.
+        "tx | filter id < 3 | derive e = case when at <= {end} then 0 else 1 end, x = 0.5 * amount | sort e desc, id | keep x",
+        // Where the rows of the program could not be counted.
+        "cv | filter has(tx | filter tx.cust = cv.cust and tx.amount = 200 and at <= {end}) | keep id",
+        "inv as i | join inv as j on i.id = j.id and i.paid_at <= j.billed_on + j.term | keep i.id",
+        // Through a sub-pipeline's value, and a date or a timestamp.
+        "tx | filter at <= scalar(tx as t2 | filter t2.id = 1 | derive m = {end} | keep m) | keep id",
+        "tx | filter at <= (cast(date '2025-01-31' as date) ?? at) | keep id",
+        "inv | filter paid_at <= (case when gold then billed_on + 30d else paid_at end) | keep id",
+        "tx | fork a = (filter at <= {end} | keep id), b = (group : n = count())",
+    ] {
+        if src.contains("fork") {
+            let out = live.run_zone(&catalog, &src.replace("{end}", end), "UTC", false);
+            assert_eq!(out.branches[0].result.failures.len(), 1, "{src}: {out:#?}");
+            continue;
+        }
+        let fails = run(src).expect_err(src);
+        assert_eq!(fails.len(), 1, "{src}: {fails:#?}");
+    }
+    let split = run("tx | group : a = count() where at <= {end}, b = count() where at > {end}")
+        .expect_err("a split");
+    assert_eq!(split.len(), 1, "{split:#?}");
+}
+
+#[test]
+fn conditions_that_hide_each_other_are_reported_together() {
+    let Some(live) = Live::new("pairs", 1) else {
+        return;
+    };
+    live.exec(REVIEW);
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    // Two of the three must hold: correcting one changes nothing, and neither does
+    // leaving one as written.
+    let sql = "SELECT id FROM tx WHERE CASE WHEN at <= DATE '2025-01-31' THEN 1 ELSE 0 END + CASE WHEN at = DATE '2025-01-31' THEN 1 ELSE 0 END + CASE WHEN at BETWEEN '2025-01-31' AND '2025-01-31' THEN 1 ELSE 0 END >= 2";
+    let fails = answer(&live, &catalog, sql, true).expect_err(sql);
+    assert_eq!(fails.len(), 1, "{fails:#?}");
+    for atom in ["at <= DATE", "at = DATE", "at BETWEEN"] {
+        assert!(
+            fails[0].fixes.iter().any(|f| f.contains(atom)),
+            "{fails:#?}"
+        );
+    }
+    // Not up to a day, and up to it: none, by whole days too, however the day is
+    // written.
+    let sql = "SELECT id FROM tx WHERE NOT (at <= date_trunc('month', DATE '2025-01-15') + INTERVAL '1 month' - INTERVAL '1 day') AND at BETWEEN DATE '2025-01-02' AND DATE '2025-01-31'";
+    assert_eq!(answer(&live, &catalog, sql, true).as_deref().ok(), Some(""));
+    // `>` a computed midnight is that moment, unless the same one ends a range.
+    let sql = "SELECT id FROM tx WHERE at > date_trunc('month', DATE '2025-01-15') + INTERVAL '1 month' - INTERVAL '1 day' AND at <= DATE '2025-01-31'";
+    assert_eq!(answer(&live, &catalog, sql, true).expect_err(sql).len(), 1);
+    let sql = "SELECT id FROM tx WHERE at > date_trunc('month', DATE '2025-01-10') AND at <= DATE '2025-01-31'";
+    let fails = answer(&live, &catalog, sql, true).expect_err(sql);
+    assert_eq!(fails.len(), 1, "{fails:#?}");
+    assert_eq!(fails[0].fixes.len(), 2, "{fails:#?}");
+    // All three must hold: leaving any one as written loses the row.
+    let sql = "SELECT id, CASE WHEN at = DATE '2025-01-31' AND at <= DATE '2025-01-31' AND at BETWEEN '2025-01-01' AND '2025-01-31' THEN 1 ELSE 0 END AS c FROM tx";
+    let fails = answer(&live, &catalog, sql, true).expect_err(sql);
+    assert_eq!(fails.len(), 3, "{fails:#?}");
+}
+
+#[test]
+fn a_test_for_midnight_and_a_lateral_query() {
+    let Some(live) = Live::new("lateral", 1) else {
+        return;
+    };
+    live.exec(REVIEW);
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    for sql in [
+        "SELECT id FROM tx WHERE at <= date_trunc('day', at)",
+        "SELECT id FROM tx WHERE date_trunc('day', at) >= at",
+        "SELECT id FROM tx t WHERE t.at = CAST(t.at AS date)",
+        "SELECT id FROM tx WHERE at <= at::date",
+    ] {
+        assert_eq!(
+            answer(&live, &catalog, sql, true).as_deref().ok(),
+            Some(""),
+            "{sql}"
+        );
+    }
+    let warned = |sql: &str| {
+        let out = live.run_zone(&catalog, sql, "UTC", true);
+        assert_eq!(out.status, "ok", "{sql}: {out:#?}");
+        out.diagnostics
+            .iter()
+            .filter(|d| d.kind == "partial_day")
+            .count()
+    };
+    let lateral = |cond: &str| {
+        format!("SELECT c.id, q.n FROM cv c CROSS JOIN LATERAL (SELECT COUNT(*) AS n FROM tx t WHERE t.cust = c.cust AND {cond}) q")
+    };
+    assert_eq!(warned(&lateral("t.at <= DATE '2025-01-31'")), 1);
+    assert_eq!(
+        warned(&lateral("t.at BETWEEN '2025-01-01' AND '2025-01-31'")),
+        1
+    );
+    assert_eq!(warned(&lateral("t.at < DATE '2025-01-31'")), 0);
+    assert_eq!(warned(&lateral("c.valid_from <= DATE '2025-01-31'")), 0);
+}

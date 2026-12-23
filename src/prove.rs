@@ -13,7 +13,8 @@ use std::collections::{BTreeSet, HashSet};
 pub(crate) enum Dom {
     /// Integers and decimals, compared exactly.
     Num,
-    /// Dates and timestamps: a date is its midnight.
+    /// Dates and timestamps: a date is its midnight. A timestamp compared with
+    /// a date is compared with the whole day ([`VSet::whole_day`]).
     Time,
     /// Text: equality only, a range's order is the collation's.
     Text,
@@ -532,6 +533,61 @@ impl VSet {
         } else {
             a.intersect(&b)
         }
+    }
+
+    /// A timestamp compared with the whole day [`day`, `next`): `<` and `>=` its
+    /// start, `<=` and `>` its end, `=` and `<>` both.
+    pub(crate) fn whole_day(dom: Dom, op: &str, day: Lit, next: Lit) -> Option<VSet> {
+        match op {
+            "<" | ">=" => VSet::compare(dom, op, day),
+            "<=" => VSet::compare(dom, "<", next),
+            ">" => VSet::compare(dom, ">=", next),
+            "=" => VSet::compare(dom, ">=", day)?.intersect(&VSet::compare(dom, "<", next)?),
+            "<>" => VSet::compare(dom, "<", day)?.union(&VSet::compare(dom, ">=", next)?),
+            _ => None,
+        }
+    }
+
+    /// A timestamp in a list of moments (`points`) and whole days, each a day's
+    /// start and the next one's (`not in`: in none of them). Sorted once, as
+    /// [`VSet::one_of`] is.
+    pub(crate) fn in_days(
+        dom: Dom,
+        points: Vec<Lit>,
+        days: Vec<(Lit, Lit)>,
+        negated: bool,
+    ) -> Option<VSet> {
+        let lim = |l: Lit, incl| match l {
+            Lit::Val(v @ Val::Time(_), text) if dom == Dom::Time => Some(Lim { v, incl, text }),
+            _ => None,
+        };
+        let mut runs = Vec::with_capacity(points.len() + days.len());
+        for p in points {
+            runs.push(Run {
+                lo: Some(lim(p.clone(), true)?),
+                hi: Some(lim(p, true)?),
+            });
+        }
+        for (a, b) in days {
+            runs.push(Run {
+                lo: Some(lim(a, true)?),
+                hi: Some(lim(b, false)?),
+            });
+        }
+        let runs = normalize(runs);
+        if !negated {
+            return Some(VSet::new(dom, false, Vals::Runs(runs)));
+        }
+        // What lies between them: each one's end begins the next stretch.
+        let flip = |l: Option<Lim>| l.map(|l| Lim { incl: !l.incl, ..l });
+        let mut out = Vec::with_capacity(runs.len() + 1);
+        let mut lo = None;
+        for r in runs {
+            out.push(Run { lo, hi: flip(r.lo) });
+            lo = flip(r.hi);
+        }
+        out.push(Run { lo, hi: None });
+        Some(VSet::new(dom, false, Vals::Runs(out)))
     }
 
     /// `x in (lits)` (`not in`: none of them). Sorted once, not met one by
