@@ -37,8 +37,8 @@ PILOT_DIR=... ./dump.sh
 PILOT_DIR=... ./odoo_env.sh down                           # removes the containers, their volumes and the network
 ```
 
-The ledger is the same on every run (one seed). The Odoo database is the same in business content; tokens and
-password hashes differ.
+The ledger is the same on every run (one seed; compared on a second build for the first six weeks). The Odoo database is the
+same in business content; tokens and password hashes differ.
 
 ## How the Odoo data is made
 
