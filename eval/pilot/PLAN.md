@@ -61,3 +61,15 @@ occur here (balances added up over time, a customer counted once per version), a
   it open are scored apart.
 - The data is generated and tidier than real books, and both companies are small.
 - Writers, checkers and solvers are sessions of one model family, and may share blind spots.
+
+## Later changes
+
+**23 December 2026, after the results of both models: a third run, Qwen4-35B with thinking on.** Qwen4 reached the threshold with thinking off,
+but most of its errors are not the ones the rules are aimed at (`RESULTS.md`), and many look like carelessness.
+
+- S1 only, all 158 questions, twice. The questions, the prompt, the scoring, temperature 0 and the three turns are unchanged. Up to 16,000 tokens per turn
+  in place of 4,000, since thinking counts towards them; an answer cut off there counts as it comes out.
+- Four questions outside the main set were tried first, to see that thinking works. They are answered again in the run.
+- The same threshold: S1 silently wrong on 15% or more of the main set, averaged over the two runs. Below it, definitions and thinking are enough
+  for Qwen4 on these questions. At or above it, the wrong answers of the main set are again put under the causes listed in `RESULTS.md`, and
+  only rules whose causes are still there are proposed.
