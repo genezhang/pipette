@@ -1,6 +1,7 @@
 # Time
 
-**Status:** design agreed 2026-12-22. Nothing here is implemented. It extends `column_facts.md` and answers
+**Status:** design agreed 2026-12-22. The comparisons of TM-1 are implemented ("A date means the whole day" in the
+README); its period functions and TM-2 to TM-5 are not. It extends `column_facts.md` and answers
 part of open question OQ9 in `pipette.md`.
 
 **In short.** Time is not one more column to filter on. It has an order, a "now", periods with edges, and gaps, and one

@@ -30,6 +30,7 @@
 pub mod ast;
 pub mod catalog;
 mod compile;
+mod day;
 pub mod diag;
 mod lexer;
 pub mod parser;
