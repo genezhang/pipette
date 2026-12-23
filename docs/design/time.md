@@ -64,6 +64,10 @@ timestamp meets a date, the comparison is by day:
 - **One habit it changes.** Some SQL is written `between date '2025-01-01' and date '2025-02-01'` to mean January. Here that
   includes 1 February, as it reads. When the upper date is the first of a month and rows of that day are included,
   the answer says so: "includes all of 1 February".
+- **A computed midnight is a moment, but not a silent one.** What `date_trunc` returns stays a timestamp: read as a date it
+  would break "this month" (`> date_trunc('month', ...)`) and "has a time of day" (`!= date_trunc('day', x)`). But where `<=`
+  or the end of a `between` meets one, or a date plus a duration not known to be whole days, and rows fall later that
+  day, the answer is withheld until the program says `< ...` or `cast(... as date)`.
 - **SQL keeps its own meaning,** since Pipette cannot redefine it. When it checks SQL (`--lang sql`) and a bare date leaves
   out rows later that day, it withholds the answer and gives the corrected condition.
 

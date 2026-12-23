@@ -671,7 +671,11 @@ fn execute(
                 .map_err(|e| format!("probe {}: {e}", p.kind))?,
             true => {
                 let limit = optional_limit(db, opts, p, sql_lang, in_txn, &mut short);
-                match tolerant_probe(db, p, in_txn, limit)? {
+                let mut r = tolerant_probe(db, &p.sql, in_txn, limit)?;
+                if let (Err(_), Some(simpler)) = (&r, &p.fallback) {
+                    r = tolerant_probe(db, simpler, in_txn, limit)?;
+                }
+                match r {
                     Ok(r) => r,
                     Err(e) => {
                         skipped(result, p, &e, sql_lang, limit);
@@ -889,7 +893,7 @@ fn explain(
             continue;
         }
         let limit = optional_limit(db, opts, p, false, in_txn, short);
-        let r = match tolerant_probe(db, p, in_txn, limit)? {
+        let r = match tolerant_probe(db, &p.sql, in_txn, limit)? {
             Ok(r) => r,
             Err(e) => {
                 skipped(result, p, &e, false, limit);
@@ -947,12 +951,12 @@ fn optional_limit(
 /// undoes. The outer error is the database's; the inner one, the probe's.
 fn tolerant_probe(
     db: &mut dyn Database,
-    p: &crate::compile::Probe,
+    sql: &str,
     in_txn: bool,
     limit: Option<u64>,
 ) -> Result<Result<QueryResult, String>, String> {
     if !in_txn {
-        return Ok(db.query(&p.sql));
+        return Ok(db.query(sql));
     }
     db.query("SAVEPOINT pipette_probe")?;
     let limited = match limit {
@@ -961,7 +965,7 @@ fn tolerant_probe(
             .is_ok(),
         None => false,
     };
-    let r = db.query(&p.sql);
+    let r = db.query(sql);
     if limited || r.is_err() {
         // The probe only reads: rolling back keeps its rows and drops the limit.
         db.query("ROLLBACK TO SAVEPOINT pipette_probe")?;

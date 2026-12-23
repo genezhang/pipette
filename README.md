@@ -282,26 +282,38 @@ date, the comparison is by day, unlike SQL, which reads the date as its midnight
   `CAST(sold_at AS date) IN (...)`), as do `not between`, `same` and `in (<pipeline>)`. It holds
   wherever a condition may stand: `filter`, `join ... on`, `case`, an aggregate's or a window's `where`.
 - A date is a `date` literal, a quoted `'2025-01-31'` (or `'20250131'`), a date column or expression
-  (`current_date`, `cast(x as date)`), or a date plus or minus whole days, weeks, months or years.
+  (`current_date`, `cast(x as date)`), or a date plus or minus whole days, weeks, months or years. A day
+  quoted another way (`'2025/01/31'`, `'Jan 31 2025'`) is refused beside a timestamp, with the ISO form as
+  the fix.
 - **A time of day is exact:** `sold_at <= timestamp '2025-01-31 00:00:00'` stops at midnight, and so does a
   quoted string with a time in it. Each bound of a `between` and each item of a list is read by what it is.
-- What a function returns keeps its type: `date_trunc('month', d)` is a timestamp, so `sold_at <=
-  date_trunc('month', d) + 1mo - 1d` still stops at the last day's midnight. Write
-  `cast(date_trunc('month', d) as date) + 1mo - 1d`.
+- What a function returns keeps its type: `date_trunc('month', d)` is a timestamp and is compared as one, which
+  "this month" (`t >= date_trunc('month', now())`) and "has a time of day" (`t != date_trunc('day', t)`) need.
+  But a range that ends on one may lose its last day: `sold_at <= date_trunc('month', d) + 1mo - 1d` stops at
+  that day's midnight. So where `<=` or the end of a `between` is computed from `date_trunc`, or from a date
+  and a duration not known to be whole days (`billed_on + term`), and it is a midnight with rows later that
+  day, the answer is withheld (`partial_day`, below). The fix says which is meant: `sold_at < ...` stops
+  before the day, `sold_at <= cast(... as date)` takes it in, `cast(... as timestamp)` is the midnight itself.
+  `now()` and a `timestamp` literal are moments and are not asked about.
 - The rule is about the pair and not about which side is the column: `due_on < now()` leaves out what is due
-  today, and `due_on = now()` is what is due today.
+  today, `due_on = now()` is what is due today, and `due_on in last(7d)` starts with the whole of its first day.
 - The range is on the column as it is, so an index on it serves. An equality with another column
   (`join promo as p on sold_at = p.starts_on`) compares dates, `CAST(sold_at AS date) = p.starts_on`. A key
   of timestamps does not make such a join to one row, since several may fall on one day; a key of dates does.
-- When a `between` ends on the first of a month and rows of that day are in it, the answer says so
+- When a `between` or a `<=` ends on the first of a month and rows of that day are in it, the answer says so
   (`whole_day`, below): `between date '2025-01-01' and date '2025-02-01'` includes 1 February.
-- Not covered: text columns (cast them), `nullif(sold_at, date '...')`, which stays PostgreSQL's, and a
-  comparison of two infinities (`'infinity'` is not on or before the date `'infinity'`).
+- Not covered: text columns (cast them), and `nullif(sold_at, date '...')`, which stays PostgreSQL's.
+- Known gaps, all at the edges. Where a zone's clock goes back over midnight (Havana, one night a year), that
+  midnight comes twice and PostgreSQL's `date '2025-11-02'` is the second: beside a constant date a `timestamp
+  with time zone` in the hour between counts to the day before, where `=` with a date column, `same` and `in
+  (<pipeline>)`, which cast the timestamp, count it to its own day. Two infinities: `'infinity'` is not on or
+  before the date `'infinity'`, and is both equal to it and after it. And the last date there is (5874897-12-31)
+  has no next day: `<=` and `>` with a column that holds it stop with "date out of range".
 
 **A date moved by whole days, months or years is a date** (`d + 30d`, `date '2025-01-01' + 1mo - 1d`,
 `d + n * 1d` with a whole `n`), where PostgreSQL makes a timestamp of it. So it shows as `2025-03-02` and not
 `2025-03-02 00:00:00`; `(d + 30d) - d2` is a whole number of days and not a duration (compare it with `5`,
-not `5d`, which is an error); and a `series` between such dates holds dates. With part of a day (`d + 12h`,
+not `5d`, and without `date_part`: both are errors); and a `series` between such dates holds dates. With part of a day (`d + 12h`,
 `d + 0.5 * 1d`) it is a timestamp, as is any timestamp plus a duration. A value that is a date in one branch
 and a timestamp in another (`case`, `??`, `coalesce`, `greatest`, `least`) is a timestamp.
 
@@ -820,7 +832,8 @@ skipped (`probe_skipped`) instead of stopping the run.
 | `null_effect` (fail) | a nullable operand in a comparison, aggregate, group key or sort key states no policy. Policies: `x ?? d`, `is [not] null` in the same condition, `same`, `nulls: skip`, `nulls: group \| drop`, `nulls: first \| last` |
 | `value_elsewhere` (observe) | a text literal compared with `=` or `in` that no row of its column holds, but which is like values of that column or held by another column (above) |
 | `value_absent`, `value_range` (explain) | run only after an answer that looks like nothing matched (above). `value_range` finds the column inside `x ?? d` and `cast(x as ...)` |
-| `whole_day` (observe) | a `between` whose upper bound is a date that is the first of a month, on a timestamp column: "includes all of 1 February 2025 (3 rows on that day)", with the rows of that day that meet the condition's other `and` parts. Not under a `not`, nor where the range is that one day. In a sub-pipeline or a join's `on` the table's rows of that day are counted |
+| `whole_day` (observe) | a `between` or a `<=` whose upper bound is a date that is the first of a month, on a timestamp column: "includes all of 1 February 2025 (3 rows on that day)", with the rows of that day that meet the condition's other `and` parts. Not under a `not`, nor where the range is that one day. In a sub-pipeline or a join's `on` the table's rows of that day are counted |
+| `partial_day` (fail) | a `<=` or a `between` that ends on a timestamp computed from `date_trunc`, or from a date and a duration not known to be whole days, where that is a midnight and rows that meet the rest of the condition fall later that day (above). A later stage that drops those rows is not looked at. In a sub-pipeline or a join's `on` it is not a failure: a `whole_day` note with the table's rows of that day, or a warning where the end reads a row |
 | `all_null` (fail) | carried by a `null_effect` or `null_policy` probe (`all_null` holds its message): the operand is null on all `n` (at least 5) rows that reach it; fails also with `--observe-nulls` |
 | `case_null_else` (fail) | a `case` with two or more `when`s whose tests a null makes unknown: rows that match no `when` only because of a null; fails also with `--observe-nulls` |
 | `null_policy` (observe) | how many rows a `??` or `nulls:` policy applied to, an inner `join` left out because their link was null (`join keep_left` keeps them), or a group key through a relationship left out because the related row was missing (`nulls: group` keeps them) |
@@ -899,25 +912,39 @@ dropped (it cannot run alone), and a null site inside any expression subquery is
 | `window_ties` (fail) | `ROW_NUMBER`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, and aggregates with a `ROWS` frame, over an `ORDER BY` that ties within a partition, when the tied rows differ in what the answer shows: for a value function, its argument; otherwise its arguments, the select's other items (other window items included) and, when a `LIMIT` or `DISTINCT ON` picks rows, the `ORDER BY` and `DISTINCT ON` keys that pick them. `RANK`-like functions and the default `RANGE` frame (which takes in tied rows) pass |
 | `text_order` (fail) | the answer is ordered (top level, or under `LIMIT`) by a text column whose values are numbers |
 | `real_literal` (fail) | `real_col = 1.1` where no row equals it but rows equal it as `numeric` |
-| `partial_day` (fail) | a timestamp beside a bare date in `<=`, `=`, `IN` or `BETWEEN`, which SQL reads as midnight, so the rest of the day is left out (below) |
+| `partial_day` (fail) | a timestamp beside a bare date in `<=`, `=`, `IN` or `BETWEEN`, which SQL reads as midnight, so the rest of the day is left out, where the answer is another with it (below) |
 | `integer_division` (warning) | `int / int` |
 
 **Bare dates.** SQL keeps its meaning: `t <= DATE '2025-01-31'` stops at that midnight. `partial_day`
-counts the rows it leaves out, those the condition would keep if the date meant the whole day and does not
-keep as written, with everything else the select asks of them (its other conditions and joins). If there are any the
-answer is withheld, with the corrected condition as the fix (`t < DATE '2025-02-01'`), and the way to say
-that midnight is meant: `TIMESTAMP '2025-01-31 00:00:00'` or `CAST(d AS timestamp)`. Where the upper date is the first of a
-month both readings are given, all of that day or none of it. So a column that holds only midnights never fails.
+runs the query a second time with every such comparison by whole day, and where the answer is another
+(compared as a set of rows with their counts, and by the order where the query orders by something it does not show)
+the answer as written is withheld. The fix is the corrected condition (`t < DATE '2025-02-01'`), and the way to
+say that midnight is meant: `TIMESTAMP '2025-01-31 00:00:00'` or `CAST(d AS timestamp)`. So rows later that day
+that an outer filter drops, or that a `MIN` or a `DISTINCT` does not show, withhold nothing, nor does a
+column that holds only midnights.
 
-- A date is a `DATE` or `'2025-01-31'` literal, a date column or expression, or one plus or minus an
-  interval literal of whole days, weeks, months or years.
-- Read in `WHERE`, `HAVING`, a join's `ON`, an aggregate's `FILTER` and argument, and a select item
-  (`CASE WHEN t <= DATE '...' THEN`: the rows whose value would change).
-- It asks about rows and not about the answer, so a later `LIMIT`, `MAX` or outer filter that does not use
-  them does not stop it; the fix gives the same answer there.
-- Not asked: `>` and `<>`, which let the later rows in; a condition under `NOT`; `CASE t WHEN d`; a list with a time of day in it; and
-  (not analysed) a correlated subquery, a window function, `ORDER BY`, `DISTINCT ON`, a select item that mixes such a
-  condition with an aggregate, and an outer join whose unmatched rows are the answer (`WHERE o.id IS NULL`).
+- A date is a `DATE` or quoted literal (`'2025-01-31'`, `'2025/01/31'`, `'Jan 31 2025'`), a date column or
+  expression, or one plus or minus an interval, `n * INTERVAL '1 day'` or `make_interval(days => n)`. A
+  timestamp computed from `date_trunc`, or from a date and an interval column, is one where it is a midnight
+  at run time, in `<=` and at the end of a `BETWEEN` only. `now()` beside a date column (`due_on >= now()`) is
+  asked about as well.
+- Both readings are given where both are likely. After an addition (`DATE '2025-01-01' + INTERVAL '1 month'`)
+  or a bare `date_trunc` the first fix is `t < ...`, which stops before that day; where the date is the first
+  of a month it is the second.
+- With several such conditions each is a failure of its own if it matters: leaving it as written, or correcting
+  it alone, changes the answer. More than four are asked about together.
+- **Versions.** In `t.at BETWEEN c.valid_from AND c.valid_to` each row's end is often the next one's start, and
+  with the whole day in it a row of that day would match both. A row counts as left out there only if it
+  matches no other row of that table as written. If it does, nothing is said, also where the ranges are meant to
+  overlap.
+- `>` and `<>`, which let the later rows in, are not asked about by themselves. In the second run they are by whole
+  day too, so that `<= d` beside `> d` still splits the rows, and the fix says so.
+- Where the query cannot be run twice (`random()`), or the second run is refused or takes longer than the
+  limit for a probe, the rows left out by the select are counted instead, and any withhold the answer; that is
+  not possible in a correlated subquery, a window function or `ORDER BY`, which is then reported as
+  `probe_skipped`, or for `random()` not at all.
+- Not asked: a list with a time of day in it, and `CASE t WHEN d`. An answer that is not the same from one run to
+  the next (a `LIMIT` whose order ties) can be withheld for that.
 
 **Acknowledging nulls.** As in Pipette, a policy is stated where the value is used:
 `x IS [NOT] NULL` or `IS [NOT] DISTINCT FROM` in the same `WHERE`/`ON`/`HAVING`
@@ -1019,6 +1046,9 @@ Stored final programs of past evaluation runs were then replayed with the compil
 after it (2026-12-22). Of 31,857 Pipette programs 30 compile differently: 4 wrong answers became
 right and 1 right one wrong (its reference answer compares with midnight and is 0, where 49 rows
 fall on the day). Of 33,837 SQL queries `partial_day` withheld 2, both wrong, and no right one.
+The SQL check was also run on 3,200 generated queries (joins, subqueries, aggregates, windows, unions, limits) whose
+whole-day form was written beside them: none was withheld whose answer the whole day does not change, and
+every one that passed though it changes differs by a `>` alone.
 
 To-one navigation and expressions in per-row aggregates were added because a model
 given only the language reference wrote them unprompted in the first evaluation run.

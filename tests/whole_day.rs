@@ -693,6 +693,50 @@ fn sql_with_a_bare_date_bound_is_asked_about_the_rest_of_the_day() {
 }
 
 #[test]
+fn a_quoted_day_not_written_as_iso_is_refused_beside_a_timestamp() {
+    let cat = Catalog::from_json(CATALOG).expect("catalog");
+    for (text, fix) in [
+        ("2025/01/31", "date '2025-01-31'"),
+        ("Jan 31 2025", "date '2025-01-31'"),
+        ("31 January 2025", "date '2025-01-31'"),
+        ("01/31/2025", "date 'YYYY-MM-DD'"),
+        ("today", "current_date"),
+    ] {
+        for c in [
+            format!("sold_at <= '{text}'"),
+            format!("'{text}' = sold_at"),
+            format!("sold_at in ('{text}')"),
+            format!("sold_at between '2025-01-01' and '{text}'"),
+            format!("sold_at same '{text}'"),
+        ] {
+            let src = format!("sale | filter {c} | keep id");
+            let errors = compile(&src, &cat, &Options::default());
+            let errors = errors.errors();
+            assert_eq!(errors.len(), 1, "{src}: {errors:#?}");
+            assert_eq!(errors[0].kind, "bad_literal", "{src}");
+            assert!(errors[0].fixes[0].contains(fix), "{:?}", errors[0].fixes);
+        }
+        // Beside a date it is the day, however it is written.
+        cond(&format!("paid_on <= '{text}'"));
+    }
+    cond("sold_at <= '2025-01-31 10:00'");
+}
+
+#[test]
+fn date_part_of_a_number_of_days_is_refused() {
+    let cat = Catalog::from_json(CATALOG).expect("catalog");
+    let src = "sale | derive x = date_part('day', (paid_on + 30d) - paid_on) | keep id, x";
+    let o = compile(src, &cat, &Options::default());
+    let errors = o.errors();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].fixes[0].contains("write `(paid_on + 30d) - paid_on`"),
+        "{:?}",
+        errors[0].fixes
+    );
+}
+
+#[test]
 fn sql_that_leaves_no_row_of_the_day_out_is_not_asked() {
     for sql in [
         "SELECT COUNT(*) FROM sale WHERE sold_at < DATE '2025-02-01'",
@@ -703,12 +747,17 @@ fn sql_that_leaves_no_row_of_the_day_out_is_not_asked() {
         "SELECT COUNT(*) FROM sale WHERE CAST(sold_at AS date) = DATE '2025-01-31'",
         "SELECT COUNT(*) FROM sale WHERE paid_on <= '2025-01-31'",
         "SELECT COUNT(*) FROM sale WHERE note <= '2025-01-31'",
+        // A moment, or only midnights: nothing is left out unseen.
+        "SELECT COUNT(*) FROM sale WHERE sold_at <= now()",
+        "SELECT COUNT(*) FROM sale WHERE sold_at <= CAST(DATE '2025-01-31' AS timestamp)",
+        "SELECT COUNT(*) FROM sale WHERE sold_at = date_trunc('day', sold_at)",
+        "SELECT COUNT(*) FROM sale WHERE date_trunc('month', sold_at) <= DATE '2025-01-31'",
+        "SELECT COUNT(*) FROM sale WHERE sold_at <= paid_on + INTERVAL '12 hours'",
         // These take the later rows in, which SQL says they do.
         "SELECT COUNT(*) FROM sale WHERE sold_at > DATE '2025-01-31'",
         "SELECT COUNT(*) FROM sale WHERE NOT (sold_at <= DATE '2025-01-31')",
-        // Not analysed: a table the catalog lacks, a correlated subquery.
+        // Not analysed: a table the catalog lacks.
         "SELECT COUNT(*) FROM elsewhere WHERE sold_at <= DATE '2025-01-31'",
-        "SELECT id FROM promo p WHERE EXISTS (SELECT 1 FROM sale s WHERE s.promo_id = p.id AND s.sold_at <= DATE '2025-01-31')",
     ] {
         assert!(late(sql).is_empty(), "{sql}");
     }
