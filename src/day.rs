@@ -1,6 +1,8 @@
 //! Calendar days as a program writes them, for the rule that a date means the
 //! whole day (`docs/design/time.md` TM-1).
 
+use crate::catalog::Type;
+
 /// What is known of a duration, or of a timestamp made from a date: whether it
 /// says a day or a moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -18,19 +20,24 @@ pub(crate) enum DaySpan {
     Days,
 }
 
-/// What a value that is one of several is; each is whether it is a date, and
-/// what else is known of it.
-pub(crate) fn either_span(xs: &[(bool, DaySpan)]) -> DaySpan {
+/// What a value that is one of several is, from the type of each and what is
+/// known of it.
+pub(crate) fn either_span(xs: &[(Type, DaySpan)]) -> DaySpan {
     use DaySpan as S;
-    let mut spans = xs.iter().map(|(date, s)| if *date { S::Whole } else { *s });
+    let durations = xs.iter().all(|(t, _)| *t == Type::Interval);
+    let mut spans = xs.iter().map(|(t, s)| match t {
+        Type::Date => S::Whole,
+        _ => *s,
+    });
     let Some(first) = spans.next() else {
         return S::None;
     };
     spans.fold(first, |a, b| match (a, b) {
         (a, b) if a == b => a,
-        (S::Midnight | S::Days, _) | (_, S::Midnight | S::Days) => S::Midnight,
-        (S::Part, _) | (_, S::Part) => S::Part,
-        _ => S::None,
+        (S::Part, _) | (_, S::Part) if durations => S::Part,
+        _ if durations => S::None,
+        // A date or a moment: a midnight when it is the date.
+        _ => S::Midnight,
     })
 }
 

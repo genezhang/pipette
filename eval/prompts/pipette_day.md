@@ -18,7 +18,7 @@ orders | derive running = sum(total) over (partition customer_id order placed_at
 ```
 
 What differs from SQL:
-- A date is the whole day: `placed_at <= date '2026-01-31'`, `= date '...'` and `between` two dates all take in everything on the last day. `timestamp '2026-01-31 00:00:00'` is that moment exactly.
+- A date is the whole day: `placed_at <= date '2026-01-31'`, `= date '...'` and `between` two dates all take in everything on the last day. `> date '...'` starts the next day. `timestamp '2026-01-31 00:00:00'` is that moment exactly. `date_trunc` returns a timestamp: a range that ends on one needs `<` or `cast(... as date)`.
 - Stages: `filter`, `derive name = expr`, `keep a, b as c`, `group keys : name = aggregate, ...`, `join`, `sort`, `take`, `distinct`. A computed group key needs a name (`group y = date_part('year', d) : ...`).
 - Relationships are named in the schema. A to-one relationship is followed by name anywhere: `customer.region.name`. A to-many one is aggregated per row (`count(orders)`, `sum(orders.items.qty)`, `max(orders.total) where status = 'paid'`) or tested with `has` / `lacks`; prefer these to join + group. Inside `has`, `lacks` and these aggregates, a relationship name means the related rows of the current row; inside `scalar(...)` and `in (...)` a name means the whole table, as a SQL sub-query would.
 - `join <relationship>` (inner), `join keep_left <relationship>` (left outer). Without a relationship: `join t as x on <condition> expect many_to_one|one_to_one|one_to_many|many_to_many`.

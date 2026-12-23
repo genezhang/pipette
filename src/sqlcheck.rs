@@ -19,11 +19,11 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     visit_expressions_mut, BinaryOperator, Distinct, DuplicateTreatment, Expr, Function,
-    FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, JoinConstraint,
-    JoinOperator, LimitClause, NamedWindowExpr, ObjectNamePart, OrderByExpr, OrderByKind, Query,
-    Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, Spanned, Statement,
-    TableFactor, UnaryOperator, Value, Visit, VisitMut, Visitor, VisitorMut, WindowFrameBound,
-    WindowFrameUnits, WindowSpec, WindowType,
+    FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident,
+    JoinConstraint, JoinOperator, LimitClause, NamedWindowExpr, ObjectNamePart, OrderByExpr,
+    OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
+    Spanned, Statement, TableFactor, UnaryOperator, Value, Visit, VisitMut, Visitor, VisitorMut,
+    WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -35,6 +35,7 @@ use crate::day::{
     date_sql, either_span, iso, loose_day, next_day, reads_as_day, truncated, Day, DaySpan,
 };
 use crate::diag::{nearest, Diagnostic, Severity};
+use crate::rerun::{self, Answer, Late, Pick};
 
 /// Check one PostgreSQL query against the catalog. The SQL is returned as it
 /// was given unless a static check refuses it.
@@ -103,7 +104,7 @@ pub fn check_sql(src: &str, cat: &Catalog, opts: &Options) -> Output {
         }
     };
     let mut ck = Ck::new(src, cat, opts);
-    ck.query(
+    let shape = ck.query(
         q,
         Ctx0 {
             positive: true,
@@ -111,7 +112,7 @@ pub fn check_sql(src: &str, cat: &Catalog, opts: &Options) -> Output {
             exists: false,
         },
     );
-    ck.partial_days(q);
+    ck.partial_days(q, &shape);
     let failed = ck.diags.iter().any(|d| d.severity == Severity::Error);
     Output {
         sql: (!failed).then(|| src.to_string()),
@@ -1000,6 +1001,8 @@ struct Ck<'a> {
     deferred: Vec<(String, Probe)>,
     /// The comparisons with a bare date of the whole query.
     late_days: Vec<LateDay>,
+    /// A `real` is aggregated.
+    real_agg: bool,
 }
 
 impl<'a> Ck<'a> {
@@ -1032,6 +1035,7 @@ impl<'a> Ck<'a> {
             unresolved: false,
             spelled: HashSet::new(),
             late_days: Vec::new(),
+            real_agg: false,
         }
     }
 
@@ -1124,7 +1128,7 @@ impl<'a> Ck<'a> {
             optional: false,
             all_null: None,
             cases: Vec::new(),
-            fallback: None,
+            rerun: None,
         };
         if let Some(col) = defer {
             self.deferred.push((col, p));
@@ -1552,6 +1556,9 @@ impl<'a> Ck<'a> {
             }
             _ => {
                 // Lateral subqueries, table functions, nested joins: not modelled.
+                if let TableFactor::Derived { subquery, .. } = f {
+                    self.lateral_days(subquery);
+                }
                 self.unresolved = true;
                 unknown(String::new())
             }
@@ -3002,12 +3009,7 @@ impl<'a> Ck<'a> {
         let first_ty = xs.first().map_or(Type::Unknown, |x| x.ty);
         match name.as_str() {
             "coalesce" => {
-                let mut r = Ex::of(
-                    xs.iter()
-                        .map(|x| x.ty)
-                        .find(|t| *t != Type::Unknown)
-                        .unwrap_or(Type::Unknown),
-                );
+                let mut r = Ex::of(type_of_any(&xs));
                 for x in &xs {
                     r.absorb(x);
                 }
@@ -3064,7 +3066,7 @@ impl<'a> Ck<'a> {
                     r.absorb(x);
                 }
                 if xs.iter().all(|x| x.nullable) {
-                    r = Ex::strict(first_ty, &refs);
+                    r = Ex::strict(type_of_any(&xs), &refs);
                 }
                 r.span = span_of_any(&xs);
                 r
@@ -3250,6 +3252,7 @@ impl<'a> Ck<'a> {
             _ => Type::Unknown,
         });
         r.has_agg = true;
+        self.real_agg |= xs.iter().any(|x| x.single);
         if matches!(name, "min" | "max") {
             r.span = xs.first().map_or(DaySpan::None, |x| x.span);
         }
@@ -4197,7 +4200,8 @@ impl<'a> Ck<'a> {
             return;
         }
         let of_row = self.reads_column(te);
-        if !of_row && !self.reads_column(de) {
+        // `t <= date_trunc('day', t)` asks whether `t` is a midnight.
+        if !of_row && !self.reads_column(de) || day_from(de).is_some_and(|x| same_expr(x, te)) {
             return;
         }
         let known = day_of(de);
@@ -4246,9 +4250,12 @@ impl<'a> Ck<'a> {
         );
         let stops = format!("`{from}{te} < {date}`");
         let first = known.is_some_and(|x| x.2 == 1);
-        let mut fixes = if !of_row || op == "=" || !(first || by_adding(de)) {
+        // `+ INTERVAL '1 month'` from a stated day is as a rule the first day not
+        // meant; `billed_on + INTERVAL '30 days'` is a last day, the one it is due.
+        let after = by_adding(de) && !self.reads_column(de);
+        let mut fixes = if !of_row || op == "=" || !(first || after) {
             vec![format!("`{shown}` takes in the whole day")]
-        } else if by_adding(de) {
+        } else if after {
             vec![
                 format!(
                     "{stops} stops before that day, if `{de}` is the day after the last one meant"
@@ -4264,7 +4271,7 @@ impl<'a> Ck<'a> {
                 format!("or {stops} stops before that day"),
             ]
         };
-        if !day_wise && fixes.len() == 1 {
+        if (!day_wise || by_adding(de)) && fixes.len() == 1 && of_row && op != "=" {
             fixes.push(format!("or {stops} stops before that day"));
         }
         fixes.push(exact);
@@ -4429,8 +4436,7 @@ impl<'a> Ck<'a> {
         }
         let level = self.sel_ref().level;
         let reads = |e: &Expr| self.cols_of(e).iter().any(|k| (k.0, k.1) == (level, *ent));
-        let other = |e: &Expr| self.cols_of(e).iter().any(|k| (k.0, k.1) != (level, *ent));
-        // Every condition that links the table's row to the others.
+        // Every condition on the table's row.
         let mut links: Vec<String> = Vec::new();
         let mut closed = low.as_ref().is_some_and(reads);
         let mut idx = 0;
@@ -4467,7 +4473,9 @@ impl<'a> Ck<'a> {
                 };
                 closed |= bound.is_some_and(|b| reads(b));
             }
-            if reads(c) && other(c) {
+            // What links it to the others, and what it must be itself: a version the
+            // query leaves out covers nothing.
+            if reads(c) {
                 links.push(format!("({c})"));
             }
         }
@@ -4482,9 +4490,6 @@ impl<'a> Ck<'a> {
             d.whole,
             links.join(" AND ")
         ))?;
-        let Expr::Nested(w) = &d.whole else {
-            return None;
-        };
         let from = low
             .as_ref()
             .map_or(String::new(), |l| format!("{t} >= {l} AND "));
@@ -4500,7 +4505,7 @@ impl<'a> Ck<'a> {
             _ => return None,
         };
         let fixes = vec![
-            format!("`{w}` takes in all of the last day, if `{end}` is the last day a row covers"),
+            format!("`{}` takes in all of the last day, if `{end}` is the last day a row covers", d.shown),
             format!("or `{from}{t} < {end}`, if `{end}` is the day the next row starts (then the whole day would match both rows)"),
         ];
         Some((Expr::Nested(Box::new(whole)), fixes))
@@ -4623,13 +4628,10 @@ impl<'a> Ck<'a> {
         }
     }
 
-    /// One probe for each comparison that leaves out the rest of a day: does the
-    /// answer change with whole days, and does this comparison make it change? The
-    /// query is run as written and with every such comparison corrected, and
-    /// where there are several, with all but this one and with this one alone.
-    /// Where the server refuses that, or it takes too long, the rows left out are
-    /// counted instead.
-    fn partial_days(&mut self, q: &Query) {
+    /// Does the answer change with whole days, and which comparison makes it change
+    /// ([`rerun::probe`])? The query is run as written and with the comparisons
+    /// corrected.
+    fn partial_days(&mut self, q: &Query, shape: &Shape) {
         let mut days: Vec<LateDay> = Vec::new();
         for d in std::mem::take(&mut self.late_days) {
             // A select read twice.
@@ -4642,121 +4644,157 @@ impl<'a> Ck<'a> {
                 None => days.push(d),
             }
         }
-        let used: Vec<&LateDay> = days
-            .iter()
-            .filter(|d| {
-                d.out
-                    || d.midnight.is_none()
-                    || days.iter().any(|x| x.out && x.midnight == d.midnight)
-            })
+        let (outs, ins): (Vec<&LateDay>, Vec<&LateDay>) = days.iter().partition(|d| d.out);
+        let ends = |d: &LateDay| outs.iter().any(|x| x.midnight == d.midnight);
+        // `t > date_trunc(...)` is that moment, unless the same one ends a range;
+        // `NOT t <= date_trunc(...)` is not.
+        let ins: Vec<&LateDay> = ins
+            .into_iter()
+            .filter(|d| d.midnight.is_none() || d.negated || ends(d))
             .collect();
-        let ordered = with_order(q);
-        let again = !volatile(q);
-        let answer = |days: &[&LateDay]| {
-            format!(
-                "SELECT CAST(pipette_q AS text) AS r FROM ({}) pipette_q",
-                widen_query(&ordered, days)
-            )
-        };
-        // The number of rows two answers differ in, as multisets.
-        let differ = |a: &str, b: &str| {
-            format!("(SELECT COUNT(*) FROM (SELECT 1 FROM (SELECT r, 1 AS side FROM {a} UNION ALL SELECT r, -1 FROM {b}) u GROUP BY r HAVING SUM(side) <> 0) x)")
-        };
-        let out: Vec<&LateDay> = used.iter().filter(|d| d.out).copied().collect();
-        // One by one each costs four runs of the query: many are asked about
-        // together, which says that the days matter and not which.
-        if out.len() > 4 && again {
-            let k = format!(
-                "WITH pipette_a AS MATERIALIZED ({}), pipette_b AS MATERIALIZED ({}) SELECT {} AS k",
-                answer(&[]),
-                answer(&used),
-                differ("pipette_a", "pipette_b")
-            );
-            let rows: Vec<String> = out
-                .iter()
-                .filter_map(|d| Some(format!("(SELECT k FROM ({}) c)", d.rows.as_ref()?)))
-                .collect();
-            let fixes = out.iter().filter_map(|d| {
-                let f = d.fixes.first()?;
-                Some(format!("for `{}`: {f}", d.atom))
-            });
-            self.probes.push(Probe {
-                kind: "partial_day".to_string(),
-                on_hit: "fail".to_string(),
-                span: [out[0].span.0, out[0].span.1],
-                message: format!(
-                    "`{}` and {} more like it leave out what is later on that day, and the answer is not the same with it: beside a timestamp SQL reads a date as its midnight, the start of the day",
-                    out[0].atom,
-                    out.len() - 1
-                ),
-                fixes: fixes.collect(),
-                sql: k,
-                optional: false,
-                all_null: None,
-                cases: Vec::new(),
-                fallback: (rows.len() == out.len())
-                    .then(|| format!("SELECT {} AS k", rows.join(" + "))),
-            });
-            return;
-        }
-        for (n, d) in used.iter().enumerate().filter(|(_, d)| d.out) {
-            let mut fixes = d.fixes.clone();
-            for o in used.iter().filter(|o| !o.out) {
-                // Corrected alone, the two would both take in the rest of the day.
-                fixes.push(format!(
+        // Corrected alone, the two would both take in the rest of the day.
+        let split: Vec<String> = ins
+            .iter()
+            .filter(|d| d.midnight.is_none() || ends(d))
+            .map(|o| {
+                format!(
                     "with the whole day in it, `{}` elsewhere becomes `{}`, so that no row is in both",
                     o.atom, o.shown
-                ));
+                )
+            })
+            .collect();
+        let late: Vec<Late> = outs
+            .iter()
+            .map(|d| Late {
+                span: d.span,
+                text: d.atom.to_string(),
+                negated: d.negated,
+                day: d.day.clone(),
+                fixes: d.fixes.iter().chain(&split).cloned().collect(),
+                gate: d.gate.clone(),
+                rows: d.rows.clone().map(|r| (r, String::new())),
+            })
+            .collect();
+        let (ordered, placed) = with_order(q);
+        let columns = shape.cols.as_ref().map(|cols| {
+            let maybe = cols
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| matches!(c.ty, Type::Num | Type::Unknown));
+            (
+                cols.len() + usize::from(placed),
+                maybe.map(|(i, _)| i).collect(),
+            )
+        });
+        let answer = Answer {
+            columns,
+            unstable: unstable(q),
+            serial: self.real_agg,
+        };
+        let form = |pick: Pick| {
+            let mut with: Vec<&LateDay> = outs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| match pick {
+                    Pick::None | Pick::Ins => false,
+                    Pick::All | Pick::Outs => true,
+                    Pick::AllBut(n) => *i != n,
+                    Pick::Only(n) => *i == n,
+                })
+                .map(|(_, d)| *d)
+                .collect();
+            if matches!(pick, Pick::All | Pick::Ins | Pick::AllBut(_)) {
+                with.extend(&ins);
             }
-            let main = again.then(|| {
-                let others: Vec<&LateDay> = used
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| *i != n)
-                    .map(|(_, o)| *o)
-                    .collect();
-                let mut with = vec![("pipette_a", answer(&[])), ("pipette_b", answer(&used))];
-                let mut k = differ("pipette_a", "pipette_b");
-                if !others.is_empty() {
-                    with.push(("pipette_c", answer(&others)));
-                    with.push(("pipette_d", answer(&[*d])));
-                    k = format!(
-                        "CASE WHEN {} > 0 THEN {k} WHEN {} > 0 THEN {k} ELSE 0 END",
-                        differ("pipette_c", "pipette_b"),
-                        differ("pipette_a", "pipette_d")
-                    );
+            Some(widen_query(&ordered, &with))
+        };
+        let why = "beside a timestamp SQL reads a date as its midnight, the start of the day";
+        let probe = rerun::probe(&late, !ins.is_empty(), &answer, why, false, &form);
+        self.probes.extend(probe);
+    }
+
+    /// A lateral query is not modelled, so a bare date in it is not checked: said
+    /// where it stands beside what a table of the query holds as a timestamp.
+    fn lateral_days(&mut self, q: &Query) {
+        struct V<'c> {
+            cat: &'c Catalog,
+            tables: Vec<String>,
+            found: Vec<(Expr, Expr)>,
+        }
+        impl Visitor for V<'_> {
+            type Break = ();
+            fn pre_visit_relation(&mut self, name: &sqlparser::ast::ObjectName) -> ControlFlow<()> {
+                if let Some(ObjectNamePart::Identifier(id)) = name.0.last() {
+                    self.tables.push(id.value.clone());
                 }
-                if let Some(g) = &d.gate {
-                    k = format!("CASE WHEN {g} THEN {k} ELSE 0 END");
+                ControlFlow::Continue(())
+            }
+            fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+                use BinaryOperator as B;
+                let mut add = |t: &Expr, d: &Expr| {
+                    if day_of(d).is_some() {
+                        self.found.push((e.clone(), t.clone()));
+                    }
+                };
+                match e {
+                    Expr::BinaryOp { left, op, right } => {
+                        if matches!(op, B::LtEq | B::Eq) {
+                            add(left, right);
+                        }
+                        if matches!(op, B::GtEq | B::Eq) {
+                            add(right, left);
+                        }
+                    }
+                    Expr::Between {
+                        expr,
+                        negated: false,
+                        high,
+                        ..
+                    } => add(expr, high),
+                    Expr::InList {
+                        expr,
+                        list,
+                        negated: false,
+                    } => {
+                        if let Some(d) = list.first() {
+                            add(expr, d);
+                        }
+                    }
+                    _ => {}
                 }
-                let with: Vec<String> = with
-                    .into_iter()
-                    .map(|(n, q)| format!("{n} AS MATERIALIZED ({q})"))
-                    .collect();
-                format!("WITH {} SELECT {k} AS k", with.join(", "))
-            });
-            let (sql, fallback) = match (main, d.rows.clone()) {
-                (Some(m), rows) => (m, rows),
-                (None, Some(rows)) => (rows, None),
-                (None, None) => continue,
-            };
-            self.probes.push(Probe {
-                kind: "partial_day".to_string(),
-                on_hit: "fail".to_string(),
-                span: [d.span.0, d.span.1],
-                message: format!(
-                    "{}`{}` leaves out what is later on {}, and the answer is not the same with it: beside a timestamp SQL reads a date as its midnight, the start of the day",
-                    if d.negated { "under `NOT`, " } else { "" },
-                    d.atom,
-                    d.day
-                ),
-                fixes,
-                sql,
-                optional: false,
-                all_null: None,
-                cases: Vec::new(),
-                fallback,
-            });
+                ControlFlow::Continue(())
+            }
+        }
+        let mut v = V {
+            cat: self.cat,
+            tables: Vec::new(),
+            found: Vec::new(),
+        };
+        let _ = q.visit(&mut v);
+        let timestamp = |t: &Expr| {
+            let path = col_path(t)?;
+            let name = path.last()?;
+            let tables = v.cat.tables.iter();
+            let hit = tables
+                .filter(|t| v.tables.iter().any(|x| x.eq_ignore_ascii_case(&t.name)))
+                .flat_map(|t| &t.columns)
+                .any(|c| c.ty == Type::Timestamp && name_eq(name, &c.name));
+            hit.then_some(())
+        };
+        let hits: Vec<Expr> = v
+            .found
+            .iter()
+            .filter(|(_, t)| timestamp(t).is_some())
+            .map(|(e, _)| e.clone())
+            .collect();
+        for e in hits {
+            let d = Diagnostic::warning(
+                "partial_day",
+                self.span_of(&e),
+                format!("not checked inside LATERAL: beside a timestamp SQL reads a date as its midnight, so `{e}` leaves out what is later that day"),
+            )
+            .fixes(&["to take in the whole day, end the range before the next one: `t < DATE '<the day after>'`"]);
+            self.err(d);
         }
     }
 
@@ -4890,12 +4928,22 @@ fn moved(op: &BinaryOperator, a: &Ex, b: &Ex) -> DaySpan {
     }
 }
 
+/// The type of a value that is one of several: a date beside a timestamp is read
+/// as one.
+fn type_of_any(xs: &[Ex]) -> Type {
+    let known = || xs.iter().map(|x| x.ty).filter(|t| *t != Type::Unknown);
+    match known().next() {
+        Some(Type::Date) if known().any(|t| t == Type::Timestamp) => Type::Timestamp,
+        first => first.unwrap_or(Type::Unknown),
+    }
+}
+
 /// What a value that is one of several is.
 fn span_of_any(xs: &[Ex]) -> DaySpan {
-    let known: Vec<(bool, DaySpan)> = xs
+    let known: Vec<(Type, DaySpan)> = xs
         .iter()
         .filter(|x| !x.null_lit)
-        .map(|x| (x.ty == Type::Date, x.span))
+        .map(|x| (x.ty, x.span))
         .collect();
     either_span(&known)
 }
@@ -4916,6 +4964,40 @@ fn whole_make_interval(f: &Function) -> bool {
                 .any(|n| p.last().is_some_and(|x| name_eq(x, n)))
         }),
     })
+}
+
+/// The value a day was made from by itself: `t` in `date_trunc('day', t)`,
+/// `CAST(t AS date)`.
+fn day_from(e: &Expr) -> Option<&Expr> {
+    match unparen(e) {
+        Expr::Function(f) if matches!(func_name(f).as_str(), "date_trunc" | "date") => {
+            let FunctionArguments::List(l) = &f.args else {
+                return None;
+            };
+            match l.args.last()? {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => Some(unparen(x)),
+                _ => None,
+            }
+        }
+        Expr::Cast {
+            expr, data_type, ..
+        } if Type::parse(&data_type.to_string()) == Type::Date => {
+            Some(day_from(expr).unwrap_or(unparen(expr)))
+        }
+        _ => None,
+    }
+}
+
+/// The same expression, `t.at` and `at` being one where the names allow it.
+fn same_expr(a: &Expr, b: &Expr) -> bool {
+    let (a, b) = (unparen(a), unparen(b));
+    match (col_path(a), col_path(b)) {
+        (Some(x), Some(y)) => {
+            let n = x.len().min(y.len());
+            x[x.len() - n..] == y[y.len() - n..]
+        }
+        _ => a == b,
+    }
 }
 
 /// Whether the date is reached by adding: `DATE '2025-01-01' + INTERVAL '1 month'`
@@ -5023,19 +5105,38 @@ fn widen_query(q: &Query, days: &[&LateDay]) -> String {
     q.to_string()
 }
 
+/// [`with_order`] of a query as text; whether it added a column, and whether the
+/// query is [`unstable`].
+pub(crate) fn placed(sql: &str) -> (String, bool, bool) {
+    let parsed = Parser::parse_sql(&PostgreSqlDialect {}, sql);
+    match parsed.as_deref() {
+        Ok([Statement::Query(q)]) => {
+            let (ordered, placed) = with_order(q);
+            let text = if placed {
+                ordered.to_string()
+            } else {
+                sql.to_string()
+            };
+            (text, placed, unstable(q))
+        }
+        _ => (sql.to_string(), false, false),
+    }
+}
+
 /// The query with each row's place in its ORDER BY as a last column, where
 /// the order is by something the row does not show: rows equal and in another
 /// order are then another answer.
-fn with_order(q: &Query) -> Query {
+pub(crate) fn with_order(q: &Query) -> (Query, bool) {
+    let as_is = || (q.clone(), false);
     let mut out = q.clone();
     let (Some(ob), SetExpr::Select(s)) = (&q.order_by, out.body.as_mut()) else {
-        return out;
+        return as_is();
     };
     let OrderByKind::Expressions(keys) = &ob.kind else {
-        return out;
+        return as_is();
     };
     if s.distinct.is_some() {
-        return out;
+        return as_is();
     }
     let mut items = Vec::new();
     for p in &s.projection {
@@ -5051,7 +5152,7 @@ fn with_order(q: &Query) -> Query {
     let (mut parts, mut hidden) = (Vec::new(), false);
     for k in keys {
         let shown = match int_value(&k.expr) {
-            Some(_) if !plain => return out,
+            Some(_) if !plain => return as_is(),
             Some(n) => items.get((n as usize).wrapping_sub(1)).map(|(_, e)| e),
             None => items
                 .iter()
@@ -5068,17 +5169,17 @@ fn with_order(q: &Query) -> Query {
             window |= matches!(x, Expr::Function(f) if f.over.is_some())
         });
         if window {
-            return out;
+            return as_is();
         }
         parts.push((e.clone(), k.clone()));
     }
     if !hidden {
-        return out;
+        return as_is();
     }
     // Built as text for its shape, with the keys put in as they are: they keep
     // the places the corrections are found by.
     let Some(Expr::Function(mut f)) = parse_expr("rank() OVER (ORDER BY 1)") else {
-        return out;
+        return as_is();
     };
     if let Some(WindowType::WindowSpec(w)) = &mut f.over {
         w.order_by = parts
@@ -5090,27 +5191,46 @@ fn with_order(q: &Query) -> Query {
         expr: Expr::Function(f),
         alias: Ident::new("pipette_place"),
     });
-    out
+    (out, true)
 }
 
-/// Whether running the query twice may give two answers whatever it reads.
-fn volatile(q: &Query) -> bool {
+/// Whether running the query twice may give two answers whatever it reads: a
+/// random value or sample, or an aggregate that lists rows in no stated order.
+pub(crate) fn unstable(q: &Query) -> bool {
     struct V;
     impl Visitor for V {
         type Break = ();
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
-            match e {
-                Expr::Function(f)
-                    if matches!(
-                        func_name(f).as_str(),
-                        "random"
-                            | "random_normal"
-                            | "gen_random_uuid"
-                            | "uuid_generate_v4"
-                            | "clock_timestamp"
-                            | "timeofday"
-                    ) =>
-                {
+            let Expr::Function(f) = e else {
+                return ControlFlow::Continue(());
+            };
+            let hit = match func_name(f).as_str() {
+                "random" | "random_normal" | "gen_random_uuid" | "uuid_generate_v4"
+                | "clock_timestamp" | "timeofday" => true,
+                "array_agg" | "string_agg" | "json_agg" | "jsonb_agg" | "json_object_agg"
+                | "xmlagg" => {
+                    let FunctionArguments::List(l) = &f.args else {
+                        return ControlFlow::Continue(());
+                    };
+                    let ordered = l
+                        .clauses
+                        .iter()
+                        .any(|c| matches!(c, FunctionArgumentClause::OrderBy(_)));
+                    let distinct = l.duplicate_treatment == Some(DuplicateTreatment::Distinct);
+                    !ordered && !distinct && f.over.is_none()
+                }
+                _ => false,
+            };
+            match hit {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            }
+        }
+        fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
+            match t {
+                TableFactor::Table {
+                    sample: Some(_), ..
+                } if !t.to_string().to_ascii_uppercase().contains("REPEATABLE") => {
                     ControlFlow::Break(())
                 }
                 _ => ControlFlow::Continue(()),

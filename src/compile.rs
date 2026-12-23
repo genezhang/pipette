@@ -20,6 +20,7 @@ use crate::day::{
 use crate::diag::{near, nearest, Diagnostic, Severity, Span};
 use crate::parser::{parse, AGGS};
 use crate::prove::{parse_time, Dec, Dom, Lit, VSet, Val};
+use crate::rerun::{self, Answer, Late, Pick};
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -73,11 +74,9 @@ pub struct Probe {
     /// case's span and message; no row, none found.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cases: Vec<ProbeCase>,
-    /// A cheaper query that asks nearly the same, run when the server refuses
-    /// `sql` or it takes too long (`partial_day` runs the query in another form,
-    /// and failing that counts rows).
+    /// `partial_day` reruns the program in another form: what is asked next.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub fallback: Option<String>,
+    pub rerun: Option<crate::rerun::Rerun>,
 }
 
 /// One finding of a probe with [`Probe::cases`].
@@ -156,7 +155,7 @@ pub fn compile(src: &str, cat: &Catalog, opts: &Options) -> Output {
         }
     };
     match &program.fork {
-        None => compile_program(&program, src, cat, opts, true, None),
+        None => compile_program(&program, src, cat, opts, true, &Form::default()),
         Some(f) => compile_fork(&program, f, src, cat, opts),
     }
 }
@@ -198,7 +197,7 @@ fn compile_fork(program: &Program, f: &Fork, src: &str, cat: &Catalog, opts: &Op
             },
             fork: None,
         };
-        let out = compile_program(&whole, src, cat, opts, true, None);
+        let out = compile_program(&whole, src, cat, opts, true, &Form::default());
         for d in out.diagnostics {
             push(d, &mut diagnostics);
         }
@@ -283,6 +282,15 @@ fn readings_mismatch(a: &[OutColumn], b: &[OutColumn]) -> Option<String> {
     None
 }
 
+/// What a form of the program that a data check compares it with changes.
+#[derive(Default)]
+struct Form {
+    /// The take whose tie-break this compilation reverses.
+    reversed_at: Option<Span>,
+    /// The comparisons with a computed midnight that take in its whole day.
+    whole_day: HashSet<Span>,
+}
+
 /// `variants`: also compile the forms of the program that data checks compare
 /// it with (`tie_changes_answer`); off when compiling such a form.
 fn compile_program(
@@ -291,8 +299,7 @@ fn compile_program(
     cat: &Catalog,
     opts: &Options,
     variants: bool,
-    // The take whose tie-break this compilation reverses.
-    reversed_at: Option<Span>,
+    form: &Form,
 ) -> Output {
     let mut cx = Cx {
         cat,
@@ -323,7 +330,10 @@ fn compile_program(
         int_div_cols: HashMap::new(),
         agg_aliases: Vec::new(),
         break_takes: Vec::new(),
-        reversed_at,
+        reversed_at: form.reversed_at,
+        whole_day: form.whole_day.clone(),
+        midnights: Vec::new(),
+        real_agg: false,
         parent_aggs: Vec::new(),
         parent_agg_cols: HashMap::new(),
         agg_null_cols: HashSet::new(),
@@ -418,7 +428,7 @@ fn compile_program(
     };
     let body = rel.block.render(&proj(&rel.cols, &names), "\n");
     let failed = cx.diags.iter().any(|d| d.severity == Severity::Error);
-    let columns = rel
+    let columns: Vec<OutColumn> = rel
         .cols
         .iter()
         .zip(&names)
@@ -442,6 +452,7 @@ fn compile_program(
                 probes.push(p);
             }
         }
+        probes.extend(midnight_probe(program, src, cat, opts, &cx, &columns));
     }
     Output {
         sql: if failed {
@@ -612,8 +623,11 @@ fn tie_variant_probe(
     let reversed = reversed?;
     // Reversed, the nulls of a nullable tie-break column go to the other end
     // too: otherwise both versions take the same null rows.
-    let reversed_at = (!rows_out).then_some(span);
-    let var_sql = compile_program(&variant, src, cat, opts, false, reversed_at).sql?;
+    let form = Form {
+        reversed_at: (!rows_out).then_some(span),
+        ..Form::default()
+    };
+    let var_sql = compile_program(&variant, src, cat, opts, false, &form).sql?;
     let text = src.get(span.0..span.1).unwrap_or("take");
     let head = text.find("ties:").map_or(text, |i| text[..i].trim_end());
     // Each version runs once (a CTE named twice is computed once); whole rows
@@ -694,8 +708,78 @@ fn tie_variant_probe(
         optional: true,
         all_null: None,
         cases: Vec::new(),
-        fallback: None,
+        rerun: None,
     })
+}
+
+/// Ranges that end on a computed midnight ([`Midnight`]): does the answer change
+/// when they take in its whole day? The program is compiled in that form too.
+fn midnight_probe(
+    program: &Program,
+    src: &str,
+    cat: &Catalog,
+    opts: &Options,
+    cx: &Cx,
+    columns: &[OutColumn],
+) -> Option<Probe> {
+    let (outs, ins): (Vec<&Midnight>, Vec<&Midnight>) = cx.midnights.iter().partition(|m| m.out);
+    // `x > m` is that moment, unless the same one ends a range; `not (x <= m)` is not.
+    let ins: Vec<Span> = ins
+        .iter()
+        .filter(|m| m.negated || outs.iter().any(|o| o.end == m.end))
+        .map(|m| m.span)
+        .collect();
+    let late: Vec<Late> = outs
+        .iter()
+        .map(|m| Late {
+            span: m.span,
+            text: src
+                .get(m.span.0..m.span.1)
+                .unwrap_or("this")
+                .trim()
+                .to_string(),
+            negated: m.negated,
+            day: m.day.clone(),
+            fixes: m.fixes.clone(),
+            gate: m.gate.clone(),
+            rows: m.rows.clone(),
+        })
+        .collect();
+    let form = |pick: Pick| {
+        let outs = outs.iter().enumerate().filter(|(i, _)| match pick {
+            Pick::None | Pick::Ins => false,
+            Pick::All | Pick::Outs => true,
+            Pick::AllBut(n) => *i != n,
+            Pick::Only(n) => *i == n,
+        });
+        let mut whole_day: HashSet<Span> = outs.map(|(_, m)| m.span).collect();
+        if matches!(pick, Pick::All | Pick::Ins | Pick::AllBut(_)) {
+            whole_day.extend(&ins);
+        }
+        let form = Form {
+            whole_day,
+            ..Form::default()
+        };
+        let sql = compile_program(program, src, cat, opts, false, &form).sql?;
+        Some(crate::sqlcheck::placed(&sql).0)
+    };
+    if late.is_empty() {
+        return None;
+    }
+    let (_, placed, unstable) = crate::sqlcheck::placed(&form(Pick::None)?);
+    let numbers = [Type::Num.name(), Type::Unknown.name()];
+    let maybe = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| numbers.contains(&c.ty.as_str()));
+    let count = columns.len() + usize::from(placed);
+    let answer = Answer {
+        columns: Some((count, maybe.map(|(i, _)| i).collect())),
+        unstable,
+        serial: cx.real_agg,
+    };
+    let why = "it ends on a timestamp that is a midnight, the start of its day";
+    rerun::probe(&late, !ins.is_empty(), &answer, why, true, &form)
 }
 
 // ---- relations ------------------------------------------------------------
@@ -1075,13 +1159,26 @@ struct DayEnd {
     name: String,
     /// `(table, condition)`: the day's rows in the table the timestamp is a
     /// column of, counted where the program's own rows cannot be.
-    table: Option<(String, String)>,
+    table: (String, String),
     /// The timestamp as written and the day, where that is known: a range that
     /// also starts on it is that day alone.
     ends: Option<(String, Day)>,
-    /// Not a note but a check (`partial_day`): the day is left out, because the
-    /// range ends on its midnight written as a timestamp. The fixes.
-    cut: Option<Vec<String>>,
+}
+
+/// A comparison with a timestamp that may be a midnight standing for its day
+/// (`date_trunc('month', d) + 1mo - 1d`, `d + term`), which is compared as the
+/// moment it is.
+struct Midnight {
+    span: Span,
+    /// It leaves out the rest of that day (`x <= m`, not `x > m`).
+    out: bool,
+    negated: bool,
+    /// The midnight, as SQL.
+    end: String,
+    day: String,
+    fixes: Vec<String>,
+    gate: Option<String>,
+    rows: Option<(String, String)>,
 }
 
 struct Ctx {
@@ -1189,6 +1286,11 @@ struct Cx<'a> {
     /// The take whose tie-break is reversed (a `tie_changes_answer` variant):
     /// its nullable break columns put nulls first.
     reversed_at: Option<Span>,
+    /// The comparisons compiled to take in the whole day of a computed midnight.
+    whole_day: HashSet<Span>,
+    midnights: Vec<Midnight>,
+    /// A `real` is aggregated.
+    real_agg: bool,
     /// Per-row aggregates over a to-one parent's to-many rows (`count(molecule.atom)`
     /// on a bond): span, and what it is.
     parent_aggs: Vec<(Span, String)>,
@@ -5172,16 +5274,14 @@ impl<'a> Cx<'a> {
             ),
             all_null: None,
             cases: Vec::new(),
-            fallback: None,
+            rerun: None,
         });
     }
 
     /// `placed_at between date '2025-01-01' and date '2025-02-01'` takes in all
     /// of 1 February, where some write it to mean January: noted when it does,
     /// with the rows of that day counted among `block`'s, or (`None`: inside a
-    /// sub-pipeline, in a join's condition) among the table's. With
-    /// [`DayEnd::cut`], the day is left out: the answer is withheld where rows
-    /// of `block` are, and where only the table's can be counted that is a note.
+    /// sub-pipeline, in a join's condition) among the table's.
     fn day_probe(&mut self, block: Option<&Block>, s: &Site) {
         let Some(day) = &s.day else { return };
         let text = self.src.get(s.span.0..s.span.1).unwrap_or("this").trim();
@@ -5193,36 +5293,11 @@ impl<'a> Cx<'a> {
                 ),
                 String::new(),
             ),
-            (None, Some((table, cond))) => (
+            (None, (table, cond)) => (
                 format!("SELECT COUNT(*) AS k FROM {} WHERE {cond}", qi(table)),
                 format!(" of ''{}''", table.replace('\'', "''")),
             ),
-            (None, None) => {
-                if let Some(fixes) = &day.cut {
-                    let d = Diagnostic::warning(
-                        "partial_day",
-                        s.span,
-                        format!("`{text}` ends on a timestamp, so if that is a midnight the rest of its day is left out (not counted here)"),
-                    )
-                    .fix_strings(fixes.clone());
-                    self.err(d);
-                }
-                return;
-            }
         };
-        if let Some(fixes) = day.cut.clone() {
-            let ends =
-                format!("`{text}` ends on a timestamp that is a midnight, the start of its day");
-            if block.is_some() {
-                let message = format!("k rows later on the last day are left out: {ends}");
-                self.probe("partial_day", "fail", s.span, message, fixes, count);
-            } else {
-                let message = format!("{ends}, so what is later that day is left out ({{hint}}); to say which is meant: {}", fixes.join("; "));
-                let sql = format!("SELECT x.k, NULL AS n, concat(x.k, CASE WHEN x.k = 1 THEN ' row' ELSE ' rows' END, '{of}') AS hint FROM ({count}) x");
-                self.probe("whole_day", "observe", s.span, message, vec![], sql);
-            }
-            return;
-        }
         let sql = format!(
             "SELECT x.k, NULL AS n, concat({}, ' (', x.k, CASE WHEN x.k = 1 THEN ' row' ELSE ' rows' END, '{of} on that day)') AS hint FROM ({count}) x",
             day.name
@@ -8617,9 +8692,8 @@ impl<'a> Cx<'a> {
             present: None,
             day: Some(DayEnd {
                 name,
-                table: Some((table, cond)),
+                table: (table, cond),
                 ends: day.map(|d| (self.text_of(xe), d)),
-                cut: None,
             }),
         });
     }
@@ -8653,25 +8727,30 @@ impl<'a> Cx<'a> {
         Some((table, CExpr::new(qi(&column), 7, x.ty)))
     }
 
-    /// `x <= m` or `x between lo and m`, `m` a timestamp that may be a midnight
-    /// standing for its day (`date_trunc('month', d) + 1mo - 1d`, `d + term`). It is
-    /// compared as the moment it is, so where it is a midnight the rest of that day is
-    /// left out: checked ([`Cx::day_probe`]). `now()` and a `timestamp` literal are
+    /// `x <= m`, `x > m` or `x [not] between lo and m`, `m` a [`Midnight`]: recorded
+    /// for [`midnight_probe`], and in the form of the program it compares with,
+    /// `c` is made to take in the whole day. `now()` and a `timestamp` literal are
     /// moments as written.
-    fn midnight_site(
+    #[allow(clippy::too_many_arguments)]
+    fn midnight(
         &mut self,
         rel: &Rel,
         span: Span,
         (xe, x): (&Expr, &CExpr),
         lo: Option<(&Expr, &CExpr)>,
         (me, m): (&Expr, &CExpr),
-        ctx: &mut Ctx,
+        upto: bool,
+        c: &mut CExpr,
     ) {
         let midnight =
             m.ty == Type::Timestamp && matches!(m.span, DaySpan::Midnight | DaySpan::Days);
+        // `x <= date_trunc('day', x)` asks whether `x` is a midnight.
+        let of_itself = matches!(&me.kind, ExprKind::Call { name, args }
+            if name.name == "date_trunc" && args.last().is_some_and(|a| self.text_of(a) == self.text_of(xe)));
         if !midnight
             || x.ty != Type::Timestamp
             || x.span == DaySpan::Days
+            || of_itself
             || (is_const(xe) && is_const(me))
         {
             return;
@@ -8686,21 +8765,42 @@ impl<'a> Cx<'a> {
                 "{from}{m4} = date_trunc('day', {m4}) AND {c} > {m4} AND {c} < {m4} + interval '1 days'"
             )
         };
-        let table = (is_const(me))
-            .then(|| self.table_column(rel, x))
-            .flatten()
-            .map(|(t, raw)| (t, rest(&raw, lo.filter(|(e, _)| is_const(e)))));
-        let text = |e: &Expr| self.src.get(e.span.0..e.span.1).unwrap_or("...").trim();
-        let (xt, mt) = (text(xe), text(me));
-        let from = lo.map_or(String::new(), |(e, _)| format!("{xt} >= {} and ", text(e)));
+        if self.whole_day.contains(&span) {
+            c.sql = match upto {
+                true => format!("({} OR ({}))", c.sql, rest(x, lo)),
+                false => format!("(({}) AND ({}) IS NOT TRUE)", c.sql, rest(x, lo)),
+            };
+            c.prec = 7;
+        }
+        let column = self.table_column(rel, x);
+        let gate = column.as_ref().map(|(t, raw)| {
+            format!(
+                "EXISTS (SELECT 1 FROM {} WHERE CAST({} AS time) <> TIME '00:00')",
+                qi(t),
+                raw.sql
+            )
+        });
+        let rows = column.filter(|_| is_const(me)).map(|(t, raw)| {
+            let cond = rest(&raw, lo.filter(|(e, _)| is_const(e)));
+            (
+                format!("SELECT COUNT(*) AS k FROM {} WHERE {cond}", qi(&t)),
+                format!(" of '{t}'"),
+            )
+        });
+        let (xt, mt) = (self.text_of(xe), self.text_of(me));
+        let from = lo.map_or(String::new(), |(e, _)| {
+            format!("{xt} >= {} and ", self.text_of(e))
+        });
         let stops = format!("`{from}{xt} < {mt}` stops before that day");
         let takes = format!("`{from}{xt} <= cast({mt} as date)` takes in all of it");
-        // `+ 1mo` is as a rule the first day not meant, `- 1d` the last that is.
-        let added = match &me.kind {
-            ExprKind::Binary(op, _, _) => *op == BinOp::Add,
-            ExprKind::Call { .. } => true,
-            _ => false,
-        };
+        // `+ 1mo` from a stated day is as a rule the first day not meant, and
+        // `- 1d` the last that is, as is the day something is due (`billed_on + term`).
+        let added = is_const(me)
+            && match &me.kind {
+                ExprKind::Binary(op, _, _) => *op == BinOp::Add,
+                ExprKind::Call { .. } => true,
+                _ => false,
+            };
         let mut fixes = if added {
             vec![stops, takes]
         } else {
@@ -8709,25 +8809,19 @@ impl<'a> Cx<'a> {
         fixes.push(format!(
             "or, if midnight itself is meant, say so: `cast({mt} as timestamp)`"
         ));
-        ctx.sites.push(Site {
-            span,
-            sql: format!("CASE WHEN {} THEN 1 ELSE 0 END", rest(x, lo)),
-            col: None,
-            effect: String::new(),
-            fixes: vec![],
-            observe: None,
-            case_else: None,
-            data: false,
-            agg: x.has_agg || m.has_agg,
-            default: false,
-            present: None,
-            day: Some(DayEnd {
-                name: String::new(),
-                table,
-                ends: None,
-                cut: Some(fixes),
-            }),
-        });
+        // An expression compiled twice is one comparison.
+        if self.midnights.iter().all(|m| m.span != span) {
+            self.midnights.push(Midnight {
+                span,
+                out: upto != self.negated,
+                negated: self.negated,
+                end: m.sql.clone(),
+                day: format!("the day `{mt}`"),
+                fixes,
+                gate,
+                rows,
+            });
+        }
     }
 
     /// The table column `c` is the value of, if it is one.
@@ -9261,23 +9355,17 @@ impl<'a> Cx<'a> {
                         }
                     }
                 }
-                let n2 = ctx.sites.len();
-                for (range, other) in [(n0..n1, &b), (n1..n2, &a)] {
-                    if other.has_agg || !matches!(op, BinOp::And | BinOp::Or) {
-                        continue;
-                    }
-                    for s in &mut ctx.sites[range] {
-                        // What a midnight leaves out is counted where the rest of the
-                        // condition does not settle the row, wherever it stands.
-                        let cut = s.day.as_ref().is_some_and(|d| d.cut.is_some());
-                        let kept = s.case_else.is_some() || s.day.is_some();
-                        if *op == BinOp::And && (cut || positive && kept) {
-                            s.sql = format!("CASE WHEN {} THEN {} ELSE 0 END", other.sql, s.sql);
-                        } else if *op == BinOp::Or && cut {
-                            s.sql = format!(
-                                "CASE WHEN ({}) IS TRUE THEN 0 ELSE {} END",
-                                other.sql, s.sql
-                            );
+                if *op == BinOp::And && positive {
+                    let n2 = ctx.sites.len();
+                    for (range, other) in [(n0..n1, &b), (n1..n2, &a)] {
+                        if other.has_agg {
+                            continue;
+                        }
+                        for s in &mut ctx.sites[range] {
+                            if s.case_else.is_some() || s.day.is_some() {
+                                s.sql =
+                                    format!("CASE WHEN {} THEN {} ELSE 0 END", other.sql, s.sql);
+                            }
                         }
                     }
                 }
@@ -9402,24 +9490,22 @@ impl<'a> Cx<'a> {
                                 });
                             }
                         }
-                        // `t <= d`, whichever side it is written on, or `not (t > d)`.
-                        let upto = match (op, self.negated) {
-                            (BinOp::Le, false) | (BinOp::Gt, true) => {
-                                Some(((&**l, &a), (&**r, &b)))
-                            }
-                            (BinOp::Ge, false) | (BinOp::Lt, true) => {
-                                Some(((&**r, &b), (&**l, &a)))
-                            }
+                        // `t <= d` or `t > d`, whichever side it is written on.
+                        let ends = match op {
+                            BinOp::Le | BinOp::Gt => Some(((&**l, &a), (&**r, &b))),
+                            BinOp::Ge | BinOp::Lt => Some(((&**r, &b), (&**l, &a))),
                             _ => None,
                         };
-                        if let Some((x, end)) = upto {
-                            if !self.negated {
+                        let upto = matches!(op, BinOp::Le | BinOp::Ge);
+                        let (sql, prec) = cmp_sql(*op, l, &a, r, &b);
+                        let mut c = CExpr::new(sql, prec, Type::Bool);
+                        if let Some((x, end)) = ends {
+                            if upto && !self.negated {
                                 self.day_end_site(rel, e.span, x, None, end, ctx);
                             }
-                            self.midnight_site(rel, e.span, x, None, end, ctx);
+                            self.midnight(rel, e.span, x, None, end, upto, &mut c);
                         }
-                        let (sql, prec) = cmp_sql(*op, l, &a, r, &b);
-                        CExpr::new(sql, prec, Type::Bool).with_parts(&[&a, &b])
+                        c.with_parts(&[&a, &b])
                     }
                     BinOp::Same => {
                         self.scalar_cmp(&a, &b, l.span, r.span);
@@ -9858,6 +9944,11 @@ impl<'a> Cx<'a> {
                 c.json_mixed = sub.cols[0].json_mixed.as_deref().cloned();
                 // `scalar(orders | ... | group : m = max(total))`: an aggregate's value.
                 c.agg_null = self.agg_null_cols.contains(&sub.cols[0].id);
+                c.span = self
+                    .day_spans
+                    .get(&sub.cols[0].id)
+                    .copied()
+                    .unwrap_or_default();
                 c
             }
             ExprKind::Case { arms, otherwise } => {
@@ -9919,7 +10010,7 @@ impl<'a> Cx<'a> {
                     let v = self.expr(rel, val, ctx);
                     let before = ty;
                     if !v.is_null_lit {
-                        spans.push((v.ty == Type::Date, v.span));
+                        spans.push((v.ty, v.span));
                     }
                     ty = either_type(ty, v.ty);
                     if branch_marks.is_none() {
@@ -9938,7 +10029,7 @@ impl<'a> Cx<'a> {
                     Some(o) => {
                         let v = self.expr(rel, o, ctx);
                         if !v.is_null_lit {
-                            spans.push((v.ty == Type::Date, v.span));
+                            spans.push((v.ty, v.span));
                         }
                         ty = either_type(ty, v.ty);
                         if branch_marks.is_none() {
@@ -10572,13 +10663,14 @@ impl<'a> Cx<'a> {
                     between_sql((&args[0], c), &lo, ends, false).0
                 });
             }
-            if !negated && !self.negated {
-                let (x, lo) = ((&args[0], &x), Some((&args[1], &lo)));
-                self.day_end_site(rel, e.span, x, lo, ends, ctx);
-                self.midnight_site(rel, e.span, x, lo, ends, ctx);
-            }
             let (sql, prec) = between_sql((&args[0], &x), &lo, ends, negated);
-            let mut c = CExpr::new(sql, prec, Type::Bool).with_parts(&[&x, &lo, &hi]);
+            let mut c = CExpr::new(sql, prec, Type::Bool);
+            let (at, from) = ((&args[0], &x), Some((&args[1], &lo)));
+            if !negated && !self.negated {
+                self.day_end_site(rel, e.span, at, from, ends, ctx);
+            }
+            self.midnight(rel, e.span, at, from, ends, !negated, &mut c);
+            let mut c = c.with_parts(&[&x, &lo, &hi]);
             c.values = None;
             return c;
         }
@@ -12427,8 +12519,11 @@ impl<'a> Cx<'a> {
             result_ty(a.as_ref().map(|a| a.ty).unwrap_or(Type::Int)),
         );
         out.has_agg = true;
-        if let ("min" | "max", Some(a)) = (f, &a) {
-            out.span = a.span;
+        if let Some(a) = &a {
+            self.real_agg |= self.single(rel, a);
+            if matches!(f, "min" | "max") {
+                out.span = a.span;
+            }
         }
         // A sample standard deviation or variance is null for a group of one row.
         if f != "count"
@@ -12944,10 +13039,10 @@ fn in_sql(xe: &Expr, x: &CExpr, list: &[Expr], items: &[CExpr], negated: bool) -
 
 /// What is known of one of these values, whichever it is.
 fn span_of_any(xs: &[&CExpr]) -> DaySpan {
-    let known: Vec<(bool, DaySpan)> = xs
+    let known: Vec<(Type, DaySpan)> = xs
         .iter()
         .filter(|x| !x.is_null_lit)
-        .map(|x| (x.ty == Type::Date, x.span))
+        .map(|x| (x.ty, x.span))
         .collect();
     either_span(&known)
 }

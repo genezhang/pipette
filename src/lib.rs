@@ -37,6 +37,7 @@ pub mod parser;
 #[cfg(feature = "runner")]
 pub mod pg;
 mod prove;
+mod rerun;
 pub mod run;
 mod sqlcheck;
 
