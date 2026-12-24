@@ -40,6 +40,9 @@ use crate::rerun::{self, Answer, Late, Pick};
 /// Check one PostgreSQL query against the catalog. The SQL is returned as it
 /// was given unless a static check refuses it.
 pub fn check_sql(src: &str, cat: &Catalog, opts: &Options) -> Output {
+    // SQL text reads what is stored, not a column's declared reading.
+    let stored = cat.as_stored();
+    let cat: &Catalog = &stored;
     let refuse = |d: Diagnostic| Output {
         sql: None,
         columns: Vec::new(),

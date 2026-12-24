@@ -132,6 +132,9 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   replaced where the server's reads otherwise (a `timestamp without time zone` that is now
   `timestamp with time zone`, a `numeric` now `real`; `int` for `integer` is kept). What it
   changes or cannot match goes to stderr. A catalog without structure reads as before.
+- The catalog gets the session's time zone (`"time_zone": "America/Los_Angeles"`), the zone
+  programs read times in today. `--merge` adds it to a file that has none and keeps a file's own.
+  See *Time zones* below.
 
 Limits: the catalog is read just before the snapshot opens, not inside it; `--max-rows`
 limits what is printed, not what the server sends. Library:
@@ -310,6 +313,43 @@ date, the comparison is by day, unlike SQL, which reads the date as its midnight
   (<pipeline>)`, which cast the timestamp, count it to its own day. Two infinities: `'infinity'` is not on or
   before the date `'infinity'`, and is both equal to it and after it. And the last date there is (5874897-12-31)
   has no next day: `<=` and `>` with a column that holds it stop with "date out of range".
+
+**Time zones** (`docs/design/time.md` TM-3). A catalog may name the zone the business's days
+begin in, and columns kept in another:
+
+```json
+{"time_zone": "America/Los_Angeles",
+ "tables": [{"name": "sale_order", "columns": [
+   {"name": "date_order", "type": "timestamp without time zone", "stored_in": "UTC"},
+   {"name": "paid_on", "type": "timestamp with time zone", "date_in": "UTC"}]}]}
+```
+
+- `time_zone`: every program, and every probe, runs with it as the session's zone, so its day,
+  month or `now` is that zone's whatever the server's or the connection's setting. A
+  `timestamp with time zone` needs nothing more. Outside a transaction (`begin` unset) the
+  connection's zone is put back afterwards. A zone the server does not know stops the run with
+  `error`.
+- `stored_in`: a `timestamp without time zone` whose clock times are another zone's (Odoo
+  keeps UTC). It is read as the moment it names, once, where the table is read: a filter, a
+  group, a cast or a shown value all see that moment, shown with its offset. It needs
+  `time_zone`. An order at 20:00 on 31 January in Los Angeles, stored as `2026-02-01 04:00`,
+  is January's.
+- `date_in`: a timestamp written as midnight in that zone for a date (a load that stores
+  dates as midnight UTC). It is read as that date, where without it Los Angeles would see the
+  afternoon before.
+- SQL text (`--lang sql`) runs with `time_zone` too, but reads what is stored: a model writing
+  SQL converts a `stored_in` column itself.
+- `describe` says which zone times are read in and that they are converted already.
+  `describe --lang sql` gives a model writing SQL the stored types instead, with the expression
+  that reads each such column (`read as: (so.date_order AT TIME ZONE 'UTC')`).
+- `compile --sql` prints the `SET TimeZone` the SQL needs before it. A library caller running
+  `Output.sql` itself sets the session's zone to `Catalog::time_zone` first.
+- A table with such a column is read through a subquery of all its catalog columns, so an index on
+  the stored column does not serve a filter on it, and a column the catalog lists but the server's
+  table lacks makes every query on that table an error (refresh the file with `--merge`).
+- `pipette catalog` says so on stderr when the session's zone is not a name a catalog can hold
+  (a POSIX zone such as `<+05>-05`). `--merge` drops `stored_in` from a column that has become
+  a `timestamp with time zone`.
 
 **A date moved by whole days, months or years is a date** (`d + 30d`, `date '2025-01-01' + 1mo - 1d`,
 `d + n * 1d` with a whole `n`), where PostgreSQL makes a timestamp of it. So it shows as `2025-03-02` and not

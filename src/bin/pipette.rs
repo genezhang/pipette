@@ -165,8 +165,22 @@ fn load_catalog(path: &str) -> Result<Catalog, String> {
 }
 
 /// The schema as a model reads it.
-fn describe(cat: &Catalog) -> String {
+/// `sql`: for a model writing SQL, which reads what is stored.
+fn describe(cat: &Catalog, sql: bool) -> String {
     let mut out = String::new();
+    // Made from the declaration, never written by hand: a person who wrote
+    // "stored in UTC" in prose would have the model convert a second time.
+    match (&cat.time_zone, sql) {
+        (Some(z), false) => out.push_str(&format!(
+            "Times are read in {z}, the business's time zone: a day or a month is {z}'s, \
+             and a column stored in another zone is converted already. Do not convert times.\n\n"
+        )),
+        (Some(z), true) => out.push_str(&format!(
+            "The session's time zone is {z}, the business's: a day or a month of a `timestamp with time zone` \
+             is {z}'s. A column marked \"read as\" below holds something else: use the expression given.\n\n"
+        )),
+        (None, _) => {}
+    }
     for t in &cat.tables {
         let key = if t.primary_key.is_empty() {
             String::new()
@@ -186,7 +200,11 @@ fn describe(cat: &Catalog) -> String {
                 ),
                 None => String::new(),
             };
-            out.push_str(&format!("  {} {}{null}{values}\n", c.name, c.ty.name()));
+            let (ty, read) = match (&c.read, sql) {
+                (Some(r), true) => (c.stored_ty, format!("  read as: {r}")),
+                _ => (c.ty, String::new()),
+            };
+            out.push_str(&format!("  {} {}{null}{values}{read}\n", c.name, ty.name()));
         }
         for r in cat.relationships_from(&t.name) {
             let on: Vec<String> = r
@@ -238,6 +256,10 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                 for d in &out.diagnostics {
                     eprintln!("{}", serde_json::to_string(d).unwrap_or_default());
                 }
+                // The SQL reads times in the session's zone (`docs/design/time.md` TM-3).
+                if let (Some(z), true) = (&catalog.time_zone, out.is_ok()) {
+                    println!("SET TimeZone TO '{}';", z.replace('\'', "''"));
+                }
                 if let Some(sql) = &out.sql {
                     println!("{sql}");
                 }
@@ -253,7 +275,10 @@ fn dispatch(a: &Args) -> Result<bool, String> {
         "describe" if a.catalog.is_some() => {
             print!(
                 "{}",
-                describe(&load_catalog(a.catalog.as_deref().unwrap_or_default())?)
+                describe(
+                    &load_catalog(a.catalog.as_deref().unwrap_or_default())?,
+                    a.sql_lang
+                )
             );
             Ok(true)
         }
@@ -285,6 +310,12 @@ fn dispatch(a: &Args) -> Result<bool, String> {
             };
             if a.command == "catalog" {
                 let live = read(&mut db)?;
+                if live.time_zone.is_none() {
+                    eprintln!(
+                        "pipette: the session's time zone is not a zone name a catalog can hold: \
+                         set \"time_zone\" by hand, or programs read times in each connection's zone"
+                    );
+                }
                 match &a.merge {
                     Some(path) => {
                         let text =
@@ -305,7 +336,7 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                 None => Catalog::from_def(read(&mut db)?)?,
             };
             if a.command == "describe" {
-                print!("{}", describe(&catalog));
+                print!("{}", describe(&catalog, a.sql_lang));
                 return Ok(true);
             }
             let mut ropts = pipette::RunOptions {

@@ -208,9 +208,9 @@ pub fn run(db: &mut dyn Database, src: &str, catalog: &Catalog, opts: &RunOption
         })
         .collect();
     let mut result = if out.fork.is_some() {
-        run_fork(db, out, opts)
+        run_fork(db, out, opts, catalog.time_zone.as_deref())
     } else {
-        run_output(db, out, opts, false)
+        run_output(db, out, opts, false, catalog.time_zone.as_deref())
     };
     if !matches!(result.status.as_str(), "rejected" | "error") {
         result.observations.extend(read_as);
@@ -236,12 +236,17 @@ fn empty(status: &str, out: &crate::compile::Output) -> RunOutput {
 }
 
 /// Open the snapshot and select the schema, run `f`, and roll back.
+/// With the catalog's `time_zone` (`docs/design/time.md` TM-3) as the
+/// session's, so that what a program reads of a moment (its day, its month, a
+/// local time compared with it) does not depend on the server or the connection.
 fn in_snapshot(
     db: &mut dyn Database,
     opts: &RunOptions,
+    zone: Option<&str>,
     f: &mut dyn FnMut(&mut dyn Database, bool) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut in_txn = false;
+    let mut restore = None;
     if let Some(begin) = &opts.begin {
         db.query(begin)
             .map_err(|e| format!("could not open a snapshot ({begin}): {e}"))?;
@@ -258,7 +263,31 @@ fn in_snapshot(
             .map_err(|e| format!("could not select schema '{s}': {e}")),
         None => Ok(()),
     }
+    .and_then(|()| {
+        let Some(z) = zone else { return Ok(()) };
+        if !in_txn {
+            // Outside a transaction the setting would outlast this program.
+            restore = db.query("SHOW TimeZone").ok().and_then(|r| {
+                r.rows
+                    .first()
+                    .and_then(|row| row.first().cloned().flatten())
+            });
+        }
+        db.query(&format!(
+            "SET {}TimeZone TO {}",
+            if in_txn { "LOCAL " } else { "" },
+            crate::compile::str_lit(z)
+        ))
+        .map(|_| ())
+        .map_err(|e| format!("the catalog's time_zone '{z}' is not one the server knows: {e}"))
+    })
     .and_then(|()| f(db, in_txn));
+    if let Some(old) = restore {
+        let _ = db.query(&format!(
+            "SET TimeZone TO {}",
+            crate::compile::str_lit(&old)
+        ));
+    }
     if in_txn {
         // Read-only work: nothing to keep. A failed rollback does not change the answer.
         let _ = db.query("ROLLBACK");
@@ -269,7 +298,12 @@ fn in_snapshot(
 /// Run every branch of a fork in one snapshot, each with its own probes; a
 /// branch that fails or errs withholds its own rows only. Readings' answers
 /// are then compared.
-fn run_fork(db: &mut dyn Database, out: crate::compile::Output, opts: &RunOptions) -> RunOutput {
+fn run_fork(
+    db: &mut dyn Database,
+    out: crate::compile::Output,
+    opts: &RunOptions,
+    zone: Option<&str>,
+) -> RunOutput {
     let mut result = empty("error", &out);
     let Some(fork) = &out.fork else {
         result.status = "rejected".to_string();
@@ -277,7 +311,7 @@ fn run_fork(db: &mut dyn Database, out: crate::compile::Output, opts: &RunOption
     };
     let mut full: Vec<Vec<Vec<Option<String>>>> = Vec::new();
     let mut branches: Vec<BranchResult> = Vec::new();
-    let outcome = in_snapshot(db, opts, &mut |db, in_txn| {
+    let outcome = in_snapshot(db, opts, zone, &mut |db, in_txn| {
         for b in &fork.branches {
             let one = crate::compile::Output {
                 sql: Some(b.sql.clone()),
@@ -565,6 +599,7 @@ pub fn run_sql(
         crate::sqlcheck::check_sql(src, catalog, &opts.compile),
         opts,
         true,
+        catalog.time_zone.as_deref(),
     )
 }
 
@@ -573,12 +608,13 @@ fn run_output(
     out: crate::compile::Output,
     opts: &RunOptions,
     sql_lang: bool,
+    zone: Option<&str>,
 ) -> RunOutput {
     let mut result = empty("rejected", &out);
     let Some(sql) = &out.sql else {
         return result;
     };
-    let outcome = in_snapshot(db, opts, &mut |db, in_txn| {
+    let outcome = in_snapshot(db, opts, zone, &mut |db, in_txn| {
         if sql_lang {
             // Text the model wrote: the server must read it as one statement
             // before any of it runs (the checker's own count can be fooled).
