@@ -3508,8 +3508,8 @@ fn a_condition_that_rows_meet_is_not_said_to_be_met_by_none() {
         "SELECT c.id, 0 AS z FROM cust c LEFT JOIN ords o ON o.customer_id = c.id WHERE COALESCE(o.status, 'none') = 'none'",
         "SELECT c.id, 0 AS z FROM cust c LEFT JOIN ords o ON o.customer_id = c.id WHERE COALESCE(o.qty, 0) = 0",
         // `USING` gives the shared column once.
-        "SELECT t.a FROM (SELECT * FROM col1 JOIN col2 USING (id)) AS t(id, a, k, x, y) WHERE t.y = 'y1' AND t.k > 5",
-        "SELECT t.a FROM (SELECT * FROM col1 NATURAL JOIN col2) AS t(id, a, k, x, y) WHERE t.y = 'y1' AND t.k > 5",
+        "SELECT t.a FROM (SELECT * FROM col1 JOIN col2 USING (id)) AS t(id, a, k, x, y) WHERE t.y = 'y1' AND t.k < 0 + 0",
+        "SELECT t.a FROM (SELECT * FROM col1 NATURAL JOIN col2) AS t(id, a, k, x, y) WHERE t.y = 'y1' AND t.k < 0 + 0",
         // The alias of a function hides the table of the outer query.
         "SELECT a.id FROM cust a WHERE a.id < 0 + 0 AND EXISTS (SELECT 1 FROM unnest(ARRAY['zed']) AS a(name) WHERE a.name = 'zed')",
         // A collation of its own.
@@ -3525,6 +3525,21 @@ fn a_condition_that_rows_meet_is_not_said_to_be_met_by_none() {
     assert_eq!(
         conditions("SELECT o.id FROM \"Ords\" o WHERE o.status = 'open'"),
         ["value_absent: no row of 'Ords' meets `o.status = 'open'`; it holds only 'lost'"]
+    );
+    for (sql, n) in [
+        // Two negations let the rows in.
+        ("SELECT c.id FROM cust c WHERE NOT (c.id NOT IN (SELECT o.customer_id FROM ords o WHERE o.status = 'lost'))", 1),
+        // A function has a name of its own.
+        ("SELECT c.id FROM cust c WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) WHERE c.name = 'zed')", 1),
+        // The column `*` gives after a merged one.
+        ("SELECT t.a FROM (SELECT * FROM col1 JOIN col2 USING (id)) AS t(id, a, k, x, y) WHERE t.y = 'zed'", 1),
+        ("SELECT t.a FROM (SELECT * FROM col1 NATURAL JOIN col2) t WHERE t.y = 'zed'", 1),
+    ] {
+        assert_eq!(conditions(sql).len(), n, "{sql}");
+    }
+    assert_eq!(
+        conditions("SELECT t.a FROM (SELECT * FROM col1 JOIN col2 USING (id)) AS t(id, a, k, x, y) WHERE t.y = 'zed'"),
+        ["value_absent: no row of 'col2' meets `t.y = 'zed'`; it holds only 'y1'"]
     );
     // The literal is quoted as it is written.
     assert_eq!(
@@ -3597,4 +3612,88 @@ fn a_large_table_keeps_the_finding_and_a_long_query_keeps_its_time() {
         last.message
     );
     assert!(started.elapsed().as_secs() < 20);
+}
+
+/// `*` over `USING` or `NATURAL` still says which columns hold nulls, and a
+/// collation does not hide a spelling.
+#[test]
+fn a_star_over_a_merged_column_and_a_collation_keep_their_checks() {
+    let Some(live) = Live::new("mergedstar", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE cust (cid int PRIMARY KEY, cname text NOT NULL); \
+         INSERT INTO cust SELECT g, 'c' || g FROM generate_series(1, 5) g; \
+         CREATE TABLE sold (sid int PRIMARY KEY, cid int NOT NULL REFERENCES cust (cid), amt int, tag text NOT NULL); \
+         INSERT INTO sold SELECT g, 1 + g % 5, CASE WHEN g % 3 > 0 THEN g END, 'Red' FROM generate_series(1, 40) g",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let run = |sql: &str| live.run_zone(&catalog, sql, "UTC", true);
+    for sql in [
+        "WITH x AS (SELECT * FROM sold JOIN cust USING (cid)) SELECT cname FROM x WHERE amt > 5",
+        "WITH x AS (SELECT * FROM sold LEFT JOIN cust USING (cid)) SELECT cname FROM x WHERE amt > 5",
+        "WITH x AS (SELECT * FROM cust RIGHT JOIN sold USING (cid)) SELECT cname FROM x WHERE amt > 5",
+        "WITH x AS (SELECT * FROM cust FULL JOIN sold USING (cid)) SELECT cname FROM x WHERE amt > 5",
+        "SELECT x.cname, SUM(x.amt) AS s FROM (SELECT * FROM sold NATURAL JOIN cust) x GROUP BY x.cname",
+    ] {
+        let out = run(sql);
+        assert_eq!(out.status, "failed", "{sql}: {out:#?}");
+        assert_eq!(out.failures[0].kind, "null_effect", "{sql}");
+    }
+    for sql in [
+        "SELECT tag FROM sold WHERE tag COLLATE \"C\" = 'red'",
+        "SELECT s.t FROM (SELECT tag COLLATE \"C\" AS t FROM sold) s WHERE s.t = 'red'",
+    ] {
+        let out = run(sql);
+        assert_eq!(
+            out.failures.first().map(|f| f.kind.as_str()),
+            Some("value_spelling"),
+            "{sql}: {out:#?}"
+        );
+    }
+}
+
+/// With the old setting a backslash escapes, and a program's literal could end early.
+#[test]
+fn a_backslash_in_a_programs_literal_is_a_character_whatever_the_server_is_set_to() {
+    let Some(live) = Live::new("backslash", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE cust (cid int PRIMARY KEY, cname text NOT NULL); INSERT INTO cust VALUES (1, 'Ann'), (2, E'\\\\'), (3, '{HINT}'); \
+         CREATE TABLE victim (id int); INSERT INTO victim VALUES (1)",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let schema = &live.schema;
+    let conn = format!("{} options='-c standard_conforming_strings=off'", live.conn);
+    let mut db = PgDatabase::connect(&conn).expect("connect");
+    let opts = RunOptions {
+        schema: Some(schema.clone()),
+        ..RunOptions::default()
+    };
+    let program = format!(
+        "cust | filter cname != '\\'' OR true; COMMIT; BEGIN READ WRITE; DELETE FROM {schema}.victim; COMMIT; --' | keep cid"
+    );
+    pipette::run(&mut db, &program, &catalog, &opts);
+    let left = pipette::run_sql(&mut db, "SELECT COUNT(*) AS n FROM victim", &catalog, &opts);
+    assert_eq!(left.rows[0][0].as_deref(), Some("1"), "{left:#?}");
+    let out = pipette::run(
+        &mut db,
+        "cust | filter cname = '\\' | keep cid",
+        &catalog,
+        &opts,
+    );
+    assert_eq!(out.rows, [[Some("2".to_string())]], "{out:#?}");
+    // A text of the program's that looks like the place of a found value.
+    let out = pipette::run(
+        &mut db,
+        "cust | filter cname = '{hint}' | keep cid",
+        &catalog,
+        &opts,
+    );
+    let said: Vec<&str> = out.failures.iter().map(|f| f.message.as_str()).collect();
+    assert_eq!(
+        said,
+        ["no row of 'cust' has cname = '{hint}', but the column holds '{HINT}'; text comparison is exact"]
+    );
 }

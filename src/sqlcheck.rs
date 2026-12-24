@@ -106,9 +106,9 @@ pub fn check_sql(src: &str, cat: &Catalog, opts: &Options) -> Output {
             ))
         }
     };
-    if !renders_as_written(src) {
+    if !renders_as_written(src) || !reprints(q) {
         return pass(
-            "not checked: a text literal or a quoted name holds quotes the checker cannot copy into a query of its own; it runs as written".to_string(),
+            "not checked: the checker cannot copy this SQL into a query of its own (a literal or a quoted name with a quote after a backslash or two side by side, or two signs in a row); it runs as written".to_string(),
         );
     }
     let mut ck = Ck::new(src, cat, opts);
@@ -152,11 +152,24 @@ fn renders_as_written(src: &str) -> bool {
                 span: sqlparser::tokenizer::Span::empty(),
             }
             .to_string(),
-            // Kinds PostgreSQL has no use for, or that hold only digits.
+            // Comments are not printed, and a bit string holds no quote.
+            Token::Whitespace(_) => return true,
+            Token::SingleQuotedByteStringLiteral(v) | Token::HexStringLiteral(v) => {
+                return !v.contains('\'')
+            }
+            // Kinds PostgreSQL has no use for.
             t => return !t.to_string().contains('\''),
         };
         read(&printed).is_ok_and(|back| back.as_slice() == std::slice::from_ref(t))
     })
+}
+
+/// Whether the printed query reads back as the same query. Two signs in a row
+/// (`- -5`) are printed as `--5`, which starts a comment.
+fn reprints(q: &Query) -> bool {
+    let printed = q.to_string();
+    Parser::parse_sql(&PostgreSqlDialect {}, &printed)
+        .is_ok_and(|back| matches!(back.as_slice(), [b] if b.to_string() == printed))
 }
 
 /// Whether a query writes: `SELECT ... INTO` (which creates a table) or a
@@ -337,6 +350,8 @@ struct OCol {
     nullable: bool,
     /// The catalog table and column the value is read from.
     base: Option<(String, String)>,
+    /// Given a collation other than its column's.
+    collated: bool,
     values: Option<Vec<String>>,
     single: bool,
     /// `ROW_NUMBER() OVER (PARTITION BY p ...)`: the output columns that are
@@ -514,6 +529,7 @@ struct Ex {
     opaque: bool,
     col: Option<ColKey>,
     base: Option<(String, String)>,
+    collated: bool,
     values: Option<Vec<String>>,
     single: bool,
     str_lit: Option<String>,
@@ -540,6 +556,7 @@ impl Ex {
             opaque: false,
             col: None,
             base: None,
+            collated: false,
             values: None,
             single: false,
             str_lit: None,
@@ -1005,6 +1022,7 @@ fn table_shape(t: &Table) -> Shape {
                     ty: c.ty,
                     nullable: c.nullable,
                     base: Some((t.name.clone(), c.name.clone())),
+                    collated: false,
                     values: c.values.clone(),
                     single: c.single,
                     rn_part: None,
@@ -1658,6 +1676,12 @@ impl<'a> Ck<'a> {
                 self.unresolved = true;
                 // Its name hides an enclosing query's.
                 let alias = match f {
+                    TableFactor::Table {
+                        name, alias: None, ..
+                    } => {
+                        let last = name.0.last().and_then(|p| p.as_ident());
+                        return unknown(last.map_or(String::new(), |i| i.value.clone()));
+                    }
                     TableFactor::Table { alias, .. }
                     | TableFactor::Derived { alias, .. }
                     | TableFactor::TableFunction { alias, .. }
@@ -1948,17 +1972,7 @@ impl<'a> Ck<'a> {
                     outs.push((name, ex));
                 }
                 SelectItem::Wildcard(_) => {
-                    // `USING` and `NATURAL` give a shared column once, first.
-                    let merged = s.from.iter().flat_map(|t| &t.joins).any(|j| {
-                        matches!(
-                            join_on(&j.join_operator),
-                            Some(JoinConstraint::Using(_) | JoinConstraint::Natural)
-                        )
-                    });
-                    cols_known &= !merged;
-                    for i in 0..self.scope_ref().ents.len() {
-                        cols_known &= self.expand(level, i, &mut outs);
-                    }
+                    cols_known &= self.star(level, s, &mut outs);
                 }
                 SelectItem::QualifiedWildcard(
                     SelectItemQualifiedWildcardKind::ObjectName(n),
@@ -2081,12 +2095,65 @@ impl<'a> Ck<'a> {
             x.nullable = nullable;
             x.col = Some(key);
             x.base = c.base.clone();
+            x.collated = c.collated;
             x.values = c.values.clone();
             x.single = c.single;
             x.span = c.span;
             outs.push((c.name.clone(), x));
         }
         true
+    }
+
+    /// The columns of `*`, in order: a join by `USING` or `NATURAL` gives each
+    /// shared column once, before the others.
+    fn star(&self, level: usize, s: &Select, outs: &mut Vec<(String, Ex)>) -> bool {
+        let mut known = true;
+        let mut i = 0;
+        for twj in &s.from {
+            let mut left = Vec::new();
+            known &= self.expand(level, i, &mut left);
+            i += 1;
+            for j in &twj.joins {
+                let mut right = Vec::new();
+                known &= self.expand(level, i, &mut right);
+                i += 1;
+                let shared: Vec<String> = match join_on(&j.join_operator) {
+                    Some(JoinConstraint::Using(cols)) => {
+                        let ids = cols.iter().filter_map(|c| c.0.last()?.as_ident());
+                        ids.filter_map(|id| {
+                            let hit = left.iter().find(|(n, _)| name_eq(id, n));
+                            hit.map(|(n, _)| n.clone())
+                        })
+                        .collect()
+                    }
+                    Some(JoinConstraint::Natural) => left
+                        .iter()
+                        .filter(|(n, _)| right.iter().any(|(m, _)| m == n))
+                        .map(|(n, _)| n.clone())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let full = matches!(j.join_operator, JoinOperator::FullOuter(_));
+                let from_right = matches!(
+                    j.join_operator,
+                    JoinOperator::Right(_) | JoinOperator::RightOuter(_)
+                );
+                let mut merged = Vec::new();
+                for n in &shared {
+                    let side = if from_right { &right } else { &left };
+                    if let Some((_, x)) = side.iter().find(|(m, _)| m == n) {
+                        // In a full join it is the side that has the row.
+                        let x = if full { Ex::of(x.ty) } else { x.clone() };
+                        merged.push((n.clone(), x));
+                    }
+                }
+                let rest = left.into_iter().chain(right);
+                merged.extend(rest.filter(|(n, _)| !shared.contains(n)));
+                left = merged;
+            }
+            outs.extend(left);
+        }
+        known && i == self.scopes[level].ents.len()
     }
 
     /// An ORDER BY or GROUP BY item that names a select item by position or by
@@ -2140,6 +2207,7 @@ impl<'a> Ck<'a> {
                 } else {
                     None
                 },
+                collated: x.collated,
                 values: x.values.clone(),
                 single: x.single,
                 rn_part: None,
@@ -2611,6 +2679,7 @@ impl<'a> Ck<'a> {
             x.ents.insert((level, i));
         }
         x.base = col.base;
+        x.collated = col.collated;
         x.values = col.values;
         x.single = col.single;
         x.span = col.span;
@@ -2732,7 +2801,7 @@ impl<'a> Ck<'a> {
             } => {
                 let a = self.sub_ex(expr, cx, false);
                 self.site(cx, expr, &a, cmp_fixes(&expr.to_string()));
-                let barred = usize::from(*negated || cx.negated);
+                let barred = usize::from(*negated != cx.negated);
                 self.barred += barred;
                 let (shape, correlated) = self.sub(
                     subquery,
@@ -2838,6 +2907,8 @@ impl<'a> Ck<'a> {
                 let a = self.sub_ex(expr, cx, false);
                 let mut r = Ex::strict(a.ty, &[&a]);
                 r.col = a.col;
+                r.base = a.base;
+                r.collated = true;
                 r
             }
             Expr::AtTimeZone {
@@ -2861,7 +2932,7 @@ impl<'a> Ck<'a> {
                 ..
             } => self.case(operand.as_deref(), conditions, else_result.as_deref(), cx),
             Expr::Exists { subquery, negated } => {
-                let barred = usize::from(*negated || cx.negated);
+                let barred = usize::from(*negated != cx.negated);
                 self.barred += barred;
                 self.sub(
                     subquery,
@@ -5013,7 +5084,7 @@ impl<'a> Ck<'a> {
         let Some((_, _, col)) = self.lookup(path) else {
             return;
         };
-        let Some((table, column)) = col.base else {
+        let Some((table, column)) = col.base.filter(|_| !col.collated) else {
             return;
         };
         if self

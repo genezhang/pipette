@@ -38,6 +38,10 @@ impl PgDatabase {
         // server without the setting keeps the snapshot as the only guard.
         let _ = runtime
             .block_on(client.simple_query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"));
+        // The queries sent here quote text the standard way: a backslash in a
+        // literal is a character. With the server's old setting it is not, and a
+        // literal could end elsewhere than where it was written to.
+        let _ = runtime.block_on(client.simple_query("SET standard_conforming_strings = on"));
         Ok(PgDatabase { runtime, client })
     }
 }

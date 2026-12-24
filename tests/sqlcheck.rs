@@ -1439,3 +1439,27 @@ fn a_literal_the_checker_cannot_copy_is_left_unchecked() {
         "SELECT discount AS \"a \"\"b\" FROM orders WHERE discount > 1"
     ));
 }
+
+#[test]
+fn a_comment_does_not_switch_the_checks_off_and_two_signs_do() {
+    let kinds = |sql: &str| {
+        let out = check(sql);
+        let unchecked = out.diagnostics.iter().any(|d| d.kind == "unchecked");
+        (unchecked, out.probes.len())
+    };
+    let plain = kinds("SELECT id FROM orders WHERE discount > 1");
+    assert!(!plain.0 && plain.1 > 0);
+    for sql in [
+        "-- the customer's discount\nSELECT id FROM orders WHERE discount > 1",
+        "SELECT id /* it's \\' fine */ FROM orders WHERE discount > 1 -- isn't it",
+        "SELECT id FROM orders WHERE discount > 1 AND id::text <> X'1F'::text AND id::text <> B'10'::text",
+    ] {
+        assert_eq!(kinds(sql), plain, "{sql}");
+    }
+    // Printed as `--5`, which would start a comment inside a probe.
+    assert_eq!(
+        kinds("SELECT id FROM orders WHERE discount > - -5"),
+        (true, 0)
+    );
+    assert!(!kinds("SELECT id FROM orders WHERE discount > -(-5)").0);
+}

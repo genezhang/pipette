@@ -842,7 +842,12 @@ fn execute(
             before.replace('\'', "''")
         ))?;
     }
-    let r = db.query(sql)?;
+    // SQL text was prepared above; a compiled program is now.
+    let r = if sql_lang {
+        db.query(sql)?
+    } else {
+        ask(db, sql)?
+    };
     result.row_count = r.rows.len();
     result.truncated = r.rows.len() > opts.max_rows;
     result.columns = if sql_lang {
@@ -1165,8 +1170,8 @@ fn rerun_probe(
     Ok(())
 }
 
-/// Run a probe's query, once the server has read it as one statement: the text
-/// is built from the program's, and nothing in it may end the statement and
+/// Run a query built here, once the server has read it as one statement: it
+/// holds text of the program's, and nothing in it may end the statement and
 /// start another.
 fn ask(db: &mut dyn Database, sql: &str) -> Result<QueryResult, String> {
     db.prepare(sql)?;
