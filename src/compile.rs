@@ -3791,11 +3791,7 @@ impl<'a> Cx<'a> {
         };
         let t = t.clone();
         let alias = self.alias(qual);
-        let from = if alias == t.name {
-            qi(&t.name)
-        } else {
-            format!("{} AS {}", qi(&t.name), qi(&alias))
-        };
+        let from = t.from_sql(&alias);
         let mut cols = Vec::new();
         for c in &t.columns {
             let id = self.col_id();
@@ -5294,7 +5290,10 @@ impl<'a> Cx<'a> {
                 String::new(),
             ),
             (None, (table, cond)) => (
-                format!("SELECT COUNT(*) AS k FROM {} WHERE {cond}", qi(table)),
+                format!(
+                    "SELECT COUNT(*) AS k FROM {} WHERE {cond}",
+                    self.table_sql(table)
+                ),
                 format!(" of ''{}''", table.replace('\'', "''")),
             ),
         };
@@ -5800,12 +5799,14 @@ impl<'a> Cx<'a> {
                 .into_iter()
                 .map(|(l, tc)| format!("{l} = {}.{}", qi(&alias), qi(&tc)))
                 .collect();
-            rel.block.joins.push(format!(
-                "LEFT JOIN {} AS {} ON {}",
-                qi(&hop.to),
-                qi(&alias),
-                on.join(" AND ")
-            ));
+            // A table with a column read another way is joined as its reading.
+            let target = match self.cat.table(&hop.to) {
+                Some(t) if t.columns.iter().any(|c| c.read.is_some()) => t.from_sql(&alias),
+                _ => format!("{} AS {}", qi(&hop.to), qi(&alias)),
+            };
+            rel.block
+                .joins
+                .push(format!("LEFT JOIN {target} ON {}", on.join(" AND ")));
             rel.block.navs.push((ent, key.clone(), alias.clone()));
             left = Some(alias);
         }
@@ -8621,7 +8622,7 @@ impl<'a> Cx<'a> {
         let sql = format!(
             "SELECT CASE WHEN COUNT({c}) > 0 THEN 1 ELSE 0 END AS k, NULL AS n, \
              concat(MIN({c}), ' to ', MAX({c}), '; the comparison alone holds for ', COUNT(*) FILTER (WHERE {cond}), ' of its ', COUNT(*), ' rows') AS hint FROM {}",
-            qi(&table)
+            self.table_sql(&table)
         );
         self.probe(
             "value_range",
@@ -8776,14 +8777,17 @@ impl<'a> Cx<'a> {
         let gate = column.as_ref().map(|(t, raw)| {
             format!(
                 "EXISTS (SELECT 1 FROM {} WHERE CAST({} AS time) <> TIME '00:00')",
-                qi(t),
+                self.table_sql(t),
                 raw.sql
             )
         });
         let rows = column.filter(|_| is_const(me)).map(|(t, raw)| {
             let cond = rest(&raw, lo.filter(|(e, _)| is_const(e)));
             (
-                format!("SELECT COUNT(*) AS k FROM {} WHERE {cond}", qi(&t)),
+                format!(
+                    "SELECT COUNT(*) AS k FROM {} WHERE {cond}",
+                    self.table_sql(&t)
+                ),
                 format!(" of '{t}'"),
             )
         });
@@ -8822,6 +8826,13 @@ impl<'a> Cx<'a> {
                 rows,
             });
         }
+    }
+
+    /// A table as a program reads it, under its own name ([`Table::from_sql`]).
+    fn table_sql(&self, table: &str) -> String {
+        self.cat
+            .table(table)
+            .map_or_else(|| qi(table), |t| t.from_sql(&t.name))
     }
 
     /// The table column `c` is the value of, if it is one.

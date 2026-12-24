@@ -167,6 +167,14 @@ fn load_catalog(path: &str) -> Result<Catalog, String> {
 /// The schema as a model reads it.
 fn describe(cat: &Catalog) -> String {
     let mut out = String::new();
+    // Made from the declaration, never written by hand: a person who wrote
+    // "stored in UTC" in prose would have the model convert a second time.
+    if let Some(z) = &cat.time_zone {
+        out.push_str(&format!(
+            "Times are read in {z}, the business's time zone: a day or a month is {z}'s, \
+             and a column stored in another zone is converted already. Do not convert times.\n\n"
+        ));
+    }
     for t in &cat.tables {
         let key = if t.primary_key.is_empty() {
             String::new()
@@ -237,6 +245,10 @@ fn dispatch(a: &Args) -> Result<bool, String> {
             if a.sql_only {
                 for d in &out.diagnostics {
                     eprintln!("{}", serde_json::to_string(d).unwrap_or_default());
+                }
+                // The SQL reads times in the session's zone (`docs/design/time.md` TM-3).
+                if let (Some(z), true) = (&catalog.time_zone, out.is_ok()) {
+                    println!("SET TimeZone TO '{}';", z.replace('\'', "''"));
                 }
                 if let Some(sql) = &out.sql {
                     println!("{sql}");

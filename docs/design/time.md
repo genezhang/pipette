@@ -111,6 +111,10 @@ when it does not say:
 
 ### TM-3 One fixed time zone
 
+**Built (23 December 2026):** `time_zone`, `stored_in` and `date_in` as below. Not yet: `pipette catalog check`
+listing timestamps without a zone, `pipette catalog` suggesting `date_in`, and moving a conversion to a filter's
+edges for an index.
+
 ```json
 "time_zone": "America/Los_Angeles",
 "tables": [{"name": "sale_order", "columns": [{"name": "date_order", "stored_in": "UTC"}]}]
