@@ -339,10 +339,17 @@ begin in, and columns kept in another:
   afternoon before.
 - SQL text (`--lang sql`) runs with `time_zone` too, but reads what is stored: a model writing
   SQL converts a `stored_in` column itself.
-- `describe` says which zone times are read in and that they are converted already;
-  `compile --sql` prints the `SET TimeZone` the SQL needs before it.
-- A table with such a column is read through a subquery, so an index on the stored column does
-  not serve a filter on it.
+- `describe` says which zone times are read in and that they are converted already.
+  `describe --lang sql` gives a model writing SQL the stored types instead, with the expression
+  that reads each such column (`read as: (so.date_order AT TIME ZONE 'UTC')`).
+- `compile --sql` prints the `SET TimeZone` the SQL needs before it. A library caller running
+  `Output.sql` itself sets the session's zone to `Catalog::time_zone` first.
+- A table with such a column is read through a subquery of all its catalog columns, so an index on
+  the stored column does not serve a filter on it, and a column the catalog lists but the server's
+  table lacks makes every query on that table an error (refresh the file with `--merge`).
+- `pipette catalog` says so on stderr when the session's zone is not a name a catalog can hold
+  (a POSIX zone such as `<+05>-05`). `--merge` drops `stored_in` from a column that has become
+  a `timestamp with time zone`.
 
 **A date moved by whole days, months or years is a date** (`d + 30d`, `date '2025-01-01' + 1mo - 1d`,
 `d + n * 1d` with a whole `n`), where PostgreSQL makes a timestamp of it. So it shows as `2025-03-02` and not

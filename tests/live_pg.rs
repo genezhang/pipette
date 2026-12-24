@@ -2968,8 +2968,9 @@ fn a_test_for_midnight_and_a_lateral_query() {
 /// a load that writes dates as midnight UTC (`docs/design/time.md` TM-3).
 const ZONED: &str = "
 CREATE TABLE so (id int PRIMARY KEY, amount numeric NOT NULL, date_order timestamp NOT NULL,
-                 billed timestamptz NOT NULL, paid_on timestamptz NOT NULL);
-CREATE TABLE sol (id int PRIMARY KEY, so_id int NOT NULL REFERENCES so(id), qty int NOT NULL);
+                 billed timestamptz NOT NULL, paid_on timestamptz NOT NULL, note text);
+CREATE TABLE sol (id int PRIMARY KEY, so_id int NOT NULL REFERENCES so(id), qty int NOT NULL,
+                  shipped timestamp NOT NULL DEFAULT '2026-01-20 10:00');
 INSERT INTO so VALUES
   (1, 10, '2026-01-15 12:00', '2026-01-15 12:00+00', '2026-01-31 00:00+00'),
   -- 20:00 on 31 January in Los Angeles, 04:00 on 1 February in UTC
@@ -3043,6 +3044,32 @@ fn times_are_read_in_the_catalogs_zone() {
         assert_eq!(out.rows[0], [Some("2".into())], "{conn}: {out:#?}");
     }
 
+    // A probe reads the table as the program does: of the rows on 1 February in
+    // Los Angeles, only order 3 (stored, the clock says 1 February for 2 and 3).
+    let through = "so | filter date_order between date '2026-01-01' and date '2026-02-01' | group : n = count()";
+    let out = live.run_zone(&declared, through, "UTC", false);
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let seen: Vec<_> = out
+        .observations
+        .iter()
+        .filter(|o| o.kind == "whole_day")
+        .map(|o| o.rows)
+        .collect();
+    assert_eq!(seen, [1], "{out:#?}");
+    // In a sub-pipeline the probe reads the table itself.
+    let inner =
+        "sol | filter has(so | filter date_order between date '2026-01-01' and date '2026-02-01') \
+                 | group : n = count()";
+    let out = live.run_zone(&declared, inner, "UTC", false);
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let seen: Vec<_> = out
+        .observations
+        .iter()
+        .filter(|o| o.kind == "whole_day")
+        .map(|o| o.rows)
+        .collect();
+    assert_eq!(seen, [1], "{out:#?}");
+
     // A date written as midnight UTC is that date, not the afternoon before.
     let paid = "so | filter paid_on >= date '2026-02-01' | group : n = count()";
     assert_eq!(
@@ -3064,6 +3091,30 @@ fn times_are_read_in_the_catalogs_zone() {
         out.rows[0],
         [Some("America/Los_Angeles".into()), Some("1".into())]
     );
+
+    // A column the catalog lists and the server's table lacks is an error, not
+    // the column of the same name in an enclosing query.
+    let mut def = serde_json::to_value(live.read_catalog()).expect("json");
+    def["time_zone"] = "America/Los_Angeles".into();
+    for t in def["tables"].as_array_mut().expect("tables") {
+        if t["name"] == "sol" {
+            let cols = t["columns"].as_array_mut().expect("columns");
+            cols.push(serde_json::json!({"name": "note", "type": "text"}));
+            for c in cols.iter_mut() {
+                if c["name"] == "shipped" {
+                    c["stored_in"] = "UTC".into();
+                }
+            }
+        }
+    }
+    let stale = Catalog::from_def(serde_json::from_value(def).expect("def")).expect("catalog");
+    let out = live.run_zone(
+        &stale,
+        "so | filter has(sol | filter note = 'a') | keep id",
+        "UTC",
+        false,
+    );
+    assert_eq!(out.status, "error", "{out:#?}");
 
     // A zone the server does not know stops the run and says why.
     let bad = zoned_catalog(&live, Some("Mars/Olympus"), true);
@@ -3095,8 +3146,19 @@ fn outside_a_transaction_the_connections_zone_is_put_back() {
         begin: None,
         ..RunOptions::default()
     };
-    let out = run(&mut db, "so | group : n = count()", &declared, &opts);
+    // Read in Los Angeles while it runs: order 1's moment shows with its offset there.
+    let out = run(
+        &mut db,
+        "so | filter id = 1 | keep billed",
+        &declared,
+        &opts,
+    );
     assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows[0][0].as_deref(),
+        Some("2026-01-15 04:00:00-08"),
+        "{out:#?}"
+    );
     let r = db.query("SHOW TimeZone").expect("show");
     assert_eq!(r.rows[0][0].as_deref(), Some("Asia/Tokyo"));
 }

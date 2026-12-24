@@ -2049,8 +2049,8 @@ fn a_column_stored_in_another_zone_is_read_once_as_a_moment() {
     let sql = out.sql.expect("sql").replace('\n', " ");
     assert!(
         sql.contains(
-            "FROM (SELECT id, amount, (date_order AT TIME ZONE 'UTC') AS date_order, \
-             CAST((paid_on AT TIME ZONE 'UTC') AS date) AS paid_on FROM so) AS so \
+            "FROM (SELECT so.id, so.amount, (so.date_order AT TIME ZONE 'UTC') AS date_order, \
+             CAST((so.paid_on AT TIME ZONE 'UTC') AS date) AS paid_on FROM so) AS so \
              WHERE so.date_order < DATE '2026-02-01'"
         ),
         "{sql}"
@@ -2100,4 +2100,62 @@ fn zone_declarations_are_checked_when_the_catalog_loads() {
         .contains("needs the catalog's time_zone"));
     let bad = Catalog::from_json(r#"{"time_zone": "", "tables": []}"#);
     assert!(bad.is_err());
+}
+
+#[test]
+fn a_date_in_a_plain_timestamp_is_its_clock_date() {
+    // `timestamp` is PostgreSQL's without time zone, though it does not say so.
+    for ty in ["timestamp", "timestamp without time zone", "timestamp(3)"] {
+        let cat = zoned(&format!(
+            r#", {{"name": "due", "type": "{ty}", "date_in": "UTC"}}"#
+        ))
+        .expect("catalog");
+        let out = compile("so | keep due", &cat, &Options::default());
+        let sql = out.sql.expect("sql");
+        assert!(sql.contains("CAST(so.due AS date) AS due"), "{ty}: {sql}");
+    }
+}
+
+#[test]
+fn a_refreshed_catalog_keeps_its_zone_and_drops_a_zone_a_moment_does_not_need() {
+    use pipette::catalog::{merge_from_server, CatalogDef};
+    let live = |zone: &str, ty: &str| -> CatalogDef {
+        serde_json::from_value(serde_json::json!({"time_zone": zone, "tables": [
+            {"name": "so", "columns": [{"name": "date_order", "type": ty}]}]}))
+        .expect("def")
+    };
+    let file = |zone: Option<&str>| {
+        let mut f = serde_json::json!({"tables": [{"name": "so", "columns": [
+            {"name": "date_order", "type": "timestamp without time zone", "stored_in": "UTC"}]}]});
+        if let Some(z) = zone {
+            f["time_zone"] = z.into();
+        }
+        f
+    };
+    // A file made before there was a zone gets the server's.
+    let mut f = file(None);
+    let notes = merge_from_server(&mut f, &live("Europe/Paris", "timestamp without time zone"));
+    assert_eq!(f["time_zone"], "Europe/Paris");
+    assert!(notes.iter().any(|n| n.contains("time_zone")), "{notes:?}");
+    // A file's own zone stays, with a note when the server's differs.
+    let mut f = file(Some("America/Los_Angeles"));
+    let notes = merge_from_server(&mut f, &live("Europe/Paris", "timestamp without time zone"));
+    assert_eq!(f["time_zone"], "America/Los_Angeles");
+    assert!(
+        notes.iter().any(|n| n.contains("the file's is kept")),
+        "{notes:?}"
+    );
+    let mut f = file(Some("Europe/Paris"));
+    assert!(
+        merge_from_server(&mut f, &live("Europe/Paris", "timestamp without time zone")).is_empty()
+    );
+    // A column that now holds moments loses `stored_in`, and the file still loads.
+    let mut f = file(Some("America/Los_Angeles"));
+    let notes = merge_from_server(&mut f, &live("Europe/Paris", "timestamp with time zone"));
+    assert!(f["tables"][0]["columns"][0].get("stored_in").is_none());
+    assert!(
+        notes.iter().any(|n| n.contains("stored_in removed")),
+        "{notes:?}"
+    );
+    Catalog::from_json(&f.to_string()).expect("loads");
 }

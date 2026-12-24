@@ -282,8 +282,20 @@ fn zone_reading(
     zoned: bool,
     time_zone: Option<&str>,
 ) -> Result<(Option<String>, Type, bool), String> {
+    // Read as declared below, from the type's spelling (`with_zone`); `zoned`
+    // is what a column without a declaration keeps.
     let at = |what: &str| format!("catalog: column '{table}.{}': {what}", c.name);
-    let col = crate::compile::qi(&c.name);
+    // Qualified: inside a correlated subquery a name the table lacks would
+    // otherwise be an outer table's column.
+    let col = format!(
+        "{}.{}",
+        crate::compile::qi(table),
+        crate::compile::qi(&c.name)
+    );
+    // As the type is spelled: `zoned` also counts a bare `timestamp`, which
+    // PostgreSQL reads as without time zone.
+    let l = c.ty.to_lowercase();
+    let with_zone = l.contains("timestamptz") || l.contains(" with time zone");
     match (&c.stored_in, &c.date_in) {
         (None, None) => Ok((None, ty, zoned)),
         (Some(_), Some(_)) => Err(at(
@@ -291,10 +303,7 @@ fn zone_reading(
         )),
         (Some(z), None) => {
             check_zone(z).map_err(|e| at(&format!("stored_in: {e}")))?;
-            // "timestamp" is PostgreSQL's without time zone; `zoned` is
-            // cautious about a type that does not say so.
-            let l = c.ty.to_lowercase();
-            if ty != Type::Timestamp || l.contains("timestamptz") || l.contains(" with time zone") {
+            if ty != Type::Timestamp || with_zone {
                 return Err(at(&format!(
                     "stored_in is for a `timestamp without time zone`, and this one is '{}' (a `timestamp with time zone` \
                      is a moment already)",
@@ -325,7 +334,7 @@ fn zone_reading(
             }
             // A clock time is its own date wherever it was written; a moment
             // is the date it has in the zone that wrote it.
-            let read = if zoned {
+            let read = if with_zone {
                 format!(
                     "CAST(({col} AT TIME ZONE {}) AS date)",
                     crate::compile::str_lit(z)
@@ -416,6 +425,15 @@ pub fn merge_from_server(file: &mut serde_json::Value, live: &CatalogDef) -> Vec
                     lc.ty
                 ));
                 obj.insert("type".to_string(), lc.ty.clone().into());
+                // A column that now holds moments is no longer kept in a zone.
+                let l = lc.ty.to_lowercase();
+                if (l.contains("timestamptz") || l.contains(" with time zone"))
+                    && obj.remove("stored_in").is_some()
+                {
+                    notes.push(format!(
+                        "column '{name}.{cname}': stored_in removed, since a `timestamp with time zone` is a moment already"
+                    ));
+                }
             }
             let det = obj
                 .get("deterministic")
@@ -516,7 +534,7 @@ impl Table {
             .iter()
             .map(|c| match &c.read {
                 Some(r) => format!("{r} AS {}", qi(&c.name)),
-                None => qi(&c.name),
+                None => format!("{name}.{}", qi(&c.name)),
             })
             .collect();
         format!("(SELECT {} FROM {name}) AS {}", cols.join(", "), qi(alias))
