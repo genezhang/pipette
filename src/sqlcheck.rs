@@ -388,6 +388,9 @@ struct Ent {
     maybe: bool,
     /// (column of this entity, other entity) for each join equality between them.
     eq: Vec<(String, usize)>,
+    /// The same whatever rows the join keeps: a row that has a row of the other
+    /// entity beside it has one that meets the equality.
+    beside: Vec<(String, usize)>,
 }
 
 struct Scope {
@@ -758,77 +761,40 @@ fn text_literal(e: &Expr) -> Option<&str> {
     }
 }
 
-/// The parts a sum adds up: `a - b` is two, a `CASE` as many as it has results.
-fn addends<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
-    match unparen(e) {
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Plus | BinaryOperator::Minus,
-            right,
-        } => {
-            addends(left, out);
-            addends(right, out);
+/// The tables one value reads. It is one per row of each in `of`; those only
+/// in `reads` are looked at (a test, a function not known) without that.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Term {
+    of: BTreeSet<usize>,
+    reads: BTreeSet<usize>,
+}
+
+impl Term {
+    fn with(&self, o: &Term) -> Term {
+        Term {
+            of: &self.of | &o.of,
+            reads: &self.reads | &o.reads,
         }
-        Expr::UnaryOp {
-            op: UnaryOperator::Minus | UnaryOperator::Plus,
-            expr,
-        }
-        | Expr::Cast { expr, .. } => addends(expr, out),
-        Expr::Case {
-            conditions,
-            else_result,
-            ..
-        } => {
-            for w in conditions {
-                addends(&w.result, out);
-            }
-            if let Some(x) = else_result {
-                addends(x, out);
-            }
-        }
-        x => out.push(x),
     }
 }
 
-/// `e` with its tests taken out: the columns left are the ones its value is
-/// made of, not the ones that only decide whether or which.
-fn value_of(e: &Expr) -> Expr {
-    let mut e = e.clone();
-    let yes = || Expr::Value(Value::Boolean(true).with_empty_span());
-    let _ = visit_expressions_mut(&mut e, |x| {
-        match x {
-            Expr::Case {
-                operand,
-                conditions,
-                ..
-            } => {
-                *operand = None;
-                for w in conditions {
-                    w.condition = yes();
-                }
-            }
-            Expr::IsNull(_)
-            | Expr::IsNotNull(_)
-            | Expr::InList { .. }
-            | Expr::InSubquery { .. }
-            | Expr::Between { .. }
-            | Expr::Like { .. }
-            | Expr::ILike { .. }
-            | Expr::BinaryOp {
-                op:
-                    BinaryOperator::Eq
-                    | BinaryOperator::NotEq
-                    | BinaryOperator::Lt
-                    | BinaryOperator::LtEq
-                    | BinaryOperator::Gt
-                    | BinaryOperator::GtEq,
-                ..
-            } => *x = yes(),
-            _ => {}
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    e
+/// Every pairing of two values' terms.
+fn pairs_of(a: &BTreeSet<Term>, b: &BTreeSet<Term>) -> BTreeSet<Term> {
+    a.iter()
+        .flat_map(|x| b.iter().map(move |y| x.with(y)))
+        .collect()
+}
+
+/// `0`, `false` or `null`: what a `CASE` gives for rows it leaves out.
+fn nothing(e: &Expr) -> bool {
+    match unparen(e) {
+        Expr::Value(v) => match &v.value {
+            Value::Number(n, _) => n.parse() == Ok(0.0),
+            Value::Boolean(b) => !b,
+            v => matches!(v, Value::Null),
+        },
+        _ => false,
+    }
 }
 
 fn conjuncts(e: &Expr) -> Vec<&Expr> {
@@ -1191,7 +1157,11 @@ struct Ck<'a> {
     unresolved: bool,
     spelled: HashSet<(String, String, String)>,
     /// Equalities beside which other rows come through (see `alternatives`).
-    optional: HashSet<String>,
+    optional: HashSet<(usize, usize)>,
+    /// The next `OR` is part of a chain already read.
+    in_or: bool,
+    /// Inside a condition that leaves out the rows that meet it.
+    denied: usize,
     /// The next query is a derived table's (its body select defers group-key probes).
     deriving: bool,
     /// The select being opened is a derived table's body.
@@ -1236,6 +1206,8 @@ impl<'a> Ck<'a> {
             unresolved: false,
             spelled: HashSet::new(),
             optional: HashSet::new(),
+            in_or: false,
+            denied: 0,
             late_days: Vec::new(),
             real_agg: false,
         }
@@ -1667,6 +1639,7 @@ impl<'a> Ck<'a> {
             by: BTreeSet::new(),
             maybe: true,
             eq: Vec::new(),
+            beside: Vec::new(),
         };
         match f {
             TableFactor::Table {
@@ -1728,6 +1701,7 @@ impl<'a> Ck<'a> {
                     null_ext: false,
                     by: BTreeSet::new(),
                     eq: Vec::new(),
+                    beside: Vec::new(),
                 }
             }
             TableFactor::Derived {
@@ -1766,6 +1740,7 @@ impl<'a> Ck<'a> {
                     null_ext: false,
                     by: BTreeSet::new(),
                     eq: Vec::new(),
+                    beside: Vec::new(),
                 }
             }
             _ => {
@@ -2581,6 +2556,8 @@ impl<'a> Ck<'a> {
         // removes that side's unmatched rows or fills them with nulls: not
         // the rows a join keeps whatever matches.
         for (e, lc, rc) in pairs {
+            ents[r].beside.push((rc.clone(), *e));
+            ents[*e].beside.push((lc.clone(), r));
             if !keep_right {
                 ents[r].eq.push((rc.clone(), *e));
             }
@@ -2688,21 +2665,28 @@ impl<'a> Ck<'a> {
     /// held column by column by a constant (WHERE, ON), by the GROUP BY, or by
     /// a join equality with an entity already in the set.
     fn determined(&self, ent: usize) -> BTreeSet<usize> {
+        self.pinned_by(ent, false)
+    }
+
+    /// [`Self::determined`], or, with `beside`, only for the rows that have a row
+    /// of `ent`: a value made of that row is null, and adds nothing, in the others.
+    fn pinned_by(&self, ent: usize, beside: bool) -> BTreeSet<usize> {
         let sel = self.sel_ref();
-        let scope = &self.scopes[sel.level];
+        let ents = &self.scopes[sel.level].ents;
         let mut d = BTreeSet::from([ent]);
+        // Those that have a row wherever `ent` has one: what an equality with
+        // such a row says holds even of a side the join keeps unmatched.
+        let mut real = BTreeSet::from([ent]);
         loop {
-            let before = d.len();
-            for y in 0..scope.ents.len() {
-                if d.contains(&y) {
-                    continue;
-                }
+            let before = (d.len(), real.len());
+            for y in 0..ents.len() {
                 let held = |c: &String| {
+                    let by = |links: &[(String, usize)], from: &BTreeSet<usize>| {
+                        links.iter().any(|(yc, x)| yc == c && from.contains(x))
+                    };
                     sel.fixed.contains(&(sel.level, y, c.clone()))
-                        || scope.ents[y]
-                            .eq
-                            .iter()
-                            .any(|(yc, x)| yc == c && d.contains(x))
+                        || by(&ents[y].eq, &d)
+                        || beside && by(&ents[y].beside, &(&d & &real))
                 };
                 if self
                     .uniques_of(y)
@@ -2711,8 +2695,14 @@ impl<'a> Ck<'a> {
                 {
                     d.insert(y);
                 }
+                if real
+                    .iter()
+                    .any(|x| ents[*x].eq.iter().any(|(_, o)| *o == y))
+                {
+                    real.insert(y);
+                }
             }
-            if d.len() == before {
+            if (d.len(), real.len()) == before {
                 return d;
             }
         }
@@ -2869,7 +2859,8 @@ impl<'a> Ck<'a> {
                 self.site(cx, expr, &a, cmp_fixes(&expr.to_string()));
                 let mut parts = vec![a.clone()];
                 // `status IN ('paid', 'done')`: the listed values still match.
-                let others = !negated
+                let leaves_out = *negated != cx.negated;
+                let others = !leaves_out
                     && list.iter().any(|x| {
                         let v = text_literal(x);
                         v.is_some_and(|v| a.values.iter().flatten().any(|k| k == v))
@@ -2886,7 +2877,8 @@ impl<'a> Ck<'a> {
                             .fixes(&["test it separately with `x IS NULL`"]),
                         );
                     }
-                    self.ground(&a, &v, self.span_of(item), others);
+                    let empty = leaves_out && v.str_lit.as_deref() == Some("");
+                    self.ground(&a, &v, self.span_of(item), others || empty);
                     if cx.positive {
                         self.spelling(&a, &v, self.span_of(item));
                     }
@@ -3095,11 +3087,16 @@ impl<'a> Ck<'a> {
                 Ex::strict(Type::Bool, &[&a, &b])
             }
             B::Or | B::Xor => {
-                if *op == B::Or {
+                let inner = std::mem::take(&mut self.in_or);
+                if *op == B::Or && !inner && !cx.negated {
                     self.alternatives(l, r);
                 }
+                let or = |x: &Expr| matches!(unparen(x), Expr::BinaryOp { op: B::Or, .. });
+                self.in_or = *op == B::Or && or(l);
                 let a = self.sub_ex(l, cx, false);
+                self.in_or = *op == B::Or && or(r);
                 let b = self.sub_ex(r, cx, false);
+                self.in_or = false;
                 self.bool_site(l, &a, cx);
                 self.bool_site(r, &b, cx);
                 Ex::strict(Type::Bool, &[&a, &b])
@@ -3108,8 +3105,17 @@ impl<'a> Ck<'a> {
                 // Only `=` keeps a subquery operand in a position where
                 // matching nothing empties the answer.
                 let pos = *op == B::Eq;
+                // `(x IN (...)) = false`
+                let no = |x: &Expr| match (unparen(x), op) {
+                    (Expr::Value(v), B::Eq) => v.value == Value::Boolean(false),
+                    (Expr::Value(v), B::NotEq) => v.value == Value::Boolean(true),
+                    _ => false,
+                };
+                let no = usize::from(no(l) || no(r));
+                self.denied += no;
                 let a = self.sub_ex(l, cx, pos);
                 let b = self.sub_ex(r, cx, pos);
+                self.denied -= no;
                 if a.null_lit || b.null_lit {
                     self.err(
                         Diagnostic::error(
@@ -3122,10 +3128,13 @@ impl<'a> Ck<'a> {
                 }
                 if matches!(op, B::Eq | B::NotEq) {
                     // `reason <> ''` leaves out nothing where no value is empty.
-                    let empty = |x: &Ex| *op == B::NotEq && x.str_lit.as_deref() == Some("");
-                    let other = self.optional.contains(&e.to_string());
-                    self.ground(&a, &b, self.span_of(r), other || empty(&b));
-                    self.ground(&b, &a, self.span_of(l), other || empty(&a));
+                    let leaves_out = (*op == B::NotEq) != cx.negated;
+                    let empty = |x: &Ex| leaves_out && x.str_lit.as_deref() == Some("");
+                    let (at_l, at_r) = (self.span_of(l), self.span_of(r));
+                    let other = |at| self.optional.contains(&at);
+                    let (l_ok, r_ok) = (other(at_l) || empty(&a), other(at_r) || empty(&b));
+                    self.ground(&a, &b, at_r, r_ok);
+                    self.ground(&b, &a, at_l, l_ok);
                     if cx.positive {
                         self.spelling(&a, &b, self.span_of(r));
                         self.spelling(&b, &a, self.span_of(l));
@@ -3247,8 +3256,18 @@ impl<'a> Ck<'a> {
             a
         });
         let mut results = Vec::new();
+        let last = otherwise.into_iter();
+        let something = conditions
+            .iter()
+            .map(|w| &w.result)
+            .chain(last)
+            .any(|x| !nothing(x));
         for w in conditions {
+            // `CASE WHEN x IN (...) THEN 0 ELSE total END`
+            let no = usize::from(something && nothing(&w.result));
+            self.denied += no;
             let c = self.sub_ex(&w.condition, cx, false);
+            self.denied -= no;
             match &subject {
                 Some(s) => self.ground(s, &c, self.span_of(&w.condition), false),
                 None => self.bool_site(&w.condition, &c, cx),
@@ -3579,28 +3598,133 @@ impl<'a> Ck<'a> {
         r
     }
 
-    /// The entities of this select a value is made of, and whether one of the
-    /// columns is a date or a time.
-    fn made_of(&self, level: usize, e: &Expr) -> (BTreeSet<usize>, bool) {
-        let mut ents = BTreeSet::new();
-        let mut time = false;
-        walk(&value_of(e), |x| {
-            let hit = col_path(x).and_then(|p| self.lookup(&p));
-            if let Some((_, i, col)) = hit.filter(|(l, ..)| *l == level) {
-                ents.insert(i);
-                time |= col.ty.is_temporal();
-            }
-        });
-        (ents, time)
+    /// Whether a value is a date or a time, as far as its form says.
+    fn is_time(&self, e: &Expr) -> bool {
+        match unparen(e) {
+            Expr::Cast { data_type, .. } => Type::parse(&data_type.to_string()).is_temporal(),
+            Expr::TypedString(t) => Type::parse(&t.data_type.to_string()).is_temporal(),
+            Expr::AtTimeZone { .. } => true,
+            x => col_path(x)
+                .and_then(|p| self.lookup(&p))
+                .is_some_and(|(.., col)| col.ty.is_temporal()),
+        }
     }
 
-    /// The first entity that a value made of `ents` reads and a join repeats,
-    /// with what repeats it. `SUM(line.qty * product.cost)` is one value per
-    /// line: a line has one product, so that a product has many lines repeats
-    /// nothing. Two entities that each repeat the other are not excused.
-    fn repeated(&self, ents: &BTreeSet<usize>) -> Option<(usize, usize)> {
-        let one_per: Vec<BTreeSet<usize>> = ents.iter().map(|e| self.determined(*e)).collect();
-        ents.iter().find_map(|i| {
+    /// The values an aggregate's argument takes: one term for each it may be
+    /// (the results of a `CASE`, the arguments of `COALESCE`), and with `split`
+    /// (a `SUM`) one for each part that is added up. A product is one value.
+    /// What is not listed here is one term that is one per row of nothing.
+    fn terms(&self, level: usize, e: &Expr, split: bool) -> BTreeSet<Term> {
+        use BinaryOperator as B;
+        let opaque = || {
+            let mut t = Term::default();
+            walk(e, |x| {
+                let hit = col_path(x).and_then(|p| self.lookup(&p));
+                if let Some((_, i, _)) = hit.filter(|(l, ..)| *l == level) {
+                    t.reads.insert(i);
+                }
+            });
+            BTreeSet::from([t])
+        };
+        let go = |x: &Expr| self.terms(level, x, split);
+        // Where the value is 0 or null it adds nothing, whatever multiplies it:
+        // `COALESCE(line.qty, 0) * unit.factor`.
+        let any = |xs: &mut dyn Iterator<Item = &Expr>| {
+            let some: BTreeSet<Term> = xs.filter(|x| !nothing(x)).flat_map(go).collect();
+            match some.is_empty() {
+                true => BTreeSet::from([Term::default()]),
+                false => some,
+            }
+        };
+        let out = match unparen(e) {
+            x @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => {
+                let mut t = Term::default();
+                let hit = col_path(x).and_then(|p| self.lookup(&p));
+                if let Some((_, i, col)) = hit.filter(|(l, ..)| *l == level) {
+                    t.reads.insert(i);
+                    if col.ty != Type::Bool {
+                        t.of.insert(i);
+                    }
+                }
+                BTreeSet::from([t])
+            }
+            Expr::Value(_) | Expr::TypedString(_) | Expr::Interval(_) => {
+                BTreeSet::from([Term::default()])
+            }
+            Expr::Cast { expr, .. }
+            | Expr::Extract { expr, .. }
+            | Expr::Ceil { expr, .. }
+            | Expr::Floor { expr, .. }
+            | Expr::AtTimeZone {
+                timestamp: expr, ..
+            }
+            | Expr::UnaryOp {
+                op: UnaryOperator::Minus | UnaryOperator::Plus,
+                expr,
+            } => go(expr),
+            Expr::BinaryOp { left, op, .. } if is_json_op(op) => go(left),
+            Expr::BinaryOp { left, op, right } => match op {
+                // The time between two rows is one value.
+                B::Plus | B::Minus if split && !(self.is_time(left) && self.is_time(right)) => {
+                    any(&mut [left, right].into_iter().map(|x| &**x))
+                }
+                B::Plus | B::Minus | B::Multiply | B::Divide | B::StringConcat => {
+                    pairs_of(&go(left), &go(right))
+                }
+                _ => opaque(),
+            },
+            Expr::Case {
+                conditions,
+                else_result,
+                ..
+            } => any(&mut conditions
+                .iter()
+                .map(|w| &w.result)
+                .chain(else_result.as_deref())),
+            Expr::Function(f) => {
+                let args: Option<Vec<&Expr>> = match &f.args {
+                    FunctionArguments::List(l) if f.over.is_none() && f.filter.is_none() => l
+                        .args
+                        .iter()
+                        .map(|a| match a {
+                            FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => Some(x),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => None,
+                };
+                match (func_name(f).as_str(), args.as_deref()) {
+                    ("round" | "trunc" | "ceil" | "ceiling" | "floor" | "abs", Some([x, ..])) => {
+                        go(x)
+                    }
+                    ("nullif", Some([x, _])) | ("date_part", Some([_, x])) => go(x),
+                    ("coalesce" | "greatest" | "least", Some(xs)) => any(&mut xs.iter().copied()),
+                    (
+                        "concat" | "concat_ws" | "json_build_object" | "jsonb_build_object"
+                        | "json_build_array" | "jsonb_build_array",
+                        Some(xs),
+                    ) => xs.iter().fold(BTreeSet::from([Term::default()]), |all, x| {
+                        pairs_of(&all, &go(x))
+                    }),
+                    _ => opaque(),
+                }
+            }
+            _ => opaque(),
+        };
+        // Each is a set of tables, so there are few unless there are many tables.
+        if out.len() > 64 {
+            return opaque();
+        }
+        out
+    }
+
+    /// A table a term reads and a join repeats, with what repeats it.
+    /// `SUM(line.qty * product.cost)` is one value per line, and a line has one
+    /// product: that a product has many lines repeats nothing. Two tables that
+    /// each repeat the other are not excused.
+    fn repeated(&self, t: &Term) -> Option<(usize, usize)> {
+        let one_per: Vec<BTreeSet<usize>> = t.of.iter().map(|e| self.pinned_by(*e, true)).collect();
+        t.reads.iter().find_map(|i| {
             let by = self.repeaters(*i);
             let m = by
                 .iter()
@@ -3642,19 +3766,17 @@ impl<'a> Ck<'a> {
         } else {
             // A sum adds its parts up, so each must stand on its own:
             // `SUM(o.total - l.cost)` takes an order's total once per line. The
-            // difference of two times is one value.
-            let mut parts: Vec<&Expr> = Vec::new();
-            if let ("sum", [x]) = (name, args) {
-                addends(x, &mut parts);
-                if parts.iter().any(|p| self.made_of(level, p).1) {
-                    parts = vec![x];
-                }
-            }
-            let sets: Vec<BTreeSet<usize>> = match parts.is_empty() {
-                false => parts.iter().map(|p| self.made_of(level, p).0).collect(),
-                true => vec![args.iter().flat_map(|x| self.made_of(level, x).0).collect()],
-            };
-            let hit = sets.iter().find_map(|s| self.repeated(s));
+            // two values of `corr` are taken together; a separator is no value.
+            let two =
+                matches!(name, "corr" | "covar_pop" | "covar_samp") || name.starts_with("regr_");
+            let take = if two { 2 } else { 1 };
+            let terms = args
+                .iter()
+                .take(take)
+                .fold(BTreeSet::from([Term::default()]), |all, x| {
+                    pairs_of(&all, &self.terms(level, x, name == "sum"))
+                });
+            let hit = terms.iter().find_map(|t| self.repeated(t));
             let Some((i, by)) = hit else { return };
             let q = qual(i);
             let m = qual(by);
@@ -5163,41 +5285,57 @@ impl<'a> Ck<'a> {
         for side in [l, r] {
             disjuncts(side, &mut parts);
         }
-        let equality = |e: &Expr| -> Option<(String, String)> {
+        let column = |e: &Expr| self.lookup(&col_path(e)?);
+        let equality = |e: &Expr| -> Option<((usize, usize, OCol), String, (usize, usize))> {
             let Expr::BinaryOp {
                 left,
                 op: BinaryOperator::Eq,
                 right,
-            } = e
+            } = unparen(e)
             else {
                 return None;
             };
-            let (x, v) = match (text_literal(left), text_literal(right)) {
-                (None, Some(v)) => (left, v),
-                (Some(v), None) => (right, v),
+            let (x, lit) = match (text_literal(left), text_literal(right)) {
+                (None, Some(_)) => (left, right),
+                (Some(_), None) => (right, left),
                 _ => return None,
             };
-            Some((unparen(x).to_string(), v.to_string()))
+            let v = text_literal(lit)?.to_string();
+            Some((column(x)?, v, self.span_of(&**lit)))
         };
-        // What each part lets through: (the value tested, whether rows can meet it).
-        let open: Vec<String> = parts
+        let listed = |c: &OCol, v: &str| c.values.iter().flatten().any(|k| k == v);
+        // The columns with a part that lets rows in.
+        let open: HashSet<ColKey> = parts
             .iter()
-            .filter_map(|e| match e {
-                Expr::IsNull(x) => Some(unparen(x).to_string()),
-                Expr::BinaryOp { left, right, .. } => {
-                    let (x, v) = equality(e)?;
-                    let path = col_path(left).or_else(|| col_path(right))?;
-                    let (_, _, col) = self.lookup(&path)?;
-                    col.values?.contains(&v).then_some(x)
-                }
-                _ => None,
+            .filter_map(|e| {
+                let (level, i, col) = match e {
+                    Expr::IsNull(x) => column(x).filter(|(level, i, c)| {
+                        c.nullable || self.scopes[*level].ents[*i].null_ext
+                    })?,
+                    Expr::InList {
+                        expr,
+                        list,
+                        negated: false,
+                    } => column(expr).filter(|(.., c)| {
+                        let mut vs = list.iter().filter_map(text_literal);
+                        vs.any(|v| listed(c, v))
+                    })?,
+                    e => {
+                        let (hit, v, _) = equality(e)?;
+                        listed(&hit.2, &v).then_some(hit)?
+                    }
+                };
+                Some((level, i, col.name))
             })
             .collect();
-        for e in &parts {
-            if equality(e).is_some_and(|(x, _)| open.contains(&x)) {
-                self.optional.insert(e.to_string());
-            }
-        }
+        let spans: Vec<(usize, usize)> = parts
+            .iter()
+            .flat_map(|e| conjuncts(e))
+            .filter_map(equality)
+            .filter(|((level, i, c), ..)| open.contains(&(*level, *i, c.name.clone())))
+            .map(|(.., at)| at)
+            .collect();
+        self.optional.extend(spans);
     }
 
     /// A literal compared with a column whose values the catalog lists. Where
@@ -5210,11 +5348,11 @@ impl<'a> Ck<'a> {
         if values.contains(got) {
             return;
         }
-        let close = match got.trim() {
-            "" => values.iter().any(|v| v.trim().is_empty()),
-            _ => !near(got, values).is_empty(),
-        };
-        let d = if harmless && !close {
+        // A code of one to three characters is a step or two from any other.
+        let folded = |v: &str| v.trim().to_lowercase();
+        let close = values.iter().any(|v| folded(v) == folded(got))
+            || got.trim().chars().count() > 3 && !near(got, values).is_empty();
+        let d = if harmless && !close && self.denied == 0 {
             Diagnostic::warning(
                 "unknown_value",
                 span,
