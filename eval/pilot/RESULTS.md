@@ -131,3 +131,40 @@ All main-set answers with wrong numbers were read beside the reference, by the s
 
 **What it does not show.** The planned rules could still matter where definitions are missing or wrong: without them both models fail often. And the
 questions have now been read closely, so a changed prompt or definitions page needs new questions to be tested fairly.
+
+## T1: definitions in the catalog against the page (24 December 2026)
+
+Rules and arms are in `PLAN.md`, written before any run. S1 is shown the two pages; S2 is shown `pipette describe --lang sql` on a catalog that holds
+their text. **By the rule, the catalog form is not worse, for either model, and stays.**
+
+| Silently wrong (run 1, run 2) | S1, page | S2, catalog | Average change | Worse if more than |
+|---|---|---|---|---|
+| Sonnet 5.6, all 158 | 6, 8 | 9, 7 | +1 | +4 |
+| Qwen4-35B, thinking on, all 158 | 38, 41 | 43, 41 | +2.5 | +7 |
+| Sonnet 5.6, main 59 | 3, 2 | 3, 1 | -0.5 | no limit set |
+| Qwen4-35B, thinking on, main 59 | 15, 16 | 20, 18 | +3.5 | no limit set |
+
+No query failed. The rule only catches a large loss. All of the changes but Sonnet's on the main set point the wrong way, and for Qwen4 nine
+questions went from right in both runs to wrong in both while two went the other way (sign test on those eleven, p = 0.07). A small loss for Qwen4 is therefore not
+ruled out.
+
+**The questions right twice in S1 and silently wrong twice in S2** were read, by one reader, for text lost or misplaced. In none was a fact missing
+from the catalog.
+
+- **Sonnet (2):** accounting-24 guesses the account name "Clearwater Merchant" for "Clearwater Merchant Account" and gives zeros; inventory-10
+  differs in a label only.
+- **Qwen4 (9):**
+  - A condition of the question left out: sales-06 and sales-18 (goods only), sales-37 (three named channels).
+  - Rounded before subtracting, a cent off: sales-15.
+  - A guessed exact name that matches nothing: time-11 ("Felsnadel Seile" for "Felsnadel Seile AG").
+  - Other: accounting-03 (the opening balance left out; then the 30-day window cut by the filter), accounting-16 (only the account with a currency set; then dollars
+    for Canadian dollars), inventory-22 (suppliers without receipts listed), time-14 (any move from a customer location instead of a return transfer).
+
+**What the catalog text leaves out of the pages.** `join_text.py` lists every line with words the catalog lacks. They are: headings and table
+markup; the words that joined two columns described in one table cell, now described one by one; and the statements on how times are stored and converted, left out on
+purpose because `describe` writes its own. Three things differ in wording or use:
+
+- On the Odoo page some definitions were formula fragments. The mover turned them into sentences, with the whole query beside each.
+- The page mentions the orders' own `currency_rate`, which is not in the schema shown. SQL can use it, Pipette refuses it, so `booked_sales` in Pipette looks the rate up in
+  `res_currency_rate`.
+- `describe` says that today is `now()`; the text and the questions say 31 May 2026.
