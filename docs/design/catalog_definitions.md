@@ -130,7 +130,7 @@ Definitions (write the query out; these are not functions or tables)
   write: `(create_date at time zone 'UTC' at time zone 'America/Los_Angeles')::date`. Written by hand in `about`, "stored in UTC" would lead a
   Pipette program to convert a second time, and be silently wrong. As built, the SQL expression names the business's zone itself, so it
   gives the right day in any session. The line also says what to do with a `timestamp with time zone` and with an unmarked timestamp, and
-  that elapsed time needs moments: a difference of two clock times is an hour off when the clocks changed in between.
+  that elapsed time, and comparing two kinds of time, need moments: a difference of two clock times is an hour off when the clocks changed in between.
 - **The last line is made from `also_called`,** for each word that two or more definitions share. As built, a definition also shows its own
   `also_called` words, since one that nothing else shares would not be seen otherwise.
 - **Everything is shown.** The pilot's text added about 7,800 prompt tokens for the larger database and 3,900 for the smaller one (Qwen4's count). It

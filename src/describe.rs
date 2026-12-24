@@ -69,7 +69,8 @@ fn zone_line(cat: &Catalog, sql: bool) -> Option<String> {
         l.contains("timestamptz") || l.contains(" with time zone")
     };
     let mut line = format!(
-        "The business's time zone is {z}: a day or a month is {z}'s. SQL does not convert by itself."
+        "The business's time zone is {z}: a day or a month is {z}'s. SQL does not convert to it for you. \
+         Today is `(now() AT TIME ZONE '{z}')::date`."
     );
     if times().any(|c| c.read_in_sql.is_none() && !with_zone(c)) {
         line.push_str(&format!(
@@ -86,22 +87,24 @@ fn zone_line(cat: &Catalog, sql: bool) -> Option<String> {
             " A column marked \"read as\" holds something else: use the expression given there instead of the column.",
         );
     }
-    if times().next().is_some() {
-        let mut moments = String::from("`now()`");
+    // A column that stands for a date names no moment.
+    if times().any(|c| c.read_in_sql.is_none() || c.moment_in_sql.is_some()) {
+        let mut moments = vec!["`now()`".to_string()];
         if times().any(|c| c.read_in_sql.is_none() && with_zone(c)) {
-            moments.push_str(", a `timestamp with time zone` as it is");
+            moments.push("an unmarked `timestamp with time zone` as it is".to_string());
         }
         if times().any(|c| c.moment_in_sql.is_some()) {
-            moments.push_str(", the expression marked \"moment\"");
+            moments.push("the expression marked \"moment\"".to_string());
         }
         if times().any(|c| c.read_in_sql.is_none() && !with_zone(c)) {
-            moments.push_str(&format!(
-                ", and `(y AT TIME ZONE '{z}')` for an unmarked timestamp y without time zone"
+            moments.push(format!(
+                "`(y AT TIME ZONE '{z}')` for an unmarked timestamp y without time zone"
             ));
         }
         line.push_str(&format!(
-            " Today is `(now() AT TIME ZONE '{z}')::date`. For elapsed time, or the last so many hours, \
-             use moments and not these clock times, which jump when the clocks change: {moments}."
+            " For elapsed time, for the last so many hours, and to compare or subtract times of different kinds, use moments instead: \
+             clock times jump when the clocks change, and SQL compares a clock time with a moment in the session's zone. The moments are {}.",
+            moments.join(", ")
         ));
     }
     Some(line)
@@ -200,7 +203,12 @@ fn declaration(out: &mut String, cat: &Catalog, t: &Table) {
         if !key(&r.from, &r.to, &r.pairs) && !key(&r.to, &r.from, &back) {
             // A table's relationship to itself compares two of its rows.
             let (to, other) = if r.from == r.to {
-                (format!("{} AS other", qi(&r.to)), "other".to_string())
+                let name = if r.to == "other" {
+                    "other_row"
+                } else {
+                    "other"
+                };
+                (format!("{} AS {name}", qi(&r.to)), name.to_string())
             } else {
                 (qi(&r.to), qi(&r.to))
             };
@@ -513,18 +521,20 @@ fn sql_binds(src: &str, name: &str) -> bool {
     tokens.iter().enumerate().any(|(i, t)| match t {
         T::Word(w) if w.value.eq_ignore_ascii_case(name) => {
             let before = i.checked_sub(1).and_then(|j| tokens.get(j));
-            let as_next = matches!(tokens.get(i + 1), Some(T::Word(n)) if n.keyword == K::AS);
-            // `WITH name (a, b) AS (...)` follows WITH, RECURSIVE or a comma.
-            let columns = matches!(tokens.get(i + 1), Some(T::LParen))
-                && tokens[i..]
-                    .iter()
-                    .position(|t| *t == T::RParen)
-                    .and_then(|j| tokens.get(i + j + 1))
-                    .is_some_and(|t| matches!(t, T::Word(n) if n.keyword == K::AS))
-                && matches!(tokens.get(i + 2), Some(T::Word(_)));
-            // `from name as n` and `select name as n` read it, and a WITH stands
-            // before a name it gives.
-            let cte = (as_next || columns) && matches!(before, Some(T::Comma));
+            // `name AS (`, or `name AS NOT MATERIALIZED (`: not `name AS n`,
+            // which reads it.
+            let as_query = |j: usize| {
+                matches!(tokens.get(j), Some(T::Word(n)) if n.keyword == K::AS)
+                    && match tokens.get(j + 1) {
+                        Some(T::LParen) => true,
+                        Some(T::Word(n)) => matches!(n.keyword, K::NOT | K::MATERIALIZED),
+                        _ => false,
+                    }
+            };
+            let close = tokens[i..].iter().position(|t| *t == T::RParen);
+            let cte = as_query(i + 1)
+                || tokens.get(i + 1) == Some(&T::LParen)
+                    && close.is_some_and(|j| as_query(i + j + 1));
             cte || !reads(before)
         }
         _ => false,

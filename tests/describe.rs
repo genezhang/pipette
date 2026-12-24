@@ -181,9 +181,12 @@ fn sql_zone_line(cols: Value) -> String {
 
 #[test]
 fn the_sql_line_on_time_explains_the_kinds_of_time_there_are() {
-    let start = "The business's time zone is Europe/Paris: a day or a month is Europe/Paris's. SQL does not convert by itself.";
-    let today = " Today is `(now() AT TIME ZONE 'Europe/Paris')::date`. For elapsed time, or the last so many hours, \
-                 use moments and not these clock times, which jump when the clocks change: `now()`";
+    let start = "The business's time zone is Europe/Paris: a day or a month is Europe/Paris's. SQL does not convert to it for you. \
+                 Today is `(now() AT TIME ZONE 'Europe/Paris')::date`.";
+    let moments = " For elapsed time, for the last so many hours, and to compare or subtract times of different kinds, use moments instead: \
+                   clock times jump when the clocks change, and SQL compares a clock time with a moment in the session's zone. \
+                   The moments are `now()`";
+    let marked = " A column marked \"read as\" holds something else: use the expression given there instead of the column.";
     assert_eq!(sql_zone_line(json!([{"name": "d", "type": "date"}])), start);
     // Each spelling of a time in the business's zone is to be left alone.
     for ty in ["timestamp", "timestamp without time zone"] {
@@ -191,7 +194,7 @@ fn the_sql_line_on_time_explains_the_kinds_of_time_there_are() {
             sql_zone_line(json!([{"name": "a", "type": ty}])),
             format!(
                 "{start} A timestamp without time zone is in Europe/Paris already, unless it is marked \"read as\": \
-                 use it as it is.{today}, and `(y AT TIME ZONE 'Europe/Paris')` for an unmarked timestamp y without time zone."
+                 use it as it is.{moments}, `(y AT TIME ZONE 'Europe/Paris')` for an unmarked timestamp y without time zone."
             )
         );
     }
@@ -200,17 +203,21 @@ fn the_sql_line_on_time_explains_the_kinds_of_time_there_are() {
             sql_zone_line(json!([{"name": "a", "type": ty}])),
             format!(
                 "{start} For the day or month of a `timestamp with time zone` x, or to compare it with a date, \
-                 write `(x AT TIME ZONE 'Europe/Paris')`.{today}, a `timestamp with time zone` as it is."
+                 write `(x AT TIME ZONE 'Europe/Paris')`.{moments}, an unmarked `timestamp with time zone` as it is."
             )
         );
     }
     assert_eq!(
         sql_zone_line(json!([{"name": "a", "type": "timestamp", "stored_in": "UTC"}])),
-        format!(
-            "{start} A column marked \"read as\" holds something else: use the expression given there instead of the column.\
-             {today}, the expression marked \"moment\"."
-        )
+        format!("{start}{marked}{moments}, the expression marked \"moment\".")
     );
+    // One that stands for a date names no moment.
+    for ty in ["timestamp", "timestamptz"] {
+        assert_eq!(
+            sql_zone_line(json!([{"name": "a", "type": ty, "date_in": "UTC"}])),
+            format!("{start}{marked}")
+        );
+    }
 }
 
 #[test]
@@ -332,6 +339,7 @@ fn a_name_that_is_something_else_keeps_its_own_error() {
         "move | filter state = 'invoiced_sales'\n(",
         // The span is a path, whose last part is no definition.
         "move | keep move.invoiced_sales",
+        "move | keep invoiced_sales.id",
     ] {
         let [with, without] = both(&v, src);
         assert!(!without.is_empty(), "{src} has no error");
@@ -362,6 +370,13 @@ fn a_near_name_is_still_offered() {
             "{with:#?}"
         );
     }
+    // What the error already offers stays.
+    let mut v = told();
+    v["definitions"] =
+        json!([{"name": "array_agg", "says": "a list", "pipette": "move | take any 1"}]);
+    let [with, without] = both(&v, "move | group : v = array_agg(id)");
+    assert_eq!(without[0].fixes.len(), 1);
+    assert_eq!(with[0].fixes[1..], without[0].fixes[..]);
     // Names that are not near are only the first there are.
     let [with, without] = both(&told(), "invoiced_sales | take any 1");
     assert!(!without[0].candidates.is_empty() && with[0].candidates.is_empty());
@@ -422,6 +437,16 @@ fn sql_the_server_refuses_for_a_definitions_name_is_explained() {
             no_table,
         ),
         ("select 1 from move, \"invoiced_sales\"", no_table),
+        ("select id, invoiced_sales as v from move", no_column),
+        ("select 1 from move, invoiced_sales as s", no_table),
+        (
+            "select move.invoiced_sales from move",
+            "column move.invoiced_sales does not exist (SQLSTATE 42703)",
+        ),
+        (
+            "select invoiced_sales.v from move",
+            "missing FROM-clause entry for table \"invoiced_sales\" (SQLSTATE 42P01)",
+        ),
     ] {
         assert!(go(sql, "select", says).contains("which means"), "{sql}");
     }
@@ -448,8 +473,8 @@ fn sql_the_server_refuses_for_a_definitions_name_is_explained() {
             no_table,
         ),
         (
-            "select 1 from partner invoiced_sales where invoiced_sales > 1",
-            no_column,
+            "with a as (select 1), invoiced_sales as not materialized (select 2) select 1 from s.invoiced_sales",
+            no_table,
         ),
     ] {
         assert_eq!(go(sql, "select", says), says, "{sql}");

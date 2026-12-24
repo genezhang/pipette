@@ -3198,7 +3198,7 @@ fn the_sql_readings_described_are_right_in_any_session() {
     let zoned = |col: &str| given("compare it with a date, write ", "x", col);
     let day = note("date_order", "read as: ");
     let moment = note("date_order", "moment: ");
-    let local = given("marked \"moment\", and ", "y", "local");
+    let local = given("marked \"moment\", ", "y", "local");
     let today = given("Today is ", "-", "-");
     let queries = [
         format!("select count(*) from so where {day}::date <= date '2026-01-31'"),
@@ -3215,6 +3215,12 @@ fn the_sql_readings_described_are_right_in_any_session() {
         // The moments: 1:00 to 4:00 on the clock is two hours.
         format!("select extract(epoch from ended - {moment})::int / 3600 from job"),
         format!("select extract(epoch from {local} - {moment})::int / 3600 from job"),
+        // Two kinds of time compared: the job ended after it began, and an
+        // hour before the same moment later.
+        format!(
+            "select 2 from job where ended > {moment} and {local} > {moment} \
+             and ended - interval '3 hours' < {moment}"
+        ),
         // Today, whatever day the session has.
         format!(
             "select 2 + ({today} - (current_timestamp at time zone 'America/Los_Angeles')::date)"
