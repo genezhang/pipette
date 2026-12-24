@@ -10,44 +10,50 @@ that kind. It leaves out a condition the question states, takes the wrong sign, 
 without its earlier rows. The query is valid and answers another question, so no rule can see it.
 
 Such mistakes are often careless rather than consistent: asked again, the model does not make the same one.
-So a second, independent answer can expose them. When the two answers differ, at least one is wrong, and the
-answer is held back instead of shown.
+So a second, independent answer can expose them. When the two answers differ, as a rule at least one is wrong,
+and the answer is held back instead of shown. (Both can be right: a question with two readings, or one answer
+that repeats a row the other has once.)
 
 What the records we already have say. None of this needed new model calls, and none of it was planned before
-the results were known (§5 says how it will be tested properly).
+the results were known (§5 says how it will be tested properly). The measure is §5's: of the answers shown,
+how many are silently wrong, before and after holding back; and how many right answers are held back.
 
-**Same model, same language, asked twice** (the facts pilot: 59 main questions, with definitions; two runs,
-each used once as the answer and once as the check):
+**Same model, same language, asked twice** (the facts pilot: 59 main questions, two runs, each used once as the
+answer and once as the check; compared as in §3, with the pilot's scorer):
 
-| | Silently wrong | Silently wrong among answers shown | Right answers held back |
+| | Silently wrong among answers shown | Ratio | Right answers held back |
 |---|---|---|---|
-| Qwen4-35B, thinking on | 26% → **10%** of questions | 13% | 1 in 10 |
-| Qwen4-35B, thinking off | 64% → 27% | 49% | 1 in 5 |
-| Sonnet 5.6 | 4% → 2% | 2% | 1 in 38 |
-| Sonnet 5.6, tables and columns only | 33% → 31% | 32% | 1 in 80 |
+| Qwen4-35B, thinking on, with definitions | 26% → **13%** | 0.51 | 10% |
+| Qwen4-35B, thinking off, with definitions | 64% → 48% | 0.75 | 19% |
+| Sonnet 5.6, with definitions | 4.2% → 1.8% | 0.42 | 3% |
+| Sonnet 5.6, tables, columns, keys and short value lists only | 33% → 32% | 0.95 | 1% |
 
-**Same model, Pipette and SQL** (earlier evaluation runs of Qwen4-35B; the answer shown only when the two
-languages agree):
+**Same model, Pipette and SQL** (earlier evaluation runs of Qwen4-35B, no definitions; one language's answer
+shown when the other's agrees, or when the other failed, as §2 says; the records keep 50 rows, so two longer
+answers agree when their row counts match and the kept rows agree):
 
-| Set | Arms | Silently wrong | Right answers held back |
-|---|---|---|---|
-| BIRD dev, 977 | untrained, both languages | Pipette 30.5% or SQL 30.2% → 13.3% | Pipette's 18%, SQL's 24% |
-| BIRD dev, 977 | trained, both languages | Pipette 31.8% or SQL 27.4% → 14.4% | 15%, 22% |
-| LiveSQLBench dev, 208 | trained, both languages | Pipette 50.0% or SQL 71.2% → about 9% | 38%, 32% |
-| Clean suite, 122 | trained, both languages | 10.7% or 1.6% → 0% | 8%, 18% |
+| Set | Arms | Language shown | Silently wrong among answers shown | Ratio | Right held back |
+|---|---|---|---|---|---|
+| BIRD dev, 977 | untrained | Pipette / SQL | 32% → 21% / 30% → 22% | 0.65 / 0.74 | 12% / 14% |
+| BIRD dev, 977 | trained | Pipette / SQL | 32% → 21% / 28% → 22% | 0.64 / 0.79 | 9% / 16% |
+| LiveSQLBench dev, 208 | untrained | Pipette / SQL | 63% → 48% / 67% → 64% | 0.76 / 0.95 | 17% / 14% |
+| LiveSQLBench dev, 208 | trained | Pipette / SQL | 65% → 41% / 75% → 59% | 0.62 / 0.79 | 32% / 16% |
+| Clean suite, 122 | trained | Pipette / SQL | 11% → 0% / 1.6% → 0% | 0 / 0 | 5% / 13% |
 
-BIRD's own answers are often wrong themselves (63 of 495 in an audited subset), so part of what remains there
-may be right.
+Two blind readers judged 63 of BIRD Mini-Dev's 495 gold answers wrong. Mini-Dev is not among these 977, but
+BIRD's gold answers are likely imperfect here too, so some of what is counted wrong may be right.
 
 What this shows:
 
-- **It halves the silent errors, or better, for a model that errs carelessly,** and costs one right answer in
-  five to ten. For Qwen4 with thinking on, that is the only measure we have that reaches the remaining errors.
-- **It does nothing for errors a model makes every time.** Without definitions, Sonnet gives the same wrong
-  answer twice. Asking twice adds to definitions and rules, and replaces neither.
-- **Two languages halve them too,** on sets the pilot did not touch, but hold back more right answers (15–24% on
-  BIRD) than one language twice did in the pilot, since the model is weaker in one of the two. We have no
-  same-language pair on BIRD to compare directly; §5 measures one.
+- **For Qwen4 with thinking on, asking twice halves the silent errors among the answers shown,** and holds back
+  one right answer in ten. Of the measures we have, it is the only one that reaches the errors that remain there.
+- **It needs a model whose errors vary.** With thinking off, Qwen4's errors repeat more often (0.75), and it
+  holds back one right answer in five. Without definitions, Sonnet gives the same wrong answer twice (18 of its
+  20 and 18 of 19 silent answers were repeated exactly). Asking twice adds to definitions and rules, and
+  replaces neither.
+- **Two languages do worse than one language twice:** the errors fall to 62–95% of what they were, not to half,
+  and up to a third of right answers are held back. These are other questions and no definitions, so the
+  comparison is not exact; but nothing here suggests that a second language is the better check.
 
 ## 2. What a person sees
 
@@ -55,8 +61,11 @@ What this shows:
 - **They differ:** no answer is shown as *the* answer. Instead: "Two attempts gave different answers", the two
   answers side by side, what each did differently in plain words (the conditions, the grouping, the sign), and
   an offer to ask a third time or to pick one. Often the difference is a reading of the question, and then it
-  is a question back to the person: "did you mean orders that were confirmed, or all of them?" This is the same
-  as `readings` (`fork_and_save.md`), arrived at from the other side.
+  is a question back to the person: "did you mean orders that were confirmed, or all of them?" This is close to
+  `readings` (`fork_and_save.md`), arrived at from the other side. It differs in that the two attempts are two
+  programs the model wrote, compared leniently (§3), where readings are branches of one program, compared
+  exactly. Both attempts should run in one snapshot, as readings do, so that a table changing between them
+  cannot make them differ.
 - **One of the two fails** (refused, or a check failed): the other is shown, with a note that only one attempt
   ran to an answer. Whether that is safe enough is measured too (§5).
 
@@ -65,10 +74,15 @@ What this shows:
 The same rows, in any order unless the question asks for one; columns matched by position, or in another order
 when their values match; numbers equal to six significant digits; text without regard to case or surrounding
 spaces; a date and its midnight the same. Two answers that differ only in a label ("Goods / Hydration" and
-"Hydration") count as different, since one of them is wrong. Above 10,000 rows, the counts and a checksum of
-the rows are compared.
+"Hydration") count as different, since one of them is wrong. Above 10,000 rows, the row counts and a checksum
+over the rows, each made canonical (numbers and text as above, columns in a fixed order) and sorted, are
+compared.
 
-This is the pilot's comparison of answers (`eval/pilot/score.py`), which the numbers above used.
+Neither table above used exactly this. The pilot's scorer (`eval/pilot/score.py`) is more lenient, since it
+compares answers with expected ones: a number within half a unit of the expected answer's last decimal, a
+month written as its first day, `Q1` as 1. The second table used six significant digits and the rule for the
+50 kept rows. `catalog_definitions.md` §4 compares a definition's two queries more strictly still (columns by
+position only; above 10,000 rows, not checked), since there both queries are meant to be the same one.
 
 ## 4. Where it lives
 
@@ -86,11 +100,13 @@ The two attempts can run at the same time, so the wait stays one answer's. The m
 Measured before any of §4 beyond the harness arm is built, with the thresholds written here first.
 
 - **A1, no model calls:** what §1 did, on the cross-language pairs, written up with the numbers above.
-- **A2, Qwen4-35B, thinking on, twice, on questions not used to choose this:** LiveSQLBench dev (208) and
-  BIRD dev (977), Pipette with the catalog text of `catalog_definitions.md` where it exists, else as today.
-  About 3 to 5 hours on bronco.
-- **Worth building** if, on each set, silent errors among the answers shown fall to at most 60% of what they
-  are when one answer is shown, while at most 15% of right answers are held back.
+- **A2, Qwen4-35B, thinking on, twice, on questions not used here:** 600 questions drawn at random from BIRD
+  train, which no analysis in this note touched (the untrained model is used, so its training on them does not
+  matter), in Pipette and in SQL. LiveSQLBench test stays reserved for the paper. About 4 to 6 hours on bronco.
+- **Worth building** if, in at least one language, silent errors among the answers shown fall to at most 60% of
+  what they are when one answer is shown, while at most 15% of right answers are held back. "Answers shown"
+  are right or silently wrong ones; an attempt that failed is not an answer. When one attempt fails, the
+  other is shown (§2), and that case is also reported on its own.
 - Also reported, not thresholds: a third attempt, with two of three agreeing as the rule; how often only one
   attempt ran to an answer and that one was wrong; Sonnet on the same questions, to see how much is left
   for a strong model.
