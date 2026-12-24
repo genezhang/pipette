@@ -73,3 +73,25 @@ but most of its errors are not the ones the rules are aimed at (`RESULTS.md`), a
 - The same threshold: S1 silently wrong on 15% or more of the main set, averaged over the two runs. Below it, definitions and thinking are enough
   for Qwen4 on these questions. At or above it, the wrong answers of the main set are again put under the causes listed in `RESULTS.md`, and
   only rules whose causes are still there are proposed.
+
+**24 December 2026, before any run: tests T1 and T2 of `docs/design/catalog_definitions.md` §6.** The questions, scoring, temperature 0, three turns and token
+limits are those of the runs they are compared with.
+
+| Arm | Model writes | It is shown |
+|---|---|---|
+| S1 (done: `sonnet_r1/2`, `qwen4think_r1/2`) | SQL | the schema, then the two pages |
+| **S2** (T1) | SQL | `pipette describe --lang sql` on a catalog holding the text of the two pages |
+| **P0** (T2) | Pipette | `pipette describe`, catalog without text. The time zone and Odoo's UTC columns are declared |
+| **P1** (T2) | Pipette | the same with the text |
+
+- **Models:** Qwen4-35B with thinking on for all three, Sonnet 5.6 for S2. Two runs each, all 158 questions.
+- **The text** is moved by two sessions that have not seen the questions or results, told to keep the wording. `join_text.py` lists every line of the
+  pages with words the catalog lacks, and each is accounted for in `RESULTS.md`. The pages' statements on how times are stored and converted are left out, because `describe`
+  writes its own from the declaration. The definitions become whole queries, in both languages, that are run against each other.
+- **T1, over all 158 questions, averages of two runs.** S2 is *worse* than S1 with more than 7 more silently wrong answers for Qwen4, or more than 4 for
+  Sonnet. Then `describe` prints the text in one block and we test again. Otherwise the catalog form stays, and every question that was right in both runs of S1 and
+  silently wrong in both of S2 is read for text that was lost or misplaced.
+- **T2 has no threshold.** Reported: right, silently wrong and failed for P0 and P1, main set and all, and beside them S1 and S2 of the same model.
+- **Known differences between S1 and S2 besides the place of the text:** the tables are printed by another program (value lists and keys in other places, SQL
+  types as in the file), and the time zone sentence says that today is `now()`, while the text and every question say 31 May 2026.
+- The questions have been read closely since they were written, so neither test says how much definitions help on new ones.

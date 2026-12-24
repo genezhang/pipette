@@ -1,0 +1,21 @@
+{
+  "name": "pilot_p0",
+  "description": "Pilot P0 (T2): Pipette, the catalog without text; the time zone is declared.",
+  "system_prompt": "prompts/pipette_day.md",
+  "schema_render_command": [
+    "python3",
+    "pilot/catalog_arm.py",
+    "describe",
+    "pipette",
+    "base"
+  ],
+  "executor": [
+    "python3",
+    "pilot/catalog_arm.py",
+    "run",
+    "base"
+  ],
+  "env": {
+    "PIPETTE_RUN_FLAGS": "--observe-nulls"
+  }
+}
