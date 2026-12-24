@@ -164,3 +164,28 @@ readers judge the gold answer not correct (wrong or underdetermined); then an an
 matches any result of either reader's accepted queries, which include the gold one only for a reader who judged
 it underdetermined. Every other question keeps BIRD's gold. The ratio and the share of right answers held back
 are then recomputed exactly as above, and reported next to, not instead of, the pre-registered result.
+
+**Audit result (post-hoc, not the pre-registered test).** The two readers gave the same verdict on 115 of the 123
+questions (40 both correct, 55 both wrong, 20 both underdetermined). Both judged the gold answer not correct on
+79 questions, so 79 of the 300 (26%) were re-keyed; one of 255 accepted queries failed to run. Against the
+audited keys:
+
+| Language | Silently wrong, one answer | Among answers shown, asking twice | Ratio | Right answers held back |
+|---|---|---|---|---|
+| Pipette | 13.1% (run 1), 13.4% (run 2) | 7.8% | 0.60, 0.58 | 8.3%, 7.6% |
+| SQL | 18.5%, 19.3% | 14.4% | 0.78, 0.75 | 7.8%, 7.0% |
+
+- **Pipette sits exactly on the line.** Run 1's ratio is 0.599 and its 95% bootstrap interval over questions is
+  0.42–0.77, so whether it passes is a coin toss. Holding back the answer when the other attempt failed gives
+  0.52–0.53 with 9–10% of right answers held back. SQL fails clearly (interval 0.65–0.91).
+- **One answer, Pipette is silently wrong less often than SQL**: 14 questions silently wrong only in Pipette
+  against 31 only in SQL in run 1 (sign test p = 0.016), 11 against 30 in run 2 (p = 0.004). Right answers do not
+  differ significantly (26 against 17, p = 0.22). This holds for the untrained Qwen4 with the reference, on
+  questions no one fitted Pipette to, but it rests on keys audited after the run.
+- **Pipette and SQL as the two attempts:** ratio 0.34–0.60, with 9–16% of right answers held back.
+- **What remains wrong when both runs agree:** 17 Pipette questions and 37 SQL ones.
+- On 6 questions all four attempts agree and still miss the audited key.
+
+So the gold answers explain most of the gap to the pilot. Whether asking twice is worth building for Pipette is
+now undecided rather than refuted; a confirmatory test on fresh questions, with the audit rule fixed in advance,
+would settle it.
