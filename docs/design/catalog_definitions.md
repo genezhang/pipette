@@ -249,4 +249,4 @@ to it would be a database whose definitions are missing or old, or a model that 
 **Added after the decisions:** in the pilot's records, asking the model twice and holding back an answer when the two disagree would have
 cut Qwen4's (thinking on) silent errors on the main set from 26% to 10%, at the cost of about one right answer in ten. It found almost nothing
 for Sonnet without definitions, whose errors repeat. This was measured after the results were known, so it gets its own design note and a
-test with the threshold set in advance (`ask_twice.md`).
+test with the threshold set in advance (`ask_twice.md`). **Result, 24 December 2026:** it failed that test, and is not built.

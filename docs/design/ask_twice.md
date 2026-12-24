@@ -1,6 +1,8 @@
 # Asking twice
 
-Status: proposal, for review (23 December 2026). Follows `catalog_definitions.md`.
+**Status:** tested, and not built (decided 24 December 2026). The confirmatory test failed both of the marks set for it in
+advance (§8): asking twice removes about a third of the silent errors, where 40% was needed. §1 to §6 are the proposal as it was
+written before the tests. Follows `catalog_definitions.md`.
 
 ## 1. Why
 
@@ -120,8 +122,10 @@ Measured before any of §4 beyond the harness arm is built, with the thresholds 
 ## 6. Decisions to make
 
 1. **Measure A2 now, on bronco?** Decided 23 December 2026: yes, run with the settings of §5. It needs no code.
-2. **When the two differ, show both or neither?** Pick: both, side by side, and never as one answer.
-3. **Thresholds as in §5?** Pick: yes.
+2. **When the two differ, show both or neither?** Not decided: nothing is built. (The pick was both, side by side, and never as one answer.)
+3. **Thresholds as in §5?** Used as written, in A2 and A3.
+4. **Build it?** Decided 24 December 2026: no, after A3 (§8). One attempt in each language did better, but no test was planned for
+   it. It would need its own, on new questions and with its marks set first.
 
 ## 7. Result of A2 (23 December 2026)
 
@@ -245,7 +249,8 @@ Reported, not thresholds:
   helper files. The brief itself was unchanged.
 
 **What this means.** Asking twice in one language removes about a third of the silent errors (0.65 in Pipette,
-0.70 in SQL), not the 40% set as the bar, for 6–9% of right answers held back. Most wrong answers repeat. Asking
-once in each language does better, and the bar is met in that arm on SQL's side, but it was not pre-registered,
-and it holds back up to 15% of right answers. Pipette's lower silent-error rate on one answer points the same
-way in all four comparisons and is significant in three, but the pre-registered one, A3's run 1, is not.
+0.70 in SQL), not the 40% set as the bar, for 6–9% of right answers held back. The wrong answers repeat too often:
+of run 1's, 17 of 34 in Pipette and 29 of 43 in SQL came out the same in run 2. One attempt in each language
+gets to about 0.60 or below, but no test of it was planned, and it holds back up to 15% of right answers. Pipette's lower
+silent-error rate on one answer points the same way in all four comparisons of A2 and A3 and is significant in
+three, but the pre-registered one, A3's run 1, is not.
