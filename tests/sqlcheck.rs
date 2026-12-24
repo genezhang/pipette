@@ -1481,6 +1481,8 @@ fn wide_shop() -> Catalog {
             cols.push(
                 serde_json::json!({"name": "grade", "type": "text", "values": ["A", "B", "C"]}),
             );
+            cols.push(serde_json::json!({"name": "country", "type": "text", "values": ["US", "GB", "FR"], "nullable": true}));
+            cols.push(serde_json::json!({"name": "kind", "type": "text", "values": ["web", "store"], "nullable": true}));
         }
         if name == "items" {
             cols.extend([
@@ -1536,6 +1538,12 @@ fn an_unlisted_value_beside_which_other_rows_come_through_is_only_mentioned() {
         "SELECT CASE WHEN status IN ('paid', 'shipped') THEN 'no' ELSE 'yes' END FROM orders",
         // A short code is near every other short code.
         "SELECT id FROM orders WHERE grade IN ('A', 'X')",
+        "SELECT id FROM orders WHERE country IN ('US', 'DE')",
+        "SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM orders WHERE customer_id = c.id AND (status = 'shipped' OR status = 'paid')) OR id > 9",
+        "SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM orders WHERE status = 'shipped' OR status = 'paid') OR id > 9",
+        "SELECT id FROM customer WHERE id IN (SELECT customer_id FROM orders WHERE status IN ('paid', 'shipped'))",
+        "SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM orders WHERE customer_id = c.id AND status IN ('paid', 'shipped'))",
+        "SELECT customer_id FROM orders WHERE status IN ('paid', 'shipped') EXCEPT SELECT id FROM customer",
     ] {
         assert_eq!(unlisted(sql), (0, 1), "{sql}");
     }
@@ -1567,11 +1575,24 @@ fn an_unlisted_value_that_decides_the_rows_or_is_nearly_a_listed_one_is_refused(
         "SELECT id FROM orders WHERE CASE WHEN status IN ('paid', 'shipped') THEN false ELSE true END",
         "SELECT SUM(CASE WHEN status IN ('paid', 'shipped') THEN 0 ELSE total END) FROM orders",
         "SELECT id FROM orders WHERE NOT (status <> '')",
+        "SELECT id FROM orders WHERE (status IN ('paid', 'shipped')) IS DISTINCT FROM true",
+        "SELECT id FROM orders WHERE (status IN ('paid', 'shipped')) IS NOT DISTINCT FROM false",
+        "SELECT id FROM orders WHERE (status IN ('paid', 'shipped'))::int = 0",
+        "SELECT id FROM orders WHERE CASE WHEN status IN ('paid', 'shipped') THEN 1 ELSE 0 END <> 1",
+        "SELECT customer_id FROM orders GROUP BY 1 HAVING COUNT(*) FILTER (WHERE status IN ('paid', 'shipped')) = 0",
+        "SELECT id FROM customer WHERE id NOT IN (SELECT customer_id FROM orders WHERE status IN ('paid', 'shipped') AND customer_id IS NOT NULL)",
+        "SELECT id FROM customer c WHERE NOT EXISTS (SELECT 1 FROM orders WHERE customer_id = c.id AND (status = 'paid' OR status = 'shipped'))",
+        "SELECT id FROM customer EXCEPT SELECT customer_id FROM orders WHERE status IN ('paid', 'shipped')",
+        // Null is ruled out, so `IS NULL` lets nothing in.
+        "SELECT SUM(CASE WHEN kind IS NULL OR kind = 'telephone' THEN total END) FROM orders WHERE kind IS NOT NULL",
         // A listed value, spelled another way.
         "SELECT id FROM orders WHERE status IS NULL OR status = 'Shipped'",
         "SELECT id FROM orders WHERE status IN ('Shipped', 'pending')",
         "SELECT id FROM orders WHERE status IN ('canceled', 'pending')",
         "SELECT id FROM orders WHERE grade IN ('A', 'b')",
+        "SELECT id FROM orders WHERE country IN ('USA', 'GB')",
+        "SELECT id FROM orders WHERE kind IN ('store', 'wbe')",
+        "SELECT id FROM orders WHERE kind IN ('web', 'sto')",
     ] {
         assert_eq!(unlisted(sql), (1, 0), "{sql}");
     }
@@ -1619,6 +1640,8 @@ fn a_value_read_beside_the_rows_that_repeat_it_is_not_a_fan_out() {
         "SUM(i.qty * COALESCE(o.discount, 1) / c.id)",
         "SUM(COALESCE(i.price, o.discount) * i.qty)",
         "SUM(COALESCE(i.qty, 0) * o.discount)",
+        "SUM(COALESCE(i.qty, 1) * o.total)",
+        "AVG(COALESCE(i.qty, 0) * o.discount)",
         "SUM((COALESCE(i.qty, 0) - COALESCE(i.cost, 0)) * COALESCE(o.discount, 1))",
         "SUM(CASE WHEN i.qty > 1 THEN i.price ELSE 0 END * o.discount)",
         "ROUND(SUM(ROUND(i.price * o.discount, 2)), 2)",
@@ -1673,11 +1696,15 @@ fn a_value_added_up_once_per_line_is_still_a_fan_out() {
         "SUM(NULLIF(o.total, i.cost))",
         "SUM(COALESCE(o.total, 0))",
         "SUM(o.total * COALESCE(NULLIF(1, i.qty), 0))",
-        "SUM(COALESCE(i.qty, 1) * o.total)",
         // A line that only decides is not part of the value.
         "SUM(o.total * CASE WHEN i.qty > 1 THEN 1 ELSE 0 END)",
         "SUM(o.total * (i.qty > 1)::int)",
         "SUM(o.total * i.returned::int)",
+        "SUM(o.total * (i.spec ->> 'returned')::bool::int)",
+        "SUM(o.total * i.qty::boolean::int)",
+        "SUM(o.total * CAST(CAST(i.qty AS boolean) AS int))",
+        "array_agg(NULLIF('x', o.status))",
+        "array_agg(ROUND(1.234, o.id))",
         "SUM(o.total * (i.sku ~ 'A')::int)",
         "SUM(o.total * (i.sku IS DISTINCT FROM 'A')::int)",
         "SUM(o.total * (i.sku SIMILAR TO 'A%')::int)",
@@ -1696,6 +1723,25 @@ fn a_value_added_up_once_per_line_is_still_a_fan_out() {
     ] {
         let sql = format!("SELECT c.id, {x} AS v {J} GROUP BY c.id");
         assert!(fan(&sql), "{sql}");
+    }
+    // An order without lines is there once more, unless the value is null or adds 0.
+    const L: &str = "FROM customer c JOIN orders o ON o.customer_id = c.id LEFT JOIN items i ON i.order_id = o.id";
+    for (x, refused) in [
+        (
+            "jsonb_agg(jsonb_build_object('c', c.name, 's', i.sku))",
+            true,
+        ),
+        ("string_agg(concat(c.name, i.sku), ',')", true),
+        ("AVG(c.id * COALESCE(i.qty, 0))", true),
+        ("AVG(c.id + COALESCE(i.qty, 0))", true),
+        ("corr(c.id, COALESCE(i.qty, 0))", true),
+        ("array_agg(c.id * i.qty)", true),
+        ("SUM(c.id * COALESCE(i.qty, 1))", true),
+        ("SUM(c.id * COALESCE(i.qty, 0))", false),
+        ("AVG(c.id * i.qty)", false),
+        ("string_agg(c.name || i.sku, ',')", false),
+    ] {
+        assert_eq!(fan(&format!("SELECT {x} AS v {L}")), refused, "{x}");
     }
     // Two branches that each repeat the other give every pair.
     for (x, from) in [
