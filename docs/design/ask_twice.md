@@ -156,3 +156,11 @@ wrong table), one is a hint that contradicts the question, and one is unclear. W
 look silently wrong when it is right, so the ratio above is likely too pessimistic. How much is not known
 without an audit, and an audit after seeing the result is not the pre-registered test: it would be reported
 separately, as a post-hoc check.
+
+**Post-hoc audit (rule written before any verdict was read).** The 123 questions on which any of the four
+attempts was marked silently wrong go to two independent blind readers (Sonnet), who see the question, its
+hint, the gold query and the gold rows, but no model's answer. A question's answer key changes only when both
+readers judge the gold answer not correct (wrong or underdetermined); then an answer counts as right when it
+matches any result of either reader's accepted queries, which include the gold one only for a reader who judged
+it underdetermined. Every other question keeps BIRD's gold. The ratio and the share of right answers held back
+are then recomputed exactly as above, and reported next to, not instead of, the pre-registered result.
