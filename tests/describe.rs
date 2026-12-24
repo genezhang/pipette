@@ -142,13 +142,13 @@ CREATE TABLE move (
   partner_id integer,
   state text NOT NULL,  -- one of: 'draft', 'it''s'; Only 'posted' counts.
   amount numeric(12,2) NOT NULL,
-  made timestamp without time zone,  -- read as: (made AT TIME ZONE 'UTC' AT TIME ZONE 'America/Los_Angeles')
+  made timestamp without time zone,  -- read as: (made AT TIME ZONE 'UTC' AT TIME ZONE 'America/Los_Angeles'); moment: (made AT TIME ZONE 'UTC')
   \"Due\" timestamp with time zone,  -- read as: CAST((\"Due\" AT TIME ZONE 'UTC') AS date)
   PRIMARY KEY (id),
   FOREIGN KEY (partner_id) REFERENCES partner (id)
 );
 
--- neighbours: many rows of partner where partner.area = partner.area
+-- neighbours: many rows of partner AS other where partner.area = other.area
 CREATE TABLE partner (
   id integer NOT NULL,
   ref text,
@@ -165,21 +165,77 @@ Definitions (write the query out; these are not functions or tables)
         ),
         "{text}"
     );
-    assert!(text.contains("SQL does not convert by itself"), "{text}");
     assert!(
         text.contains("    select count(*) from move where made < {D}\n"),
         "{text}"
     );
     assert!(!text.contains("| group"), "{text}");
-    // No column kept in another zone: nothing is said of a mark that is not there.
-    let mut v = plain();
-    v["time_zone"] = "Europe/Paris".into();
+}
+
+/// The line on time in SQL, for a catalog with columns of these types.
+fn sql_zone_line(cols: Value) -> String {
+    let v = json!({"time_zone": "Europe/Paris", "tables": [{"name": "t", "columns": cols}]});
     let text = describe(&load(&v), true);
-    assert!(
-        text.starts_with("The business's time zone is Europe/Paris"),
-        "{text}"
+    text.lines().next().unwrap_or_default().to_string()
+}
+
+#[test]
+fn the_sql_line_on_time_explains_the_kinds_of_time_there_are() {
+    let start = "The business's time zone is Europe/Paris: a day or a month is Europe/Paris's. SQL does not convert by itself.";
+    let today = " Today is `(now() AT TIME ZONE 'Europe/Paris')::date`. For elapsed time, or the last so many hours, \
+                 use moments and not these clock times, which jump when the clocks change: `now()`";
+    assert_eq!(sql_zone_line(json!([{"name": "d", "type": "date"}])), start);
+    // Each spelling of a time in the business's zone is to be left alone.
+    for ty in ["timestamp", "timestamp without time zone"] {
+        assert_eq!(
+            sql_zone_line(json!([{"name": "a", "type": ty}])),
+            format!(
+                "{start} A timestamp without time zone is in Europe/Paris already, unless it is marked \"read as\": \
+                 use it as it is.{today}, and `(y AT TIME ZONE 'Europe/Paris')` for an unmarked timestamp y without time zone."
+            )
+        );
+    }
+    for ty in ["timestamptz", "timestamp with time zone"] {
+        assert_eq!(
+            sql_zone_line(json!([{"name": "a", "type": ty}])),
+            format!(
+                "{start} For the day or month of a `timestamp with time zone` x, or to compare it with a date, \
+                 write `(x AT TIME ZONE 'Europe/Paris')`.{today}, a `timestamp with time zone` as it is."
+            )
+        );
+    }
+    assert_eq!(
+        sql_zone_line(json!([{"name": "a", "type": "timestamp", "stored_in": "UTC"}])),
+        format!(
+            "{start} A column marked \"read as\" holds something else: use the expression given there instead of the column.\
+             {today}, the expression marked \"moment\"."
+        )
     );
-    assert!(!text.contains("read as"), "{text}");
+}
+
+#[test]
+fn a_declaration_stays_on_its_lines_and_names_columns_as_sql_does() {
+    let v = json!({
+        "tables": [
+            {"name": "note", "columns": [
+                {"name": "text", "type": "text", "values": ["one\ntwo", "a\\b\t'c", "a\\b"]},
+                {"name": "Area", "type": "text"}]},
+            {"name": "zone", "columns": [{"name": "Area", "type": "text"}]}],
+        "relationships": [{"from": "note", "name": "zone", "to": "zone", "on": [["Area", "Area"]]}]});
+    assert_eq!(
+        describe(&load(&v), true),
+        "-- zone: many rows of zone where note.\"Area\" = zone.\"Area\"
+CREATE TABLE note (
+  text text,  -- one of: E'one\\ntwo', E'a\\\\b\\t''c', 'a\\b'
+  \"Area\" text
+);
+
+CREATE TABLE zone (
+  \"Area\" text
+);
+
+"
+    );
 }
 
 #[test]
@@ -196,6 +252,9 @@ fn a_word_several_definitions_share_is_pointed_out() {
         text.contains("\"net revenue\" can mean booked, net_revenue or billed."),
         "{text}"
     );
+    v["definitions"] = json!([
+        {"name": "x", "says": "a", "also_called": ["y"]}, {"name": "x", "says": "b", "also_called": ["y"]}]);
+    assert!(!describe(&load(&v), false).contains("can mean"));
 }
 
 #[test]
@@ -225,13 +284,16 @@ fn a_definitions_name_in_a_program_is_answered_with_its_query() {
         let d = out
             .diagnostics
             .iter()
-            .find(|d| d.message.contains("is a definition in the catalog"))
+            .find(|d| {
+                d.message
+                    .contains("the catalog has a definition 'invoiced_sales'")
+            })
             .unwrap_or_else(|| panic!("{src}: {:#?}", out.diagnostics));
         assert_eq!(d.kind, kind, "{src}");
         assert!(d.message.contains("customer invoices, before tax"), "{src}");
         assert_eq!(
             d.fixes,
-            ["its query, to adapt: `move | filter state = 'posted'\n| group : v = sum(amount)`"],
+            ["if 'invoiced_sales' is meant, its query, to adapt: `move | filter state = 'posted'\n| group : v = sum(amount)`"],
             "{src}"
         );
     }
@@ -242,21 +304,67 @@ fn a_definitions_name_in_a_program_is_answered_with_its_query() {
     assert!(!format!("{d:?}").contains("select count"), "{d:#?}");
 }
 
-#[test]
-fn a_name_that_is_also_a_column_or_table_keeps_its_own_error() {
-    let cat = load(&told());
-    // `amount` is a definition too, and here the column is what is missing.
-    let src = "move | group state : v = sum(amount) | keep amount";
-    let out = compile(src, &cat, &Options::default());
-    let mut without = told();
+/// The diagnostics with and without the definitions.
+fn both(v: &Value, src: &str) -> [Vec<pipette::Diagnostic>; 2] {
+    let mut without = v.clone();
     without["definitions"] = json!([]);
-    let same = compile(src, &load(&without), &Options::default());
-    assert_eq!(out.diagnostics[0].kind, "unknown_column");
-    assert_eq!(out.diagnostics, same.diagnostics);
-    // A name the program binds itself is its own.
+    [v, &without].map(|v| compile(src, &load(v), &Options::default()).diagnostics)
+}
+
+#[test]
+fn a_name_that_is_something_else_keeps_its_own_error() {
+    let mut v = told();
+    v["definitions"]
+        .as_array_mut()
+        .expect("list")
+        .push(json!({"name": "partner", "says": "a customer or supplier"}));
+    for src in [
+        // `amount` is a definition and a column, and the column is what is missing.
+        "move | group state : v = sum(amount) | keep amount",
+        // The program names its own result after the definition, as it is told to.
+        "move | group state : invoiced_sales = sum(amount), half = invoiced_sales / 2",
+        "move | group state : invoiced_sales = sum(amount) | keep state | filter invoiced_sales > 1",
+        "let a = invoiced_sales | take any 1\nlet invoiced_sales = move | group : v = sum(amount)\na",
+        "move | join partner as invoiced_sales | keep invoiced_sales",
+        // A table's name, called; a name in a comment or a string.
+        "partner()",
+        "move | group state : v = sum(amount) -- invoiced_sales\n(",
+        "move | filter state = 'invoiced_sales'\n(",
+        // The span is a path, whose last part is no definition.
+        "move | keep move.invoiced_sales",
+    ] {
+        let [with, without] = both(&v, src);
+        assert!(!without.is_empty(), "{src} has no error");
+        assert_eq!(with, without, "{src}");
+    }
     let src = "let invoiced_sales = move | group : v = sum(amount)\ninvoiced_sales";
-    let out = compile(src, &cat, &Options::default());
+    let out = compile(src, &load(&v), &Options::default());
     assert!(out.is_ok(), "{:#?}", out.diagnostics);
+}
+
+#[test]
+fn a_near_name_is_still_offered() {
+    let mut v = told();
+    v["definitions"] = json!([{"name": "partners", "says": "partners with a paid order", "pipette": "partner | take any 1"}]);
+    for src in ["partners | group : n = count()", "move | join partners"] {
+        let [with, without] = both(&v, src);
+        assert!(without[0].candidates.contains(&"partner".to_string()));
+        // The slip for the table and the definition, neither taken for granted.
+        assert_eq!(with[0].candidates, ["partner"], "{src}");
+        assert!(
+            with[0].message.contains(
+                "means: partners with a paid order. If that is meant, write its query out"
+            ),
+            "{with:#?}"
+        );
+        assert!(
+            with[0].message.starts_with(&without[0].message),
+            "{with:#?}"
+        );
+    }
+    // Names that are not near are only the first there are.
+    let [with, without] = both(&told(), "invoiced_sales | take any 1");
+    assert!(!without[0].candidates.is_empty() && with[0].candidates.is_empty());
 }
 
 /// Refuses every statement that holds `needle`.
@@ -286,37 +394,77 @@ fn sql_the_server_refuses_for_a_definitions_name_is_explained() {
         "relation \"invoiced_sales\" does not exist (SQLSTATE 42P01)",
     );
     assert!(
-        e.contains(
-            "customer invoices, before tax. Its query, to adapt: select sum(amount) from move"
+        e.ends_with(
+            "; the catalog has a definition 'invoiced_sales', which means: customer invoices, before tax. \
+             If that is meant, write its query out: select sum(amount) from move where state = 'posted'"
         ),
         "{e}"
     );
-    // No SQL query: its sentence. And a column of that name is not explained away.
     let e = go(
         "select net_revenue()",
         "net_revenue()",
         "function net_revenue() does not exist (SQLSTATE 42883)",
     );
-    assert!(e.ends_with("It means: sales after refunds"), "{e}");
-    for (sql, needle, says) in [
+    assert!(
+        e.ends_with("means: sales after refunds. If that is meant, write a query for it"),
+        "{e}"
+    );
+    let no_column = "column \"invoiced_sales\" does not exist (SQLSTATE 42703)";
+    let no_table = "relation \"invoiced_sales\" does not exist (SQLSTATE 42P01)";
+    // Read under its own name or another, it is still the definition.
+    for (sql, says) in [
         (
-            "select amount from partner",
-            "select amount",
-            "column \"amount\" does not exist (SQLSTATE 42703)",
+            "select 1 from move m where m.id > invoiced_sales",
+            no_column,
         ),
         (
-            "select x from move",
-            "select x",
-            "column \"x\" does not exist (SQLSTATE 42703)",
+            "select x.v, 1 from move join invoiced_sales as x on true",
+            no_table,
+        ),
+        ("select 1 from move, \"invoiced_sales\"", no_table),
+    ] {
+        assert!(go(sql, "select", says).contains("which means"), "{sql}");
+    }
+    // A column or table of that name, a name the query gives itself, another
+    // name in the message, and another kind of error are left as they are.
+    for (sql, says) in [
+        ("select amount from partner", "column \"amount\" does not exist (SQLSTATE 42703)"),
+        ("select x from move", "column \"x\" does not exist (SQLSTATE 42703)"),
+        ("select 1 as invoiced_sales", "invoiced_sales: disk full (SQLSTATE 53100)"),
+        (
+            "with invoiced_sales as (select 1 as v) select invoiced_sales.regin from invoiced_sales",
+            "column invoiced_sales.regin does not exist (SQLSTATE 42703)",
         ),
         (
-            "select 1 as invoiced_sales",
-            "select 1",
-            "invoiced_sales: disk full (SQLSTATE 53100)",
+            "select state, sum(amount) as invoiced_sales from move group by 1 having invoiced_sales > 10",
+            no_column,
+        ),
+        (
+            "select state, sum(amount) invoiced_sales from move group by 1 having invoiced_sales > 10",
+            no_column,
+        ),
+        (
+            "with a as (select 1), invoiced_sales (v) as (select 2) select 1 from s.invoiced_sales",
+            no_table,
+        ),
+        (
+            "select 1 from partner invoiced_sales where invoiced_sales > 1",
+            no_column,
         ),
     ] {
-        assert_eq!(go(sql, needle, says), says);
+        assert_eq!(go(sql, "select", says), says, "{sql}");
     }
+    let mut v = told();
+    v["definitions"] = json!([{"name": "partner", "says": "a customer"}]);
+    let says = "relation \"partner\" does not exist (SQLSTATE 42P01)";
+    let mut db = Refuses("select", says);
+    let out = pipette::run_sql(
+        &mut db,
+        "select 1 from partner",
+        &load(&v),
+        &RunOptions::default(),
+    );
+    assert_eq!(out.error.as_deref(), Some(says));
 }
 
 #[test]

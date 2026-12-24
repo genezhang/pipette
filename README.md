@@ -342,7 +342,8 @@ begin in, and columns kept in another:
 - `describe` says which zone times are read in and that they are converted already.
   `describe --lang sql` gives a model writing SQL the stored types instead, with the expression
   that reads each such column (`read as: (date_order AT TIME ZONE 'UTC' AT TIME ZONE
-  'America/Los_Angeles')`), which is right whatever zone the SQL's session has.
+  'America/Los_Angeles')`), which gives the right day whatever zone the SQL's session has. That is
+  a clock time, so for elapsed time it gives the moment as well (`moment: (date_order AT TIME ZONE 'UTC')`).
 - `compile --sql` prints the `SET TimeZone` the SQL needs before it. A library caller running
   `Output.sql` itself sets the session's zone to `Catalog::time_zone` first.
 - A table with such a column is read through a subquery of all its catalog columns, so an index on
@@ -368,12 +369,14 @@ model beside the schema, all of it optional:
 - `pipette describe` prints `about` first, each description under its table or column, and the
   definitions last, each with its `pipette` query. A word that several definitions answer to
   (`also_called`, or a name) is pointed out, so the model picks one and says which.
-- `describe --lang sql` prints the tables as `CREATE TABLE` declarations, with values, descriptions and
+- `describe --lang sql` prints the tables as `CREATE TABLE` declarations, to be read and not run (tables in the
+  catalog's order, types as it spells them), with values, descriptions and
   readings as comments, and each definition's `sql` query. A definition without a query in the language asked for
   shows only what it `says`, which is the one field it needs beside its `name`.
 - A definition is a whole query for the model to adapt, not something to call. A program that
-  uses its name as a table, a column or a function gets the usual error with the meaning and the query to write out.
-  In SQL text the server finds that first, and `run --lang sql` adds the same to its refusal.
+  uses its name as a table, a column or a function gets the usual error, with the meaning and the query to write out
+  if that is what was meant. In SQL text the server finds that first, and `run --lang sql` adds the same to its
+  refusal. Neither is added when the program gives something that name itself.
 - A query may hold `{D}` and the like, with example values in `params`: `{"D": ["date '2026-04-30'"]}`.
 - The compiler checks nothing against this text, and does not yet check that the queries run. `catalog --merge`
   keeps it.

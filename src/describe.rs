@@ -2,9 +2,10 @@
 //! it uses a definition's name as if it were a table, a column or a function
 //! (`docs/design/catalog_definitions.md`).
 
-use crate::catalog::{Catalog, Column, Definition, Table};
+use crate::catalog::{Catalog, Column, Definition, Table, Type};
 use crate::compile::qi;
-use crate::diag::{Diagnostic, Severity};
+use crate::diag::{near, Diagnostic, Severity};
+use crate::lexer::{lex, Tok, Token};
 
 /// The catalog as a model reads it: what the business is, the tables with
 /// their descriptions, and the definitions. `sql`: for a model writing SQL,
@@ -49,38 +50,66 @@ fn push_lines(out: &mut String, prefix: &str, text: &str) {
 /// "stored in UTC" in prose would have the model convert a second time.
 fn zone_line(cat: &Catalog, sql: bool) -> Option<String> {
     let z = cat.time_zone.as_ref()?;
-    Some(if sql {
-        let marked = cat
-            .tables
-            .iter()
-            .flat_map(|t| &t.columns)
-            .any(|c| c.read_in_sql.is_some());
-        format!(
-            "The business's time zone is {z}: a day or a month is {z}'s. SQL does not convert by itself. \
-             For a `timestamp with time zone` column x, write `(x AT TIME ZONE '{z}')` and take the day or month of that, \
-             or compare that with a date; the time now is `(now() AT TIME ZONE '{z}')`.{}",
-            if marked {
-                " A column marked \"read as\" below holds something else: use the expression given instead."
-            } else {
-                ""
-            }
-        )
-    } else {
-        format!(
+    if !sql {
+        return Some(format!(
             "Times are read in {z}, the business's time zone: a day or a month is {z}'s, \
              and a column stored in another zone is converted already. Do not convert times."
-        )
-    })
+        ));
+    }
+    // SQL reads what is stored, and there are three kinds of stored time. Each
+    // is explained when the catalog has one.
+    let times = || {
+        cat.tables
+            .iter()
+            .flat_map(|t| &t.columns)
+            .filter(|c| c.stored_ty == Type::Timestamp)
+    };
+    let with_zone = |c: &Column| {
+        let l = c.declared.to_lowercase();
+        l.contains("timestamptz") || l.contains(" with time zone")
+    };
+    let mut line = format!(
+        "The business's time zone is {z}: a day or a month is {z}'s. SQL does not convert by itself."
+    );
+    if times().any(|c| c.read_in_sql.is_none() && !with_zone(c)) {
+        line.push_str(&format!(
+            " A timestamp without time zone is in {z} already, unless it is marked \"read as\": use it as it is."
+        ));
+    }
+    if times().any(|c| c.read_in_sql.is_none() && with_zone(c)) {
+        line.push_str(&format!(
+            " For the day or month of a `timestamp with time zone` x, or to compare it with a date, write `(x AT TIME ZONE '{z}')`."
+        ));
+    }
+    if times().any(|c| c.read_in_sql.is_some()) {
+        line.push_str(
+            " A column marked \"read as\" holds something else: use the expression given there instead of the column.",
+        );
+    }
+    if times().next().is_some() {
+        let mut moments = String::from("`now()`");
+        if times().any(|c| c.read_in_sql.is_none() && with_zone(c)) {
+            moments.push_str(", a `timestamp with time zone` as it is");
+        }
+        if times().any(|c| c.moment_in_sql.is_some()) {
+            moments.push_str(", the expression marked \"moment\"");
+        }
+        if times().any(|c| c.read_in_sql.is_none() && !with_zone(c)) {
+            moments.push_str(&format!(
+                ", and `(y AT TIME ZONE '{z}')` for an unmarked timestamp y without time zone"
+            ));
+        }
+        line.push_str(&format!(
+            " Today is `(now() AT TIME ZONE '{z}')::date`. For elapsed time, or the last so many hours, \
+             use moments and not these clock times, which jump when the clocks change: {moments}."
+        ));
+    }
+    Some(line)
 }
 
-fn values(c: &Column) -> Option<String> {
+fn values(c: &Column, text: fn(&str) -> String) -> Option<String> {
     let v = c.values.as_ref()?;
-    Some(
-        v.iter()
-            .map(|x| format!("'{}'", x.replace('\'', "''")))
-            .collect::<Vec<_>>()
-            .join(", "),
-    )
+    Some(v.iter().map(|x| text(x)).collect::<Vec<_>>().join(", "))
 }
 
 fn table(out: &mut String, cat: &Catalog, t: &Table) {
@@ -95,7 +124,8 @@ fn table(out: &mut String, cat: &Catalog, t: &Table) {
     }
     for c in &t.columns {
         let null = if c.nullable { "?" } else { "" };
-        let values = values(c).map_or(String::new(), |v| format!("  values: {v}"));
+        let values =
+            values(c, crate::compile::str_lit).map_or(String::new(), |v| format!("  values: {v}"));
         out.push_str(&format!("  {} {}{null}{values}\n", c.name, c.ty.name()));
         if let Some(d) = &c.description {
             push_lines(out, "    -- ", d);
@@ -124,8 +154,31 @@ fn on(from: &str, to: &str, pairs: &[(String, String)]) -> String {
     on.join(" and ")
 }
 
-/// A table as SQL declares it. Descriptions, value lists and the reading of a
-/// column kept in another zone are comments.
+/// Text as SQL writes it, on one line: a declaration's notes are a comment,
+/// which a line break would end.
+fn sql_text(s: &str) -> String {
+    if !s.contains(|c: char| c.is_control()) {
+        return crate::compile::str_lit(s);
+    }
+    let mut out = String::from("E'");
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("''"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// A table as SQL declares it, for reading: tables come in the catalog's
+/// order and types as it spells them. Descriptions, value lists and the
+/// reading of a column kept in another zone are comments.
 fn declaration(out: &mut String, cat: &Catalog, t: &Table) {
     let list = |c: &[String]| c.iter().map(|c| qi(c)).collect::<Vec<_>>().join(", ");
     if let Some(d) = &t.description {
@@ -145,16 +198,22 @@ fn declaration(out: &mut String, cat: &Catalog, t: &Table) {
             .map(|(a, b)| (b.clone(), a.clone()))
             .collect();
         if !key(&r.from, &r.to, &r.pairs) && !key(&r.to, &r.from, &back) {
+            // A table's relationship to itself compares two of its rows.
+            let (to, other) = if r.from == r.to {
+                (format!("{} AS other", qi(&r.to)), "other".to_string())
+            } else {
+                (qi(&r.to), qi(&r.to))
+            };
+            let pairs: Vec<_> = r.pairs.iter().map(|(a, b)| (qi(a), qi(b))).collect();
             out.push_str(&format!(
-                "-- {}: {} of {} where {}\n",
+                "-- {}: {} of {to} where {}\n",
                 r.name,
                 if r.to_one {
                     "at most one row"
                 } else {
                     "many rows"
                 },
-                qi(&r.to),
-                on(&qi(&r.from), &qi(&r.to), &r.pairs)
+                on(&qi(&r.from), &other, &pairs)
             ));
         }
     }
@@ -166,7 +225,10 @@ fn declaration(out: &mut String, cat: &Catalog, t: &Table) {
         if let Some(r) = &c.read_in_sql {
             notes.push(format!("read as: {r}"));
         }
-        if let Some(v) = values(c) {
+        if let Some(m) = &c.moment_in_sql {
+            notes.push(format!("moment: {m}"));
+        }
+        if let Some(v) = values(c, sql_text) {
             notes.push(format!("one of: {v}"));
         }
         if let Some(d) = &c.description {
@@ -265,11 +327,13 @@ fn shared_words(defs: &[Definition]) -> Vec<(&str, Vec<&str>)> {
     words
         .into_iter()
         .map(|(k, said)| {
-            let names: Vec<&str> = defs
-                .iter()
-                .filter(|d| word(&d.name) == k || d.also_called.iter().any(|w| word(w) == k))
-                .map(|d| d.name.as_str())
-                .collect();
+            let mut names: Vec<&str> = Vec::new();
+            for d in defs {
+                let answers = word(&d.name) == k || d.also_called.iter().any(|w| word(w) == k);
+                if answers && !names.contains(&d.name.as_str()) {
+                    names.push(&d.name);
+                }
+            }
             (said, names)
         })
         .filter(|(_, names)| names.len() > 1)
@@ -289,82 +353,195 @@ fn has_column(cat: &Catalog, name: &str) -> bool {
         .any(|c| c.name.eq_ignore_ascii_case(name))
 }
 
+/// What an unknown name means when it is a definition's: a possibility, since
+/// the name may also be a slip for something else.
+fn meaning(def: &Definition, sql: bool) -> String {
+    format!(
+        "the catalog has a definition '{}', which means: {}. If that is meant, {}",
+        def.name,
+        def.says.trim().trim_end_matches('.'),
+        match def.query(sql) {
+            Some(q) if sql => format!("write its query out: {}", q.trim()),
+            Some(_) => "write its query out".to_string(),
+            None => "write a query for it".to_string(),
+        }
+    )
+}
+
+/// Whether the program names something `name` itself: `name = ...` in a
+/// `let`, a `group` or a `derive`, or `as name`. A filter's `name = 3` reads
+/// the same, and then the error stays as it is.
+fn binds(tokens: &[Token], name: &str) -> bool {
+    let is = |t: &Token| match &t.tok {
+        Tok::Word(w) | Tok::Quoted(w) => w.eq_ignore_ascii_case(name),
+        _ => false,
+    };
+    tokens.windows(2).any(|w| {
+        (is(&w[0]) && w[1].tok == Tok::Sym("="))
+            || (is(&w[1]) && w[0].tok == Tok::Word("as".to_string()))
+    })
+}
+
 /// An error at a definition's name, used as a table, a column or a function,
-/// says so and gives the query to write out.
+/// says what it means and gives the query to write out.
 pub(crate) fn explain_definitions(src: &str, cat: &Catalog, diags: &mut [Diagnostic]) {
     if cat.definitions.is_empty() {
         return;
     }
+    let Ok(tokens) = lex(src) else {
+        return;
+    };
     for d in diags.iter_mut().filter(|d| d.severity == Severity::Error) {
-        let [from, to] = d.span;
-        let at = src.get(from..to).unwrap_or_default();
+        let Some(at) = tokens.iter().position(|t| t.span.0 == d.span[0]) else {
+            continue;
+        };
         let name = match d.kind.as_str() {
-            "unknown_function" | "unknown_table" | "unknown_relationship" | "unknown_column" => {
-                at.trim()
+            // The span is the name alone, not a path such as `sale.revenue`.
+            "unknown_function" | "unknown_table" | "unknown_relationship" | "unknown_column"
+                if tokens[at].span.1 == d.span[1] =>
+            {
+                Some(&tokens[at])
             }
             // `invoiced_sales()` where a table is wanted: the parser stops at
             // one of the parentheses after the name.
-            "syntax" if at == "(" || at == ")" => {
-                let before = src.get(..from).unwrap_or_default().trim_end();
-                let before = match at {
-                    ")" => match before.strip_suffix('(') {
-                        Some(b) => b.trim_end(),
-                        None => continue,
-                    },
-                    _ => before,
-                };
-                let part = |c: char| c.is_alphanumeric() || c == '_';
-                before.rsplit(|c: char| !part(c)).next().unwrap_or_default()
-            }
-            _ => continue,
+            "syntax" => match (&tokens[..at], &tokens[at].tok) {
+                ([.., n], Tok::Sym("(")) => Some(n),
+                ([.., n, open], Tok::Sym(")")) if open.tok == Tok::Sym("(") => Some(n),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(Tok::Word(name) | Tok::Quoted(name)) = name.map(|t| &t.tok) else {
+            continue;
         };
         let Some(def) = definition(cat, name) else {
             continue;
         };
-        match d.kind.as_str() {
-            // The name may be meant as the column, gone at this stage.
-            "unknown_column" if has_column(cat, name) => continue,
-            "syntax" if cat.table(name).is_some() => continue,
-            "syntax" => d.message = format!("'{name}' cannot be called here"),
-            _ => {}
+        // The name may be meant as the program's own, or as the column or
+        // table of that name.
+        let own = match d.kind.as_str() {
+            "unknown_column" => has_column(cat, name),
+            "syntax" => cat.table(name).is_some(),
+            _ => false,
+        };
+        if own || binds(&tokens, name) {
+            continue;
         }
-        d.message.push_str(&format!(
-            ": '{}' is a definition in the catalog, so write its query out. It means: {}",
-            def.name, def.says
-        ));
-        d.candidates.clear();
-        d.fixes = vec![match def.query(false) {
-            Some(q) => format!("its query, to adapt: `{}`", q.trim()),
-            None => "the catalog has no Pipette query for it: write one from its meaning".into(),
-        }];
+        if d.kind == "syntax" {
+            d.message = format!("'{name}' cannot be called here");
+        }
+        d.message.push_str(&format!("; {}", meaning(def, false)));
+        // Without a near match the candidates are only the first names there are.
+        d.candidates = near(name, &d.candidates);
+        if let Some(q) = def.query(false) {
+            d.fixes.insert(
+                0,
+                format!(
+                    "if '{}' is meant, its query, to adapt: `{}`",
+                    def.name,
+                    q.trim()
+                ),
+            );
+        }
     }
+}
+
+/// The name a server says it does not have, from PostgreSQL's English
+/// messages (`relation "x" does not exist`, `column t.x does not exist`,
+/// `function x(integer) does not exist`). `None` when it is worded otherwise.
+fn missing(error: &str) -> Option<(&'static str, String)> {
+    let state = ["42P01", "42703", "42883"]
+        .into_iter()
+        .find(|c| error.contains(&format!("SQLSTATE {c}")))?;
+    let after = |s: &str| error.split_once(s).map(|(_, rest)| rest);
+    let name = match state {
+        "42P01" => after("relation ")
+            .or_else(|| after("FROM-clause entry for table "))?
+            .split_whitespace()
+            .next()?,
+        "42703" => after("column ")?.split_whitespace().next()?,
+        _ => after("function ")?.split('(').next()?,
+    };
+    // `t.x`: the column is what is missing.
+    let name = name.rsplit('.').next()?.trim_matches('"');
+    Some((state, name.to_string()))
+}
+
+/// Whether SQL text gives something this name itself: `... AS name`,
+/// `name AS (...)`, or an alias without AS. `true` when it cannot be read.
+fn sql_binds(src: &str, name: &str) -> bool {
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::keywords::Keyword as K;
+    use sqlparser::tokenizer::{Token as T, Tokenizer};
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, src).tokenize() else {
+        return true;
+    };
+    let tokens: Vec<T> = tokens
+        .into_iter()
+        .filter(|t| !matches!(t, T::Whitespace(_)))
+        .collect();
+    // What stands before a name that is read, and not given.
+    let reads = |t: Option<&T>| match t {
+        Some(T::Word(w)) => matches!(
+            w.keyword,
+            K::SELECT
+                | K::DISTINCT
+                | K::ALL
+                | K::FROM
+                | K::JOIN
+                | K::LATERAL
+                | K::ONLY
+                | K::ON
+                | K::WHERE
+                | K::HAVING
+                | K::BY
+                | K::AND
+                | K::OR
+                | K::NOT
+                | K::IN
+                | K::BETWEEN
+                | K::LIKE
+                | K::ILIKE
+                | K::CASE
+                | K::WHEN
+                | K::THEN
+                | K::ELSE
+        ),
+        Some(T::RParen | T::RBracket | T::Number(..) | T::SingleQuotedString(_)) | None => false,
+        Some(_) => true,
+    };
+    tokens.iter().enumerate().any(|(i, t)| match t {
+        T::Word(w) if w.value.eq_ignore_ascii_case(name) => {
+            let before = i.checked_sub(1).and_then(|j| tokens.get(j));
+            let as_next = matches!(tokens.get(i + 1), Some(T::Word(n)) if n.keyword == K::AS);
+            // `WITH name (a, b) AS (...)` follows WITH, RECURSIVE or a comma.
+            let columns = matches!(tokens.get(i + 1), Some(T::LParen))
+                && tokens[i..]
+                    .iter()
+                    .position(|t| *t == T::RParen)
+                    .and_then(|j| tokens.get(i + j + 1))
+                    .is_some_and(|t| matches!(t, T::Word(n) if n.keyword == K::AS))
+                && matches!(tokens.get(i + 2), Some(T::Word(_)));
+            // `from name as n` and `select name as n` read it, and a WITH stands
+            // before a name it gives.
+            let cte = (as_next || columns) && matches!(before, Some(T::Comma));
+            cte || !reads(before)
+        }
+        _ => false,
+    })
 }
 
 /// What to add to a server's refusal of SQL text (no such table, column or
 /// function) when the name is a definition's.
-pub(crate) fn refused_definition(cat: &Catalog, error: &str) -> Option<String> {
-    let state = ["42P01", "42703", "42883"]
-        .into_iter()
-        .find(|c| error.contains(&format!("SQLSTATE {c}")))?;
-    let part = |c: char| c.is_alphanumeric() || c == '_';
-    let def = error
-        .split(|c: char| !part(c))
-        .find_map(|w| definition(cat, w))?;
-    // The name may be meant as the table or column of that name.
-    if match state {
+pub(crate) fn refused_definition(src: &str, cat: &Catalog, error: &str) -> Option<String> {
+    let (state, name) = missing(error)?;
+    let def = definition(cat, &name)?;
+    // The name may be meant as the text's own, or as the table or column of
+    // that name.
+    let own = match state {
         "42P01" => cat.table(&def.name).is_some(),
         "42703" => has_column(cat, &def.name),
         _ => false,
-    } {
-        return None;
-    }
-    Some(format!(
-        "; '{}' is a definition in the catalog, so write its query out. It means: {}{}",
-        def.name,
-        def.says,
-        def.query(true).map_or(String::new(), |q| format!(
-            ". Its query, to adapt: {}",
-            q.trim()
-        ))
-    ))
+    };
+    (!own && !sql_binds(src, &name)).then(|| format!("; {}", meaning(def, true)))
 }

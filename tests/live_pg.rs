@@ -3164,39 +3164,68 @@ fn outside_a_transaction_the_connections_zone_is_put_back() {
 }
 
 /// What `describe --lang sql` tells a model to write gives the business's day
-/// in any session's zone, and passes the SQL checks.
+/// in any session's zone, and the time elapsed across a clock change, and
+/// passes the SQL checks. The expressions are read from the text it prints.
 #[test]
 fn the_sql_readings_described_are_right_in_any_session() {
     let Some(live) = Live::new("tzsql", 1) else {
         return;
     };
     live.exec(ZONED);
+    // Two hours, during which Los Angeles's clocks went from 2:00 to 3:00.
+    live.exec(
+        "CREATE TABLE job (id int PRIMARY KEY, date_order timestamp NOT NULL, ended timestamptz NOT NULL, \
+         local timestamp NOT NULL); \
+         INSERT INTO job VALUES (1, '2026-03-08 09:00', '2026-03-08 11:00+00', '2026-03-08 04:00')",
+    );
     let cat = zoned_catalog(&live, Some("America/Los_Angeles"), true);
-    let so = cat.table("so").expect("so");
-    let read = |c: &str| {
-        so.column(c)
-            .and_then(|c| c.read_in_sql.clone())
-            .expect("a reading")
+    let text = pipette::describe(&cat, true);
+    let line = text.lines().next().expect("a line");
+    // The note `label` of a column, or an expression the line gives.
+    let note = |col: &str, label: &str| {
+        let decl = text
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("{col} ")))
+            .unwrap_or_else(|| panic!("{col} in {text}"));
+        let from = decl.split_once(label).expect(label).1;
+        from.split("; ").next().unwrap_or(from).to_string()
     };
+    let given = |after: &str, var: &str, col: &str| {
+        let from = line.split_once(after).expect(after).1;
+        let expr = from.split('`').nth(1).expect("quoted");
+        expr.replace(&format!("({var} "), &format!("({col} "))
+    };
+    let zoned = |col: &str| given("compare it with a date, write ", "x", col);
+    let day = note("date_order", "read as: ");
+    let moment = note("date_order", "moment: ");
+    let local = given("marked \"moment\", and ", "y", "local");
+    let today = given("Today is ", "-", "-");
     let queries = [
-        format!(
-            "select count(*) from so where {}::date <= date '2026-01-31'",
-            read("date_order")
-        ),
+        format!("select count(*) from so where {day}::date <= date '2026-01-31'"),
+        format!("select count(*) from so where {day} < date '2026-02-01'"),
         format!(
             "select count(*) from so where {} < date '2026-02-01'",
-            read("date_order")
+            zoned("billed")
         ),
-        // Undeclared, `billed` is a moment: what the zone's line says to write.
-        "select count(*) from so where (billed AT TIME ZONE 'America/Los_Angeles') < date '2026-02-01'"
-            .to_string(),
         // Written as midnight UTC of 31 January, 1 and 2 February.
         format!(
             "select 1 + count(*) from so where {} = date '2026-01-31'",
-            read("paid_on")
+            note("paid_on", "read as: ")
+        ),
+        // The moments: 1:00 to 4:00 on the clock is two hours.
+        format!("select extract(epoch from ended - {moment})::int / 3600 from job"),
+        format!("select extract(epoch from {local} - {moment})::int / 3600 from job"),
+        // Today, whatever day the session has.
+        format!(
+            "select 2 + ({today} - (current_timestamp at time zone 'America/Los_Angeles')::date)"
         ),
     ];
-    for zone in ["UTC", "Asia/Tokyo", "America/New_York"] {
+    for zone in [
+        "UTC",
+        "Asia/Tokyo",
+        "Pacific/Kiritimati",
+        "Pacific/Pago_Pago",
+    ] {
         let mut db = PgDatabase::connect(&live.conn).expect("connect");
         db.query(&format!(
             "SET TimeZone TO '{zone}'; SET search_path TO {}",
@@ -3204,9 +3233,17 @@ fn the_sql_readings_described_are_right_in_any_session() {
         ))
         .expect("set");
         for q in &queries {
-            let r = db.query(q).expect("query");
+            let r = db.query(q).unwrap_or_else(|e| panic!("{e}: {q}"));
             assert_eq!(r.rows[0][0].as_deref(), Some("2"), "{zone}: {q}");
         }
+        // The clock times would give three hours: why the line warns of them.
+        let r = db
+            .query(&format!(
+                "select extract(epoch from {} - {day})::int / 3600 from job",
+                zoned("ended")
+            ))
+            .expect("query");
+        assert_eq!(r.rows[0][0].as_deref(), Some("3"), "{zone}");
     }
     let mut db = PgDatabase::connect(&live.conn).expect("connect");
     let opts = RunOptions {
@@ -3220,7 +3257,8 @@ fn the_sql_readings_described_are_right_in_any_session() {
     }
 }
 
-/// The declarations are SQL the server takes, with the same columns and keys.
+/// The declarations are SQL the server takes, with the same columns and keys,
+/// when a table comes after those it references and the types are the server's.
 #[test]
 fn the_sql_declarations_described_are_sql() {
     let Some(live) = Live::new("ddl", 1) else {
@@ -3300,7 +3338,7 @@ fn a_definitions_name_in_sql_is_explained_after_the_server_refuses_it() {
             "{q}: {e}"
         );
         assert!(
-            e.ends_with("Its query, to adapt: select sum(amount) from sale"),
+            e.ends_with("write its query out: select sum(amount) from sale"),
             "{q}: {e}"
         );
     }

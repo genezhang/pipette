@@ -604,7 +604,7 @@ pub fn run_sql(
     // The checker does not know which tables and functions the server has, so a
     // definition used as one is explained once the server has refused it.
     if let Some(e) = &mut out.error {
-        if let Some(why) = crate::describe::refused_definition(catalog, e) {
+        if let Some(why) = crate::describe::refused_definition(src, catalog, e) {
             e.push_str(&why);
         }
     }

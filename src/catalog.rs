@@ -565,10 +565,13 @@ pub struct Column {
     pub stored_zoned: bool,
     /// The type as the catalog spells it.
     pub declared: String,
-    /// For a column with a `read`: the expression a model writing SQL uses. It
-    /// gives the business's clock time or the date itself, so it is right in
-    /// any session's zone.
+    /// For a column with a `read`: the expression a model writing SQL uses for
+    /// its day or month. It gives the business's clock time or the date itself,
+    /// so it is right in any session's zone; a difference of two clock times is
+    /// not the time elapsed when the clocks changed between them.
     pub read_in_sql: Option<String>,
+    /// For a `stored_in` column: the moment it names, for elapsed time.
+    pub moment_in_sql: Option<String>,
     /// See [`ColumnDef::description`].
     pub description: Option<String>,
 }
@@ -709,6 +712,11 @@ impl Catalog {
                         stored_zoned: zoned,
                         declared: c.ty.clone(),
                         read_in_sql: read_in_sql(c, def.time_zone.as_deref()),
+                        moment_in_sql: c.stored_in.as_ref().map(|z| {
+                            let (col, z) =
+                                (crate::compile::qi(&c.name), crate::compile::str_lit(z));
+                            format!("({col} AT TIME ZONE {z})")
+                        }),
                         description: c.description.clone(),
                     })
                 })
