@@ -1,0 +1,727 @@
+{
+ "about": [
+  "Generated data about an invented company, kept in Odoo 19 Community. This is a copy of its PostgreSQL database (one schema, `public`), taken at the end of 31 May 2026. The company started using Odoo on 1 April 2025; the opening balances of its bank accounts and its stock were entered the day before. Earlier business is not in the database.",
+  "Tamarack Trail Supply sells camping and climbing gear from a distribution center in Sparks, Nevada. It buys from six suppliers and sells through five channels, which Odoo calls sales teams: Wholesale West, Wholesale East (customers: outdoor shops in the western and eastern states); Canada (customers: shops in four provinces); Online Store (customers: private customers, by webshop); Showroom (customers: walk-in customers in Sparks, through the point of sale).",
+  "Office and time zone: Sparks, Nevada: Pacific time (America/Los_Angeles). The company's days, months and reports follow Pacific time.",
+  "Fiscal year: 1 May to 30 April, named after the year it ends in. Fiscal year 2026 is 1 May 2025 to 30 April 2026, and its first quarter is May to July 2025.",
+  "Currency: the books are in US dollars. Canadian shops order, are invoiced and pay in Canadian dollars. Two suppliers (Alpenrand Zeltbau and Felsnadel Seile) are paid in euros. Exchange rates are entered every Monday.",
+  "One company uses the database.",
+  "Quotation to payment. A wholesale order starts as a quotation, which may be sent to the customer, and becomes an order when the customer confirms. Goods leave from Sparks, sometimes in more than one delivery. What has been delivered is invoiced, so an order can have several invoices. Webshop orders are confirmed at once and paid by card.",
+  "Payment terms. Wholesale customers have 15 or 30 days, Canadian shops 30. Some pay in parts.",
+  "Credit notes are made when goods come back or a price is reduced. They are set against the invoice, or paid back if it was already paid.",
+  "Drafts. Invoices, bills and journal entries can be saved as drafts and finished later. They become part of the books when posted.",
+  "Closing a month. About a week into the next month the sales side of a month is closed. An invoice entered after that keeps its invoice date, and gets an accounting date in the open month. Supplier bills keep the supplier's date as invoice date and are booked on the day they are entered.",
+  "Sales tax. Showroom sales and webshop orders from Nevada carry Nevada sales tax (8.265%), Canadian orders GST (5%). Wholesale to US shops and webshop orders from other states carry none. The company reports sales before tax.",
+  "Showroom. Open Tuesday to Saturday. The till is opened and closed once a day (a session), and a session's sales are booked together when it closes. A customer who asks for an invoice gets one.",
+  "Income outside sales documents. Fees for clinics run with partner guides, consignment settlements, the sublease of the west bay and bank interest are booked by journal entry or straight from the bank statement. Volume rebates to wholesale customers are booked at the end of each fiscal quarter as a reduction of sales.",
+  "Stock is kept in the distribution center and the showroom, and moved between them by van. Each product has its own unit: single units, or feet for rope and cord. Suppliers deliver many products in dozens, packs, cases, gross or spools, and shops can order small goods by the dozen. A few products are counted every month and the stock corrected. Damaged goods are scrapped. Stock is valued at a standard cost per product.",
+  "Bank accounts. First Cascade Checking (USD, the main account), Sierra Credit Union Savings (USD), Maple Commercial (CAD) and Clearwater Merchant (USD, card takings, emptied into checking every week). Transactions are imported each morning; the bank's own statements, with their closing balance, are entered when they arrive.",
+  "Odoo has about 570 tables. The ones below hold the business; the others are settings, messages, screens and technical data.",
+  "Every table has an integer key `id`, and `create_date`, `write_date`, `create_uid`, `write_uid`: when and by whom the row was created and last changed. Columns ending in `_id` point to the `id` of another table.",
+  "Some names are JSON with one entry per language, such as `{\"en_US\": \"Showroom\"}`. Settings that can differ per company are JSON with the company's id as key, such as `{\"1\": 104.0}`. This company's id is 1.",
+  "`D`, `D1` and `D2` stand for dates; both ends of a range are included. What a question says overrides a default given here.",
+  "Totals over several documents are given in US dollars unless a currency is named.",
+  "Quantities are added up in the product's own unit: `quantity * line_unit.factor / product_unit.factor`, the product's unit being `product_template.uom_id`. Totals over products are kept apart by unit (feet, single units).",
+  "Days are Pacific.",
+  "\"Today\" is 31 May 2026; use `date '2026-05-31'`, not `current_date`.",
+  "Fiscal year of a date `d`: `extract(year from d + interval '8 months')`; fiscal quarter: `extract(quarter from d + interval '8 months')`.",
+  "Sales: `booked_sales`, `invoiced_sales`, `net_revenue` and `showroom_sales` are different figures, all before tax."
+ ],
+ "tables": {
+  "sale_order": {
+   "description": "Quotations and orders. `sale_order.state`: only `sale` counts, not quotations or cancelled orders. All amounts on `sale_order` are in the document's currency. `sale_order.currency_rate` holds the order's own rate, to divide by. Main date: `sale_order.date_order`.",
+   "columns": {
+    "name": "Number, such as S00012",
+    "state": "`draft` (quotation), `sent` (quotation sent), `sale` (confirmed order) or `cancel`",
+    "date_order": "When the order was confirmed; for a quotation, when it was created",
+    "partner_id": "Who ordered: the customer, or a contact person at the customer (`res_partner`)",
+    "team_id": "Sales channel (`crm_team`)",
+    "user_id": "Salesperson (`res_users`)",
+    "currency_id": "Currency of the amounts",
+    "amount_untaxed": "Order total before tax",
+    "amount_tax": "Tax",
+    "amount_total": "Order total with tax",
+    "invoice_status": "`no`, `to invoice`, `invoiced` or `upselling`",
+    "delivery_status": "`pending`, `started`, `partial`, `full`, `cancel`, or empty",
+    "client_order_ref": "The customer's own order number",
+    "payment_term_id": "Payment term",
+    "opportunity_id": "The opportunity it came from (`crm_lead`), if any"
+   }
+  },
+  "sale_order_line": {
+   "description": "`sale_order_line.state`: only `sale` counts, not quotations or cancelled orders. Order lines with `display_type` `line_section` or `line_note` are text, not lines to count. All amounts on `sale_order_line` are in the document's currency.",
+   "columns": {
+    "order_id": "The order",
+    "product_id": "Product (`product_product`); empty on headings and notes",
+    "display_type": "Empty for a product line; `line_section` for a heading, `line_note` for a note",
+    "name": "Text on the line",
+    "product_uom_qty": "Quantity ordered, in the line's unit",
+    "product_uom_id": "The line's unit (`uom_uom`)",
+    "price_unit": "Price per unit before tax",
+    "discount": "Discount in percent",
+    "price_subtotal": "Line amount before tax, in the order's currency",
+    "price_total": "Line amount with tax, in the order's currency",
+    "qty_delivered": "Quantity delivered so far, less returns and credits, in the line's unit",
+    "qty_invoiced": "Quantity invoiced so far, less returns and credits, in the line's unit",
+    "state": "State of the order"
+   }
+  },
+  "crm_team": {
+   "columns": {
+    "name": "Name of the sales channel (JSON by language)"
+   }
+  },
+  "crm_lead": {
+   "description": "Sales opportunities. `crm_lead.won_status`: always say which of won, lost and pending is meant; there is no default.",
+   "columns": {
+    "name": "Title",
+    "partner_id": "Customer",
+    "team_id": "Channel",
+    "user_id": "Salesperson",
+    "expected_revenue": "Amount expected",
+    "won_status": "`won`, `lost` or `pending`",
+    "active": "False once lost",
+    "date_closed": "When it was won or lost"
+   }
+  },
+  "pos_order": {
+   "description": "One row per sale or return at the till. `pos_order.state`: `paid` and `done` count. `pos_order` is in US dollars. Main date: `pos_order.date_order`.",
+   "columns": {
+    "name": "Number",
+    "date_order": "When the sale was made",
+    "session_id": "The day's session",
+    "partner_id": "Customer, if known",
+    "state": "`draft`, `paid`, `done` (booked) or `cancel`",
+    "amount_total": "Total with tax; negative for a return",
+    "amount_tax": "The tax in the total; negative for a return",
+    "is_refund": "Whether it is a return",
+    "account_move": "The invoice, if the customer asked for one",
+    "to_invoice": "Whether the customer asked for an invoice"
+   }
+  },
+  "pos_order_line": {
+   "description": "`pos_order_line` is in US dollars.",
+   "columns": {
+    "order_id": "Sale",
+    "product_id": "Product",
+    "qty": "Quantity, in the product's own unit; negative for a return",
+    "price_unit": "Price per unit before tax",
+    "discount": "Discount in percent",
+    "price_subtotal": "Line amount before tax",
+    "price_subtotal_incl": "Line amount with tax",
+    "refunded_orderline_id": "For a return, the line sold before"
+   }
+  },
+  "pos_payment": {
+   "columns": {
+    "pos_order_id": "Sale",
+    "session_id": "Session",
+    "payment_method_id": "Card or cash (`pos_payment_method`)",
+    "amount": "Amount paid",
+    "payment_date": "When"
+   }
+  },
+  "pos_payment_method": {
+   "columns": {
+    "name": "Name (JSON by language)"
+   }
+  },
+  "pos_session": {
+   "columns": {
+    "name": "Number",
+    "start_at": "Opening",
+    "stop_at": "Closing",
+    "state": "`opened`, `closing_control` or `closed`",
+    "cash_register_balance_start": "Cash counted at opening",
+    "cash_register_balance_end_real": "Cash counted at closing",
+    "move_id": "The session's entry in the books"
+   }
+  },
+  "account_move": {
+   "description": "Entries in the books. Customer invoices, credit notes, supplier bills, payments, bank transactions and plain journal entries are all rows of this table. `account_move.state`: only `posted` counts. `account_move.move_type`: always choose the types meant; there is no default. On `account_move` the amounts without `_signed` are in the document's currency; `account_move.*_signed` are in US dollars. `account_move.amount_untaxed` is positive on credit notes too; `amount_untaxed_signed` carries the sign. Main date: `account_move.invoice_date` for invoices, credit notes and bills as documents; for a bank transaction, the `date` of its `account_move`.",
+   "columns": {
+    "name": "Number",
+    "move_type": "`out_invoice` (customer invoice), `out_refund` (customer credit note), `in_invoice` (supplier bill), `in_refund` (supplier credit note) or `entry` (anything else)",
+    "state": "`draft`, `posted` or `cancel`",
+    "date": "Accounting date: the date the entry counts in the books",
+    "invoice_date": "Date on the invoice or bill; empty for other entries",
+    "invoice_date_due": "Due date",
+    "partner_id": "Customer or supplier: the person or company named",
+    "commercial_partner_id": "Customer or supplier: the company the person or company named belongs to",
+    "journal_id": "Journal",
+    "team_id": "Sales channel, on customer invoices and credit notes",
+    "currency_id": "Currency of the document",
+    "invoice_currency_rate": "Rate used, as units of the document's currency for one US dollar",
+    "amount_untaxed": "Amount in the document's currency, positive for every type of document",
+    "amount_tax": "Amount in the document's currency, positive for every type of document",
+    "amount_total": "Amount in the document's currency, positive for every type of document",
+    "amount_residual": "Still open, in the document's currency. `amount_residual` is as of today and has no history. For a past date use the expression under `open_amount`.",
+    "amount_untaxed_signed": "The same as `amount_untaxed` in US dollars; positive for customer invoices and supplier credits, negative for customer credit notes and supplier bills",
+    "amount_tax_signed": "The same as `amount_tax` in US dollars; positive for customer invoices and supplier credits, negative for customer credit notes and supplier bills",
+    "amount_total_signed": "The same as `amount_total` in US dollars; positive for customer invoices and supplier credits, negative for customer credit notes and supplier bills",
+    "amount_residual_signed": "The same as `amount_residual` in US dollars; positive for customer invoices and supplier credits, negative for customer credit notes and supplier bills",
+    "payment_state": "`not_paid`, `in_payment`, `partial`, `paid` or `reversed`",
+    "reversed_entry_id": "For a credit note, the invoice it belongs to",
+    "invoice_origin": "Number of the order",
+    "ref": "Reference, such as the supplier's bill number or the text of an entry"
+   }
+  },
+  "account_move_line": {
+   "description": "The lines of an entry. In a posted entry debits and credits are equal. `account_move_line.parent_state`: only `posted` counts. Invoice lines with `display_type` `line_section` or `line_note` are text, not lines to count. The lines sold on an invoice are `display_type = 'product'`. On `account_move_line` `price_*` and `amount_currency` are in the document's currency; `debit`, `credit`, `balance`, `amount_residual` are in US dollars. Main date: `account_move_line.date` for anything read from the books. No closing entries are made, so income and expense accounts need a date range, or they give the total since April 2025.",
+   "columns": {
+    "move_id": "The entry",
+    "account_id": "Account",
+    "date": "Accounting date of the entry",
+    "parent_state": "State of the entry",
+    "partner_id": "Customer or supplier",
+    "product_id": "Product, on invoice lines",
+    "quantity": "Quantity, on invoice lines",
+    "product_uom_id": "Unit, on invoice lines",
+    "display_type": "`product` (an invoice line, or any line of a plain entry), `tax`, `payment_term` (the amount owed), `cogs` (cost of the goods), `line_section`, `line_note`",
+    "debit": "Amount in US dollars",
+    "credit": "Amount in US dollars",
+    "balance": "Debit less credit, in US dollars. `account_move_line.balance` is a movement (debit less credit). An account's balance is its sum from the beginning to the date.",
+    "currency_id": "The line's currency",
+    "amount_currency": "Debit less credit in the line's currency",
+    "price_unit": "As on an order line, in the document's currency",
+    "discount": "As on an order line",
+    "price_subtotal": "As on an order line, in the document's currency",
+    "price_total": "As on an order line, in the document's currency",
+    "amount_residual": "For receivables and payables: still open today, in US dollars. `amount_residual` is as of today and has no history. For a past date use the expression under `open_amount`.",
+    "amount_residual_currency": "For receivables and payables: still open today, in the line's currency",
+    "date_maturity": "Due date",
+    "reconciled": "Whether it is fully matched",
+    "name": "Text"
+   }
+  },
+  "account_account": {
+   "description": "The chart of accounts.",
+   "columns": {
+    "code_store": "Account number (JSON by company): `{\"1\": \"400000\"}`",
+    "name": "Name (JSON by language)",
+    "account_type": "Assets: `asset_receivable`, `asset_cash`, `asset_current`, `asset_prepayments`, `asset_fixed`, `asset_non_current`. Liabilities: `liability_payable`, `liability_credit_card`, `liability_current`, `liability_non_current`. Equity: `equity`, `equity_unaffected`. Income: `income` (operating), `income_other`. Expenses: `expense` (operating), `expense_direct_cost` (cost of sales), `expense_depreciation`, `expense_other`"
+   }
+  },
+  "account_journal": {
+   "columns": {
+    "name": "Name (JSON by language)",
+    "code": "Short code",
+    "type": "`sale`, `purchase`, `bank`, `cash` or `general`",
+    "currency_id": "Currency of a bank account; empty for US dollars",
+    "default_account_id": "The bank or cash account in the books"
+   }
+  },
+  "account_payment": {
+   "description": "Payments received from customers and made to suppliers. `account_payment.state`: `in_process` and `paid` count. `account_payment.amount` is in the document's currency; `account_payment.amount_company_currency_signed` is in US dollars. Main date: `account_payment.date`.",
+   "columns": {
+    "name": "Number",
+    "date": "Date of the payment",
+    "payment_type": "`inbound` (received) or `outbound` (made)",
+    "partner_type": "`customer` or `supplier`",
+    "partner_id": "Who the customer or supplier is",
+    "amount": "Amount, positive",
+    "currency_id": "The amount's currency",
+    "amount_company_currency_signed": "In US dollars; negative for payments made",
+    "state": "`draft`, `in_process` (not yet seen at the bank), `paid` or `canceled`",
+    "journal_id": "Bank account",
+    "pos_session_id": "For a day's card takings in the showroom, the session",
+    "move_id": "Its entry in the books"
+   }
+  },
+  "account_partial_reconcile": {
+   "description": "Which payments and credit notes were set against which invoices and bills.",
+   "columns": {
+    "debit_move_id": "One of the two lines matched (`account_move_line`)",
+    "credit_move_id": "One of the two lines matched (`account_move_line`)",
+    "amount": "Amount matched, in US dollars",
+    "debit_amount_currency": "The amount matched in the currency of the debit line",
+    "credit_amount_currency": "The amount matched in the currency of the credit line",
+    "max_date": "The later of the two dates"
+   }
+  },
+  "sale_order_line_invoice_rel": {
+   "description": "Links order lines to invoice lines.",
+   "columns": {
+    "order_line_id": "`sale_order_line`",
+    "invoice_line_id": "`account_move_line`"
+   }
+  },
+  "account_bank_statement": {
+   "description": "Statements received from the banks. `account_bank_statement` is in the bank account's currency. `account_bank_statement.balance_end_real` is a balance: never add it up over dates. Accounts have statements on different days; the balance on `D` is each account's last statement with `date <= D`.",
+   "columns": {
+    "journal_id": "Bank account",
+    "date": "Date of the statement",
+    "balance_start": "Opening balance on the statement, in the account's currency",
+    "balance_end_real": "Closing balance on the statement, in the account's currency",
+    "name": "Name"
+   }
+  },
+  "account_bank_statement_line": {
+   "description": "Transactions on the bank accounts and in the showroom's till. `account_bank_statement_line.amount` is in the bank account's currency. Main date: for a bank transaction, the `date` of its `account_move`.",
+   "columns": {
+    "journal_id": "Bank or cash account",
+    "move_id": "Its entry in the books (`account_move`), which has the transaction's `date`",
+    "statement_id": "The statement it is on, once that is entered",
+    "amount": "Amount in the account's currency: positive in, negative out",
+    "currency_id": "The account's currency",
+    "foreign_currency_id": "For a payment in another currency: that currency",
+    "amount_currency": "For a payment in another currency: that amount",
+    "payment_ref": "Text"
+   }
+  },
+  "stock_quant": {
+   "description": "How much of each product is at each location now. `stock_quant`: only locations with `usage in ('internal', 'transit')` are the company's stock.",
+   "columns": {
+    "product_id": "Product",
+    "location_id": "Location",
+    "quantity": "Quantity, in the product's own unit. `stock_quant.quantity` is as of today and has no history. For a past date use the expression under `stock_on_hand` at the end of `D`.",
+    "reserved_quantity": "Of the quantity, set aside for deliveries"
+   }
+  },
+  "stock_location": {
+   "columns": {
+    "complete_name": "Name, such as SPK/Stock (distribution center) or SHOW/Stock (showroom)",
+    "usage": "`internal` (the company's own shelves), `transit` (between them), `supplier`, `customer`, `inventory` (the counterpart of corrections and scrap), `production` or `view` (a group of locations)"
+   }
+  },
+  "stock_move": {
+   "description": "Movements of one product from one location to another, planned or done. `stock_move`: only `done` counts. Main date: `stock_move.date`.",
+   "columns": {
+    "product_id": "Product",
+    "location_id": "From",
+    "location_dest_id": "To",
+    "product_uom_qty": "Quantity planned, in the move's unit",
+    "quantity": "Quantity moved, in the move's unit",
+    "product_uom": "The move's unit",
+    "product_qty": "Quantity planned, in the product's own unit",
+    "state": "`draft`, `waiting`, `confirmed` (waiting for goods), `partially_available`, `assigned` (ready), `done` or `cancel`",
+    "date": "When it was done; before that, when it is planned",
+    "picking_id": "The transfer it is part of",
+    "sale_line_id": "Order line it belongs to",
+    "purchase_line_id": "Order line it belongs to",
+    "scrap_id": "Set if the goods were scrapped",
+    "is_inventory": "Whether it is a correction after a count"
+   }
+  },
+  "stock_move_line": {
+   "description": "The detail of a movement: usually one row per move. `stock_move_line`: only `done` counts.",
+   "columns": {
+    "move_id": "Move",
+    "picking_id": "Transfer",
+    "product_id": "Product",
+    "location_id": "From",
+    "location_dest_id": "To",
+    "quantity": "Quantity",
+    "product_uom_id": "The quantity's unit",
+    "quantity_product_uom": "The quantity in the product's own unit. `stock_move_line.quantity_product_uom` is already converted.",
+    "date": "When",
+    "state": "As for `stock_move`"
+   }
+  },
+  "stock_picking": {
+   "description": "Transfers: deliveries, receipts, returns, showroom sales of a day and moves between locations. `stock_picking`: only `done` counts. Main date: `stock_picking.date_done`.",
+   "columns": {
+    "name": "Number",
+    "partner_id": "Customer or supplier",
+    "picking_type_id": "Kind of transfer (`stock_picking_type`)",
+    "state": "As for `stock_move`",
+    "scheduled_date": "Planned for",
+    "date_done": "When it was done",
+    "sale_id": "The order it delivers",
+    "backorder_id": "The earlier transfer that left this remainder",
+    "return_id": "For a return, the transfer that came back"
+   }
+  },
+  "stock_picking_type": {
+   "columns": {
+    "name": "Name (JSON by language)",
+    "code": "`incoming`, `outgoing` or `internal`",
+    "warehouse_id": "Warehouse"
+   }
+  },
+  "stock_warehouse": {
+   "columns": {
+    "name": "Sparks Distribution Center, Showroom",
+    "code": "SPK (Sparks Distribution Center), SHOW (Showroom)",
+    "lot_stock_id": "Its stock location"
+   }
+  },
+  "stock_scrap": {
+   "description": "Damaged goods thrown away. `stock_scrap`: only `done` counts.",
+   "columns": {
+    "name": "Number",
+    "state": "`draft` or `done`",
+    "product_id": "Product",
+    "scrap_qty": "Quantity",
+    "product_uom_id": "Unit",
+    "date_done": "When"
+   }
+  },
+  "purchase_order": {
+   "description": "`purchase_order.state`: only `purchase` counts. All amounts on `purchase_order` are in the document's currency. `purchase_order.currency_rate` holds the order's own rate, to divide by. Main date: `purchase_order.date_approve`.",
+   "columns": {
+    "name": "Number",
+    "partner_id": "Supplier",
+    "state": "`draft` (request for quotation), `sent`, `to approve`, `purchase` (ordered) or `cancel`",
+    "date_order": "Order deadline: when the request was created, unless set",
+    "date_approve": "When it was ordered",
+    "currency_id": "Currency of the amounts",
+    "amount_untaxed": "Total before tax",
+    "amount_total": "Total with tax",
+    "receipt_status": "`pending`, `partial`, `full`, or empty"
+   }
+  },
+  "purchase_order_line": {
+   "description": "All amounts on `purchase_order_line` are in the document's currency.",
+   "columns": {
+    "order_id": "Order",
+    "product_id": "Product",
+    "product_qty": "Quantity ordered",
+    "product_uom_id": "The quantity's unit",
+    "price_unit": "Price per unit, in the order's currency",
+    "price_subtotal": "Line amount, in the order's currency",
+    "qty_received": "Received so far, in the line's unit",
+    "qty_invoiced": "Billed so far, in the line's unit"
+   }
+  },
+  "product_product": {
+   "description": "Products as they are ordered, stocked and sold. Standard cost on products is today's value.",
+   "columns": {
+    "default_code": "Product code, such as TNT-101",
+    "product_tmpl_id": "Name, category, unit and price are there",
+    "standard_price": "Standard cost per unit, in US dollars (JSON by company)"
+   }
+  },
+  "product_template": {
+   "description": "Category and price on products are today's values.",
+   "columns": {
+    "name": "Name (JSON by language)",
+    "default_code": "Product code",
+    "categ_id": "Category",
+    "uom_id": "The product's own unit",
+    "list_price": "Retail price before tax, in US dollars",
+    "type": "`consu` (goods) or `service`",
+    "is_storable": "Whether stock is kept"
+   }
+  },
+  "product_category": {
+   "columns": {
+    "name": "Name",
+    "complete_name": "Name with its parents, such as Goods / Snow & Winter",
+    "parent_id": "Category above it"
+   }
+  },
+  "uom_uom": {
+   "description": "Units of measure.",
+   "columns": {
+    "name": "Name (JSON by language)",
+    "factor": "How many base units one of this unit is: 12 for a dozen",
+    "relative_uom_id": "The unit it is defined by",
+    "relative_factor": "How many of the unit it is defined by"
+   }
+  },
+  "res_partner": {
+   "description": "Customers, suppliers, contact persons, and the company itself. Region and salesperson on partners are today's values.",
+   "columns": {
+    "name": "Name",
+    "is_company": "Company or person",
+    "parent_id": "For a contact person, the company",
+    "commercial_partner_id": "The company it belongs to, or itself",
+    "state_id": "State or province",
+    "country_id": "Country",
+    "customer_rank": "Above 0 for customers",
+    "supplier_rank": "Above 0 for suppliers",
+    "user_id": "Salesperson in charge",
+    "ref": "Our code for a supplier"
+   }
+  },
+  "res_country_state": {
+   "columns": {
+    "code": "Such as CA",
+    "name": "Such as California",
+    "country_id": "Country"
+   }
+  },
+  "res_users": {
+   "columns": {
+    "partner_id": "The user's name is there",
+    "login": "Login"
+   }
+  },
+  "res_currency": {
+   "columns": {
+    "name": "ISO code"
+   }
+  },
+  "res_currency_rate": {
+   "description": "`res_currency_rate.rate` is foreign units per dollar: divide by it. The rate for a date is the last one with `name <= date`; US dollars have no row (rate 1).",
+   "columns": {
+    "currency_id": "Currency",
+    "name": "First day the rate applies; it holds until the next row",
+    "rate": "Units of the currency for one US dollar"
+   }
+  },
+  "res_company": {
+   "columns": {
+    "name": "Name",
+    "currency_id": "Currency of the books",
+    "fiscalyear_last_month": "Last month of the fiscal year",
+    "fiscalyear_last_day": "Last day of the fiscal year"
+   }
+  },
+  "account_payment_term": {
+   "columns": {
+    "name": "Name (JSON by language)"
+   }
+  },
+  "account_tax": {
+   "columns": {
+    "name": "Name (JSON by language)",
+    "amount": "Rate in percent",
+    "type_tax_use": "`sale` or `purchase`"
+   }
+  }
+ },
+ "definitions": [
+  {
+   "name": "booked_sales",
+   "says": "Confirmed orders, by confirmation date, before tax. Showroom till sales are not in it.",
+   "also_called": [
+    "orders",
+    "bookings"
+   ],
+   "pipette": "sale_order | filter state = 'sale' | derive rate = scalar(res_currency_rate as r | filter r.currency_id = sale_order.currency_id and r.name <= cast(sale_order.date_order as date) | take 1 by r.name desc ties: break(r.id) | keep r.rate) ?? 1 | group : booked_sales = sum(amount_untaxed / rate)",
+   "sql": "select sum(amount_untaxed / currency_rate) as booked_sales from sale_order where state = 'sale'"
+  },
+  {
+   "name": "invoiced_sales",
+   "says": "Customer invoices less credit notes, by invoice date, before tax.",
+   "also_called": [
+    "invoiced",
+    "billed"
+   ],
+   "pipette": "account_move | filter state = 'posted' and move_type in ('out_invoice', 'out_refund') | group : invoiced_sales = sum(amount_untaxed_signed)",
+   "sql": "select sum(amount_untaxed_signed) as invoiced_sales from account_move where state = 'posted' and move_type in ('out_invoice', 'out_refund')"
+  },
+  {
+   "name": "net_revenue",
+   "says": "All operating income accounts, less returns and rebates, by accounting date, before tax. It includes till sales, income booked without an invoice, and exchange and cash-difference gains (accounts 441000, 442000). The sum of `balance`, sign reversed, over `account_type = 'income'`, from the posted lines of `account_move_line` with `date` between `D1` and `D2`.",
+   "also_called": [
+    "income in the books"
+   ],
+   "pipette": "account_move_line | filter parent_state = 'posted' and date between {D1} and {D2} | join account | filter account.account_type = 'income' | group : net_revenue = -sum(account_move_line.balance)",
+   "sql": "select -sum(l.balance) as net_revenue from account_move_line l join account_account a on a.id = l.account_id where l.parent_state = 'posted' and l.date between {D1} and {D2} and a.account_type = 'income'",
+   "params": {
+    "D1": [
+     "date '2025-05-01'",
+     "date '2026-04-01'"
+    ],
+    "D2": [
+     "date '2026-04-30'",
+     "date '2026-04-30'"
+    ]
+   }
+  },
+  {
+   "name": "showroom_sales",
+   "says": "Till sales less returns, before tax. Those with `account_move` set are also in `invoiced_sales`.",
+   "pipette": "pos_order | filter cast(state as text) in ('paid', 'done') | group : showroom_sales = sum(amount_total - amount_tax)",
+   "sql": "select sum(amount_total - amount_tax) as showroom_sales from pos_order where state in ('paid', 'done')"
+  },
+  {
+   "name": "cost_of_sales",
+   "says": "The sum of `balance` over `account_type = 'expense_direct_cost'`, from the posted lines of `account_move_line` with `date` between `D1` and `D2`.",
+   "pipette": "account_move_line | filter parent_state = 'posted' and date between {D1} and {D2} | join account | filter account.account_type = 'expense_direct_cost' | group : cost_of_sales = sum(account_move_line.balance)",
+   "sql": "select sum(l.balance) as cost_of_sales from account_move_line l join account_account a on a.id = l.account_id where l.parent_state = 'posted' and l.date between {D1} and {D2} and a.account_type = 'expense_direct_cost'",
+   "params": {
+    "D1": [
+     "date '2025-05-01'",
+     "date '2026-04-01'"
+    ],
+    "D2": [
+     "date '2026-04-30'",
+     "date '2026-04-30'"
+    ]
+   }
+  },
+  {
+   "name": "gross_profit",
+   "says": "The sum of `balance`, sign reversed, over `account_type in ('income', 'expense_direct_cost')`, from the posted lines of `account_move_line` with `date` between `D1` and `D2`. Gross margin is this divided by `net_revenue`.",
+   "pipette": "account_move_line | filter parent_state = 'posted' and date between {D1} and {D2} | join account | filter account.account_type in ('income', 'expense_direct_cost') | group : gross_profit = -sum(account_move_line.balance)",
+   "sql": "select -sum(l.balance) as gross_profit from account_move_line l join account_account a on a.id = l.account_id where l.parent_state = 'posted' and l.date between {D1} and {D2} and a.account_type in ('income', 'expense_direct_cost')",
+   "params": {
+    "D1": [
+     "date '2025-05-01'",
+     "date '2026-04-01'"
+    ],
+    "D2": [
+     "date '2026-04-30'",
+     "date '2026-04-30'"
+    ]
+   }
+  },
+  {
+   "name": "operating_expense",
+   "says": "The sum of `balance` over `account_type in ('expense', 'expense_depreciation')`, from the posted lines of `account_move_line` with `date` between `D1` and `D2`.",
+   "pipette": "account_move_line | filter parent_state = 'posted' and date between {D1} and {D2} | join account | filter account.account_type in ('expense', 'expense_depreciation') | group : operating_expense = sum(account_move_line.balance)",
+   "sql": "select sum(l.balance) as operating_expense from account_move_line l join account_account a on a.id = l.account_id where l.parent_state = 'posted' and l.date between {D1} and {D2} and a.account_type in ('expense', 'expense_depreciation')",
+   "params": {
+    "D1": [
+     "date '2025-05-01'",
+     "date '2026-04-01'"
+    ],
+    "D2": [
+     "date '2026-04-30'",
+     "date '2026-04-30'"
+    ]
+   }
+  },
+  {
+   "name": "net_income",
+   "says": "The sum of `balance`, sign reversed, over `account_type like 'income%' or account_type like 'expense%'`, from the posted lines of `account_move_line` with `date` between `D1` and `D2`.",
+   "pipette": "account_move_line | filter parent_state = 'posted' and date between {D1} and {D2} | join account | filter (account.account_type like 'income%' or account.account_type like 'expense%') | group : net_income = -sum(account_move_line.balance)",
+   "sql": "select -sum(l.balance) as net_income from account_move_line l join account_account a on a.id = l.account_id where l.parent_state = 'posted' and l.date between {D1} and {D2} and (a.account_type like 'income%' or a.account_type like 'expense%')",
+   "params": {
+    "D1": [
+     "date '2025-05-01'",
+     "date '2026-04-01'"
+    ],
+    "D2": [
+     "date '2026-04-30'",
+     "date '2026-04-30'"
+    ]
+   }
+  },
+  {
+   "name": "account_balance",
+   "says": "An account's balance on a date: the sum of `balance`, sign reversed for liabilities, equity and income, from the posted lines of `account_move_line` with `date <= D`.",
+   "pipette": "account_move_line | filter parent_state = 'posted' and date <= {D} | join account | group account.id, code = account.code_store ->> '1', account.account_type : total = sum(account_move_line.balance) | derive account_balance = case when (account_type like 'liability%' or account_type like 'equity%' or account_type like 'income%') then -total else total end | keep id, code, account_balance",
+   "sql": "select a.id, a.code_store->>'1' as code, case when (a.account_type like 'liability%' or a.account_type like 'equity%' or a.account_type like 'income%') then -sum(l.balance) else sum(l.balance) end as account_balance from account_move_line l join account_account a on a.id = l.account_id where l.parent_state = 'posted' and l.date <= {D} group by a.id, a.code_store->>'1', a.account_type",
+   "params": {
+    "D": [
+     "date '2026-04-30'",
+     "date '2025-12-31'"
+    ]
+   }
+  },
+  {
+   "name": "cash",
+   "says": "Balance on a date: the sum of `balance` over `account_type = 'asset_cash'`, from the posted lines of `account_move_line` with `date <= D`.",
+   "pipette": "account_move_line | filter parent_state = 'posted' and date <= {D} | join account | filter account.account_type = 'asset_cash' | group : cash = sum(account_move_line.balance)",
+   "sql": "select sum(l.balance) as cash from account_move_line l join account_account a on a.id = l.account_id where l.parent_state = 'posted' and l.date <= {D} and a.account_type = 'asset_cash'",
+   "params": {
+    "D": [
+     "date '2026-04-30'",
+     "date '2025-12-31'"
+    ]
+   }
+  },
+  {
+   "name": "receivables",
+   "says": "Balance on a date: the sum of `balance` over `account_type = 'asset_receivable'`, from the posted lines of `account_move_line` with `date <= D`.",
+   "pipette": "account_move_line | filter parent_state = 'posted' and date <= {D} | join account | filter account.account_type = 'asset_receivable' | group : receivables = sum(account_move_line.balance)",
+   "sql": "select sum(l.balance) as receivables from account_move_line l join account_account a on a.id = l.account_id where l.parent_state = 'posted' and l.date <= {D} and a.account_type = 'asset_receivable'",
+   "params": {
+    "D": [
+     "date '2026-04-30'",
+     "date '2025-12-31'"
+    ]
+   }
+  },
+  {
+   "name": "payables",
+   "says": "Balance on a date: the sum of `balance`, sign reversed, over `account_type = 'liability_payable'`, from the posted lines of `account_move_line` with `date <= D`.",
+   "pipette": "account_move_line | filter parent_state = 'posted' and date <= {D} | join account | filter account.account_type = 'liability_payable' | group : payables = -sum(account_move_line.balance)",
+   "sql": "select -sum(l.balance) as payables from account_move_line l join account_account a on a.id = l.account_id where l.parent_state = 'posted' and l.date <= {D} and a.account_type = 'liability_payable'",
+   "params": {
+    "D": [
+     "date '2026-04-30'",
+     "date '2025-12-31'"
+    ]
+   }
+  },
+  {
+   "name": "inventory",
+   "says": "Balance on a date: the sum of `balance` over account `code_store->>'1' = '110100'`, from the posted lines of `account_move_line` with `date <= D`.",
+   "pipette": "account_move_line | filter parent_state = 'posted' and date <= {D} | join account | filter account.code_store ->> '1' = '110100' | group : inventory = sum(account_move_line.balance)",
+   "sql": "select sum(l.balance) as inventory from account_move_line l join account_account a on a.id = l.account_id where l.parent_state = 'posted' and l.date <= {D} and a.code_store->>'1' = '110100'",
+   "params": {
+    "D": [
+     "date '2026-04-30'",
+     "date '2025-12-31'"
+    ]
+   }
+  },
+  {
+   "name": "balance_sheet",
+   "says": "Balances on a date: assets `asset%`, liabilities `liability%`, equity `equity%` plus the profit of all years to `D` (`net_income` with no start date); the sum of `balance`, sign reversed for liabilities, equity and income, from the posted lines of `account_move_line` with `date <= D`.",
+   "pipette": "account_move_line | filter parent_state = 'posted' and date <= {D} | join account | group : assets = sum(account_move_line.balance) where account.account_type like 'asset%', liabilities = -(sum(account_move_line.balance) where account.account_type like 'liability%'), equity = -(sum(account_move_line.balance) where account.account_type like 'equity%' or account.account_type like 'income%' or account.account_type like 'expense%')",
+   "sql": "select sum(l.balance) filter (where a.account_type like 'asset%') as assets, -sum(l.balance) filter (where a.account_type like 'liability%') as liabilities, -sum(l.balance) filter (where a.account_type like 'equity%' or a.account_type like 'income%' or a.account_type like 'expense%') as equity from account_move_line l join account_account a on a.id = l.account_id where l.parent_state = 'posted' and l.date <= {D}",
+   "params": {
+    "D": [
+     "date '2026-04-30'",
+     "date '2025-12-31'"
+    ]
+   }
+  },
+  {
+   "name": "open_item",
+   "says": "A posted invoice, bill or credit note not fully settled: `amount_residual <> 0`; in dollars `amount_residual_signed`. `amount_residual` is as of today and has no history.",
+   "pipette": "account_move | filter state = 'posted' and move_type in ('out_invoice', 'out_refund', 'in_invoice', 'in_refund') and amount_residual != 0 | keep id, name, amount_residual_signed",
+   "sql": "select id, name, amount_residual_signed from account_move where state = 'posted' and move_type in ('out_invoice', 'out_refund', 'in_invoice', 'in_refund') and amount_residual <> 0"
+  },
+  {
+   "name": "overdue",
+   "says": "Overdue on `D`: a posted `out_invoice` with `invoice_date_due < D` and an amount still open. Days overdue: `D - invoice_date_due`. `amount_residual` is as of today and has no history; for a past date use the expression under `open_amount`.",
+   "pipette": "account_move | filter state = 'posted' and move_type = 'out_invoice' and invoice_date_due < {D} and amount_residual != 0 | derive days_overdue = {D} - invoice_date_due | keep id, name, days_overdue",
+   "sql": "select id, name, {D} - invoice_date_due as days_overdue from account_move where state = 'posted' and move_type = 'out_invoice' and invoice_date_due < {D} and amount_residual <> 0",
+   "params": {
+    "D": [
+     "date '2026-05-31'"
+    ]
+   }
+  },
+  {
+   "name": "open_amount",
+   "says": "The open amount on a past date, in dollars, per receivable or payable line with `date <= D`: the line's `balance`, less the `amount` in `account_partial_reconcile` matched to it as `debit_move_id` with `max_date <= D`, plus the `amount` matched to it as `credit_move_id` with `max_date <= D`.",
+   "pipette": "account_move_line | filter parent_state = 'posted' and date <= {D} | join account | filter account.account_type in ('asset_receivable', 'liability_payable') | derive open_amount = account_move_line.balance - (scalar(account_partial_reconcile as p | filter p.debit_move_id = account_move_line.id and p.max_date <= {D} | group : s = sum(p.amount)) ?? 0) + (scalar(account_partial_reconcile as p | filter p.credit_move_id = account_move_line.id and p.max_date <= {D} | group : s = sum(p.amount)) ?? 0) | keep account_move_line.id, open_amount",
+   "sql": "select l.id, l.balance - coalesce((select sum(p.amount) from account_partial_reconcile p where p.debit_move_id = l.id and p.max_date <= {D}), 0) + coalesce((select sum(p.amount) from account_partial_reconcile p where p.credit_move_id = l.id and p.max_date <= {D}), 0) as open_amount from account_move_line l join account_account a on a.id = l.account_id where l.parent_state = 'posted' and l.date <= {D} and a.account_type in ('asset_receivable', 'liability_payable')",
+   "params": {
+    "D": [
+     "date '2026-04-30'",
+     "date '2025-12-31'"
+    ]
+   }
+  },
+  {
+   "name": "ar_aging",
+   "says": "`open_amount` of `asset_receivable` lines grouped by days since `date_maturity` (since the invoice date if asked).",
+   "pipette": "account_move_line | filter parent_state = 'posted' and date <= {D} | join account | filter account.account_type = 'asset_receivable' | derive days = {D} - date_maturity, open_line = account_move_line.balance - (scalar(account_partial_reconcile as p | filter p.debit_move_id = account_move_line.id and p.max_date <= {D} | group : s = sum(p.amount)) ?? 0) + (scalar(account_partial_reconcile as p | filter p.credit_move_id = account_move_line.id and p.max_date <= {D} | group : s = sum(p.amount)) ?? 0) | group days nulls: group : open_amount = sum(open_line)",
+   "sql": "select {D} - l.date_maturity as days, sum(l.balance - coalesce((select sum(p.amount) from account_partial_reconcile p where p.debit_move_id = l.id and p.max_date <= {D}), 0) + coalesce((select sum(p.amount) from account_partial_reconcile p where p.credit_move_id = l.id and p.max_date <= {D}), 0)) as open_amount from account_move_line l join account_account a on a.id = l.account_id where l.parent_state = 'posted' and l.date <= {D} and a.account_type = 'asset_receivable' group by {D} - l.date_maturity",
+   "params": {
+    "D": [
+     "date '2026-04-30'",
+     "date '2025-12-31'"
+    ]
+   }
+  },
+  {
+   "name": "stock_on_hand today",
+   "says": "Stock on hand today, per product or unit: the sum of `stock_quant.quantity` in locations with `usage in ('internal', 'transit')`.",
+   "pipette": "stock_quant | filter location.usage in ('internal', 'transit') | group product_id : stock_on_hand = sum(quantity)",
+   "sql": "select q.product_id, sum(q.quantity) as stock_on_hand from stock_quant q join stock_location s on s.id = q.location_id where s.usage in ('internal', 'transit') group by q.product_id"
+  },
+  {
+   "name": "stock_on_hand at the end of D",
+   "says": "Stock on hand at the end of `D`: over `done` `stock_move_line` rows up to `D`, the sum of `quantity_product_uom` into internal or transit locations (`location_dest_id`) less the sum out of them (`location_id`).",
+   "pipette": "stock_move_line | filter state = 'done' and date <= {D} | group product_id : stock_on_hand = sum(case when location_dest.usage in ('internal', 'transit') then quantity_product_uom else 0 end) - sum(case when location.usage in ('internal', 'transit') then quantity_product_uom else 0 end)",
+   "sql": "select m.product_id, sum(case when t.usage in ('internal', 'transit') then m.quantity_product_uom else 0 end) - sum(case when f.usage in ('internal', 'transit') then m.quantity_product_uom else 0 end) as stock_on_hand from stock_move_line m join stock_location t on t.id = m.location_dest_id join stock_location f on f.id = m.location_id where m.state = 'done' and (m.date AT TIME ZONE 'UTC' AT TIME ZONE 'America/Los_Angeles')::date <= {D} group by m.product_id",
+   "params": {
+    "D": [
+     "date '2026-04-30'",
+     "date '2025-12-31'"
+    ]
+   }
+  }
+ ]
+}
