@@ -1463,3 +1463,115 @@ fn a_comment_does_not_switch_the_checks_off_and_two_signs_do() {
     );
     assert!(!kinds("SELECT id FROM orders WHERE discount > -(-5)").0);
 }
+
+/// (errors, warnings) called `unknown_value`.
+fn unlisted(sql: &str) -> (usize, usize) {
+    let out = check(sql);
+    let n = |s: Severity| {
+        let all = out.diagnostics.iter();
+        all.filter(|d| d.kind == "unknown_value" && d.severity == s)
+            .count()
+    };
+    (n(Severity::Error), n(Severity::Warning))
+}
+
+#[test]
+fn an_unlisted_value_beside_which_other_rows_come_through_is_only_mentioned() {
+    for sql in [
+        "SELECT id FROM orders WHERE status IN ('paid', 'shipped')",
+        "SELECT id FROM orders WHERE status <> ''",
+        "SELECT id FROM orders WHERE '' <> status",
+        "SELECT id FROM orders o WHERE o.status IS NULL OR o.status = 'paid'",
+        "SELECT id FROM orders o WHERE total > 1 AND (o.status = 'paid' OR (o.status) IS NULL)",
+        "SELECT id FROM orders o WHERE o.status = 'shipped' OR 'paid' = o.status",
+        "SELECT SUM(CASE WHEN status IN ('paid', 'shipped') THEN total END) FROM orders",
+    ] {
+        assert_eq!(unlisted(sql), (0, 1), "{sql}");
+    }
+    let out = check("SELECT id FROM orders WHERE status IN ('paid', 'shipped')");
+    assert_eq!(
+        out.diagnostics[0].message,
+        "'paid' is not one of this column's known values: that part of the condition changes nothing"
+    );
+    assert_eq!(out.diagnostics[0].candidates.len(), 4);
+}
+
+#[test]
+fn an_unlisted_value_that_decides_the_rows_or_is_nearly_a_listed_one_is_refused() {
+    for sql in [
+        // Nothing else lets a row in.
+        "SELECT id FROM orders WHERE status = 'paid'",
+        "SELECT id FROM orders WHERE status IN ('paid')",
+        "SELECT id FROM orders WHERE status IS NULL OR status = 'Shipped'",
+        "SELECT COUNT(*) FILTER (WHERE status = 'paid') FROM orders",
+        // Another column's test says nothing about this one.
+        "SELECT id FROM orders WHERE discount IS NULL OR status = 'paid'",
+        // Meant to leave rows out, and leaves out none.
+        "SELECT id FROM orders WHERE status <> 'paid'",
+        // A listed value, spelled another way.
+        "SELECT id FROM orders WHERE status IN ('Shipped', 'pending')",
+        "SELECT id FROM orders WHERE status IN ('canceled', 'pending')",
+    ] {
+        assert_eq!(unlisted(sql), (1, 0), "{sql}");
+    }
+    assert_eq!(
+        unlisted("SELECT id FROM orders WHERE status IN ('paid', 'lost')"),
+        (2, 0)
+    );
+    assert_eq!(
+        unlisted("SELECT id FROM orders WHERE status = 'paid' OR status = 'lost'"),
+        (2, 0)
+    );
+    // The same words in another place are judged there.
+    assert_eq!(
+        unlisted("SELECT id FROM orders WHERE status NOT IN ('paid', 'shipped')"),
+        (1, 0)
+    );
+}
+
+#[test]
+fn a_value_read_beside_the_rows_that_repeat_it_is_not_a_fan_out() {
+    const J: &str =
+        "FROM items i JOIN orders o ON o.id = i.order_id JOIN customer c ON c.id = o.customer_id";
+    for x in [
+        "SUM(i.qty * o.discount)",
+        "SUM(i.qty * i.price - i.qty * o.discount)",
+        "SUM(i.qty * COALESCE(o.discount, 1) / c.id)",
+        "ROUND(SUM(ROUND(i.price * o.discount, 2)), 2)",
+        "SUM(CASE WHEN o.status = 'shipped' THEN i.qty * o.discount ELSE 0 END)",
+        "SUM(-(i.qty * o.discount)::numeric)",
+        "AVG(i.price - o.discount)",
+        "corr(i.price, o.total)",
+        "string_agg(i.sku || o.status, ',')",
+    ] {
+        let sql = format!("SELECT c.id, {x} AS v {J} GROUP BY c.id");
+        assert_eq!(errors(&sql), Vec::<String>::new(), "{sql}");
+    }
+    for x in [
+        // Each part of a sum is added up for every line.
+        "SUM(o.total - i.price)",
+        "SUM(i.qty * i.price + o.total)",
+        "SUM(-o.total)",
+        "SUM(CASE WHEN i.qty > 1 THEN o.total ELSE i.price END)",
+        "SUM(CASE WHEN i.qty > 1 THEN i.price ELSE o.total END)",
+        // A line that only decides is not part of the value.
+        "SUM(o.total * CASE WHEN i.qty > 1 THEN 1 ELSE 0 END)",
+        "SUM(o.total * (i.qty > 1)::int)",
+        "AVG(CASE WHEN i.qty > 1 THEN o.total END)",
+        "corr(o.total, o.discount)",
+        "string_agg(o.status, ',')",
+    ] {
+        let sql = format!("SELECT c.id, {x} AS v {J} GROUP BY c.id");
+        assert_eq!(errors(&sql), ["fanout"], "{sql}");
+    }
+    // Two branches that each repeat the other give every pair.
+    assert_eq!(
+        errors("SELECT o.id, SUM(i.qty * o2.total) FROM customer c JOIN orders o ON o.customer_id = c.id JOIN items i ON i.order_id = o.id JOIN orders o2 ON o2.customer_id = c.id GROUP BY o.id"),
+        ["fanout"]
+    );
+    // The time between two rows is one value.
+    assert_eq!(
+        errors("SELECT c.id, SUM(o.placed_at - c.created_at) FROM customer c JOIN orders o ON o.customer_id = c.id GROUP BY c.id"),
+        Vec::<String>::new()
+    );
+}
