@@ -699,8 +699,10 @@ fn a_probe_the_server_refuses_is_skipped_inside_a_savepoint() {
         .iter()
         .position(|s| s.contains("pipette_c"))
         .expect("probe ran");
+    // The server reads a probe as one statement before it runs it.
     assert_eq!(log[i - 1], "SAVEPOINT pipette_probe");
-    assert_eq!(log[i + 1], "ROLLBACK TO SAVEPOINT pipette_probe");
+    assert_eq!(log[i], format!("PREPARE {}", log[i + 1]));
+    assert_eq!(log[i + 2], "ROLLBACK TO SAVEPOINT pipette_probe");
 }
 
 #[test]
@@ -1357,7 +1359,8 @@ fn an_empty_looking_answer_to_sql_says_which_condition_no_row_meets() {
     let (out, log) = go(
         sql,
         vec![
-            (explain, Ok(vec![vec!["1", "", "; values like it: 'Anna'"]])),
+            ("SELECT COALESCE(", Ok(vec![vec!["values like it: 'Anna'"]])),
+            (explain, Ok(vec![vec!["1"]])),
             ("AS k", Ok(vec![vec!["0"]])),
             ("SELECT c.id", Ok(vec![])),
         ],
@@ -1385,11 +1388,54 @@ fn an_empty_looking_answer_to_sql_says_which_condition_no_row_meets() {
     let (out, log) = go(
         sql,
         vec![
-            (explain, Ok(vec![vec!["1", "", "x"]])),
+            (explain, Ok(vec![vec!["1"]])),
             ("AS k", Ok(vec![vec!["0"]])),
             ("SELECT c.id", Ok(vec![vec!["7"]])),
         ],
     );
     assert!(out.observations.is_empty(), "{:#?}", out.observations);
     assert!(!log.iter().any(|s| s.contains(explain)), "{log:#?}");
+}
+
+#[test]
+fn a_literal_the_checker_cannot_copy_is_left_unchecked() {
+    let unchecked = |sql: &str| {
+        let out = check(sql);
+        assert_eq!(out.sql.as_deref(), Some(sql));
+        let yes = out.diagnostics.iter().any(|d| d.kind == "unchecked");
+        assert!(!yes || out.probes.is_empty(), "{sql}: {:#?}", out.probes);
+        yes
+    };
+    for lit in [r"'\''", r"'a\'' OR 1 = 1'", "'6'''''", "''''''"] {
+        assert!(
+            unchecked(&format!(
+                "SELECT id FROM orders WHERE discount > 1 AND id::text = {lit}"
+            )),
+            "{lit}"
+        );
+    }
+    assert!(unchecked(
+        "SELECT discount AS \"a\\\"\"b\" FROM orders WHERE discount > 1"
+    ));
+    // Ordinary quotes and backslashes are copied as they are.
+    for lit in [
+        "'O''Neil'",
+        r"'a\b'",
+        r"'\'",
+        "''",
+        r"E'a\'b'",
+        "$$it's$$",
+        "'%50\\%'",
+        "''''",
+    ] {
+        assert!(
+            !unchecked(&format!(
+                "SELECT id FROM orders WHERE discount > 1 AND id::text = {lit}"
+            )),
+            "{lit}"
+        );
+    }
+    assert!(!unchecked(
+        "SELECT discount AS \"a \"\"b\" FROM orders WHERE discount > 1"
+    ));
 }

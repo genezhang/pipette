@@ -31,6 +31,12 @@ pub trait Database {
     fn prepare(&mut self, _sql: &str) -> Result<Option<usize>, String> {
         Ok(None)
     }
+
+    /// Which columns of a statement are numbers, if the server says. Asked only
+    /// about an answer to SQL text that holds a column of zeros.
+    fn numeric(&mut self, _sql: &str) -> Option<Vec<bool>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -176,7 +182,11 @@ fn count(cell: Option<&Option<String>>) -> Option<u64> {
 /// A probe may return a third column of text for its message's `{hint}`.
 fn with_hint(message: String, row: Option<&Vec<Option<String>>>) -> String {
     match row.and_then(|r| r.get(2)).and_then(|c| c.as_deref()) {
-        Some(h) => message.replace("{hint}", h),
+        // The last one: a text of the program's before it may hold the word.
+        Some(h) => match message.rfind("{hint}") {
+            Some(i) => format!("{}{h}{}", &message[..i], &message[i + "{hint}".len()..]),
+            None => message,
+        },
         None => message,
     }
 }
@@ -711,9 +721,7 @@ fn execute(
         // `optional` (a rerun of the program in another form).
         let tolerant = sql_lang || p.on_hit == "observe" || p.optional;
         let r = match tolerant {
-            false => db
-                .query(&p.sql)
-                .map_err(|e| format!("probe {}: {e}", p.kind))?,
+            false => ask(db, &p.sql).map_err(|e| format!("probe {}: {e}", p.kind))?,
             true => {
                 let limit = optional_limit(db, opts, p, sql_lang, in_txn, &mut short);
                 if let Some(rerun) = &p.rerun {
@@ -851,7 +859,18 @@ fn execute(
     };
     result.rows = r.rows.iter().take(opts.max_rows).cloned().collect();
     result.status = "ok".to_string();
-    if let Some((kind, message)) = answer_shape(&result.columns, &r.rows) {
+    let mut shape = answer_shape(&result.columns, &r.rows);
+    if sql_lang && matches!(shape, Some(("zero_answer" | "zero_column", _))) {
+        // A code that is '0' everywhere is not a count that found nothing.
+        if let Some(numbers) = db.numeric(sql) {
+            let mut columns = result.columns.clone();
+            for (c, _) in columns.iter_mut().zip(&numbers).filter(|(_, n)| !**n) {
+                c.ty = "text".to_string();
+            }
+            shape = answer_shape(&columns, &r.rows);
+        }
+    }
+    if let Some((kind, message)) = shape {
         result.observations.push(Observation {
             kind: kind.to_string(),
             span: [0, 0],
@@ -859,7 +878,8 @@ fn execute(
             rows: r.rows.len() as u64,
             of: None,
         });
-        explain(db, out, opts, result, in_txn, &mut short)?;
+        // The answer stands whatever becomes of its explanation.
+        let _ = explain(db, out, opts, result, in_txn, &mut short);
     }
     Ok(r.rows)
 }
@@ -949,7 +969,29 @@ fn explain(
     in_txn: bool,
     short: &mut Option<Option<u64>>,
 ) -> Result<(), String> {
-    for p in out.probes.iter().filter(|p| p.on_hit == "explain") {
+    let started = std::time::Instant::now();
+    let budget = opts.optional_probe_timeout_ms.filter(|&ms| ms > 0);
+    let probes = out.probes.iter().filter(|p| p.on_hit == "explain");
+    for (i, p) in probes.clone().enumerate() {
+        // Each has its limit; together they have three times that.
+        if budget.is_some_and(|ms| started.elapsed().as_millis() >= 3 * u128::from(ms)) {
+            let left = probes.clone().count() - i;
+            result.observations.push(Observation {
+                kind: "probe_skipped".to_string(),
+                span: p.span,
+                message: format!(
+                    "{left} more {} not looked up: the time for explaining the answer was used up",
+                    if left == 1 {
+                        "condition was"
+                    } else {
+                        "conditions were"
+                    }
+                ),
+                rows: 0,
+                of: None,
+            });
+            break;
+        }
         // A value located elsewhere was reported already, with more.
         let located = result
             .observations
@@ -970,10 +1012,17 @@ fn explain(
         let k = count(row.and_then(|r| r.first())).unwrap_or(0);
         if k > 0 {
             let n = count(row.and_then(|r| r.get(1)));
+            let mut message = with_hint(fill(&p.message, k, n), row);
+            if let Some(sql) = &p.detail {
+                let more = tolerant_probe(db, sql, in_txn, limit)?.ok();
+                if let Some(t) = more.and_then(|r| r.rows.into_iter().next()?.into_iter().next()?) {
+                    message = format!("{message}; {t}");
+                }
+            }
             result.observations.push(Observation {
                 kind: p.kind.clone(),
                 span: p.span,
-                message: with_hint(fill(&p.message, k, n), row),
+                message,
                 rows: k,
                 of: n,
             });
@@ -1025,7 +1074,7 @@ fn rerun_probe(
     sql_lang: bool,
     result: &mut RunOutput,
 ) -> Result<(), String> {
-    let mut ask = |sql: &str, limit: Option<u64>, serial: bool| {
+    let mut counted = |sql: &str, limit: Option<u64>, serial: bool| {
         let serial = serial.then_some("max_parallel_workers_per_gather = 0");
         let r = tolerant_with(db, sql, in_txn, limit, serial)?;
         Ok::<_, String>(r.and_then(|r| {
@@ -1033,7 +1082,7 @@ fn rerun_probe(
                 .ok_or_else(|| format!("probe {} did not return a count", p.kind))
         }))
     };
-    let differ = ask(&p.sql, limit, rerun.serial)?;
+    let differ = counted(&p.sql, limit, rerun.serial)?;
     let why = match &differ {
         Ok(0) => return Ok(()),
         Ok(_) if rerun.unstable => "it may give another answer each time it runs".to_string(),
@@ -1045,7 +1094,7 @@ fn rerun_probe(
             let mut found = Vec::new();
             let mut unknown = false;
             for q in &rerun.each {
-                match ask(q.sql.as_deref().unwrap_or(&p.sql), part, rerun.serial)? {
+                match counted(q.sql.as_deref().unwrap_or(&p.sql), part, rerun.serial)? {
                     Ok(0) => {}
                     Ok(rows) => found.push(Failure {
                         kind: p.kind.clone(),
@@ -1062,7 +1111,9 @@ fn rerun_probe(
             // a comparison that takes the rest of the day in.
             if unknown || found.is_empty() {
                 let alone = match &rerun.all {
-                    Some(sql) if found.is_empty() => ask(sql, part, rerun.serial)?.ok() == Some(0),
+                    Some(sql) if found.is_empty() => {
+                        counted(sql, part, rerun.serial)?.ok() == Some(0)
+                    }
                     _ => false,
                 };
                 if alone {
@@ -1084,7 +1135,7 @@ fn rerun_probe(
     for c in &rerun.count {
         let rows = match &c.sql {
             None => None,
-            Some(sql) => match ask(sql, limit, false)? {
+            Some(sql) => match counted(sql, limit, false)? {
                 Ok(0) => continue,
                 Ok(k) => Some(k),
                 Err(e) => {
@@ -1114,6 +1165,14 @@ fn rerun_probe(
     Ok(())
 }
 
+/// Run a probe's query, once the server has read it as one statement: the text
+/// is built from the program's, and nothing in it may end the statement and
+/// start another.
+fn ask(db: &mut dyn Database, sql: &str) -> Result<QueryResult, String> {
+    db.prepare(sql)?;
+    db.query(sql)
+}
+
 /// Run a probe whose failure does not stop the run, inside a savepoint so
 /// that an error leaves the snapshot usable. With `limit`, the probe runs
 /// under `SET LOCAL statement_timeout`, which the rollback to the savepoint
@@ -1136,7 +1195,7 @@ fn tolerant_with(
     setting: Option<&str>,
 ) -> Result<Result<QueryResult, String>, String> {
     if !in_txn {
-        return Ok(db.query(sql));
+        return Ok(ask(db, sql));
     }
     db.query("SAVEPOINT pipette_probe")?;
     let mut limited = false;
@@ -1144,7 +1203,7 @@ fn tolerant_with(
     for set in timeout.as_deref().into_iter().chain(setting) {
         limited |= db.query(&format!("SET LOCAL {set}")).is_ok();
     }
-    let r = db.query(sql);
+    let r = ask(db, sql);
     if limited || r.is_err() {
         // The probe only reads: rolling back keeps its rows and drops the limit.
         db.query("ROLLBACK TO SAVEPOINT pipette_probe")?;

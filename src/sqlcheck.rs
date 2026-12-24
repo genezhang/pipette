@@ -27,7 +27,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::Location;
+use sqlparser::tokenizer::{Location, Token, Tokenizer};
 
 use crate::catalog::{Catalog, Table, Type};
 use crate::compile::{qi, str_lit, Options, Output, Probe};
@@ -106,6 +106,11 @@ pub fn check_sql(src: &str, cat: &Catalog, opts: &Options) -> Output {
             ))
         }
     };
+    if !renders_as_written(src) {
+        return pass(
+            "not checked: a text literal or a quoted name holds quotes the checker cannot copy into a query of its own; it runs as written".to_string(),
+        );
+    }
     let mut ck = Ck::new(src, cat, opts);
     let shape = ck.query(
         q,
@@ -124,6 +129,34 @@ pub fn check_sql(src: &str, cat: &Catalog, opts: &Options) -> Output {
         diagnostics: ck.diags,
         fork: None,
     }
+}
+
+/// Whether every text literal and quoted name, printed by the parser, reads back
+/// as itself. The checks build queries out of printed pieces of the text, and
+/// the parser prints a quote after a backslash, and two quotes side by side,
+/// without doubling them (`'\''` as `'\'`): the literal would then end early,
+/// and what follows it in the text would run as SQL.
+fn renders_as_written(src: &str) -> bool {
+    let read = |text: &str| Tokenizer::new(&PostgreSqlDialect {}, text).tokenize();
+    let Ok(tokens) = read(src) else { return false };
+    tokens.iter().all(|t| {
+        let printed = match t {
+            Token::SingleQuotedString(v) => Value::SingleQuotedString(v.clone()).to_string(),
+            Token::EscapedStringLiteral(v) => Value::EscapedStringLiteral(v.clone()).to_string(),
+            Token::UnicodeStringLiteral(v) => Value::UnicodeStringLiteral(v.clone()).to_string(),
+            Token::NationalStringLiteral(v) => Value::NationalStringLiteral(v.clone()).to_string(),
+            Token::DollarQuotedString(v) => Value::DollarQuotedString(v.clone()).to_string(),
+            Token::Word(w) if w.quote_style.is_some() => Ident {
+                value: w.value.clone(),
+                quote_style: w.quote_style,
+                span: sqlparser::tokenizer::Span::empty(),
+            }
+            .to_string(),
+            // Kinds PostgreSQL has no use for, or that hold only digits.
+            t => return !t.to_string().contains('\''),
+        };
+        read(&printed).is_ok_and(|back| back.as_slice() == std::slice::from_ref(t))
+    })
 }
 
 /// Whether a query writes: `SELECT ... INTO` (which creates a table) or a
@@ -887,7 +920,9 @@ fn is_literal(e: &Expr) -> bool {
 
 /// Whether an expression only reads a column's value as it is or by row-wise
 /// steps that are the same wherever they stand: the column, a json field of it, a
-/// cast, another time zone, a letter case, a trim or a default.
+/// cast, another time zone, a letter case or a trim. Not a default: it also stands
+/// for the nulls the query makes (an outer join's, a total's), which the table's
+/// own rows do not show.
 fn plain_read(e: &Expr) -> bool {
     match unparen(e) {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
@@ -912,10 +947,8 @@ fn plain_read(e: &Expr) -> bool {
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => Some(x),
                 _ => None,
             });
-            matches!(
-                func_name(f).as_str(),
-                "lower" | "upper" | "btrim" | "trim" | "coalesce"
-            ) && f.over.is_none()
+            matches!(func_name(f).as_str(), "lower" | "upper" | "btrim" | "trim")
+                && f.over.is_none()
                 && f.filter.is_none()
                 && args.next().flatten().is_some_and(plain_read)
                 && args.all(|a| a.is_some_and(is_literal))
@@ -1037,6 +1070,8 @@ struct Ck<'a> {
     /// A nested WITH reused a name: probes cannot be prefixed with one WITH.
     with_clash: usize,
     expr_depth: usize,
+    /// Subqueries being read whose rows leave rows out (`NOT IN`, `NOT EXISTS`).
+    barred: usize,
     min_ref: usize,
     unresolved: bool,
     spelled: HashSet<(String, String, String)>,
@@ -1079,6 +1114,7 @@ impl<'a> Ck<'a> {
             defer_to: None,
             deferred: Vec::new(),
             expr_depth: 0,
+            barred: 0,
             min_ref: usize::MAX,
             unresolved: false,
             spelled: HashSet::new(),
@@ -1176,6 +1212,7 @@ impl<'a> Ck<'a> {
             optional: false,
             all_null: None,
             cases: Vec::new(),
+            detail: None,
             rerun: None,
         };
         if let Some(col) = defer {
@@ -1203,6 +1240,14 @@ impl<'a> Ck<'a> {
                         .filter(|&i| sc.ents[i].qual.eq_ignore_ascii_case(&q.value))
                         .collect();
                     match hits.as_slice() {
+                        // The name may be one inside a part that is not read.
+                        [] if sc
+                            .ents
+                            .iter()
+                            .any(|e| e.qual.is_empty() && e.shape.cols.is_none()) =>
+                        {
+                            return None
+                        }
                         [] => continue,
                         [i] => {
                             let cols = sc.ents[*i].shape.cols.as_ref()?;
@@ -1534,18 +1579,21 @@ impl<'a> Ck<'a> {
                     })
                     .flatten();
                 let table = || {
-                    self.cat
-                        .table(&last.value)
-                        .or_else(|| {
-                            let hits: Vec<&Table> = self
-                                .cat
-                                .tables
-                                .iter()
-                                .filter(|t| name_eq(last, &t.name))
-                                .collect();
-                            (hits.len() == 1).then(|| hits[0])
-                        })
-                        .map(table_shape)
+                    let hits: Vec<&Table> = self
+                        .cat
+                        .tables
+                        .iter()
+                        .filter(|t| name_eq(last, &t.name))
+                        .collect();
+                    // Two that differ in case: an unquoted name is the lower-case one.
+                    match hits.as_slice() {
+                        [t] => Some(*t),
+                        _ => {
+                            let name = last.value.to_lowercase();
+                            hits.into_iter().find(|t| t.name == name)
+                        }
+                    }
+                    .map(table_shape)
                 };
                 let shape = cte.or_else(table).unwrap_or_default();
                 let qual = alias
@@ -1608,7 +1656,17 @@ impl<'a> Ck<'a> {
                     self.lateral_days(subquery);
                 }
                 self.unresolved = true;
-                unknown(String::new())
+                // Its name hides an enclosing query's.
+                let alias = match f {
+                    TableFactor::Table { alias, .. }
+                    | TableFactor::Derived { alias, .. }
+                    | TableFactor::TableFunction { alias, .. }
+                    | TableFactor::Function { alias, .. }
+                    | TableFactor::UNNEST { alias, .. }
+                    | TableFactor::NestedJoin { alias, .. } => alias.as_ref(),
+                    _ => None,
+                };
+                unknown(alias.map_or(String::new(), |a| a.name.value.clone()))
             }
         }
     }
@@ -1890,6 +1948,14 @@ impl<'a> Ck<'a> {
                     outs.push((name, ex));
                 }
                 SelectItem::Wildcard(_) => {
+                    // `USING` and `NATURAL` give a shared column once, first.
+                    let merged = s.from.iter().flat_map(|t| &t.joins).any(|j| {
+                        matches!(
+                            join_on(&j.join_operator),
+                            Some(JoinConstraint::Using(_) | JoinConstraint::Natural)
+                        )
+                    });
+                    cols_known &= !merged;
                     for i in 0..self.scope_ref().ents.len() {
                         cols_known &= self.expand(level, i, &mut outs);
                     }
@@ -2666,6 +2732,8 @@ impl<'a> Ck<'a> {
             } => {
                 let a = self.sub_ex(expr, cx, false);
                 self.site(cx, expr, &a, cmp_fixes(&expr.to_string()));
+                let barred = usize::from(*negated || cx.negated);
+                self.barred += barred;
                 let (shape, correlated) = self.sub(
                     subquery,
                     Ctx0 {
@@ -2675,6 +2743,7 @@ impl<'a> Ck<'a> {
                     },
                     true,
                 );
+                self.barred -= barred;
                 if *negated && !correlated {
                     self.not_in_null(subquery, &shape, self.span_of(e));
                 }
@@ -2769,7 +2838,6 @@ impl<'a> Ck<'a> {
                 let a = self.sub_ex(expr, cx, false);
                 let mut r = Ex::strict(a.ty, &[&a]);
                 r.col = a.col;
-                r.base = a.base;
                 r
             }
             Expr::AtTimeZone {
@@ -2793,6 +2861,8 @@ impl<'a> Ck<'a> {
                 ..
             } => self.case(operand.as_deref(), conditions, else_result.as_deref(), cx),
             Expr::Exists { subquery, negated } => {
+                let barred = usize::from(*negated || cx.negated);
+                self.barred += barred;
                 self.sub(
                     subquery,
                     Ctx0 {
@@ -2802,6 +2872,7 @@ impl<'a> Ck<'a> {
                     },
                     true,
                 );
+                self.barred -= barred;
                 Ex::of(Type::Bool)
             }
             Expr::Subquery(q) => {
@@ -4933,7 +5004,7 @@ impl<'a> Ck<'a> {
     /// nothing about conditions that each match rows but never the same ones.
     /// `x`: the side that reads the column; `e`: the comparison.
     fn never_true(&mut self, cx: &Cx, e: &Expr, x: &Expr, a: &Ex, lits: &[&Expr]) {
-        if cx.negated || !lits.iter().all(|l| is_literal(l)) || !plain_read(x) {
+        if cx.negated || self.barred > 0 || !lits.iter().all(|l| is_literal(l)) || !plain_read(x) {
             return;
         }
         let mut read: Vec<Vec<Ident>> = Vec::new();
@@ -4969,10 +5040,10 @@ impl<'a> Ck<'a> {
         };
         let (t, cond, value) = (qi(&table), own(e), own(x));
         let none = format!("NOT EXISTS (SELECT 1 FROM {t} WHERE {cond})");
-        let (kind, hint) = if ordered {
+        let (kind, detail) = if ordered {
             (
                 "value_range",
-                format!("(SELECT 'its values run from ' || MIN(v) || ' to ' || MAX(v) FROM (SELECT {value} AS v FROM {t}) s)"),
+                format!("SELECT 'its values run from ' || MIN(v) || ' to ' || MAX(v) FROM (SELECT {value} AS v FROM {t}) s"),
             )
         } else {
             // Values that contain a literal or that one contains (`%` aside).
@@ -4993,7 +5064,7 @@ impl<'a> Ck<'a> {
                 .collect();
             let list = |of: &str, name: &str| {
                 format!(
-                    "(SELECT {} || string_agg(quote_literal(v), ', ' ORDER BY v) FROM ({of}) s)",
+                    "(SELECT {} || string_agg(quote_literal(left(v, 60)), ', ' ORDER BY v) FROM ({of}) s)",
                     str_lit(name)
                 )
             };
@@ -5010,8 +5081,8 @@ impl<'a> Ck<'a> {
             (
                 "value_absent",
                 match near {
-                    Some(n) => format!("COALESCE({n}, {few})"),
-                    None => few,
+                    Some(n) => format!("SELECT COALESCE({n}, {few})"),
+                    None => format!("SELECT {few}"),
                 },
             )
         };
@@ -5019,14 +5090,13 @@ impl<'a> Ck<'a> {
             kind: kind.to_string(),
             on_hit: "explain".to_string(),
             span: self.span_of(e).into(),
-            message: format!("no row of '{table}' meets `{e}`{{hint}}"),
+            message: format!("no row of '{table}' meets `{e}`"),
             fixes: Vec::new(),
-            sql: format!(
-                "SELECT 1 AS k, NULL AS n, COALESCE('; ' || {hint}, '') AS hint WHERE {none}"
-            ),
+            sql: format!("SELECT 1 AS k WHERE {none}"),
             optional: true,
             all_null: None,
             cases: Vec::new(),
+            detail: Some(detail),
             rerun: None,
         };
         // Once for a condition written twice.

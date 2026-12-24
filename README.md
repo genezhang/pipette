@@ -1050,8 +1050,10 @@ values like it: 'Clearwater Merchant Account'", or all the values where there ar
 ten), `value_range` for numbers and times ("no row of 'stock_move' meets `quantity < 0`; its
 values run from 0.00 to 3900.00"). Asked are `=`, `<`, `<=`, `>`, `>=`, `in`, `between`, `like`
 and `ilike` between literals and one table column, or a json field of it, read as it is or
-through a cast, `AT TIME ZONE`, `lower`, `upper`, `trim` or `coalesce` with literals, wherever they
-stand (a `FILTER`, a `CASE`, a join, a subquery), but not under `NOT`. They only report. Two
+through a cast, `AT TIME ZONE`, `lower`, `upper` or `trim`, wherever they stand (a `FILTER`, a
+`CASE`, a join, a subquery), but not under `NOT` or in a `NOT IN` or `NOT EXISTS` subquery. Each
+runs under `--optional-probe-timeout-ms`, all of them (a program's too) under three times that,
+and a table too large for the values or the range still gets the first half. They only report. Two
 conditions that rows meet, but never the same rows, are not named, and neither is a join that
 finds nothing.
 

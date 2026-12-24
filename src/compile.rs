@@ -67,6 +67,10 @@ pub struct Probe {
     /// path or column far more often than a stated choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub all_null: Option<String>,
+    /// For an `explain` probe that hits: a query for one text that is added to the
+    /// message, run on its own, so that a table too large for it keeps the finding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// Several findings one query reads (`where_never_true`: a group's
     /// aggregates whose conditions the same filter conjuncts contradict). The
     /// query then returns a row for each case found, in order, its fourth
@@ -714,6 +718,7 @@ fn tie_variant_probe(
         optional: true,
         all_null: None,
         cases: Vec::new(),
+        detail: None,
         rerun: None,
     })
 }
@@ -5276,6 +5281,7 @@ impl<'a> Cx<'a> {
             ),
             all_null: None,
             cases: Vec::new(),
+            detail: None,
             rerun: None,
         });
     }

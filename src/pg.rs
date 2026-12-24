@@ -58,6 +58,23 @@ impl Database for PgDatabase {
             .map_err(|e| describe(&e))
     }
 
+    fn numeric(&mut self, sql: &str) -> Option<Vec<bool>> {
+        let st = self.runtime.block_on(self.client.prepare(sql)).ok()?;
+        let number = |t: &tokio_postgres::types::Type| {
+            use tokio_postgres::types::Type;
+            [
+                Type::INT2,
+                Type::INT4,
+                Type::INT8,
+                Type::FLOAT4,
+                Type::FLOAT8,
+                Type::NUMERIC,
+            ]
+            .contains(t)
+        };
+        Some(st.columns().iter().map(|c| number(c.type_())).collect())
+    }
+
     fn query(&mut self, sql: &str) -> Result<QueryResult, String> {
         let messages = self
             .runtime
