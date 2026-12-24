@@ -107,7 +107,7 @@ Measured before any of §4 beyond the harness arm is built, with the thresholds 
   about 30 to 40 seconds, so 600 questions would take twice that.
 - **Sampled, not greedy.** The pilot's two runs were greedy (temperature 0) and differed only through the
   server's numerical noise, which another setup may not have. Asking twice needs attempts that differ by
-  design, so A2 samples at temperature 0.6 (Qwen's setting for thinking), with seeds 1 and 2. Its result may
+  design, so A2 samples at temperature 0.6 (Qwen's setting for thinking), with the two attempts as separate runs (the harness sends no seed to the model; its `--seed` only orders the questions). Its result may
   therefore differ from the pilot's in either direction.
 - **Worth building** if, in at least one language, silent errors among the answers shown fall to at most 60% of
   what they are when one answer is shown, while at most 15% of right answers are held back. "Answers shown"
@@ -122,3 +122,37 @@ Measured before any of §4 beyond the harness arm is built, with the thresholds 
 1. **Measure A2 now, on bronco?** Decided 23 December 2026: yes, run with the settings of §5. It needs no code.
 2. **When the two differ, show both or neither?** Pick: both, side by side, and never as one answer.
 3. **Thresholds as in §5?** Pick: yes.
+
+## 7. Result of A2 (23 December 2026)
+
+Run as written in §5: 300 questions, sha256 `c81357ce671ada3c…`, untrained Qwen4-35B (all adapters at scale 0),
+thinking on, temperature 0.6, two runs per language, about 3 hours on bronco. Scored against BIRD train's own
+gold answers, which no one has audited.
+
+| Language | Silently wrong, one answer | Among answers shown, asking twice | Ratio | Right answers held back |
+|---|---|---|---|---|
+| Pipette (`pipette_conv`) | 30.3% (run 1), 31.0% (run 2) | 25.9% | 0.85, 0.83 | 6.9%, 7.0% |
+| SQL (`sql_conv`) | 32.2%, 32.7% | 26.6% | 0.83, 0.81 | 5.0%, 4.5% |
+
+**Against the threshold in §5, A2 fails**: the ratio is 0.81–0.85, where at most 0.60 was needed. Few right
+answers are held back, well within the 15% allowed. Holding back an answer when the other attempt failed,
+instead of showing it, changes little (ratio 0.79–0.82).
+
+Why it does less than the pilot: most wrong answers come out the same twice. In Pipette, 60 of the 88 wrong
+answers of run 1 agree with run 2, and in SQL 69 of 96. Only 3 (Pipette) and 1 (SQL) questions were right in
+both runs and still held back because the two right answers differed.
+
+Not thresholds, reported as §5 says:
+- **One attempt only:** in Pipette 10 questions had one attempt fail, and the other answer was wrong in 6 of
+  them; in SQL 2 questions, 1 wrong.
+- **Pipette and SQL as the two attempts** (not pre-registered): ratio 0.65–0.75, with 8–11% of right answers held
+  back. Closer, still above 0.60.
+- **A third attempt and Sonnet:** not run.
+
+**The gold answers weigh on this.** On 202 questions all four attempts agree with each other, and on 35 of those
+they disagree with the gold answer. I read 8 of the 35: in 6 the gold answer is clearly wrong (it ignores a tie
+the question asks to list, leaves out a column the question asks for, counts instead of listing, or joins the
+wrong table), one is a hint that contradicts the question, and one is unclear. Wrong gold makes an agreeing pair
+look silently wrong when it is right, so the ratio above is likely too pessimistic. How much is not known
+without an audit, and an audit after seeing the result is not the pre-registered test: it would be reported
+separately, as a post-hoc check.
