@@ -2024,3 +2024,138 @@ fn ordering_by_a_text_column_asks_the_data_whether_it_holds_numbers() {
     // Inside a sub-pipeline the check cannot run, and must not refuse the program.
     assert!(probes("race | filter has(lap | take 1 by time ties: keep) | keep id").is_empty());
 }
+
+/// A catalog with a time zone and a column kept in another (`docs/design/time.md` TM-3).
+fn zoned(extra: &str) -> Result<Catalog, String> {
+    Catalog::from_json(&format!(
+        r#"{{"time_zone": "America/Los_Angeles", "tables": [
+          {{"name": "so", "primary_key": ["id"], "columns": [
+            {{"name": "id", "type": "int"}},
+            {{"name": "amount", "type": "numeric", "nullable": false}},
+            {{"name": "date_order", "type": "timestamp without time zone", "stored_in": "UTC"}},
+            {{"name": "paid_on", "type": "timestamp with time zone", "date_in": "UTC"}}{extra}]}}]}}"#
+    ))
+}
+
+#[test]
+fn a_column_stored_in_another_zone_is_read_once_as_a_moment() {
+    let cat = zoned("").expect("catalog");
+    let out = compile(
+        "so | filter date_order <= date '2026-01-31' | keep id, date_order, paid_on",
+        &cat,
+        &Options::default(),
+    );
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+    let sql = out.sql.expect("sql").replace('\n', " ");
+    assert!(
+        sql.contains(
+            "FROM (SELECT so.id, so.amount, (so.date_order AT TIME ZONE 'UTC') AS date_order, \
+             CAST((so.paid_on AT TIME ZONE 'UTC') AS date) AS paid_on FROM so) AS so \
+             WHERE so.date_order < DATE '2026-02-01'"
+        ),
+        "{sql}"
+    );
+    // Read as a date, `paid_on` compares with a date as a date does.
+    let out = compile(
+        "so | filter paid_on = date '2026-01-31'",
+        &cat,
+        &Options::default(),
+    );
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+    // SQL text reads what is stored.
+    let stored = cat.as_stored();
+    let c = stored
+        .table("so")
+        .and_then(|t| t.column("paid_on"))
+        .expect("column");
+    assert_eq!(
+        (c.ty, c.read.is_none()),
+        (pipette::catalog::Type::Timestamp, true)
+    );
+}
+
+#[test]
+fn zone_declarations_are_checked_when_the_catalog_loads() {
+    let err = |extra: &str| zoned(extra).err().unwrap_or_default();
+    assert!(
+        err(r#", {"name": "t", "type": "timestamptz", "stored_in": "UTC"}"#)
+            .contains("stored_in is for a `timestamp without time zone`")
+    );
+    assert!(err(r#", {"name": "t", "type": "date", "date_in": "UTC"}"#)
+        .contains("date_in is for a timestamp"));
+    assert!(
+        err(r#", {"name": "t", "type": "timestamp", "stored_in": "UTC", "date_in": "UTC"}"#)
+            .contains("both")
+    );
+    assert!(
+        err(r#", {"name": "t", "type": "timestamp", "stored_in": "UTC'; drop"}"#)
+            .contains("not a time zone name")
+    );
+    let no_zone = Catalog::from_json(
+        r#"{"tables": [{"name": "t", "columns": [{"name": "at", "type": "timestamp", "stored_in": "UTC"}]}]}"#,
+    );
+    assert!(no_zone
+        .err()
+        .unwrap_or_default()
+        .contains("needs the catalog's time_zone"));
+    let bad = Catalog::from_json(r#"{"time_zone": "", "tables": []}"#);
+    assert!(bad.is_err());
+}
+
+#[test]
+fn a_date_in_a_plain_timestamp_is_its_clock_date() {
+    // `timestamp` is PostgreSQL's without time zone, though it does not say so.
+    for ty in ["timestamp", "timestamp without time zone", "timestamp(3)"] {
+        let cat = zoned(&format!(
+            r#", {{"name": "due", "type": "{ty}", "date_in": "UTC"}}"#
+        ))
+        .expect("catalog");
+        let out = compile("so | keep due", &cat, &Options::default());
+        let sql = out.sql.expect("sql");
+        assert!(sql.contains("CAST(so.due AS date) AS due"), "{ty}: {sql}");
+    }
+}
+
+#[test]
+fn a_refreshed_catalog_keeps_its_zone_and_drops_a_zone_a_moment_does_not_need() {
+    use pipette::catalog::{merge_from_server, CatalogDef};
+    let live = |zone: &str, ty: &str| -> CatalogDef {
+        serde_json::from_value(serde_json::json!({"time_zone": zone, "tables": [
+            {"name": "so", "columns": [{"name": "date_order", "type": ty}]}]}))
+        .expect("def")
+    };
+    let file = |zone: Option<&str>| {
+        let mut f = serde_json::json!({"tables": [{"name": "so", "columns": [
+            {"name": "date_order", "type": "timestamp without time zone", "stored_in": "UTC"}]}]});
+        if let Some(z) = zone {
+            f["time_zone"] = z.into();
+        }
+        f
+    };
+    // A file made before there was a zone gets the server's.
+    let mut f = file(None);
+    let notes = merge_from_server(&mut f, &live("Europe/Paris", "timestamp without time zone"));
+    assert_eq!(f["time_zone"], "Europe/Paris");
+    assert!(notes.iter().any(|n| n.contains("time_zone")), "{notes:?}");
+    // A file's own zone stays, with a note when the server's differs.
+    let mut f = file(Some("America/Los_Angeles"));
+    let notes = merge_from_server(&mut f, &live("Europe/Paris", "timestamp without time zone"));
+    assert_eq!(f["time_zone"], "America/Los_Angeles");
+    assert!(
+        notes.iter().any(|n| n.contains("the file's is kept")),
+        "{notes:?}"
+    );
+    let mut f = file(Some("Europe/Paris"));
+    assert!(
+        merge_from_server(&mut f, &live("Europe/Paris", "timestamp without time zone")).is_empty()
+    );
+    // A column that now holds moments loses `stored_in`, and the file still loads.
+    let mut f = file(Some("America/Los_Angeles"));
+    let notes = merge_from_server(&mut f, &live("Europe/Paris", "timestamp with time zone"));
+    assert!(f["tables"][0]["columns"][0].get("stored_in").is_none());
+    assert!(
+        notes.iter().any(|n| n.contains("stored_in removed")),
+        "{notes:?}"
+    );
+    Catalog::from_json(&f.to_string()).expect("loads");
+}

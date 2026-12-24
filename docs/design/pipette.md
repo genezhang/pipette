@@ -753,7 +753,8 @@ compile to core:
    have a natural-language template, pass the §6.4 admission rule, and **beat its equivalent
    operator form on M1, M2 and M4** (run as a variant of the A3/A4 arms in §11.3).
 
-Proposals that make this concrete: `column_facts.md` (facts about columns and definitions, in the core),
+Proposals that make this concrete: `catalog_definitions.md` (definitions as text that the model reads, the first step),
+`column_facts.md` (facts about columns and definitions, in the core),
 `accounting.md` (the first pack, optional and outside the core) and `business_analytics.md` (sales metrics, and what a
 second SQL dialect needs).
 

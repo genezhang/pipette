@@ -2,11 +2,13 @@
 //! pipette [compile] --catalog <catalog.json> [--lang pipette|sql] [--static-nulls] [--sql] [<program>]
 //! pipette run       --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [<program>]
 //! pipette catalog   --conn <conninfo> [--schema public] [--values N] [--json-rows N] [--merge <catalog.json>]
-//! pipette describe  (--catalog <catalog.json> | --conn <conninfo>)
+//! pipette describe  (--catalog <catalog.json> | --conn <conninfo>) [--lang pipette|sql]
 //! ```
 //!
 //! `describe` prints the schema as text for a model's prompt: tables, columns
-//! (`?` marks one that can be null), known values, and the named relationships.
+//! (`?` marks one that can be null), known values, the named relationships, and
+//! the catalog's `about`, descriptions and definitions. With `--lang sql`, for a
+//! model writing SQL: the tables as SQL declarations, and each definition's `sql`.
 //!
 //! `compile` checks and translates a program and prints JSON: the SQL, the
 //! output columns, the probes to run beside it, and the diagnostics (`--sql`
@@ -32,13 +34,13 @@
 use std::io::Read;
 use std::process::ExitCode;
 
-use pipette::{check_sql, compile, Catalog, Options};
+use pipette::{check_sql, compile, describe, Catalog, Options};
 
 const USAGE: &str = "usage:
   pipette [compile] --catalog <catalog.json> [--lang pipette|sql] [--static-nulls] [--sql] [<program file>]
   pipette run --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [<program file>]
   pipette catalog --conn <conninfo> [--schema public] [--values N] [--json-rows N] [--merge <catalog.json>]
-  pipette describe (--catalog <catalog.json> | --conn <conninfo>)";
+  pipette describe (--catalog <catalog.json> | --conn <conninfo>) [--lang pipette|sql]";
 
 struct Args {
     command: String,
@@ -164,53 +166,6 @@ fn load_catalog(path: &str) -> Result<Catalog, String> {
     Catalog::from_json(&text).map_err(|e| format!("{path}: {e}"))
 }
 
-/// The schema as a model reads it.
-fn describe(cat: &Catalog) -> String {
-    let mut out = String::new();
-    for t in &cat.tables {
-        let key = if t.primary_key.is_empty() {
-            String::new()
-        } else {
-            format!("  (key: {})", t.primary_key.join(", "))
-        };
-        out.push_str(&format!("table {}{key}\n", t.name));
-        for c in &t.columns {
-            let null = if c.nullable { "?" } else { "" };
-            let values = match &c.values {
-                Some(v) => format!(
-                    "  values: {}",
-                    v.iter()
-                        .map(|x| format!("'{x}'"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                None => String::new(),
-            };
-            out.push_str(&format!("  {} {}{null}{values}\n", c.name, c.ty.name()));
-        }
-        for r in cat.relationships_from(&t.name) {
-            let on: Vec<String> = r
-                .pairs
-                .iter()
-                .map(|(a, b)| format!("{}.{a} = {}.{b}", r.from, r.to))
-                .collect();
-            out.push_str(&format!(
-                "  relationship {} -> {} ({}; {})\n",
-                r.name,
-                r.to,
-                if r.to_one {
-                    "at most one row"
-                } else {
-                    "many rows"
-                },
-                on.join(" and ")
-            ));
-        }
-        out.push('\n');
-    }
-    out
-}
-
 fn print_json<T: serde::Serialize>(v: &T) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
 }
@@ -238,6 +193,10 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                 for d in &out.diagnostics {
                     eprintln!("{}", serde_json::to_string(d).unwrap_or_default());
                 }
+                // The SQL reads times in the session's zone (`docs/design/time.md` TM-3).
+                if let (Some(z), true) = (&catalog.time_zone, out.is_ok()) {
+                    println!("SET TimeZone TO '{}';", z.replace('\'', "''"));
+                }
                 if let Some(sql) = &out.sql {
                     println!("{sql}");
                 }
@@ -253,7 +212,10 @@ fn dispatch(a: &Args) -> Result<bool, String> {
         "describe" if a.catalog.is_some() => {
             print!(
                 "{}",
-                describe(&load_catalog(a.catalog.as_deref().unwrap_or_default())?)
+                describe(
+                    &load_catalog(a.catalog.as_deref().unwrap_or_default())?,
+                    a.sql_lang
+                )
             );
             Ok(true)
         }
@@ -285,6 +247,12 @@ fn dispatch(a: &Args) -> Result<bool, String> {
             };
             if a.command == "catalog" {
                 let live = read(&mut db)?;
+                if live.time_zone.is_none() {
+                    eprintln!(
+                        "pipette: the session's time zone is not a zone name a catalog can hold: \
+                         set \"time_zone\" by hand, or programs read times in each connection's zone"
+                    );
+                }
                 match &a.merge {
                     Some(path) => {
                         let text =
@@ -305,7 +273,7 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                 None => Catalog::from_def(read(&mut db)?)?,
             };
             if a.command == "describe" {
-                print!("{}", describe(&catalog));
+                print!("{}", describe(&catalog, a.sql_lang));
                 return Ok(true);
             }
             let mut ropts = pipette::RunOptions {

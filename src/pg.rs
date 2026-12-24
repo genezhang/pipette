@@ -135,6 +135,7 @@ pub fn introspect(
                 primary_key: Vec::new(),
                 unique: Vec::new(),
                 foreign_keys: Vec::new(),
+                description: None,
             });
         }
         if let Some(t) = tables.last_mut() {
@@ -145,6 +146,9 @@ pub fn introspect(
                 values: None,
                 json: None,
                 deterministic: !nondet.contains(&(cell(r, 4), cell(r, 5))),
+                stored_in: None,
+                date_in: None,
+                description: None,
             });
         }
     }
@@ -228,9 +232,20 @@ pub fn introspect(
             }
         }
     }
+    // The zone programs read times in today: the session's. Written down, a
+    // later change to the server or the connection cannot change an answer
+    // (`docs/design/time.md` TM-3). A name the catalog cannot hold is left out.
+    let time_zone = db
+        .query("SHOW TimeZone")
+        .ok()
+        .and_then(|r| r.rows.first().map(|row| cell(row, 0)))
+        .filter(|z| crate::catalog::check_zone(z).is_ok());
     Ok(CatalogDef {
+        about: Vec::new(),
+        time_zone,
         tables,
         relationships: Vec::new(),
+        definitions: Vec::new(),
     })
 }
 
@@ -790,6 +805,7 @@ mod tests {
             primary_key: Vec::new(),
             unique: Vec::new(),
             foreign_keys: Vec::new(),
+            description: None,
         }
     }
 
