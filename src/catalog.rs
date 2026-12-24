@@ -2,6 +2,8 @@
 //! relationships. Relationships are derived from foreign keys or declared;
 //! their cardinality always comes from the keys, never from a declaration.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +117,10 @@ pub struct ColumnDef {
     /// load that stores dates as midnight UTC): it is read as that date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_in: Option<String>,
+    /// What a reader has to know about it, shown to the model by
+    /// [`crate::describe()`] and read by nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 fn yes() -> bool {
@@ -220,6 +226,43 @@ pub struct TableDef {
     pub unique: Vec<Vec<String>>,
     #[serde(default)]
     pub foreign_keys: Vec<ForeignKeyDef>,
+    /// As [`ColumnDef::description`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// What a word of the business means here (`docs/design/catalog_definitions.md`):
+/// text for the model, which adapts the query. The compiler enforces none of
+/// it, and a program cannot call it.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Definition {
+    pub name: String,
+    /// The meaning in one sentence.
+    pub says: String,
+    /// Words people use for it, which other definitions may share.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_called: Vec<String>,
+    /// A whole Pipette program that computes it, with `{D}` and the like for
+    /// the values in `params`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipette: Option<String>,
+    /// The same as a PostgreSQL query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
+    /// Example values for each `{D}`, for checking the queries.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Vec<String>>,
+}
+
+impl Definition {
+    /// Its query in the language asked for.
+    pub fn query(&self, sql: bool) -> Option<&str> {
+        if sql {
+            self.sql.as_deref()
+        } else {
+            self.pipette.as_deref()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -233,6 +276,9 @@ pub struct RelationshipDef {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CatalogDef {
+    /// Short paragraphs about the business, for the model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub about: Vec<String>,
     /// The zone the business's days begin in, used by every program whoever
     /// asks (`docs/design/time.md` TM-3). Absent: the server's session zone,
     /// as before.
@@ -241,6 +287,8 @@ pub struct CatalogDef {
     pub tables: Vec<TableDef>,
     #[serde(default)]
     pub relationships: Vec<RelationshipDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub definitions: Vec<Definition>,
 }
 
 /// What the compiler reads from a declared type: the type, whether it is a
@@ -344,6 +392,25 @@ fn zone_reading(
             };
             Ok((Some(read), Type::Date, false))
         }
+    }
+}
+
+/// [`Column::read_in_sql`]. Unlike the reading a program gets, it does not lean
+/// on the session's zone, which SQL text run elsewhere may not have.
+fn read_in_sql(c: &ColumnDef, time_zone: Option<&str>) -> Option<String> {
+    use crate::compile::{qi, str_lit};
+    let (col, l) = (qi(&c.name), c.ty.to_lowercase());
+    match (&c.stored_in, &c.date_in) {
+        (Some(from), _) => Some(format!(
+            "({col} AT TIME ZONE {} AT TIME ZONE {})",
+            str_lit(from),
+            str_lit(time_zone?)
+        )),
+        (None, Some(z)) if l.contains("timestamptz") || l.contains(" with time zone") => {
+            Some(format!("CAST(({col} AT TIME ZONE {}) AS date)", str_lit(z)))
+        }
+        (None, Some(_)) => Some(format!("CAST({col} AS date)")),
+        (None, None) => None,
     }
 }
 
@@ -496,6 +563,14 @@ pub struct Column {
     /// As declared, for SQL text, which reads the stored value.
     pub stored_ty: Type,
     pub stored_zoned: bool,
+    /// The type as the catalog spells it.
+    pub declared: String,
+    /// For a column with a `read`: the expression a model writing SQL uses. It
+    /// gives the business's clock time or the date itself, so it is right in
+    /// any session's zone.
+    pub read_in_sql: Option<String>,
+    /// See [`ColumnDef::description`].
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -509,6 +584,8 @@ pub struct Table {
     /// most one row through such a set (a null matches none), which is what a
     /// join needs; it does not identify every row, which a key must.
     pub uniques: Vec<Vec<String>>,
+    /// See [`ColumnDef::description`].
+    pub description: Option<String>,
 }
 
 impl Table {
@@ -567,6 +644,9 @@ pub struct Relationship {
 
 #[derive(Debug, Clone)]
 pub struct Catalog {
+    /// See [`CatalogDef::about`].
+    pub about: Vec<String>,
+    pub definitions: Vec<Definition>,
     /// See [`CatalogDef::time_zone`].
     pub time_zone: Option<String>,
     pub tables: Vec<Table>,
@@ -627,6 +707,9 @@ impl Catalog {
                         read,
                         stored_ty: ty,
                         stored_zoned: zoned,
+                        declared: c.ty.clone(),
+                        read_in_sql: read_in_sql(c, def.time_zone.as_deref()),
+                        description: c.description.clone(),
                     })
                 })
                 .collect::<Result<_, String>>()?;
@@ -663,12 +746,15 @@ impl Catalog {
                 primary_key: t.primary_key.clone(),
                 keys,
                 uniques: t.unique.clone(),
+                description: t.description.clone(),
             });
         }
         if let Some(z) = &def.time_zone {
             check_zone(z).map_err(|e| format!("catalog: time_zone: {e}"))?;
         }
         let mut cat = Catalog {
+            about: def.about.clone(),
+            definitions: def.definitions.clone(),
             time_zone: def.time_zone.clone(),
             tables,
             relationships: Vec::new(),

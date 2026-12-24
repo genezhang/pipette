@@ -135,6 +135,7 @@ pub fn introspect(
                 primary_key: Vec::new(),
                 unique: Vec::new(),
                 foreign_keys: Vec::new(),
+                description: None,
             });
         }
         if let Some(t) = tables.last_mut() {
@@ -147,6 +148,7 @@ pub fn introspect(
                 deterministic: !nondet.contains(&(cell(r, 4), cell(r, 5))),
                 stored_in: None,
                 date_in: None,
+                description: None,
             });
         }
     }
@@ -239,9 +241,11 @@ pub fn introspect(
         .and_then(|r| r.rows.first().map(|row| cell(row, 0)))
         .filter(|z| crate::catalog::check_zone(z).is_ok());
     Ok(CatalogDef {
+        about: Vec::new(),
         time_zone,
         tables,
         relationships: Vec::new(),
+        definitions: Vec::new(),
     })
 }
 
@@ -801,6 +805,7 @@ mod tests {
             primary_key: Vec::new(),
             unique: Vec::new(),
             foreign_keys: Vec::new(),
+            description: None,
         }
     }
 

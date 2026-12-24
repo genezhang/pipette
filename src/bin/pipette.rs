@@ -2,11 +2,13 @@
 //! pipette [compile] --catalog <catalog.json> [--lang pipette|sql] [--static-nulls] [--sql] [<program>]
 //! pipette run       --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [<program>]
 //! pipette catalog   --conn <conninfo> [--schema public] [--values N] [--json-rows N] [--merge <catalog.json>]
-//! pipette describe  (--catalog <catalog.json> | --conn <conninfo>)
+//! pipette describe  (--catalog <catalog.json> | --conn <conninfo>) [--lang pipette|sql]
 //! ```
 //!
 //! `describe` prints the schema as text for a model's prompt: tables, columns
-//! (`?` marks one that can be null), known values, and the named relationships.
+//! (`?` marks one that can be null), known values, the named relationships, and
+//! the catalog's `about`, descriptions and definitions. With `--lang sql`, for a
+//! model writing SQL: the tables as SQL declarations, and each definition's `sql`.
 //!
 //! `compile` checks and translates a program and prints JSON: the SQL, the
 //! output columns, the probes to run beside it, and the diagnostics (`--sql`
@@ -32,13 +34,13 @@
 use std::io::Read;
 use std::process::ExitCode;
 
-use pipette::{check_sql, compile, Catalog, Options};
+use pipette::{check_sql, compile, describe, Catalog, Options};
 
 const USAGE: &str = "usage:
   pipette [compile] --catalog <catalog.json> [--lang pipette|sql] [--static-nulls] [--sql] [<program file>]
   pipette run --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [<program file>]
   pipette catalog --conn <conninfo> [--schema public] [--values N] [--json-rows N] [--merge <catalog.json>]
-  pipette describe (--catalog <catalog.json> | --conn <conninfo>)";
+  pipette describe (--catalog <catalog.json> | --conn <conninfo>) [--lang pipette|sql]";
 
 struct Args {
     command: String,
@@ -162,71 +164,6 @@ fn read_program(path: &Option<String>) -> Result<String, String> {
 fn load_catalog(path: &str) -> Result<Catalog, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     Catalog::from_json(&text).map_err(|e| format!("{path}: {e}"))
-}
-
-/// The schema as a model reads it.
-/// `sql`: for a model writing SQL, which reads what is stored.
-fn describe(cat: &Catalog, sql: bool) -> String {
-    let mut out = String::new();
-    // Made from the declaration, never written by hand: a person who wrote
-    // "stored in UTC" in prose would have the model convert a second time.
-    match (&cat.time_zone, sql) {
-        (Some(z), false) => out.push_str(&format!(
-            "Times are read in {z}, the business's time zone: a day or a month is {z}'s, \
-             and a column stored in another zone is converted already. Do not convert times.\n\n"
-        )),
-        (Some(z), true) => out.push_str(&format!(
-            "The session's time zone is {z}, the business's: a day or a month of a `timestamp with time zone` \
-             is {z}'s. A column marked \"read as\" below holds something else: use the expression given.\n\n"
-        )),
-        (None, _) => {}
-    }
-    for t in &cat.tables {
-        let key = if t.primary_key.is_empty() {
-            String::new()
-        } else {
-            format!("  (key: {})", t.primary_key.join(", "))
-        };
-        out.push_str(&format!("table {}{key}\n", t.name));
-        for c in &t.columns {
-            let null = if c.nullable { "?" } else { "" };
-            let values = match &c.values {
-                Some(v) => format!(
-                    "  values: {}",
-                    v.iter()
-                        .map(|x| format!("'{x}'"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                None => String::new(),
-            };
-            let (ty, read) = match (&c.read, sql) {
-                (Some(r), true) => (c.stored_ty, format!("  read as: {r}")),
-                _ => (c.ty, String::new()),
-            };
-            out.push_str(&format!("  {} {}{null}{values}{read}\n", c.name, ty.name()));
-        }
-        for r in cat.relationships_from(&t.name) {
-            let on: Vec<String> = r
-                .pairs
-                .iter()
-                .map(|(a, b)| format!("{}.{a} = {}.{b}", r.from, r.to))
-                .collect();
-            out.push_str(&format!(
-                "  relationship {} -> {} ({}; {})\n",
-                r.name,
-                r.to,
-                if r.to_one {
-                    "at most one row"
-                } else {
-                    "many rows"
-                },
-                on.join(" and ")
-            ));
-        }
-        out.push('\n');
-    }
-    out
 }
 
 fn print_json<T: serde::Serialize>(v: &T) {

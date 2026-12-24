@@ -1,6 +1,6 @@
 # Definitions in the catalog
 
-**Status:** proposal, for review (23 December 2026). Nothing here is implemented.
+**Status:** agreed 23 December 2026. D1 (`time.md` TM-3) and D2 are built; `catalog check` and the rest of D3 are not.
 
 **In short.** A catalog file can hold what a database means as well as what it contains: a few paragraphs about the business,
 descriptions of tables and columns, and named definitions such as `invoiced_sales`. `pipette describe` shows them to the model,
@@ -128,8 +128,10 @@ Definitions (write the query out; these are not functions or tables)
   definition without a query in the language asked for shows only its `says`.
 - **The time zone line is made from the declaration,** and differs by language. In SQL nothing converts by itself, so there it gives the expression to
   write: `(create_date at time zone 'UTC' at time zone 'America/Los_Angeles')::date`. Written by hand in `about`, "stored in UTC" would lead a
-  Pipette program to convert a second time, and be silently wrong.
-- **The last line is made from `also_called`,** for each word that two or more definitions share.
+  Pipette program to convert a second time, and be silently wrong. As built, the SQL expression names the business's zone itself, so it
+  is right in any session, and the line says how to take the day of a `timestamp with time zone` too.
+- **The last line is made from `also_called`,** for each word that two or more definitions share. As built, a definition also shows its own
+  `also_called` words, since one that nothing else shares would not be seen otherwise.
 - **Everything is shown.** The pilot's text added about 7,800 prompt tokens for the larger database and 3,900 for the smaller one (Qwen4's count). It
   is the same for every question, so it can be cached. Choosing the relevant part per question would be cheaper, but a
   definition that is left out fails silently, so that waits until some catalog is too big to show.
@@ -141,6 +143,8 @@ Definitions (write the query out; these are not functions or tables)
   | `invoiced_sales \| take any 1` | `unknown_table` |
   | `invoiced_sales()` | a syntax error |
   | the same in SQL | nothing at compile time; the server refuses it |
+
+  In SQL it stays so, since the checker does not know what else the server has: `run --lang sql` adds the meaning and the query to the server's refusal.
 
 ## 4. Keeping it true
 
@@ -230,8 +234,8 @@ to it would be a database whose definitions are missing or old, or a model that 
 | Step | What |
 |---|---|
 | T0 | needs no code, and can run at any time |
-| D1 | TM-3: `time_zone`, `stored_in`, `date_in` |
-| D2 | `about`, `description` and `definitions` in the file; `describe` in both languages; the errors of §3 |
+| D1 | TM-3: `time_zone`, `stored_in`, `date_in`. Built |
+| D2 | `about`, `description` and `definitions` in the file; `describe` in both languages; the errors of §3. Built |
 | T1, T2 | with both pilot databases moved into catalog files |
 | D3 | `catalog check`, `catalog --tables`, `--merge` that keeps the order of fields |
 
