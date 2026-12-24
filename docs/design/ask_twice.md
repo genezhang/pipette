@@ -189,3 +189,28 @@ audited keys:
 So the gold answers explain most of the gap to the pilot. Whether asking twice is worth building for Pipette is
 now undecided rather than refuted; a confirmatory test on fresh questions, with the audit rule fixed in advance,
 would settle it.
+
+## 8. A3, the confirmatory test (written 23 December 2026, before the run)
+
+A2's audited result was post-hoc. A3 repeats it on fresh questions with everything fixed here first.
+
+- **Questions:** 300 drawn with `random.Random(20261224).sample` from BIRD train minus A2's 300, sorted by id
+  (file sha256 `ea4f57f103694561…`, 64 databases). No reader or model has seen them in this note's work.
+- **Runs:** exactly A2's settings (§5): untrained Qwen4-35B with every adapter at scale 0, thinking on,
+  temperature 0.6, arms `pipette_conv` and `sql_conv`, each run twice.
+- **Audit, same rule as A2's:** every question on which any of the four attempts is silently wrong against BIRD's
+  gold goes to two blind Sonnet readers with A2's brief unchanged (sha256 `a6f12520b3927fdd…`). They see the
+  question, hint, gold query and gold rows, never a model's answer, and each works in its own directory. A
+  question is re-keyed only when both judge the gold not correct; an answer is then right when it matches any
+  result of either reader's accepted queries, which include the gold one only for a reader who judged it
+  underdetermined. Every other question keeps BIRD's gold.
+- **Primary results, on the audited keys:**
+  1. **Ask twice, Pipette, §2 rule:** passes if silently wrong among answers shown is at most 0.60 of the mean of
+     the two runs' one-answer rates, and the mean share of right answers held back is at most 15%.
+  2. **One answer, Pipette against SQL:** Pipette is silently wrong less often if, pairing run 1 with run 1,
+     questions silently wrong only in Pipette are fewer than those only in SQL with a two-sided sign test
+     p < 0.05. Run 2 against run 2 is reported beside it.
+- **Also reported, not thresholds:** the same on BIRD's raw gold; SQL under rule 1; the strict variant (hold
+  back when the other attempt failed); Pipette and SQL as the two attempts; bootstrap intervals over questions
+  (4000 resamples, seed 7); the share of questions re-keyed.
+- **If A3 and A2 disagree,** A3 is the result, because it is the one fixed in advance.
