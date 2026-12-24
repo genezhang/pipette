@@ -31,6 +31,7 @@ pub mod ast;
 pub mod catalog;
 mod compile;
 mod day;
+pub mod describe;
 pub mod diag;
 mod lexer;
 pub mod parser;
@@ -45,6 +46,7 @@ pub use catalog::Catalog;
 pub use compile::{
     compile, BranchOutput, ForkOutput, Options, OutColumn, Output, Probe, ProbeCase,
 };
+pub use describe::describe;
 pub use diag::{Diagnostic, Severity};
 pub use run::{run, run_sql, Database, QueryResult, RunOptions, RunOutput};
 pub use sqlcheck::check_sql;

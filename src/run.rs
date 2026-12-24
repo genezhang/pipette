@@ -594,13 +594,21 @@ pub fn run_sql(
     catalog: &Catalog,
     opts: &RunOptions,
 ) -> RunOutput {
-    run_output(
+    let mut out = run_output(
         db,
         crate::sqlcheck::check_sql(src, catalog, &opts.compile),
         opts,
         true,
         catalog.time_zone.as_deref(),
-    )
+    );
+    // The checker does not know which tables and functions the server has, so a
+    // definition used as one is explained once the server has refused it.
+    if let Some(e) = &mut out.error {
+        if let Some(why) = crate::describe::refused_definition(src, catalog, e) {
+            e.push_str(&why);
+        }
+    }
+    out
 }
 
 fn run_output(

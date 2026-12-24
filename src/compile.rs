@@ -142,6 +142,12 @@ impl Output {
 }
 
 pub fn compile(src: &str, cat: &Catalog, opts: &Options) -> Output {
+    let mut out = compile_parsed(src, cat, opts);
+    crate::describe::explain_definitions(src, cat, &mut out.diagnostics);
+    out
+}
+
+fn compile_parsed(src: &str, cat: &Catalog, opts: &Options) -> Output {
     let program = match parse(src) {
         Ok(p) => p,
         Err(d) => {

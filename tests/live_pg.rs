@@ -3162,3 +3162,190 @@ fn outside_a_transaction_the_connections_zone_is_put_back() {
     let r = db.query("SHOW TimeZone").expect("show");
     assert_eq!(r.rows[0][0].as_deref(), Some("Asia/Tokyo"));
 }
+
+/// What `describe --lang sql` tells a model to write gives the business's day
+/// in any session's zone, and the time elapsed across a clock change, and
+/// passes the SQL checks. The expressions are read from the text it prints.
+#[test]
+fn the_sql_readings_described_are_right_in_any_session() {
+    let Some(live) = Live::new("tzsql", 1) else {
+        return;
+    };
+    live.exec(ZONED);
+    // Two hours, during which Los Angeles's clocks went from 2:00 to 3:00.
+    live.exec(
+        "CREATE TABLE job (id int PRIMARY KEY, date_order timestamp NOT NULL, ended timestamptz NOT NULL, \
+         local timestamp NOT NULL); \
+         INSERT INTO job VALUES (1, '2026-03-08 09:00', '2026-03-08 11:00+00', '2026-03-08 04:00')",
+    );
+    let cat = zoned_catalog(&live, Some("America/Los_Angeles"), true);
+    let text = pipette::describe(&cat, true);
+    let line = text.lines().next().expect("a line");
+    // The note `label` of a column, or an expression the line gives.
+    let note = |col: &str, label: &str| {
+        let decl = text
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("{col} ")))
+            .unwrap_or_else(|| panic!("{col} in {text}"));
+        let from = decl.split_once(label).expect(label).1;
+        from.split("; ").next().unwrap_or(from).to_string()
+    };
+    let given = |after: &str, var: &str, col: &str| {
+        let from = line.split_once(after).expect(after).1;
+        let expr = from.split('`').nth(1).expect("quoted");
+        expr.replace(&format!("({var} "), &format!("({col} "))
+    };
+    let zoned = |col: &str| given("compare it with a date, write ", "x", col);
+    let day = note("date_order", "read as: ");
+    let moment = note("date_order", "moment: ");
+    let local = given("marked \"moment\", ", "y", "local");
+    let today = given("Today is ", "-", "-");
+    let queries = [
+        format!("select count(*) from so where {day}::date <= date '2026-01-31'"),
+        format!("select count(*) from so where {day} < date '2026-02-01'"),
+        format!(
+            "select count(*) from so where {} < date '2026-02-01'",
+            zoned("billed")
+        ),
+        // Written as midnight UTC of 31 January, 1 and 2 February.
+        format!(
+            "select 1 + count(*) from so where {} = date '2026-01-31'",
+            note("paid_on", "read as: ")
+        ),
+        // The moments: 1:00 to 4:00 on the clock is two hours.
+        format!("select extract(epoch from ended - {moment})::int / 3600 from job"),
+        format!("select extract(epoch from {local} - {moment})::int / 3600 from job"),
+        // Two kinds of time compared: the job ended after it began, and an
+        // hour before the same moment later.
+        format!(
+            "select 2 from job where ended > {moment} and {local} > {moment} \
+             and ended - interval '3 hours' < {moment}"
+        ),
+        // Today, whatever day the session has.
+        format!(
+            "select 2 + ({today} - (current_timestamp at time zone 'America/Los_Angeles')::date)"
+        ),
+    ];
+    for zone in [
+        "UTC",
+        "Asia/Tokyo",
+        "Pacific/Kiritimati",
+        "Pacific/Pago_Pago",
+    ] {
+        let mut db = PgDatabase::connect(&live.conn).expect("connect");
+        db.query(&format!(
+            "SET TimeZone TO '{zone}'; SET search_path TO {}",
+            live.schema
+        ))
+        .expect("set");
+        for q in &queries {
+            let r = db.query(q).unwrap_or_else(|e| panic!("{e}: {q}"));
+            assert_eq!(r.rows[0][0].as_deref(), Some("2"), "{zone}: {q}");
+        }
+        // The clock times would give three hours: why the line warns of them.
+        let r = db
+            .query(&format!(
+                "select extract(epoch from {} - {day})::int / 3600 from job",
+                zoned("ended")
+            ))
+            .expect("query");
+        assert_eq!(r.rows[0][0].as_deref(), Some("3"), "{zone}");
+    }
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    let opts = RunOptions {
+        schema: Some(live.schema.clone()),
+        ..RunOptions::default()
+    };
+    for q in &queries {
+        let out = pipette::run_sql(&mut db, q, &cat, &opts);
+        assert_eq!(out.status, "ok", "{q}: {out:#?}");
+        assert_eq!(out.rows[0][0].as_deref(), Some("2"), "{q}");
+    }
+}
+
+/// The declarations are SQL the server takes, with the same columns and keys,
+/// when a table comes after those it references and the types are the server's.
+#[test]
+fn the_sql_declarations_described_are_sql() {
+    let Some(live) = Live::new("ddl", 1) else {
+        return;
+    };
+    let mut def = live.read_catalog();
+    def.tables.sort_by_key(|t| {
+        ["region", "store"]
+            .iter()
+            .position(|n| *n == t.name)
+            .unwrap_or(9)
+    });
+    def.tables[0].description = Some("Regions;\nwith -- a 'quote'".into());
+    def.tables[0].columns[0].description = Some("One,\ntwo); drop".into());
+    let ddl = pipette::describe(&Catalog::from_def(def.clone()).expect("catalog"), true);
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    let again = format!("{}_again", live.schema);
+    db.query(&format!(
+        "BEGIN READ WRITE; DROP SCHEMA IF EXISTS {again} CASCADE; CREATE SCHEMA {again}; SET LOCAL search_path TO {again}; {ddl} COMMIT"
+    ))
+    .unwrap_or_else(|e| panic!("{e}\n{ddl}"));
+    let copy = introspect(&mut db, &again, 20);
+    db.query(&format!(
+        "BEGIN READ WRITE; DROP SCHEMA {again} CASCADE; COMMIT"
+    ))
+    .expect("drop");
+    let shape = |d: &CatalogDef| {
+        let mut v: Vec<_> = d
+            .tables
+            .iter()
+            .map(|t| {
+                let cols: Vec<_> = t
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.ty.clone(), c.nullable))
+                    .collect();
+                let fks: Vec<_> = t
+                    .foreign_keys
+                    .iter()
+                    .map(|f| f.references.clone())
+                    .collect();
+                (t.name.clone(), cols, t.primary_key.clone(), fks)
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(shape(&def), shape(&copy.expect("introspect")));
+}
+
+/// The server's own words for a name it does not have.
+#[test]
+fn a_definitions_name_in_sql_is_explained_after_the_server_refuses_it() {
+    let Some(live) = Live::new("defs", 1) else {
+        return;
+    };
+    let mut def = live.read_catalog();
+    def.definitions = serde_json::from_value(serde_json::json!([
+        {"name": "takings", "says": "all sales", "sql": "select sum(amount) from sale"}]))
+    .expect("definitions");
+    let cat = Catalog::from_def(def).expect("catalog");
+    let opts = RunOptions {
+        schema: Some(live.schema.clone()),
+        ..RunOptions::default()
+    };
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    for q in [
+        "select * from takings",
+        "select takings() from sale",
+        "select takings from sale",
+        "select Takings.x from sale",
+    ] {
+        let out = pipette::run_sql(&mut db, q, &cat, &opts);
+        let e = out.error.unwrap_or_default();
+        assert!(
+            e.contains("does not exist") || e.contains("missing FROM-clause"),
+            "{q}: {e}"
+        );
+        assert!(
+            e.ends_with("write its query out: select sum(amount) from sale"),
+            "{q}: {e}"
+        );
+    }
+}
