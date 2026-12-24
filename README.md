@@ -57,9 +57,10 @@ answer still stops the run with `error`.
 
 **An answer that looks like nothing matched.** When the answer has no rows, is one row of
 nulls (`null_answer`) or of zeros and nulls (`zero_answer`, what a count or a sum over no rows
-gives), or has a column null in every row (`null_column`), `run` says so in an observation
-(`empty_answer` for no rows) and then, in the same snapshot, runs the program's `explain`
-probes, which read only the tables: for each text literal compared with `=` or `in`, whether
+gives), has a column null in every row (`null_column`), or has several rows and a numeric column
+that is 0 or null in every one (`zero_column`: each row's own count or sum found nothing), `run`
+says so in an observation (`empty_answer` for no rows) and then, in the same snapshot, runs the program's `explain`
+probes, which read only the tables (for SQL, see *SQL checks*): for each text literal compared with `=` or `in`, whether
 any row of its column holds it (`value_absent`: "no row of 'circuits' has location =
 'Melbourne'"), and for each comparison of a column with a literal by `<`, `<=`, `>`, `>=` or
 `between` in a filter's `and` chain, the column's range and how many rows the comparison alone
@@ -1040,6 +1041,21 @@ query makes itself (`CASE` with no `ELSE`, `NULLIF`, an aggregate, a scalar subq
 probe could not tell them from the data's. A derived table's or CTE's null group key
 is probed only if its null group can reach the answer: an inner join, the equality of an outer join
 that fills that table with nulls, or a `WHERE` comparison on that column outside removes it (through `AS t(a, b)` renames too). `observe_nulls` and `static_nulls` apply as for Pipette.
+
+**An answer that looks like nothing matched** gets the same notes as a program's
+(`empty_answer`, `null_answer`, `zero_answer`, `null_column`, `zero_column`), and then the
+comparisons that no row of their table meets, each asked of the table alone: `value_absent`
+for text ("no row of 'account_journal' meets `name ->> 'en_US' = 'Clearwater Merchant'`;
+values like it: 'Clearwater Merchant Account'", or all the values where there are at most
+ten), `value_range` for numbers and times ("no row of 'stock_move' meets `quantity < 0`; its
+values run from 0.00 to 3900.00"). Asked are `=`, `<`, `<=`, `>`, `>=`, `in`, `between`, `like`
+and `ilike` between literals and one table column, or a json field of it, read as it is or
+through a cast, `AT TIME ZONE`, `lower`, `upper` or `trim`, wherever they stand (a `FILTER`, a
+`CASE`, a join, a subquery), but not under `NOT` or in a `NOT IN` or `NOT EXISTS` subquery. Each
+runs under `--optional-probe-timeout-ms`, all of them (a program's too) under three times that,
+and a table too large for the values or the range still gets the first half. They only report. Two
+conditions that rows meet, but never the same rows, are not named, and neither is a join that
+finds nothing.
 
 Differences from Pipette, where SQL differs: ties at a cut are a probe (SQL has no
 `ties:` to require); `nulls_first`, `not_in_null` and `take_unordered` are probes for

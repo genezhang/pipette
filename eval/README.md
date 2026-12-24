@@ -251,8 +251,8 @@ An arm is a JSON file in `arms/`:
   that looks like nothing matched. With `empty_feedback` set, the arm's one
   empty-result turn then also fires for it, with the notes under "What the data
   says". `pipette_run.py` sets it from the runner's observations: an answer of one row
-  of zeros and nulls (`zero_answer`), a column null in every row (`null_column`), or a
-  filter value the column does not hold but another place does (`value_elsewhere`);
+  of zeros and nulls (`zero_answer`), a column null in every row (`null_column`), a numeric
+  column that is 0 or null in every one of several rows (`zero_column`), or a filter value the column does not hold but another place does (`value_elsewhere`);
   the notes add where the program's literals and ranges are in the data.
 - Optional: `repair_template` (text containing `{{DIAGNOSTIC}}`) and `env` (extra
   environment for the executor; setting `PGHOST`/`PGPORT` there points one arm at a

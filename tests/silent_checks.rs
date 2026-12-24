@@ -514,6 +514,48 @@ fn a_column_null_in_every_row_is_reported() {
 }
 
 #[test]
+fn a_column_of_zeros_over_several_rows_is_reported() {
+    let answer = |rows: Vec<Vec<Option<&'static str>>>| {
+        let (out, _) = go(
+            "store | keep city, manager",
+            vec![("SELECT store.city", Ok(rows))],
+        );
+        out.observations
+            .iter()
+            .map(|o| format!("{}: {}", o.kind, o.message))
+            .collect::<Vec<_>>()
+    };
+    // Text is not counted, whatever it holds.
+    assert!(answer(vec![
+        vec![Some("Lyon"), Some("0")],
+        vec![Some("Turin"), Some("0")]
+    ])
+    .is_empty());
+    let counts = |rows: Vec<Vec<Option<&'static str>>>| {
+        let (out, _) = go(
+            "sale | group store_id : n = count() | keep store_id, n",
+            vec![("COUNT(*) AS n", Ok(rows))],
+        );
+        out.observations
+            .iter()
+            .map(|o| format!("{}: {}", o.kind, o.message))
+            .collect::<Vec<_>>()
+    };
+    let said = "zero_column: 'n' is 0 or null in every one of the 2 rows, which counts or sums that find no row give";
+    assert_eq!(
+        counts(vec![vec![Some("1"), Some("0")], vec![Some("2"), Some("0")]]),
+        [said]
+    );
+    assert_eq!(
+        counts(vec![vec![Some("1"), Some("0.00")], vec![Some("2"), None]]),
+        [said]
+    );
+    // One row with a 0 beside other values, or one value that is not 0.
+    assert!(counts(vec![vec![Some("1"), Some("0")]]).is_empty());
+    assert!(counts(vec![vec![Some("1"), Some("0")], vec![Some("2"), Some("3")]]).is_empty());
+}
+
+#[test]
 fn ordinary_answers_have_no_shape_observation() {
     for rows in [
         vec![vec![Some("3")]],

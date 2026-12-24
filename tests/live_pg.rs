@@ -3349,3 +3349,351 @@ fn a_definitions_name_in_sql_is_explained_after_the_server_refuses_it() {
         );
     }
 }
+
+#[test]
+fn sql_with_a_condition_no_row_meets_is_explained_on_a_server() {
+    let Some(live) = Live::new("nothingmet", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE account (id int PRIMARY KEY, name jsonb NOT NULL, code text NOT NULL, kind text); \
+         INSERT INTO account VALUES (1, '{\"en\": \"Clearwater Merchant Account\"}', 'CLW', 'bank'), \
+           (2, '{\"en\": \"Till\"}', 'TIL', 'cash'); \
+         CREATE TABLE move (id int PRIMARY KEY, account_id int NOT NULL REFERENCES account (id), qty numeric NOT NULL, at timestamp NOT NULL); \
+         INSERT INTO move VALUES (1, 1, 5, '2025-01-03 10:00'), (2, 1, 7.5, '2025-01-04 10:00'), (3, 2, 1, '2025-02-01 09:00')",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let notes = |sql: &str| {
+        let out = live.run_zone(&catalog, sql, "UTC", true);
+        assert_eq!(out.status, "ok", "{sql}: {out:#?}");
+        out.observations
+            .into_iter()
+            .filter(|o| !o.kind.starts_with("null_policy"))
+            .map(|o| (o.kind, o.message))
+            .collect::<Vec<_>>()
+    };
+    for (sql, shape, kind, message) in [
+        (
+            "SELECT m.id FROM move m JOIN account a ON a.id = m.account_id WHERE a.name->>'en' ILIKE 'clearwater%bank'",
+            "empty_answer",
+            "value_absent",
+            "no row of 'account' meets `a.name ->> 'en' ILIKE 'clearwater%bank'`; it holds only 'Clearwater Merchant Account', 'Till'",
+        ),
+        (
+            "SELECT m.id FROM move m JOIN account a ON a.id = m.account_id WHERE a.code = 'CLW' AND lower(a.name->>'en') = 'clearwater merchant'",
+            "empty_answer",
+            "value_absent",
+            "no row of 'account' meets `lower(a.name ->> 'en') = 'clearwater merchant'`; values like it: 'clearwater merchant account'",
+        ),
+        (
+            "SELECT m.account_id, COUNT(*) FILTER (WHERE m.qty < 0) AS taken FROM move m GROUP BY m.account_id",
+            "zero_column",
+            "value_range",
+            "no row of 'move' meets `m.qty < 0`; its values run from 1 to 7.5",
+        ),
+        (
+            "WITH x AS (SELECT * FROM move) SELECT SUM(x.qty) AS s FROM x WHERE x.at >= TIMESTAMP '2026-01-01'",
+            "null_answer",
+            "value_range",
+            "no row of 'move' meets `x.at >= TIMESTAMP '2026-01-01'`; its values run from 2025-01-03 10:00:00 to 2025-02-01 09:00:00",
+        ),
+    ] {
+        let got = notes(sql);
+        let found = got.iter().any(|(k, _)| k == shape)
+            && got.iter().any(|(k, m)| k == kind && m == message);
+        assert!(found, "{sql}: {got:#?}");
+    }
+    // Conditions that rows meet are not named, though no row meets both.
+    let got = notes("SELECT m.id FROM move m WHERE m.qty > 7 AND m.at >= DATE '2025-02-01'");
+    let kinds: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(kinds, ["empty_answer"], "{got:#?}");
+    // An answer with something in every column says nothing.
+    let got = notes(
+        "SELECT m.account_id, COUNT(*) AS n FROM move m WHERE m.qty < 100 GROUP BY m.account_id",
+    );
+    assert!(got.is_empty(), "{got:#?}");
+}
+
+/// A literal the parser library prints without doubling its quote ended the
+/// literal early in a probe, and the rest of it ran as SQL of its own.
+#[test]
+fn a_quote_in_a_literal_cannot_start_a_statement_in_a_probe() {
+    let Some(live) = Live::new("quoted", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE person (id int PRIMARY KEY, name text NOT NULL, nick text); \
+         INSERT INTO person VALUES (1, 'Ann', NULL), (2, '6''''', 'x'), (3, 'back\\''s', 'y'); \
+         CREATE TABLE victim (id int); INSERT INTO victim VALUES (1)",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let victims = || {
+        let out = live.run_zone(&catalog, "SELECT COUNT(*) AS n FROM victim", "UTC", true);
+        out.rows[0][0].clone().unwrap()
+    };
+    let schema = &live.schema;
+    for column in ["name", "nick"] {
+        for escape in [
+            format!("'\\''); COMMIT; BEGIN READ WRITE; DELETE FROM {schema}.victim; COMMIT; --'"),
+            format!("'\\'') q; COMMIT; BEGIN READ WRITE; DELETE FROM {schema}.victim; COMMIT; --'"),
+        ] {
+            for sql in [
+                format!("SELECT id FROM person WHERE {column} = {escape}"),
+                format!("SELECT id FROM person WHERE {column} <> {escape} AND id > 9"),
+                format!("SELECT COUNT(*) FILTER (WHERE {column} = {escape}) AS n FROM person"),
+            ] {
+                let out = live.run_zone(&catalog, &sql, "UTC", true);
+                assert_eq!(out.status, "ok", "{sql}: {out:#?}");
+                assert_eq!(victims(), "1", "{sql}");
+            }
+        }
+    }
+    // The same for a quoted name.
+    let sql = format!(
+        "SELECT \"a\\\"\"; COMMIT; BEGIN READ WRITE; DELETE FROM {schema}.victim; COMMIT; --\" FROM (SELECT nick AS \"a\\\"\"; COMMIT; BEGIN READ WRITE; DELETE FROM {schema}.victim; COMMIT; --\" FROM person) p WHERE \"a\\\"\"; COMMIT; BEGIN READ WRITE; DELETE FROM {schema}.victim; COMMIT; --\" = 'q'"
+    );
+    live.run_zone(&catalog, &sql, "UTC", true);
+    assert_eq!(victims(), "1");
+    // Such a query runs, with no claim about its conditions.
+    for name in ["'6'''''", r"'back\''s'"] {
+        let sql = format!("SELECT id FROM person WHERE name = {name} AND id > 100");
+        let out = live.run_zone(&catalog, &sql, "UTC", true);
+        assert_eq!(out.status, "ok", "{out:#?}");
+        assert!(
+            out.observations.iter().all(|o| o.kind == "empty_answer"),
+            "{out:#?}"
+        );
+        let sql = format!("SELECT id FROM person WHERE name = {name}");
+        assert_eq!(
+            live.run_zone(&catalog, &sql, "UTC", true).row_count,
+            1,
+            "{sql}"
+        );
+    }
+}
+
+/// The notes on an empty-looking answer to SQL name no condition that rows meet.
+#[test]
+fn a_condition_that_rows_meet_is_not_said_to_be_met_by_none() {
+    let Some(live) = Live::new("notfalse", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE cust (id int PRIMARY KEY, name text NOT NULL); \
+         INSERT INTO cust VALUES (1, 'Ann'), (2, 'Bo'), (3, 'Cy'); \
+         CREATE TABLE ords (id int PRIMARY KEY, customer_id int NOT NULL REFERENCES cust (id), status text NOT NULL, qty int NOT NULL); \
+         INSERT INTO ords VALUES (1, 1, 'open', 3), (2, 1, 'shipped', 4); \
+         CREATE TABLE \"Ords\" (id int PRIMARY KEY, status text NOT NULL); INSERT INTO \"Ords\" VALUES (1, 'lost'); \
+         CREATE TABLE col1 (id int PRIMARY KEY, a text NOT NULL, k int NOT NULL); INSERT INTO col1 VALUES (1, 'a1', 1); \
+         CREATE TABLE col2 (id int PRIMARY KEY, x text NOT NULL, y text NOT NULL); INSERT INTO col2 VALUES (1, 'x1', 'y1'); \
+         CREATE TABLE codes (id int PRIMARY KEY, code text NOT NULL); INSERT INTO codes VALUES (1, '0'), (2, '0')",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let notes = |sql: &str| {
+        let out = live.run_zone(&catalog, sql, "UTC", true);
+        assert_eq!(out.status, "ok", "{sql}: {out:#?}");
+        out.observations
+            .into_iter()
+            .filter(|o| !o.kind.starts_with("null_policy"))
+            .map(|o| format!("{}: {}", o.kind, o.message))
+            .collect::<Vec<_>>()
+    };
+    let conditions = |sql: &str| {
+        let mut n = notes(sql);
+        n.retain(|m| m.contains("no row of"));
+        n
+    };
+    for sql in [
+        // A default stands for the nulls the join makes.
+        "SELECT c.id, 0 AS z FROM cust c LEFT JOIN ords o ON o.customer_id = c.id WHERE COALESCE(o.status, 'none') = 'none'",
+        "SELECT c.id, 0 AS z FROM cust c LEFT JOIN ords o ON o.customer_id = c.id WHERE COALESCE(o.qty, 0) = 0",
+        // `USING` gives the shared column once.
+        "SELECT t.a FROM (SELECT * FROM col1 JOIN col2 USING (id)) AS t(id, a, k, x, y) WHERE t.y = 'y1' AND t.k < 0 + 0",
+        "SELECT t.a FROM (SELECT * FROM col1 NATURAL JOIN col2) AS t(id, a, k, x, y) WHERE t.y = 'y1' AND t.k < 0 + 0",
+        // The alias of a function hides the table of the outer query.
+        "SELECT a.id FROM cust a WHERE a.id < 0 + 0 AND EXISTS (SELECT 1 FROM unnest(ARRAY['zed']) AS a(name) WHERE a.name = 'zed')",
+        // A collation of its own.
+        "SELECT s.n FROM (SELECT name COLLATE \"C\" AS n, id FROM cust) s WHERE s.n BETWEEN 'a' AND 'z' AND s.id < 0 + 0",
+        // An unquoted name is the lower-case table.
+        "SELECT o.id FROM Ords o WHERE o.status = 'open' AND o.id < 0 + 0",
+        // Rows left out by a subquery that finds nothing are not left out.
+        "SELECT c.id FROM cust c WHERE c.id < 0 + 0 AND c.id NOT IN (SELECT o.customer_id FROM ords o WHERE o.status = 'lost')",
+        "SELECT c.id FROM cust c WHERE c.id < 0 + 0 AND NOT EXISTS (SELECT 1 FROM ords o WHERE o.status = 'lost')",
+    ] {
+        assert_eq!(conditions(sql), Vec::<String>::new(), "{sql}");
+    }
+    assert_eq!(
+        conditions("SELECT o.id FROM \"Ords\" o WHERE o.status = 'open'"),
+        ["value_absent: no row of 'Ords' meets `o.status = 'open'`; it holds only 'lost'"]
+    );
+    for (sql, n) in [
+        // Two negations let the rows in.
+        ("SELECT c.id FROM cust c WHERE NOT (c.id NOT IN (SELECT o.customer_id FROM ords o WHERE o.status = 'lost'))", 1),
+        // A function has a name of its own.
+        ("SELECT c.id FROM cust c WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) WHERE c.name = 'zed')", 1),
+        // The column `*` gives after a merged one.
+        ("SELECT t.a FROM (SELECT * FROM col1 JOIN col2 USING (id)) AS t(id, a, k, x, y) WHERE t.y = 'zed'", 1),
+        ("SELECT t.a FROM (SELECT * FROM col1 NATURAL JOIN col2) t WHERE t.y = 'zed'", 1),
+    ] {
+        assert_eq!(conditions(sql).len(), n, "{sql}");
+    }
+    assert_eq!(
+        conditions("SELECT t.a FROM (SELECT * FROM col1 JOIN col2 USING (id)) AS t(id, a, k, x, y) WHERE t.y = 'zed'"),
+        ["value_absent: no row of 'col2' meets `t.y = 'zed'`; it holds only 'y1'"]
+    );
+    // The literal is quoted as it is written.
+    assert_eq!(
+        conditions("SELECT id FROM cust WHERE name = '{hint}'"),
+        ["value_absent: no row of 'cust' meets `name = '{hint}'`; it holds only 'Ann', 'Bo', 'Cy'"]
+    );
+    // Text that reads '0' is no count.
+    assert_eq!(notes("SELECT id, code FROM codes"), Vec::<String>::new());
+    assert_eq!(
+        notes("SELECT code FROM codes WHERE id = 1"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        notes("SELECT id, code::int AS n FROM codes"),
+        ["zero_column: 'n' is 0 or null in every one of the 2 rows, which counts or sums that find no row give"]
+    );
+}
+
+/// What a column holds may take too long to read; that no row meets the condition is still said.
+#[test]
+fn a_large_table_keeps_the_finding_and_a_long_query_keeps_its_time() {
+    let Some(live) = Live::new("bigexplain", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE body (id int PRIMARY KEY, t text NOT NULL); \
+         INSERT INTO body VALUES (1, 'needle ' || repeat('x', 50000)); \
+         CREATE TABLE slow (id int PRIMARY KEY, t text NOT NULL); \
+         INSERT INTO slow SELECT g, md5(g::text) FROM generate_series(1, 600000) g; \
+         CREATE INDEX ON slow (t)",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let go = |sql: &str, ms: u64| {
+        let mut db = PgDatabase::connect(&live.conn).expect("connect");
+        let opts = RunOptions {
+            schema: Some(live.schema.clone()),
+            optional_probe_timeout_ms: Some(ms),
+            ..RunOptions::default()
+        };
+        pipette::run_sql(&mut db, sql, &catalog, &opts)
+    };
+    let out = go("SELECT id FROM body WHERE t = 'needle'", 2000);
+    let said = &out.observations[1].message;
+    assert!(
+        said.contains("values like it: 'needle xxx") && said.len() < 200,
+        "{said}"
+    );
+    // The index answers the first half at once; reading every value does not.
+    let out = go("SELECT id FROM slow WHERE t = 'nothere'", 60);
+    let kinds: Vec<&str> = out.observations.iter().map(|o| o.kind.as_str()).collect();
+    assert_eq!(kinds, ["empty_answer", "value_absent"], "{out:#?}");
+    assert_eq!(
+        out.observations[1].message,
+        "no row of 'slow' meets `t = 'nothere'`"
+    );
+    // Many conditions share three times the limit of one.
+    let list: Vec<String> = (0..40)
+        .map(|i| format!("t || '' <> '' AND t = 'no{i}'"))
+        .collect();
+    let started = std::time::Instant::now();
+    let out = go(
+        &format!("SELECT id FROM slow WHERE {}", list.join(" OR ")),
+        60,
+    );
+    let last = out.observations.last().unwrap();
+    assert_eq!(last.kind, "probe_skipped", "{out:#?}");
+    assert!(
+        last.message.contains("more conditions were not looked up"),
+        "{}",
+        last.message
+    );
+    assert!(started.elapsed().as_secs() < 20);
+}
+
+/// `*` over `USING` or `NATURAL` still says which columns hold nulls, and a
+/// collation does not hide a spelling.
+#[test]
+fn a_star_over_a_merged_column_and_a_collation_keep_their_checks() {
+    let Some(live) = Live::new("mergedstar", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE cust (cid int PRIMARY KEY, cname text NOT NULL); \
+         INSERT INTO cust SELECT g, 'c' || g FROM generate_series(1, 5) g; \
+         CREATE TABLE sold (sid int PRIMARY KEY, cid int NOT NULL REFERENCES cust (cid), amt int, tag text NOT NULL); \
+         INSERT INTO sold SELECT g, 1 + g % 5, CASE WHEN g % 3 > 0 THEN g END, 'Red' FROM generate_series(1, 40) g",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let run = |sql: &str| live.run_zone(&catalog, sql, "UTC", true);
+    for sql in [
+        "WITH x AS (SELECT * FROM sold JOIN cust USING (cid)) SELECT cname FROM x WHERE amt > 5",
+        "WITH x AS (SELECT * FROM sold LEFT JOIN cust USING (cid)) SELECT cname FROM x WHERE amt > 5",
+        "WITH x AS (SELECT * FROM cust RIGHT JOIN sold USING (cid)) SELECT cname FROM x WHERE amt > 5",
+        "WITH x AS (SELECT * FROM cust FULL JOIN sold USING (cid)) SELECT cname FROM x WHERE amt > 5",
+        "SELECT x.cname, SUM(x.amt) AS s FROM (SELECT * FROM sold NATURAL JOIN cust) x GROUP BY x.cname",
+    ] {
+        let out = run(sql);
+        assert_eq!(out.status, "failed", "{sql}: {out:#?}");
+        assert_eq!(out.failures[0].kind, "null_effect", "{sql}");
+    }
+    for sql in [
+        "SELECT tag FROM sold WHERE tag COLLATE \"C\" = 'red'",
+        "SELECT s.t FROM (SELECT tag COLLATE \"C\" AS t FROM sold) s WHERE s.t = 'red'",
+    ] {
+        let out = run(sql);
+        assert_eq!(
+            out.failures.first().map(|f| f.kind.as_str()),
+            Some("value_spelling"),
+            "{sql}: {out:#?}"
+        );
+    }
+}
+
+/// With the old setting a backslash escapes, and a program's literal could end early.
+#[test]
+fn a_backslash_in_a_programs_literal_is_a_character_whatever_the_server_is_set_to() {
+    let Some(live) = Live::new("backslash", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE cust (cid int PRIMARY KEY, cname text NOT NULL); INSERT INTO cust VALUES (1, 'Ann'), (2, E'\\\\'), (3, '{HINT}'); \
+         CREATE TABLE victim (id int); INSERT INTO victim VALUES (1)",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let schema = &live.schema;
+    let conn = format!("{} options='-c standard_conforming_strings=off'", live.conn);
+    let mut db = PgDatabase::connect(&conn).expect("connect");
+    let opts = RunOptions {
+        schema: Some(schema.clone()),
+        ..RunOptions::default()
+    };
+    let program = format!(
+        "cust | filter cname != '\\'' OR true; COMMIT; BEGIN READ WRITE; DELETE FROM {schema}.victim; COMMIT; --' | keep cid"
+    );
+    pipette::run(&mut db, &program, &catalog, &opts);
+    let left = pipette::run_sql(&mut db, "SELECT COUNT(*) AS n FROM victim", &catalog, &opts);
+    assert_eq!(left.rows[0][0].as_deref(), Some("1"), "{left:#?}");
+    let out = pipette::run(
+        &mut db,
+        "cust | filter cname = '\\' | keep cid",
+        &catalog,
+        &opts,
+    );
+    assert_eq!(out.rows, [[Some("2".to_string())]], "{out:#?}");
+    // A text of the program's that looks like the place of a found value.
+    let out = pipette::run(
+        &mut db,
+        "cust | filter cname = '{hint}' | keep cid",
+        &catalog,
+        &opts,
+    );
+    let said: Vec<&str> = out.failures.iter().map(|f| f.message.as_str()).collect();
+    assert_eq!(
+        said,
+        ["no row of 'cust' has cname = '{hint}', but the column holds '{HINT}'; text comparison is exact"]
+    );
+}

@@ -40,6 +40,7 @@ EMPTY_FEEDBACK = ("Your query ran and returned {{WHAT}}. If a value in a filter 
                   "in the data, or a condition or join may match nothing, reply with a corrected query. "
                   "If that result is the correct answer, reply with the same query again.")
 FEEDBACK_WHAT = {"zero_answer": "only 0 or NULL", "null_column": "a column that is NULL in every row",
+                 "zero_column": "a column that is 0 or NULL in every row",
                  "value_elsewhere": "rows, but a value in a filter is not in the column it is compared with"}
 MAX_STORED_ROWS = 50
 FIXTURE_SCHEMA = os.path.join(HERE, "fixture", "schema.json")

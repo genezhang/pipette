@@ -38,6 +38,10 @@ impl PgDatabase {
         // server without the setting keeps the snapshot as the only guard.
         let _ = runtime
             .block_on(client.simple_query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"));
+        // The queries sent here quote text the standard way: a backslash in a
+        // literal is a character. With the server's old setting it is not, and a
+        // literal could end elsewhere than where it was written to.
+        let _ = runtime.block_on(client.simple_query("SET standard_conforming_strings = on"));
         Ok(PgDatabase { runtime, client })
     }
 }
@@ -56,6 +60,23 @@ impl Database for PgDatabase {
             .block_on(self.client.prepare(sql))
             .map(|st| Some(st.columns().len()))
             .map_err(|e| describe(&e))
+    }
+
+    fn numeric(&mut self, sql: &str) -> Option<Vec<bool>> {
+        let st = self.runtime.block_on(self.client.prepare(sql)).ok()?;
+        let number = |t: &tokio_postgres::types::Type| {
+            use tokio_postgres::types::Type;
+            [
+                Type::INT2,
+                Type::INT4,
+                Type::INT8,
+                Type::FLOAT4,
+                Type::FLOAT8,
+                Type::NUMERIC,
+            ]
+            .contains(t)
+        };
+        Some(st.columns().iter().map(|c| number(c.type_())).collect())
     }
 
     fn query(&mut self, sql: &str) -> Result<QueryResult, String> {
