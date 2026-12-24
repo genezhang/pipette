@@ -1,8 +1,8 @@
 # Asking twice
 
 **Status:** tested, and not built (decided 24 December 2026). The confirmatory test failed both of the marks set for it in
-advance (§8): asking twice removes about a third of the silent errors, where 40% was needed. §1 to §6 are the proposal as it was
-written before the tests. Follows `catalog_definitions.md`.
+advance (§8): asking twice lowers the rate of silent errors among the answers shown by about a third, where 40% was needed. §1 to §5 are
+the proposal from before the tests. Follows `catalog_definitions.md`.
 
 ## 1. Why
 
@@ -105,7 +105,7 @@ Measured before any of §4 beyond the harness arm is built, with the thresholds 
 - **A2, Qwen4-35B, thinking on, twice, on questions not used here:** 300 questions drawn at random (seed
   20261223) from BIRD train, which no analysis in this note touched (the untrained model is used, so its
   training on them does not matter), in Pipette (arm `pipette_conv`) and in SQL (`sql_conv`), each twice.
-  LiveSQLBench test stays reserved for the paper. About 5 to 6 hours on bronco: thinking makes an answer take
+  LiveSQLBench test stays reserved for the paper. About 5 to 6 hours on one machine: thinking makes an answer take
   about 30 to 40 seconds, so 600 questions would take twice that.
 - **Sampled, not greedy.** The pilot's two runs were greedy (temperature 0) and differed only through the
   server's numerical noise, which another setup may not have. Asking twice needs attempts that differ by
@@ -121,16 +121,16 @@ Measured before any of §4 beyond the harness arm is built, with the thresholds 
 
 ## 6. Decisions to make
 
-1. **Measure A2 now, on bronco?** Decided 23 December 2026: yes, run with the settings of §5. It needs no code.
+1. **Measure A2 now?** Decided 23 December 2026: yes, run with the settings of §5. It needs no code.
 2. **When the two differ, show both or neither?** Not decided: nothing is built. (The pick was both, side by side, and never as one answer.)
-3. **Thresholds as in §5?** Used as written, in A2 and A3.
-4. **Build it?** Decided 24 December 2026: no, after A3 (§8). One attempt in each language did better, but no test was planned for
-   it. It would need its own, on new questions and with its marks set first.
+3. **Thresholds as in §5?** Used as written in A2. A3 kept the two limits, for Pipette only and against the mean of its two runs (§8).
+4. **Build it?** Decided 24 December 2026: no, after A3 (§8). One attempt in each language gave a lower ratio but held back more
+   right answers, and no test was planned for it. It would need its own, on new questions and with its marks set first.
 
 ## 7. Result of A2 (23 December 2026)
 
 Run as written in §5: 300 questions, sha256 `c81357ce671ada3c…`, untrained Qwen4-35B (all adapters at scale 0),
-thinking on, temperature 0.6, two runs per language, about 3 hours on bronco. Scored against BIRD train's own
+thinking on, temperature 0.6, two runs per language, about 3 hours on one machine. Scored against BIRD train's own
 gold answers, which no one has audited.
 
 | Language | Silently wrong, one answer | Among answers shown, asking twice | Ratio | Right answers held back |
@@ -190,7 +190,7 @@ audited keys:
 - **What remains wrong when both runs agree:** 17 Pipette questions and 37 SQL ones.
 - On 6 questions all four attempts agree and still miss the audited key.
 
-So the gold answers explain most of the gap to the pilot. Whether asking twice is worth building for Pipette is
+So for Pipette the gold answers explain most of the gap to the pilot, and for SQL little of it. Whether asking twice is worth building for Pipette is
 now undecided rather than refuted; a confirmatory test on fresh questions, with the audit rule fixed in advance,
 would settle it.
 
@@ -221,7 +221,7 @@ A2's audited result was post-hoc. A3 repeats it on fresh questions with everythi
 
 ### Result of A3 (24 December 2026)
 
-Run as written above: 1,200 answers, no backend errors, bronco never below 64 GB available. The readers agreed on
+Run as written above, with one departure in the scoring (below): 1,200 answers, no backend errors. The readers agreed on
 109 of the 124 audited questions (63 both wrong, 28 both correct, 18 both underdetermined); both judged the gold
 not correct on 92, so 92 of the 300 (31%) were re-keyed. All 287 accepted queries ran.
 
@@ -239,18 +239,30 @@ not correct on 92, so 92 of the 300 (31%) were re-keyed. All 287 accepted querie
    and 22 against 13.
 
 Reported, not thresholds:
-- **BIRD's raw gold:** ratio 0.89–0.91 for Pipette and 0.82–0.88 for SQL, as in A2.
-- **Strict variant** (hold back when the other attempt failed): Pipette 0.57, with 10.1% held back.
+- **BIRD's raw gold, asking twice:** ratio 0.89–0.91 for Pipette and 0.82–0.88 for SQL (A2: 0.83–0.85 and 0.81–0.83).
+- **BIRD's raw gold, one answer:** no sign of a difference between the languages. Silently wrong only in Pipette against only
+  in SQL: 20 against 16 in run 1 (p = 0.62) and 10 against 14 in run 2 (p = 0.54); in A2, 18 against 26
+  (p = 0.29) and 13 against 21 (p = 0.23).
+- **Strict variant** (hold back when the other attempt failed): Pipette 0.57, with 10.1% held back. That is inside both
+  limits, but it was not the test.
 - **Pipette and SQL as the two attempts:** ratio 0.39–0.60, with 9–15% of right answers held back.
 - **Agreeing but wrong:** 17 Pipette questions and 29 SQL ones; on 6 all four attempts agree and miss the key.
-- **A2 and A3 pooled** (exploratory, not a test either run set out to make): one answer, silently wrong only in
+- **A2 and A3 pooled, audited keys** (exploratory, not a test either run set out to make): one answer, silently wrong only in
   Pipette against only in SQL, 30 against 56 in run 1 (p = 0.007) and 20 against 54 in run 2 (p < 0.001).
+- **Departure from §3:** the scorer compared the 50 rows a record keeps, not all rows, in A2 as well. An independent recheck
+  re-ran the longer answers and compared them whole: Pipette's ratio becomes 0.64 with 7.2% held back, SQL's stays
+  0.70, and the strict variant's is 0.56. Both tests still fail.
+- **One key is unstable:** a sum over `real` values that changes slightly between runs. Were the three answers it
+  touches counted wrong, the ratio would be 0.67 and run 1 would be 16 against 26 (p = 0.16).
 - **Change from A2's audit:** each reader had a private working directory, after A2's readers collided on shared
   helper files. The brief itself was unchanged.
 
-**What this means.** Asking twice in one language removes about a third of the silent errors (0.65 in Pipette,
-0.70 in SQL), not the 40% set as the bar, for 6–9% of right answers held back. The wrong answers repeat too often:
-of run 1's, 17 of 34 in Pipette and 29 of 43 in SQL came out the same in run 2. One attempt in each language
-gets to about 0.60 or below, but no test of it was planned, and it holds back up to 15% of right answers. Pipette's lower
-silent-error rate on one answer points the same way in all four comparisons of A2 and A3 and is significant in
-three, but the pre-registered one, A3's run 1, is not.
+**What this means.** Asking twice in one language lowers the rate of silent errors among the answers shown by about a third
+(0.65 in Pipette, 0.70 in SQL), not the 40% set as the bar, for 6–9% of right answers held back. The miss is narrow:
+with 18 wrong answers among the 259 shown, instead of 20, Pipette would have passed. Of the 20, 17 came out the same twice and
+3 were shown because the other attempt failed. In SQL all 29 came out the same twice.
+
+Whether Pipette is silently wrong less often than SQL on one answer is not settled. On the audited keys it is, in both runs of A2
+and A3, significantly in three of the four, but not in the one that was the test (A3's run 1). On BIRD's
+own gold there is no significant difference in any of them. The four are two sets of questions run twice, not four
+independent tests.
