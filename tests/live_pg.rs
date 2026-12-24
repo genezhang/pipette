@@ -112,6 +112,9 @@ impl Live {
         let mut def = introspect(&mut db, &self.schema, 20).expect("introspect");
         sample_json(&mut db, &self.schema, &mut def, 2000).expect("sample json");
         list_json_values(&mut db, &self.schema, &mut def, 20).expect("json values");
+        // Tests that vary the connection's zone read in it: without the
+        // catalog's own, as a catalog made before there was one.
+        def.time_zone = None;
         def
     }
 
@@ -2959,4 +2962,203 @@ fn a_test_for_midnight_and_a_lateral_query() {
     );
     assert_eq!(warned(&lateral("t.at < DATE '2025-01-31'")), 0);
     assert_eq!(warned(&lateral("c.valid_from <= DATE '2025-01-31'")), 0);
+}
+
+/// Orders kept as Odoo keeps them, clock times in UTC without saying so, and
+/// a load that writes dates as midnight UTC (`docs/design/time.md` TM-3).
+const ZONED: &str = "
+CREATE TABLE so (id int PRIMARY KEY, amount numeric NOT NULL, date_order timestamp NOT NULL,
+                 billed timestamptz NOT NULL, paid_on timestamptz NOT NULL, note text);
+CREATE TABLE sol (id int PRIMARY KEY, so_id int NOT NULL REFERENCES so(id), qty int NOT NULL,
+                  shipped timestamp NOT NULL DEFAULT '2026-01-20 10:00');
+INSERT INTO so VALUES
+  (1, 10, '2026-01-15 12:00', '2026-01-15 12:00+00', '2026-01-31 00:00+00'),
+  -- 20:00 on 31 January in Los Angeles, 04:00 on 1 February in UTC
+  (2, 20, '2026-02-01 04:00', '2026-02-01 04:00+00', '2026-02-01 00:00+00'),
+  -- 01:00 on 1 February in Los Angeles
+  (3, 40, '2026-02-01 09:00', '2026-02-01 09:00+00', '2026-02-02 00:00+00');
+INSERT INTO sol VALUES (1, 1, 1), (2, 2, 1), (3, 3, 1)";
+
+fn zoned_catalog(live: &Live, zone: Option<&str>, declare: bool) -> Catalog {
+    let mut def = serde_json::to_value(live.read_catalog()).expect("json");
+    let obj = def.as_object_mut().expect("object");
+    match zone {
+        Some(z) => obj.insert("time_zone".into(), z.into()),
+        None => obj.remove("time_zone"),
+    };
+    if declare {
+        for t in def["tables"].as_array_mut().expect("tables") {
+            for c in t["columns"].as_array_mut().expect("columns") {
+                match c["name"].as_str() {
+                    Some("date_order") => c["stored_in"] = "UTC".into(),
+                    Some("paid_on") => c["date_in"] = "UTC".into(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Catalog::from_def(serde_json::from_value(def).expect("def")).expect("catalog")
+}
+
+#[test]
+fn times_are_read_in_the_catalogs_zone() {
+    let Some(live) = Live::new("tz", 1) else {
+        return;
+    };
+    live.exec(ZONED);
+    let la = Some("America/Los_Angeles");
+    let declared = zoned_catalog(&live, la, true);
+    let january =
+        "so | filter date_order >= date '2026-01-01' and date_order <= date '2026-01-31' \
+                   | group : n = count(), total = sum(amount)";
+    // In Los Angeles, order 2 is January's, whatever the connection's zone.
+    for conn in ["UTC", "Asia/Tokyo", "America/New_York"] {
+        let out = live.run_zone(&declared, january, conn, false);
+        assert_eq!(out.status, "ok", "{conn}: {out:#?}");
+        assert_eq!(out.rows[0], [Some("2".into()), Some("30".into())], "{conn}");
+    }
+    // Undeclared, the clock times are read as Los Angeles's: order 2 is February's.
+    let undeclared = zoned_catalog(&live, la, false);
+    let out = live.run_zone(&undeclared, january, "UTC", false);
+    assert_eq!(
+        out.rows[0],
+        [Some("1".into()), Some("10".into())],
+        "{out:#?}"
+    );
+
+    // A month, through a relationship too.
+    let months = "sol | group m = date_trunc('month', so.date_order) : q = sum(qty) | sort m";
+    let out = live.run_zone(&declared, months, "UTC", false);
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let got: Vec<_> = out
+        .rows
+        .iter()
+        .map(|r| r[1].clone().unwrap_or_default())
+        .collect();
+    assert_eq!(got, ["2", "1"], "{out:#?}");
+
+    // A `timestamp with time zone` needs no declaration: the zone alone decides.
+    let billed = "so | filter billed <= date '2026-01-31' | group : n = count()";
+    for conn in ["UTC", "Asia/Tokyo"] {
+        let out = live.run_zone(&undeclared, billed, conn, false);
+        assert_eq!(out.rows[0], [Some("2".into())], "{conn}: {out:#?}");
+    }
+
+    // A probe reads the table as the program does: of the rows on 1 February in
+    // Los Angeles, only order 3 (stored, the clock says 1 February for 2 and 3).
+    let through = "so | filter date_order between date '2026-01-01' and date '2026-02-01' | group : n = count()";
+    let out = live.run_zone(&declared, through, "UTC", false);
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let seen: Vec<_> = out
+        .observations
+        .iter()
+        .filter(|o| o.kind == "whole_day")
+        .map(|o| o.rows)
+        .collect();
+    assert_eq!(seen, [1], "{out:#?}");
+    // In a sub-pipeline the probe reads the table itself.
+    let inner =
+        "sol | filter has(so | filter date_order between date '2026-01-01' and date '2026-02-01') \
+                 | group : n = count()";
+    let out = live.run_zone(&declared, inner, "UTC", false);
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let seen: Vec<_> = out
+        .observations
+        .iter()
+        .filter(|o| o.kind == "whole_day")
+        .map(|o| o.rows)
+        .collect();
+    assert_eq!(seen, [1], "{out:#?}");
+
+    // A date written as midnight UTC is that date, not the afternoon before.
+    let paid = "so | filter paid_on >= date '2026-02-01' | group : n = count()";
+    assert_eq!(
+        live.run_zone(&declared, paid, "UTC", false).rows[0],
+        [Some("2".into())]
+    );
+    assert_eq!(
+        live.run_zone(&undeclared, paid, "UTC", false).rows[0],
+        [Some("1".into())],
+        "midnight UTC on 2 February is the afternoon of the 1st in Los Angeles"
+    );
+
+    // SQL text reads what is stored, in the catalog's zone.
+    let sql =
+        "SELECT current_setting('TimeZone'), COUNT(*) FROM so WHERE date_order < '2026-02-01'";
+    let out = live.run_zone(&declared, sql, "UTC", true);
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows[0],
+        [Some("America/Los_Angeles".into()), Some("1".into())]
+    );
+
+    // A column the catalog lists and the server's table lacks is an error, not
+    // the column of the same name in an enclosing query.
+    let mut def = serde_json::to_value(live.read_catalog()).expect("json");
+    def["time_zone"] = "America/Los_Angeles".into();
+    for t in def["tables"].as_array_mut().expect("tables") {
+        if t["name"] == "sol" {
+            let cols = t["columns"].as_array_mut().expect("columns");
+            cols.push(serde_json::json!({"name": "note", "type": "text"}));
+            for c in cols.iter_mut() {
+                if c["name"] == "shipped" {
+                    c["stored_in"] = "UTC".into();
+                }
+            }
+        }
+    }
+    let stale = Catalog::from_def(serde_json::from_value(def).expect("def")).expect("catalog");
+    let out = live.run_zone(
+        &stale,
+        "so | filter has(sol | filter note = 'a') | keep id",
+        "UTC",
+        false,
+    );
+    assert_eq!(out.status, "error", "{out:#?}");
+
+    // A zone the server does not know stops the run and says why.
+    let bad = zoned_catalog(&live, Some("Mars/Olympus"), true);
+    let out = live.run_zone(&bad, january, "UTC", false);
+    assert_eq!(out.status, "error", "{out:#?}");
+    assert!(
+        out.error.as_deref().unwrap_or("").contains("Mars/Olympus"),
+        "{out:#?}"
+    );
+
+    // `pipette catalog` writes down the zone programs read in today.
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    db.query("SET TimeZone = 'Europe/Paris'").expect("zone");
+    let def = introspect(&mut db, &live.schema, 20).expect("introspect");
+    assert_eq!(def.time_zone.as_deref(), Some("Europe/Paris"));
+}
+
+#[test]
+fn outside_a_transaction_the_connections_zone_is_put_back() {
+    let Some(live) = Live::new("tzback", 1) else {
+        return;
+    };
+    live.exec(ZONED);
+    let declared = zoned_catalog(&live, Some("America/Los_Angeles"), true);
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    db.query("SET TimeZone = 'Asia/Tokyo'").expect("zone");
+    let opts = RunOptions {
+        schema: Some(live.schema.clone()),
+        begin: None,
+        ..RunOptions::default()
+    };
+    // Read in Los Angeles while it runs: order 1's moment shows with its offset there.
+    let out = run(
+        &mut db,
+        "so | filter id = 1 | keep billed",
+        &declared,
+        &opts,
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(
+        out.rows[0][0].as_deref(),
+        Some("2026-01-15 04:00:00-08"),
+        "{out:#?}"
+    );
+    let r = db.query("SHOW TimeZone").expect("show");
+    assert_eq!(r.rows[0][0].as_deref(), Some("Asia/Tokyo"));
 }
