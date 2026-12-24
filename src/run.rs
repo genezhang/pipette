@@ -851,24 +851,23 @@ fn execute(
     };
     result.rows = r.rows.iter().take(opts.max_rows).cloned().collect();
     result.status = "ok".to_string();
-    if !sql_lang {
-        if let Some((kind, message)) = answer_shape(&result.columns, &r.rows) {
-            result.observations.push(Observation {
-                kind: kind.to_string(),
-                span: [0, 0],
-                message,
-                rows: r.rows.len() as u64,
-                of: None,
-            });
-            explain(db, out, opts, result, in_txn, &mut short)?;
-        }
+    if let Some((kind, message)) = answer_shape(&result.columns, &r.rows) {
+        result.observations.push(Observation {
+            kind: kind.to_string(),
+            span: [0, 0],
+            message,
+            rows: r.rows.len() as u64,
+            of: None,
+        });
+        explain(db, out, opts, result, in_txn, &mut short)?;
     }
     Ok(r.rows)
 }
 
 /// An answer that looks like nothing matched: no rows, one row of nulls, one
-/// row of zeros and nulls (a count or a sum over no rows), or a column that is
-/// null in every row. The kind and what to say.
+/// row of zeros and nulls (a count or a sum over no rows), a column that is
+/// null in every row, or, over several rows, a column that is 0 or null in
+/// every one (each row's own count or sum found nothing). The kind and what to say.
 fn answer_shape(
     columns: &[OutColumn],
     rows: &[Vec<Option<String>>],
@@ -897,21 +896,40 @@ fn answer_shape(
         }
         _ => {
             let width = rows.iter().map(Vec::len).max().unwrap_or(0);
-            let empty: Vec<String> = (0..width)
-                .filter(|&i| rows.iter().all(|r| r.get(i).is_none_or(Option::is_none)))
-                .map(|i| {
-                    columns
-                        .get(i)
-                        .map_or_else(|| format!("column {}", i + 1), |c| format!("'{}'", c.name))
-                })
-                .collect();
-            (!empty.is_empty()).then(|| {
-                (
+            let columns_where = |holds: &dyn Fn(usize, &Option<String>) -> bool| -> Vec<usize> {
+                (0..width)
+                    .filter(|&i| rows.iter().all(|r| r.get(i).is_none_or(|c| holds(i, c))))
+                    .collect()
+            };
+            let named = |found: &[usize]| {
+                let names: Vec<String> = found
+                    .iter()
+                    .map(|&i| {
+                        columns
+                            .get(i)
+                            .map_or_else(|| format!("column {}", i + 1), |c| format!("'{}'", c.name))
+                    })
+                    .collect();
+                format!(
+                    "{} {}",
+                    names.join(", "),
+                    if found.len() == 1 { "is" } else { "are" }
+                )
+            };
+            let null = columns_where(&|_, c| c.is_none());
+            if !null.is_empty() {
+                return Some((
                     "null_column",
+                    format!("{} null in every one of the {} rows", named(&null), rows.len()),
+                ));
+            }
+            let none = columns_where(&|i, c| c.is_none() || zero(i, c));
+            (rows.len() > 1 && !none.is_empty()).then(|| {
+                (
+                    "zero_column",
                     format!(
-                        "{} {} null in every one of the {} rows",
-                        empty.join(", "),
-                        if empty.len() == 1 { "is" } else { "are" },
+                        "{} 0 or null in every one of the {} rows, which counts or sums that find no row give",
+                        named(&none),
                         rows.len()
                     ),
                 )

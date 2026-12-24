@@ -3349,3 +3349,67 @@ fn a_definitions_name_in_sql_is_explained_after_the_server_refuses_it() {
         );
     }
 }
+
+#[test]
+fn sql_with_a_condition_no_row_meets_is_explained_on_a_server() {
+    let Some(live) = Live::new("nothingmet", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE account (id int PRIMARY KEY, name jsonb NOT NULL, code text NOT NULL, kind text); \
+         INSERT INTO account VALUES (1, '{\"en\": \"Clearwater Merchant Account\"}', 'CLW', 'bank'), \
+           (2, '{\"en\": \"Till\"}', 'TIL', 'cash'); \
+         CREATE TABLE move (id int PRIMARY KEY, account_id int NOT NULL REFERENCES account (id), qty numeric NOT NULL, at timestamp NOT NULL); \
+         INSERT INTO move VALUES (1, 1, 5, '2025-01-03 10:00'), (2, 1, 7.5, '2025-01-04 10:00'), (3, 2, 1, '2025-02-01 09:00')",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let notes = |sql: &str| {
+        let out = live.run_zone(&catalog, sql, "UTC", true);
+        assert_eq!(out.status, "ok", "{sql}: {out:#?}");
+        out.observations
+            .into_iter()
+            .filter(|o| !o.kind.starts_with("null_policy"))
+            .map(|o| (o.kind, o.message))
+            .collect::<Vec<_>>()
+    };
+    for (sql, shape, kind, message) in [
+        (
+            "SELECT m.id FROM move m JOIN account a ON a.id = m.account_id WHERE a.name->>'en' ILIKE 'clearwater%bank'",
+            "empty_answer",
+            "value_absent",
+            "no row of 'account' meets `a.name ->> 'en' ILIKE 'clearwater%bank'`; it holds only 'Clearwater Merchant Account', 'Till'",
+        ),
+        (
+            "SELECT m.id FROM move m JOIN account a ON a.id = m.account_id WHERE a.code = 'CLW' AND lower(a.name->>'en') = 'clearwater merchant'",
+            "empty_answer",
+            "value_absent",
+            "no row of 'account' meets `lower(a.name ->> 'en') = 'clearwater merchant'`; values like it: 'clearwater merchant account'",
+        ),
+        (
+            "SELECT m.account_id, COUNT(*) FILTER (WHERE m.qty < 0) AS taken FROM move m GROUP BY m.account_id",
+            "zero_column",
+            "value_range",
+            "no row of 'move' meets `m.qty < 0`; its values run from 1 to 7.5",
+        ),
+        (
+            "WITH x AS (SELECT * FROM move) SELECT SUM(x.qty) AS s FROM x WHERE x.at >= TIMESTAMP '2026-01-01'",
+            "null_answer",
+            "value_range",
+            "no row of 'move' meets `x.at >= TIMESTAMP '2026-01-01'`; its values run from 2025-01-03 10:00:00 to 2025-02-01 09:00:00",
+        ),
+    ] {
+        let got = notes(sql);
+        let found = got.iter().any(|(k, _)| k == shape)
+            && got.iter().any(|(k, m)| k == kind && m == message);
+        assert!(found, "{sql}: {got:#?}");
+    }
+    // Conditions that rows meet are not named, though no row meets both.
+    let got = notes("SELECT m.id FROM move m WHERE m.qty > 7 AND m.at >= DATE '2025-02-01'");
+    let kinds: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(kinds, ["empty_answer"], "{got:#?}");
+    // An answer with something in every column says nothing.
+    let got = notes(
+        "SELECT m.account_id, COUNT(*) AS n FROM move m WHERE m.qty < 100 GROUP BY m.account_id",
+    );
+    assert!(got.is_empty(), "{got:#?}");
+}

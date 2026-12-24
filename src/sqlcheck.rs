@@ -629,7 +629,13 @@ const AGGS: &[&str] = &[
 ];
 
 /// Probe kinds whose SQL reads nothing of the enclosing query.
-const SELF_CONTAINED: &[&str] = &["value_spelling", "real_literal", "not_in_null"];
+const SELF_CONTAINED: &[&str] = &[
+    "value_spelling",
+    "real_literal",
+    "not_in_null",
+    "value_absent",
+    "value_range",
+];
 
 // ---- walking the AST --------------------------------------------------------
 
@@ -875,6 +881,45 @@ fn is_literal(e: &Expr) -> bool {
         Expr::Value(_) | Expr::TypedString(_) => true,
         Expr::UnaryOp { expr, .. } => is_literal(expr),
         Expr::Cast { expr, .. } => is_literal(expr),
+        _ => false,
+    }
+}
+
+/// Whether an expression only reads a column's value as it is or by row-wise
+/// steps that are the same wherever they stand: the column, a json field of it, a
+/// cast, another time zone, a letter case, a trim or a default.
+fn plain_read(e: &Expr) -> bool {
+    match unparen(e) {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
+        Expr::BinaryOp { left, op, right } => {
+            is_json_op(op) && plain_read(left) && is_literal(right)
+        }
+        Expr::Cast { expr, .. }
+        | Expr::Trim {
+            expr,
+            trim_what: None,
+            ..
+        } => plain_read(expr),
+        Expr::AtTimeZone {
+            timestamp,
+            time_zone,
+        } => plain_read(timestamp) && is_literal(time_zone),
+        Expr::Function(f) => {
+            let FunctionArguments::List(args) = &f.args else {
+                return false;
+            };
+            let mut args = args.args.iter().map(|a| match a {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => Some(x),
+                _ => None,
+            });
+            matches!(
+                func_name(f).as_str(),
+                "lower" | "upper" | "btrim" | "trim" | "coalesce"
+            ) && f.over.is_none()
+                && f.filter.is_none()
+                && args.next().flatten().is_some_and(plain_read)
+                && args.all(|a| a.is_some_and(is_literal))
+        }
         _ => false,
     }
 }
@@ -2607,6 +2652,9 @@ impl<'a> Ck<'a> {
                     self.site(cx, item, &v, cmp_fixes(&item.to_string()));
                     parts.push(v);
                 }
+                if !negated {
+                    self.never_true(cx, e, expr, &a, &list.iter().collect::<Vec<_>>());
+                }
                 self.late_in(cx, e, expr, &a, list, &parts[1..], *negated);
                 let refs: Vec<&Ex> = parts.iter().collect();
                 Ex::strict(Type::Bool, &refs)
@@ -2644,6 +2692,9 @@ impl<'a> Ck<'a> {
                 for (ast, x) in [(&**expr, &a), (&**low, &l), (&**high, &h)] {
                     self.site(cx, ast, x, cmp_fixes(&ast.to_string()));
                 }
+                if !negated {
+                    self.never_true(cx, e, expr, &a, &[low, high]);
+                }
                 let op = if *negated { "not between" } else { "between" };
                 self.late_day(cx, e, (expr, &a), Some(low), op, (high, &h));
                 Ex::strict(Type::Bool, &[&a, &l, &h])
@@ -2652,15 +2703,23 @@ impl<'a> Ck<'a> {
                 expr,
                 pattern,
                 any: false,
+                negated,
                 ..
             }
             | Expr::ILike {
                 expr,
                 pattern,
                 any: false,
+                negated,
                 ..
+            } => {
+                let x = self.pattern(expr, pattern, cx);
+                if !negated {
+                    self.never_true(cx, e, expr, &Ex::of(Type::Text), &[pattern]);
+                }
+                x
             }
-            | Expr::SimilarTo { expr, pattern, .. } => self.pattern(expr, pattern, cx),
+            Expr::SimilarTo { expr, pattern, .. } => self.pattern(expr, pattern, cx),
             Expr::Cast {
                 expr, data_type, ..
             } => {
@@ -2821,6 +2880,10 @@ impl<'a> Ck<'a> {
                 if *op == B::Eq && cx.positive {
                     self.real_literal(&a, &b, self.span_of(e));
                     self.real_literal(&b, &a, self.span_of(e));
+                }
+                if *op != B::NotEq {
+                    self.never_true(cx, e, l, &a, &[r]);
+                    self.never_true(cx, e, r, &b, &[l]);
                 }
                 self.site(cx, l, &a, cmp_fixes(&l.to_string()));
                 self.site(cx, r, &b, cmp_fixes(&r.to_string()));
@@ -4859,6 +4922,117 @@ impl<'a> Ck<'a> {
             ],
             sql,
         );
+    }
+
+    /// `name ->> 'en' = 'Clearwater'`, `quantity < 0`: a comparison of one table
+    /// column (or a field of a json column) with literals that no row of the
+    /// table meets. Run only after an answer that looks like nothing matched
+    /// (`explain`), it says so, and what the column holds: the values like the
+    /// literal, or all of them when they are few (`value_absent`), or the range
+    /// of a number or a time (`value_range`). It reads only the table, so it says
+    /// nothing about conditions that each match rows but never the same ones.
+    /// `x`: the side that reads the column; `e`: the comparison.
+    fn never_true(&mut self, cx: &Cx, e: &Expr, x: &Expr, a: &Ex, lits: &[&Expr]) {
+        if cx.negated || !lits.iter().all(|l| is_literal(l)) || !plain_read(x) {
+            return;
+        }
+        let mut read: Vec<Vec<Ident>> = Vec::new();
+        walk(x, |y| read.extend(col_path(y)));
+        let [path] = read.as_slice() else { return };
+        let Some((_, _, col)) = self.lookup(path) else {
+            return;
+        };
+        let Some((table, column)) = col.base else {
+            return;
+        };
+        if self
+            .cat
+            .table(&table)
+            .is_none_or(|t| t.column(&column).is_none())
+        {
+            return;
+        }
+        let ordered = a.ty.is_numeric() || a.ty.is_temporal() || a.ty == Type::Time;
+        if !ordered && a.ty != Type::Text {
+            return;
+        }
+        // The same comparison over the table's own rows.
+        let own = |y: &Expr| {
+            let mut y = y.clone();
+            let _ = visit_expressions_mut(&mut y, |z| {
+                if matches!(z, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                    *z = Expr::Identifier(Ident::with_quote('"', column.clone()));
+                }
+                ControlFlow::<()>::Continue(())
+            });
+            y.to_string()
+        };
+        let (t, cond, value) = (qi(&table), own(e), own(x));
+        let none = format!("NOT EXISTS (SELECT 1 FROM {t} WHERE {cond})");
+        let (kind, hint) = if ordered {
+            (
+                "value_range",
+                format!("(SELECT 'its values run from ' || MIN(v) || ' to ' || MAX(v) FROM (SELECT {value} AS v FROM {t}) s)"),
+            )
+        } else {
+            // Values that contain a literal or that one contains (`%` aside).
+            let like: Vec<String> = lits
+                .iter()
+                .filter_map(|l| match unparen(l) {
+                    Expr::Value(v) => match &v.value {
+                        Value::SingleQuotedString(s) => Some(s.trim_matches('%').trim().to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .filter(|s| s.chars().count() >= 3)
+                .map(|s| {
+                    let l = str_lit(&s.to_lowercase());
+                    format!("strpos(lower(v), {l}) > 0 OR (length(btrim(v)) >= 4 AND strpos({l}, lower(btrim(v))) > 0)")
+                })
+                .collect();
+            let list = |of: &str, name: &str| {
+                format!(
+                    "(SELECT {} || string_agg(quote_literal(v), ', ' ORDER BY v) FROM ({of}) s)",
+                    str_lit(name)
+                )
+            };
+            let near = (!like.is_empty()).then(|| {
+                list(
+                    &format!("SELECT DISTINCT v FROM (SELECT CAST({value} AS text) AS v FROM {t}) r WHERE {} LIMIT 5", like.join(" OR ")),
+                    "values like it: ",
+                )
+            });
+            // Eleven are read to tell ten from more.
+            let few = format!(
+                "(SELECT CASE WHEN COUNT(*) <= 10 THEN 'it holds only ' || string_agg(quote_literal(left(v, 60)), ', ' ORDER BY v) END FROM (SELECT DISTINCT CAST({value} AS text) AS v FROM {t} WHERE {value} IS NOT NULL LIMIT 11) s)"
+            );
+            (
+                "value_absent",
+                match near {
+                    Some(n) => format!("COALESCE({n}, {few})"),
+                    None => few,
+                },
+            )
+        };
+        let p = Probe {
+            kind: kind.to_string(),
+            on_hit: "explain".to_string(),
+            span: self.span_of(e).into(),
+            message: format!("no row of '{table}' meets `{e}`{{hint}}"),
+            fixes: Vec::new(),
+            sql: format!(
+                "SELECT 1 AS k, NULL AS n, COALESCE('; ' || {hint}, '') AS hint WHERE {none}"
+            ),
+            optional: true,
+            all_null: None,
+            cases: Vec::new(),
+            rerun: None,
+        };
+        // Once for a condition written twice.
+        if !self.probes.iter().any(|q| q.sql == p.sql) {
+            self.probes.push(p);
+        }
     }
 
     /// `price = 548.4` on a `real` column: PostgreSQL widens the column to

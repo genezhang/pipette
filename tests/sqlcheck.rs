@@ -36,8 +36,10 @@ fn probes_with(sql: &str, opts: &Options) -> Vec<(String, String)> {
         Some(sql),
         "the SQL is returned unchanged"
     );
+    // Those that explain an answer that looks empty are tested on their own.
     out.probes
         .iter()
+        .filter(|p| p.on_hit != "explain")
         .map(|p| (p.kind.clone(), p.on_hit.clone()))
         .collect()
 }
@@ -141,7 +143,7 @@ fn a_comparison_with_null_is_refused() {
 fn a_nullable_comparison_in_where_is_probed() {
     let sql = "SELECT id FROM orders WHERE discount > 5 AND status = 'shipped'";
     let out = check(sql);
-    let p = &out.probes[0];
+    let p = out.probes.iter().find(|p| p.on_hit != "explain").unwrap();
     assert_eq!(
         (p.kind.as_str(), p.on_hit.as_str()),
         ("null_effect", "fail")
@@ -550,7 +552,11 @@ fn probes_inside_a_cte_carry_the_with_clause() {
 #[test]
 fn a_null_site_inside_an_expression_subquery_is_a_warning() {
     let out = check("SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.discount > 5)");
-    assert!(out.probes.is_empty(), "{:#?}", out.probes);
+    assert!(
+        out.probes.iter().all(|p| p.on_hit == "explain"),
+        "{:#?}",
+        out.probes
+    );
     assert!(out
         .diagnostics
         .iter()
@@ -1287,4 +1293,103 @@ fn the_probe_limit_keeps_a_stricter_statement_timeout() {
         );
         assert_eq!(set(&log), sets, "{before}: {log:?}");
     }
+}
+
+// ---- an answer that looks like nothing matched ------------------------------
+
+/// What the explanations of an empty-looking answer ask, by message.
+fn explains(sql: &str) -> Vec<String> {
+    let out = check(sql);
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+    let found: Vec<&pipette::Probe> = out
+        .probes
+        .iter()
+        .filter(|p| p.on_hit == "explain")
+        .collect();
+    assert!(found.iter().all(|p| p.optional), "{found:#?}");
+    found
+        .iter()
+        .map(|p| p.message.replace("{hint}", ""))
+        .collect()
+}
+
+#[test]
+fn a_comparison_with_literals_is_explained_wherever_it_stands() {
+    let name = "no row of 'customer' meets `c.name = 'Ann'`";
+    for sql in [
+        "SELECT c.id FROM customer c WHERE c.name = 'Ann'",
+        "SELECT c.id FROM customer c WHERE 'x' = 'x' AND (c.name = 'Ann' OR c.id = c.id)",
+        "SELECT COUNT(*) FILTER (WHERE c.name = 'Ann') FROM customer c",
+        "SELECT SUM(CASE WHEN c.name = 'Ann' THEN 1 ELSE 0 END) FROM customer c",
+        "WITH x AS (SELECT c.id FROM customer c WHERE c.name = 'Ann') SELECT * FROM x",
+        "SELECT o.id FROM orders o JOIN customer c ON c.id = o.customer_id AND c.name = 'Ann'",
+        "SELECT o.id FROM orders o WHERE EXISTS (SELECT 1 FROM customer c WHERE c.id = o.customer_id AND c.name = 'Ann')",
+        // Written twice, asked once.
+        "SELECT COUNT(*) FILTER (WHERE c.name = 'Ann'), SUM(CASE WHEN c.name = 'Ann' THEN 1 ELSE 0 END) FROM customer c",
+    ] {
+        assert_eq!(explains(sql), [name], "{sql}");
+    }
+}
+
+#[test]
+fn a_comparison_that_cannot_empty_an_answer_or_be_asked_alone_is_not_explained() {
+    for sql in [
+        "SELECT c.id FROM customer c WHERE c.name <> 'Ann'",
+        "SELECT c.id FROM customer c WHERE NOT (c.name = 'Ann')",
+        "SELECT c.id FROM customer c WHERE c.name NOT IN ('Ann', 'Bo')",
+        "SELECT c.id FROM customer c WHERE c.name NOT LIKE 'A%'",
+        "SELECT o.id FROM orders o WHERE o.id NOT BETWEEN 1 AND 2",
+        // Two columns, a computed value, an aggregate, a name with no table behind it.
+        "SELECT c.id FROM customer c WHERE c.name = c.region",
+        "SELECT c.id FROM customer c WHERE c.name || 'x' = 'Ann'",
+        "SELECT c.region FROM customer c GROUP BY c.region HAVING COUNT(*) > 5",
+        "SELECT x.n FROM (SELECT COUNT(*) AS n FROM customer) x WHERE x.n = 0",
+        "SELECT x.k FROM (VALUES ('a'), ('b')) x(k) WHERE x.k = 'c'",
+    ] {
+        assert_eq!(explains(sql), Vec::<String>::new(), "{sql}");
+    }
+}
+
+#[test]
+fn an_empty_looking_answer_to_sql_says_which_condition_no_row_meets() {
+    let sql = "SELECT c.id FROM customer c WHERE c.name = 'Ann'";
+    let explain = "NOT EXISTS (SELECT 1 FROM customer WHERE \"name\" = 'Ann')";
+    let (out, log) = go(
+        sql,
+        vec![
+            (explain, Ok(vec![vec!["1", "", "; values like it: 'Anna'"]])),
+            ("AS k", Ok(vec![vec!["0"]])),
+            ("SELECT c.id", Ok(vec![])),
+        ],
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let said: Vec<(&str, &str)> = out
+        .observations
+        .iter()
+        .map(|o| (o.kind.as_str(), o.message.as_str()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("empty_answer", "the answer has no rows"),
+            (
+                "value_absent",
+                "no row of 'customer' meets `c.name = 'Ann'`; values like it: 'Anna'"
+            ),
+        ]
+    );
+    let at = |t: &str| log.iter().position(|s| s.contains(t)).unwrap();
+    assert!(at("SELECT c.id") < at(explain), "{log:#?}");
+
+    // An answer with something in it: nothing is asked and nothing is said.
+    let (out, log) = go(
+        sql,
+        vec![
+            (explain, Ok(vec![vec!["1", "", "x"]])),
+            ("AS k", Ok(vec![vec!["0"]])),
+            ("SELECT c.id", Ok(vec![vec!["7"]])),
+        ],
+    );
+    assert!(out.observations.is_empty(), "{:#?}", out.observations);
+    assert!(!log.iter().any(|s| s.contains(explain)), "{log:#?}");
 }
