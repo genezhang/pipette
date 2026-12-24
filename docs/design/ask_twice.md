@@ -214,3 +214,38 @@ A2's audited result was post-hoc. A3 repeats it on fresh questions with everythi
   back when the other attempt failed); Pipette and SQL as the two attempts; bootstrap intervals over questions
   (4000 resamples, seed 7); the share of questions re-keyed.
 - **If A3 and A2 disagree,** A3 is the result, because it is the one fixed in advance.
+
+### Result of A3 (24 December 2026)
+
+Run as written above: 1,200 answers, no backend errors, bronco never below 64 GB available. The readers agreed on
+109 of the 124 audited questions (63 both wrong, 28 both correct, 18 both underdetermined); both judged the gold
+not correct on 92, so 92 of the 300 (31%) were re-keyed. All 287 accepted queries ran.
+
+**Both primary results fail.**
+
+| On the audited keys | Silently wrong, one answer | Among answers shown, asking twice | Ratio | Right answers held back |
+|---|---|---|---|---|
+| Pipette | 11.6% (run 1), 12.2% (run 2) | 7.7% | **0.65** (needed ≤ 0.60) | 8.9%, 8.5% |
+| SQL | 14.3%, 17.0% | 11.0% | 0.70 | 8.9%, 6.0% |
+
+1. **Ask twice, Pipette:** ratio 0.65 against the two runs' mean, so it fails, if narrowly (run 1 alone 0.66,
+   bootstrap 0.47–0.87). Right answers held back, 8.7% on average, are within the 15% allowed.
+2. **One answer, Pipette against SQL:** run 1 has 16 questions silently wrong only in Pipette and 25 only in SQL
+   (p = 0.21), so it fails. Run 2, reported beside it: 9 against 24 (p = 0.014). Right answers: 22 against 21,
+   and 22 against 13.
+
+Reported, not thresholds:
+- **BIRD's raw gold:** ratio 0.89–0.91 for Pipette and 0.82–0.88 for SQL, as in A2.
+- **Strict variant** (hold back when the other attempt failed): Pipette 0.57, with 10.1% held back.
+- **Pipette and SQL as the two attempts:** ratio 0.39–0.60, with 9–15% of right answers held back.
+- **Agreeing but wrong:** 17 Pipette questions and 29 SQL ones; on 6 all four attempts agree and miss the key.
+- **A2 and A3 pooled** (exploratory, not a test either run set out to make): one answer, silently wrong only in
+  Pipette against only in SQL, 30 against 56 in run 1 (p = 0.007) and 20 against 54 in run 2 (p < 0.001).
+- **Change from A2's audit:** each reader had a private working directory, after A2's readers collided on shared
+  helper files. The brief itself was unchanged.
+
+**What this means.** Asking twice in one language removes about a third of the silent errors (0.65 in Pipette,
+0.70 in SQL), not the 40% set as the bar, for 6–9% of right answers held back. Most wrong answers repeat. Asking
+once in each language does better, and the bar is met in that arm on SQL's side, but it was not pre-registered,
+and it holds back up to 15% of right answers. Pipette's lower silent-error rate on one answer points the same
+way in all four comparisons and is significant in three, but the pre-registered one, A3's run 1, is not.
