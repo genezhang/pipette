@@ -100,9 +100,15 @@ The two attempts can run at the same time, so the wait stays one answer's. The m
 Measured before any of §4 beyond the harness arm is built, with the thresholds written here first.
 
 - **A1, no model calls:** what §1 did, on the cross-language pairs, written up with the numbers above.
-- **A2, Qwen4-35B, thinking on, twice, on questions not used here:** 600 questions drawn at random from BIRD
-  train, which no analysis in this note touched (the untrained model is used, so its training on them does not
-  matter), in Pipette and in SQL. LiveSQLBench test stays reserved for the paper. About 4 to 6 hours on bronco.
+- **A2, Qwen4-35B, thinking on, twice, on questions not used here:** 300 questions drawn at random (seed
+  20261223) from BIRD train, which no analysis in this note touched (the untrained model is used, so its
+  training on them does not matter), in Pipette (arm `pipette_conv`) and in SQL (`sql_conv`), each twice.
+  LiveSQLBench test stays reserved for the paper. About 5 to 6 hours on bronco: thinking makes an answer take
+  about 30 to 40 seconds, so 600 questions would take twice that.
+- **Sampled, not greedy.** The pilot's two runs were greedy (temperature 0) and differed only through the
+  server's numerical noise, which another setup may not have. Asking twice needs attempts that differ by
+  design, so A2 samples at temperature 0.6 (Qwen's setting for thinking), with seeds 1 and 2. Its result may
+  therefore differ from the pilot's in either direction.
 - **Worth building** if, in at least one language, silent errors among the answers shown fall to at most 60% of
   what they are when one answer is shown, while at most 15% of right answers are held back. "Answers shown"
   are right or silently wrong ones; an attempt that failed is not an answer. When one attempt fails, the
@@ -113,6 +119,6 @@ Measured before any of §4 beyond the harness arm is built, with the thresholds 
 
 ## 6. Decisions to make
 
-1. **Measure A2 now, on bronco?** Pick: yes. It needs no code beyond the harness arm.
+1. **Measure A2 now, on bronco?** Decided 23 December 2026: yes, run with the settings of §5. It needs no code.
 2. **When the two differ, show both or neither?** Pick: both, side by side, and never as one answer.
 3. **Thresholds as in §5?** Pick: yes.
