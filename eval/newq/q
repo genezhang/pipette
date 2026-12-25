@@ -1,0 +1,5 @@
+#!/bin/bash
+# ./q file.sql  or  ./q "select ...": run read-only SQL on the warehouse, first 200 lines of output
+f="$1"; if [ -f "$f" ]; then s=$(cat "$f"); else s="$f"; fi
+case "$s" in *\\*) echo "no backslash commands"; exit 2;; esac
+printf '%s\n' "$s" | PGOPTIONS= psql -X -h ${NEWQ_SESSIONS:-..}/db -p 54341 -U newq_reader -d awdw -v ON_ERROR_STOP=1 -P pager=off 2>&1 | head -200

@@ -179,6 +179,21 @@ price changes, and every sale lies within its promotion.
 **Definitions page, 25 December 2026.** Where the data allows two readings, the page picks one and marks it as the company's rule. The largest: ledger amounts are in the currency of their organisation (`dim_organization` names one)
 and are reported in US dollars. No model can know this from the schema alone, so C2 is also given without the ledger questions.
 
+**First batch, 25 December 2026.** Counts only; nobody working on the language has read the questions.
+
+| Area | Written or adapted | Skipped by the writer | Checked: clear / reworded / dropped | Both answers agree | Traps |
+|---|---|---|---|---|---|
+| Sales, products, customers | 10 | 0 | 5 / 5 / 0 | 10 | 10 |
+| Ledger and budget | 10 | 2 | 7 / 3 / 0 | 10 | 9 |
+| Staff and sales targets | 7 | 38 | 5 / 2 / 0 | 7 | 5 |
+| Stock and balances | 10 | written | 10 / 0 / 0 | 10 | 9 |
+
+- **The staff pool is nearly empty for us:** 7 of its first 45 fit, so all 105 would give about 16, not 40.
+- **The two answers agreed on all 37.** The comparison was tested: it notices a missing row and one number off by 3% in each of the 37, no query was a copy of the other, and the likely wrong query gives another result in 33. The agreement
+  shows that the questions are clear to this model. It may also mean that they are easy, and both answers come from the same model.
+- One stock question was taken out because a remark about it was seen by the session that runs this. 36 remain closed.
+- **Cost:** 24 minutes of model time in all, about a quarter of a million output tokens.
+
 ## 10. Order of work and cost
 
 | Step | What | Needs |
