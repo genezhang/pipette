@@ -1,6 +1,6 @@
 # New test questions
 
-**Status:** proposal, 25 December 2026. Nothing is built and no question is written. Decisions in §9.
+**Status:** agreed, 25 December 2026. Decisions in §9.
 
 ## 1. Why
 
@@ -161,7 +161,9 @@ of the set, C1 is also given without it.
 LiveSQLBench's test half has 203 query questions on 11 databases, written by others and held back since we split the set. It stays closed. It is the right check for a finished version, just before a claim in a paper, and it can
 be used only once. BEAVER, whose site now announces 8,000 queries, is another candidate; we have not looked at that version.
 
-## 9. Decisions to make
+## 9. Decisions
+
+**Decided 25 December 2026:** 1 to 5 as picked. 6 is still open.
 
 1. **AdventureWorksDW as the new database,** with its dates repaired? *Pick: yes.*
 2. **300 questions?** 200 cost a third less, but would miss the gain we hope for nearly half the time, against one time in five. *Pick: 300,* confirmed after the first batch of 40.
