@@ -95,3 +95,6 @@ limits are those of the runs they are compared with.
 - **Known differences between S1 and S2 besides the place of the text:** the tables are printed by another program (value lists and keys in other places, SQL
   types as in the file), and the time zone sentence says that today is `now()`, while the text and every question say 31 May 2026.
 - The questions have been read closely since they were written, so neither test says how much definitions help on new ones.
+
+**24 December 2026, during T2, after 19 answers of P0 run 1:** the order of the runs became P0 run 1, P1 run 1, P0 run 2, P1 run 2, so that both arms could be compared
+early. Nothing else changed.

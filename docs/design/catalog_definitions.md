@@ -222,6 +222,9 @@ to it would be a database whose definitions are missing or old, or a model that 
 | **T1** Is the catalog form as good as the page? | SQL with `describe --lang sql`, same content, against both | if it is worse, `describe` prints all the text in one block after the tables, and we test again |
 | **T2** Do definitions help in Pipette? | Pipette with and without the text. Both have TM-3 and its line | a first look, no threshold |
 
+**Done, 24 and 25 December 2026** (`eval/pilot/RESULTS.md`). **T1:** the catalog form is not worse by the rule, for either model, and stays. A small loss for Qwen4 is not
+ruled out. **T2:** the text takes Qwen4 in Pipette from about 27% right to 67%, and from 58% silently wrong to 30%. SQL with the same text gets 73% and 27%.
+
 - All 158 questions, two runs each, Qwen4-35B with thinking on. T1 also with Sonnet.
 - **T1 can only catch a large loss.** Qwen4's two runs of one arm differ on 23 questions, so the difference between two averages has a standard error of
   about 3.4 questions, and for Sonnet about 1.7. *Worse* therefore means more than 7 more silently wrong answers for Qwen4, or more than 4 for Sonnet. Below that,

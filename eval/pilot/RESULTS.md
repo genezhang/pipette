@@ -168,3 +168,49 @@ purpose because `describe` writes its own. Three things differ in wording or use
 - The page mentions the orders' own `currency_rate`, which is not in the schema shown. SQL can use it, Pipette refuses it, so `booked_sales` in Pipette looks the rate up in
   `res_currency_rate`.
 - `describe` says that today is `now()`; the text and the questions say 31 May 2026.
+
+## T2: definitions in Pipette (25 December 2026)
+
+Rules and arms are in `PLAN.md`. T2 has no threshold and is a first look. All runs are Qwen4-35B, untrained, thinking on. S1 and S2 are the SQL runs of
+the same model.
+
+| Run 1, run 2 | Right | Silently wrong | Failed | Main 59: right | Main 59: silently wrong | Main 59: failed |
+|---|---|---|---|---|---|---|
+| **P0**, Pipette without the text | 41, 45 | 92, 92 | 25, 21 | 4, 12 | 46, 40 | 9, 7 |
+| **P1**, Pipette with the text | 109, 102 | 43, 52 | 6, 4 | 39, 32 | 17, 26 | 3, 1 |
+| S1, SQL with the page | 120, 117 | 38, 41 | 0, 0 | 44, 43 | 15, 16 | 0, 0 |
+| S2, SQL with the catalog | 115, 117 | 43, 41 | 0, 0 | 39, 41 | 20, 18 | 0, 0 |
+
+- **The text helps Pipette a lot.** Right answers go from about 27% to 67%, silently wrong from 58% to 30% (sign test per run, p < 0.001 for each).
+- **Pipette is not ahead of SQL here.** Against S2, right answers are fewer in both runs: 17 questions right only in Pipette against 23 only in SQL
+  (p = 0.43), then 12 against 27 (p = 0.024). Silently wrong: 21 against 21, then 24 against 13 (p = 0.10).
+- **It costs more.** 74 and 73 of 158 answers in P1 needed a repair, against 5 and 9 in S2, and an answer took about 4,300 output tokens against 1,330.
+
+**What was rejected in P1** (212 rejections in 147 of 316 answers). An answer can be in several rows:
+
+| Cause | Answers | Right in the end | Silently wrong | Failed |
+|---|---|---|---|---|
+| `take` with possible ties | 34 | 28 | 5 | 1 |
+| `extract(year from x)`: Pipette only has `date_part` | 22 | 14 | 5 | 3 |
+| a path from the outer row inside a subquery (`order.currency_id`) | 18 | 11 | 5 | 2 |
+| a column of `series` under another name | 14 | 7 | 6 | 1 |
+| a listed value that is not in the data, such as `'paid'` | 10 | 4 | 3 | 3 |
+| no program: out of tokens while thinking | 8 | 3 | 1 | 4 |
+| the orders' own `currency_rate`, not in the schema shown | 7 | 3 | 4 | 0 |
+
+In P0, 90 answers also cast a JSON name to text, and 20 cast a JSON object to a number. The text shows how to read both.
+
+**The ten questions wrong or failed twice in P1 and right twice in S2** were read, by one reader. Only sales-23 fails on the language (`extract`, then `'paid'`).
+The others are:
+
+- a condition left out: inventory-04, inventory-10 and inventory-14 (the distribution center only), sales-21 (three named channels);
+- a running total that also counts what came before the period: sales-12;
+- the bank's journal used in place of its account: accounting-09 (zeros); the sign of income: accounting-10;
+- empty for 0, and not rounded: subscriptions-17; stopped before the last step, or out of tokens: sales-05.
+
+Five went the other way: sales-18, sales-37, inventory-22, time-11, time-14. So the gaps above explain repairs, tokens and some failures, **not most of the silent
+errors**.
+
+**Differences to keep in mind.** The order of the runs was changed after 19 answers of P0, to have both first runs early; each run is whole. In Pipette
+`booked_sales` looks the rate up in `res_currency_rate`, `showroom_sales` casts `state` to text, and two definitions add `paid_from is not null`. The
+compiler is the one of D2, before the later changes to the SQL checks, which do not touch Pipette programs.
