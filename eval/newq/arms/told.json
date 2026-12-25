@@ -1,0 +1,7 @@
+{
+  "name": "newq_told",
+  "description": "SQL with the schema, the database's description and the page of definitions. No checks.",
+  "system_prompt": "prompts/sql_raw.md",
+  "schema_render_command": ["python3", "newq/render_told.py"],
+  "executor": ["python3", "executors/sql_psql.py"]
+}
