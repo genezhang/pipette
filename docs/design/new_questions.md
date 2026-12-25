@@ -176,6 +176,9 @@ be used only once. BEAVER, whose site now announces 8,000 queries, is another ca
 year 2010" had 18 months. One year is added from January 2011 on. All other checks of dates and amounts passed, among them two that did not go into the repairs: promotions begin on the same two days as the
 price changes, and every sale lies within its promotion.
 
+**Definitions page, 25 December 2026.** Where the data allows two readings, the page picks one and marks it as the company's rule. The largest: ledger amounts are in the currency of their organisation (`dim_organization` names one)
+and are reported in US dollars. No model can know this from the schema alone, so C2 is also given without the ledger questions.
+
 ## 10. Order of work and cost
 
 | Step | What | Needs |
