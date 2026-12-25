@@ -9,7 +9,8 @@ samples/databases/adventure-works/data-warehouse-install-script, commit b47eadc8
 - Tables and columns keep their names, in lower case with underscores: DimProduct.ListPrice is dim_product.list_price.
 - money becomes numeric(19,4), bit boolean, tinyint smallint, float double precision, text without a length.
 - Left out: pictures, and tables about the database itself (DROP below).
-- Repaired: the start and end dates of product versions, the month of ledger entries, the quarter of sales targets.
+- Repaired: the start and end dates of product versions, the month of ledger entries, the quarter of sales
+  targets, and the number of the fiscal year in dim_date from January 2011 on.
 Everything the repairs rest on is checked, and the script stops if a check fails.
 """
 import argparse, collections, concurrent.futures as cf, datetime as dt, os, re, subprocess, sys
@@ -44,6 +45,8 @@ def repair(table, row):
         row["Date"], row["DateKey"] = str(d), d.strftime("%Y%m%d")
         if table == "FactSalesQuota":
             row["CalendarYear"], row["CalendarQuarter"] = str(d.year), str((d.month + 2) // 3)
+    elif table == "DimDate" and row["FullDateAlternateKey"][:10] >= "2011-01-01":
+        row["FiscalYear"] = str(int(row["FiscalYear"]) + 1)     # named after the year it ends in, as before 2011
 
 
 def parse(ddl):
@@ -149,6 +152,8 @@ def main():
         ("target quarters missing", "select 12 - count(*) from (select distinct calendar_year, calendar_quarter from fact_sales_quota) x"),
         ("targets given twice for a person and quarter", """select count(*) from (select 1 from fact_sales_quota group by employee_key, calendar_year, calendar_quarter
             having count(*) > 1) x"""),
+        ("days in the wrong fiscal year or quarter", """select count(*) from dim_date where fiscal_year <> extract(year from full_date_alternate_key + interval '6 months')
+            or fiscal_quarter <> extract(quarter from full_date_alternate_key + interval '6 months')"""),
         ("date keys that differ from the date", """select (select count(*) from fact_finance where date_key <> to_char(date, 'YYYYMMDD')::int)
             + (select count(*) from fact_sales_quota where date_key <> to_char(date, 'YYYYMMDD')::int)
             + (select count(*) from fact_product_inventory where date_key <> to_char(movement_date, 'YYYYMMDD')::int)

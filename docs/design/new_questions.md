@@ -172,6 +172,10 @@ be used only once. BEAVER, whose site now announces 8,000 queries, is another ca
 5. **Keep LiveSQLBench's test half closed for now?** *Pick: yes.*
 6. **Will the user read 20 questions?** Optional.
 
+**Added while loading, 25 December 2026:** a fourth repair. From January 2011 on, the calendar table names fiscal years after the year they start in, before that after the year they end in, so "fiscal
+year 2010" had 18 months. One year is added from January 2011 on. All other checks of dates and amounts passed, among them two that did not go into the repairs: promotions begin on the same two days as the
+price changes, and every sale lies within its promotion.
+
 ## 10. Order of work and cost
 
 | Step | What | Needs |
