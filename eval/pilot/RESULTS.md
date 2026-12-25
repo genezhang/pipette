@@ -213,4 +213,4 @@ errors**.
 
 **Differences to keep in mind.** The order of the runs was changed after 19 answers of P0, to have both first runs early; each run is whole. In Pipette
 `booked_sales` looks the rate up in `res_currency_rate`, `showroom_sales` casts `state` to text, and two definitions add `paid_from is not null`. The
-compiler is the one of D2, before the later changes to the SQL checks, which do not touch Pipette programs.
+compiler is the one of D2. The note on a column that is all zero or empty, which Pipette programs also get since pull request #24, was not in it.
