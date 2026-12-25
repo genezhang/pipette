@@ -1,0 +1,11 @@
+the person who plans production
+a buyer
+the warehouse manager
+the controller, who values the stock
+the product manager for bikes
+the head of sales for resellers
+the managing director
+(not used)
+the person who buys parts and materials, asking about items that are not finished goods,
+an internal auditor, asking about negative balances, stock left on replaced product versions and movements that do not fit the sales,
+the finance manager, asking how stock value developed and how much money is tied up compared with cost of sales,

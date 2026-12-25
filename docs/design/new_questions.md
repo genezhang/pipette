@@ -194,6 +194,26 @@ and are reported in US dollars. No model can know this from the schema alone, so
 - One stock question was taken out because a remark about it was seen by the session that runs this. 36 remain closed.
 - **Cost:** 24 minutes of model time in all, about a quarter of a million output tokens.
 
+**The set, 25 December 2026: 312 questions, closed.** Counts only, as before.
+
+| Area | Aim | Closed |
+|---|---|---|
+| Sales, products, customers | 110 | 103 |
+| Ledger and budget | 100 | 120 |
+| Stock and balances (written by a model) | 74 | 80 |
+| Staff and sales targets | 16 | 9 |
+| All | 300 | 312 (275 of them traps, by the checkers' reading) |
+
+- **Aims changed after the first batch,** because the staff pool did not fit (above). The sales and staff pools are now used up.
+- **Way here:** 361 written or adapted; 1 dropped by the checkers, 1 left open because the two answers differed, 1 taken out because a remark about it was seen, 46 taken out as repeats of another question. Writers cannot see each
+  other's work, so blind sessions judged all 575 pairs with similar wording. The first of these sessions had judged only 210 of its 406 pairs; those 406 were given to five new sessions, which agree with it on 207 of the 210.
+- **References:** all 312 give the same result when run again, and all agree with the second answer. The comparison notices a missing row in all 312, and one number off by 3% in all 308 that have a number to change.
+- **One look at a model:** untrained Qwen4-35B, thinking on, with the definitions page and no checks, answered the first 36 once: 27 right, 9 silently wrong (25%; the 95% range is 12% to 42%). Wrong by area: sales 4 of 10,
+  ledger 3 of 10, staff 2 of 7, stock 0 of 9. Because of the last figure the later stock questions were asked to be harder and from different people's view; the other areas went on as before. The 36 stay in the set. Neither
+  questions nor answers have been read.
+- **What 312 can show for C1:** 4% mended against 0.5% broken is found with probability 0.83, 6% against 1% with 0.92, 4% against 1% with 0.60.
+- **Fingerprint** (SHA-256) of the question file with its references: `9740b2153e2a37ab71fc6efa046b85a8a28b989778e3879e318b1f987f3220aa`. All four files are in `eval/newq/FROZEN.sha256`.
+
 ## 10. Order of work and cost
 
 | Step | What | Needs |
