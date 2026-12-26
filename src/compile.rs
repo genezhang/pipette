@@ -81,6 +81,25 @@ pub struct Probe {
     /// `partial_day` reruns the program in another form: what is asked next.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rerun: Option<crate::rerun::Rerun>,
+    /// A tie check at a `take` that is the last stage choosing rows: how the
+    /// answer's own query shows the tie, so that `sql` need not run beside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_answer: Option<InAnswer>,
+}
+
+/// See [`Probe::in_answer`]. Ranking the rows is most of the work of a `take`,
+/// and a check of its own would do it twice.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct InAnswer {
+    /// The rows the `take` asks for.
+    pub rows: u64,
+    /// The program's query with one row more, and a last column that is 0 on
+    /// the rows taken and, on the row more, 2 where it ties with the last of
+    /// them, 3 where it does but for the rounding error of floating-point
+    /// numbers, and 1 where it does not. Absent for `ties: keep`: the program's own
+    /// query then returns more than `rows` rows when, and only when, rows tie.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
 }
 
 /// One finding of a probe with [`Probe::cases`].
@@ -137,6 +156,34 @@ impl Output {
         self.sql.is_some() || self.fork.is_some()
     }
 
+    /// For a caller that uses the SQL and runs no probes: a `take` with no tie
+    /// rule stated, whose ties the data would have to decide, becomes an error.
+    pub fn refuse_unchecked_ties(&mut self) {
+        let branches = self.fork.iter().flat_map(|f| &f.branches);
+        let mut open: Vec<Diagnostic> = Vec::new();
+        for p in self
+            .probes
+            .iter()
+            .chain(branches.flat_map(|b| &b.probes))
+            .filter(|p| p.kind == "take_ties")
+        {
+            let d = Diagnostic::error(
+                "take_ties",
+                (p.span[0], p.span[1]),
+                "rows can tie on the sort keys, which only the data shows, and nothing checks it here",
+            )
+            .fixes(&TIE_RULES);
+            if !open.contains(&d) {
+                open.push(d);
+            }
+        }
+        if !open.is_empty() {
+            self.diagnostics.extend(open);
+            self.sql = None;
+            self.fork = None;
+        }
+    }
+
     pub fn errors(&self) -> Vec<&Diagnostic> {
         self.diagnostics
             .iter()
@@ -144,6 +191,126 @@ impl Output {
             .collect()
     }
 }
+
+/// What a `take` can say about ties.
+const TIE_RULES: [&str; 3] = [
+    "`ties: keep` returns every row tied with the last one",
+    "`ties: break(<columns>)` orders tied rows by columns that identify a row",
+    "`ties: error` fails if there is a tie at the cut",
+];
+
+/// What values that are equal in order say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Alike {
+    /// The same: whole numbers, text, days and times.
+    Same,
+    /// The same number, but not always the same text (1.0 and 1.00, 0 and -0).
+    Number,
+    /// Not always the same: `30 days` and `1 mon` are equal in order, and lead
+    /// to different days. So are types the compiler does not know (`citext`).
+    No,
+}
+
+/// `loose`: a value of another type may be behind it (`x ?? 'none'` is text to
+/// the compiler, whatever `x` is), so that `ty` says little.
+fn alike(ty: Type, loose: bool) -> Alike {
+    match ty {
+        _ if loose => Alike::No,
+        Type::Int | Type::Text | Type::Bool | Type::Timestamp | Type::Date | Type::Time => {
+            Alike::Same
+        }
+        Type::Num => Alike::Number,
+        Type::Interval | Type::Json | Type::Unknown => Alike::No,
+    }
+}
+
+/// Whether a query may turn a number into text (or json), as it is written:
+/// on the safe side, since a text literal can contain any of these too.
+fn numbers_to_text(sql: &str) -> bool {
+    let sql = sql.to_lowercase();
+    [
+        "as text)",
+        "||",
+        "::text",
+        "varchar",
+        "char(",
+        "concat",
+        "format(",
+        "json",
+        "string_agg",
+    ]
+    .iter()
+    .any(|t| sql.contains(t))
+}
+
+/// Which values of a sort key that are not equal tie as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Near {
+    No,
+    /// Sums, if they turn out to be floating-point numbers.
+    Sum,
+    /// A sum of `real` numbers.
+    Real,
+}
+
+/// SQL: whether two values of a sort key tie. `near`: floating-point numbers
+/// that differ only by the rounding error of adding them up do too, since
+/// which of them is larger then depends on the order the rows were added in.
+fn ties_with(a: &str, b: &str, near: Near) -> String {
+    let same = format!("{a} IS NOT DISTINCT FROM {b}");
+    match near {
+        Near::No => same,
+        near => format!("({same} OR {})", nearly(a, b, near == Near::Real)),
+    }
+}
+
+/// SQL over a window `w`: whether a row ties with the one before it on every
+/// one of `keys`, and whether it does exactly. `maybe_float`: by key, near ones count.
+fn tie_tests(keys: &[String], maybe_float: &[Near]) -> (String, String) {
+    let all = |near: bool| {
+        let tests: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let near = maybe_float.get(i).copied().filter(|_| near);
+                let near = near.unwrap_or(Near::No);
+                ties_with(k, &format!("LAG({k}) OVER w"), near)
+            })
+            .collect();
+        tests.join(" AND ")
+    };
+    (all(true), all(false))
+}
+
+/// SQL: whether two floating-point sums differ by no more than the rounding
+/// error of adding them up, which for `real` grows fast with the rows. Compared
+/// as `numeric`, which neither overflows nor underflows. `real`: a `real` was
+/// added up, whatever type the value has now (`s * 2` is a `double precision`).
+fn nearly(a: &str, b: &str, real: bool) -> String {
+    let exact = |x: &str| format!("CAST(CAST({x} AS text) AS numeric)");
+    let finite = |x: &str| format!("CAST({x} AS text) NOT IN ('NaN', 'Infinity', '-Infinity')");
+    if real {
+        return format!(
+            "CASE WHEN {} AND {} THEN abs({x} - {y}) <= 0.001 * greatest(abs({x}), abs({y})) ELSE FALSE END",
+            finite(a),
+            finite(b),
+            x = exact(a),
+            y = exact(b),
+        );
+    }
+    format!(
+        "CASE WHEN pg_typeof({a}) IN ('double precision'::regtype, 'real'::regtype) AND {} AND {} \
+         THEN abs({x} - {y}) <= (CASE WHEN pg_typeof({a}) = 'real'::regtype THEN 0.001 ELSE 0.000000000001 END) * greatest(abs({x}), abs({y})) \
+         ELSE FALSE END",
+        finite(a),
+        finite(b),
+        x = exact(a),
+        y = exact(b),
+    )
+}
+
+/// Stands for a column no longer to be read ([`Form::only_keys`]).
+const GONE: &str = "\"\u{1}\"";
 
 pub fn compile(src: &str, cat: &Catalog, opts: &Options) -> Output {
     let mut out = compile_parsed(src, cat, opts);
@@ -293,10 +460,21 @@ fn readings_mismatch(a: &[OutColumn], b: &[OutColumn]) -> Option<String> {
 }
 
 /// What a form of the program that a data check compares it with changes.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Form {
+    /// The takes that need no tie rule: `None` until that was found out.
+    settled: Option<HashSet<Span>>,
+    /// The take after which only its sort keys are there to read: any other
+    /// column's SQL is [`GONE`], which then shows in the program's SQL.
+    only_keys: Option<Span>,
+    /// The take that reads one row more, with a column that says what that row
+    /// is ([`InAnswer::sql`]).
+    row_more: Option<Span>,
     /// The take whose tie-break this compilation reverses.
     reversed_at: Option<Span>,
+    /// Takes that state no rule, or `ties: error`, keep every tied row: a form
+    /// the answer is compared with must not pass by the luck of its own ties.
+    keep_open: bool,
     /// The comparisons with a computed midnight that take in its whole day.
     whole_day: HashSet<Span>,
 }
@@ -344,10 +522,21 @@ fn compile_program(
         int_div_cols: HashMap::new(),
         agg_aliases: Vec::new(),
         break_takes: Vec::new(),
+        open_takes: Vec::new(),
+        settled: form.settled.clone().unwrap_or_default(),
+        only_keys: form.only_keys,
+        row_more: form.row_more,
+        more_col: None,
+        rounded_cols: HashSet::new(),
+        summed_cols: HashSet::new(),
+        loose_cols: HashSet::new(),
+        loose_reads: 0,
         reversed_at: form.reversed_at,
+        keep_open: form.keep_open,
         whole_day: form.whole_day.clone(),
         midnights: Vec::new(),
         real_agg: false,
+        real_sum: false,
         parent_aggs: Vec::new(),
         parent_agg_cols: HashMap::new(),
         agg_null_cols: HashSet::new(),
@@ -433,7 +622,25 @@ fn compile_program(
         tpl.sort = None;
         cx.lets.insert(name.clone(), tpl);
     }
-    let rel = cx.pipeline_at(&program.body, None, true);
+    let mut rel = cx.pipeline_at(&program.body, None, true);
+    // Which takes need no tie rule: the program is compiled again without asking there.
+    if variants && form.settled.is_none() && !cx.open_takes.is_empty() {
+        let settled = takes_without_visible_ties(program, src, cat, opts, form, &cx.open_takes);
+        if !settled.is_empty() {
+            let form = Form {
+                settled: Some(settled),
+                ..form.clone()
+            };
+            return compile_program(program, src, cat, opts, variants, &form);
+        }
+    }
+    if let Some(at) = cx
+        .more_col
+        .and_then(|id| rel.cols.iter().position(|c| c.id == id))
+    {
+        let c = rel.cols.remove(at);
+        rel.cols.push(c);
+    }
     let names = out_names(&rel.cols);
     let with = if cx.ctes.is_empty() {
         String::new()
@@ -467,11 +674,12 @@ fn compile_program(
     if !failed && variants {
         let sql = format!("{with}{body}");
         for span in &cx.break_takes {
-            if let Some(p) = tie_variant_probe(program, src, cat, opts, *span, &sql) {
+            if let Some(p) = tie_variant_probe(program, src, cat, opts, form, *span, &sql) {
                 probes.push(p);
             }
         }
-        probes.extend(midnight_probe(program, src, cat, opts, &cx, &columns));
+        probes.extend(midnight_probe(program, src, cat, opts, form, &cx, &columns));
+        ties_in_answer(&mut probes, &columns, program, src, cat, opts, form);
     }
     Output {
         sql: if failed {
@@ -483,6 +691,113 @@ fn compile_program(
         probes: if failed { Vec::new() } else { probes },
         diagnostics: cx.diags,
         fork: None,
+    }
+}
+
+/// The takes (of `open`: no rule stated, and rows can tie) after which no stage
+/// reads, and the program does not return, anything but their sort keys. Tied
+/// rows are then the same rows, so which are taken cannot show, unless values
+/// equal in order can say different things ([`Alike`]). Each is found by
+/// compiling the program with every other column's SQL marked: the mark is in
+/// the program's SQL (or a check's) exactly where such a column is used.
+fn takes_without_visible_ties(
+    program: &Program,
+    src: &str,
+    cat: &Catalog,
+    opts: &Options,
+    form: &Form,
+    open: &[(Span, Alike)],
+) -> HashSet<Span> {
+    let all: HashSet<Span> = open.iter().map(|(span, _)| *span).collect();
+    let same = |span: Span| {
+        let look = open.iter().filter(|(s, _)| *s == span).map(|(_, a)| *a);
+        let look = look.max().unwrap_or(Alike::No);
+        if look == Alike::No {
+            return false;
+        }
+        let form = Form {
+            settled: Some(all.clone()),
+            only_keys: Some(span),
+            ..form.clone()
+        };
+        let out = compile_program(program, src, cat, opts, false, &form);
+        out.sql
+            .is_some_and(|s| !s.contains(GONE) && (look == Alike::Same || !numbers_to_text(&s)))
+            && !out.probes.iter().any(|p| p.sql.contains(GONE))
+    };
+    all.iter().copied().filter(|s| same(*s)).collect()
+}
+
+/// Whether the rows the take at `span` takes are the answer's rows: only `keep`,
+/// `sort` and row-wise `derive` follow it, in the program's own pipeline.
+fn rows_are_the_answer(program: &Program, span: Span) -> bool {
+    let row_wise = |e: &Expr| {
+        !any_expr(e, &|x| {
+            matches!(
+                x.kind,
+                ExprKind::Window { .. } | ExprKind::Agg { .. } | ExprKind::Scalar(_)
+            )
+        })
+    };
+    let stages = &program.body.stages;
+    stages
+        .iter()
+        .position(|st| st.span == span)
+        .is_some_and(|i| {
+            stages[i + 1..].iter().all(|st| match &st.kind {
+                StageKind::Keep { items, .. } => {
+                    items.iter().all(|it| it.expr.as_ref().is_none_or(row_wise))
+                }
+                StageKind::Sort(_) => true,
+                StageKind::Derive(items) => items.iter().all(|(_, e)| row_wise(e)),
+                _ => false,
+            })
+        })
+}
+
+/// Where the take is the last stage that chooses rows, its tie check reads the
+/// answer's own query ([`InAnswer`]).
+fn ties_in_answer(
+    probes: &mut [Probe],
+    columns: &[OutColumn],
+    program: &Program,
+    src: &str,
+    cat: &Catalog,
+    opts: &Options,
+    form: &Form,
+) {
+    for p in probes.iter_mut() {
+        let span = (p.span[0], p.span[1]);
+        if !matches!(p.kind.as_str(), "take_ties" | "tie_at_cut")
+            || !rows_are_the_answer(program, span)
+        {
+            continue;
+        }
+        let take = program.body.stages.iter().find(|st| st.span == span);
+        let Some(StageKind::Take(t)) = take.map(|st| &st.kind) else {
+            continue;
+        };
+        let sql = match t.ties {
+            Some(Ties::Keep) => None,
+            _ => {
+                let form = Form {
+                    row_more: Some(span),
+                    ..form.clone()
+                };
+                let out = compile_program(program, src, cat, opts, false, &form);
+                // The program's columns and the one that marks the row more.
+                let shape = out.columns.len() == columns.len() + 1
+                    && columns
+                        .iter()
+                        .zip(&out.columns)
+                        .all(|(a, b)| a.name == b.name);
+                match out.sql {
+                    Some(sql) if shape => Some(sql),
+                    _ => continue,
+                }
+            }
+        };
+        p.in_answer = Some(InAnswer { rows: t.n, sql });
     }
 }
 
@@ -592,34 +907,11 @@ fn tie_variant_probe(
     src: &str,
     cat: &Catalog,
     opts: &Options,
+    form: &Form,
     span: Span,
     sql: &str,
 ) -> Option<Probe> {
-    let row_wise = |e: &Expr| {
-        !any_expr(e, &|x| {
-            matches!(
-                x.kind,
-                ExprKind::Window { .. } | ExprKind::Agg { .. } | ExprKind::Scalar(_)
-            )
-        })
-    };
-    let rows_out = program
-        .body
-        .stages
-        .iter()
-        .position(|st| st.span == span)
-        .is_some_and(|i| {
-            program.body.stages[i + 1..]
-                .iter()
-                .all(|st| match &st.kind {
-                    StageKind::Keep { items, .. } => {
-                        items.iter().all(|it| it.expr.as_ref().is_none_or(row_wise))
-                    }
-                    StageKind::Sort(_) => true,
-                    StageKind::Derive(items) => items.iter().all(|(_, e)| row_wise(e)),
-                    _ => false,
-                })
-        });
+    let rows_out = rows_are_the_answer(program, span);
     let mut variant = program.clone();
     let mut reversed: Option<Vec<(Vec<Ident>, bool)>> = None;
     let mut n = 0;
@@ -644,7 +936,8 @@ fn tie_variant_probe(
     // too: otherwise both versions take the same null rows.
     let form = Form {
         reversed_at: (!rows_out).then_some(span),
-        ..Form::default()
+        keep_open: true,
+        ..form.clone()
     };
     let var_sql = compile_program(&variant, src, cat, opts, false, &form).sql?;
     let text = src.get(span.0..span.1).unwrap_or("take");
@@ -729,6 +1022,7 @@ fn tie_variant_probe(
         cases: Vec::new(),
         detail: None,
         rerun: None,
+        in_answer: None,
     })
 }
 
@@ -739,6 +1033,7 @@ fn midnight_probe(
     src: &str,
     cat: &Catalog,
     opts: &Options,
+    base: &Form,
     cx: &Cx,
     columns: &[OutColumn],
 ) -> Option<Probe> {
@@ -778,7 +1073,8 @@ fn midnight_probe(
         }
         let form = Form {
             whole_day,
-            ..Form::default()
+            keep_open: true,
+            ..base.clone()
         };
         let sql = compile_program(program, src, cat, opts, false, &form).sql?;
         Some(crate::sqlcheck::placed(&sql).0)
@@ -940,6 +1236,13 @@ struct SortC {
     col: Option<u32>,
     /// Direction and null placement, as SQL (` DESC NULLS LAST`).
     suffix: String,
+    /// A rounded value, as the program names it.
+    rounded: Option<String>,
+    ty: Type,
+    /// Its type may hide another ([`Cx::loose_cols`]).
+    loose: bool,
+    /// A sum or average is part of it.
+    summed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1341,14 +1644,37 @@ struct Cx<'a> {
     /// can tie: the program is run again with `ties: keep` there, to see
     /// whether the tie-break decided the answer (`tie_changes_answer`).
     break_takes: Vec<Span>,
+    /// The takes whose rows can tie and that state no rule, wherever they are.
+    open_takes: Vec<(Span, Alike)>,
+    /// Those that need none ([`takes_without_visible_ties`]).
+    settled: HashSet<Span>,
+    /// [`Form::only_keys`] and [`Form::row_more`].
+    only_keys: Option<Span>,
+    row_more: Option<Span>,
+    /// The column that says what the row more is, which every stage keeps.
+    more_col: Option<u32>,
+    /// Columns computed with `round` (or `trunc`, `floor`, `ceil`): rounding
+    /// before ranking makes ties.
+    rounded_cols: HashSet<u32>,
+    /// Columns a sum or average is part of: of floating-point numbers, their last
+    /// digits depend on the order the rows were added up in.
+    summed_cols: HashSet<u32>,
+    /// Columns made of a value whose type the compiler does not know, or whose
+    /// collation calls different texts equal; and how many such values were read.
+    loose_cols: HashSet<u32>,
+    loose_reads: usize,
     /// The take whose tie-break is reversed (a `tie_changes_answer` variant):
     /// its nullable break columns put nulls first.
     reversed_at: Option<Span>,
+    /// [`Form::keep_open`].
+    keep_open: bool,
     /// The comparisons compiled to take in the whole day of a computed midnight.
     whole_day: HashSet<Span>,
     midnights: Vec<Midnight>,
     /// A `real` is aggregated.
     real_agg: bool,
+    /// A `real` is added up.
+    real_sum: bool,
     /// Per-row aggregates over a to-one parent's to-many rows (`count(molecule.atom)`
     /// on a bond): span, and what it is.
     parent_aggs: Vec<(Span, String)>,
@@ -2755,7 +3081,19 @@ fn first_path(e: &Expr) -> Option<&Expr> {
     sub_exprs(e).into_iter().find_map(first_path)
 }
 
+/// An aggregate whose result is one of the values it reads, or a count of them.
+fn picks(aggregate: &str) -> bool {
+    matches!(aggregate, "min" | "max" | "count" | "any")
+}
+
 /// Does `e`, or any expression inside it (outside sub-pipelines), satisfy `f`?
+fn rounds(e: &Expr) -> bool {
+    any_expr(e, &|x| {
+        matches!(&x.kind, ExprKind::Call { name, .. }
+            if matches!(name.name.as_str(), "round" | "trunc" | "floor" | "ceil" | "ceiling"))
+    })
+}
+
 fn any_expr(e: &Expr, f: &dyn Fn(&Expr) -> bool) -> bool {
     f(e) || sub_exprs(e).into_iter().any(|x| any_expr(x, f))
 }
@@ -4221,6 +4559,15 @@ impl<'a> Cx<'a> {
             if let Some(s) = self.day_spans.get(&c.id).copied() {
                 self.day_spans.insert(id, s);
             }
+            for made in [
+                &mut self.rounded_cols,
+                &mut self.summed_cols,
+                &mut self.loose_cols,
+            ] {
+                if made.contains(&c.id) {
+                    made.insert(id);
+                }
+            }
             c.id = id;
             c.sql = format!("{}.{}", qi(&alias), qi(&c.sql));
             c.qual = Some(qual.to_string());
@@ -4651,12 +4998,22 @@ impl<'a> Cx<'a> {
     /// Wrap the relation as a derived table so later stages start a new block.
     fn wrap(&mut self, rel: Rel, hint: Option<&str>) -> Rel {
         let names = out_names(&rel.cols);
-        let sql = rel.block.render(&proj(&rel.cols, &names), " ");
+        // A column that is not to be read is not carried along: that is no reading of it.
+        let (there, their): (Vec<Col>, Vec<String>) = rel
+            .cols
+            .iter()
+            .zip(&names)
+            .filter(|(c, _)| c.sql != GONE)
+            .map(|(c, n)| (c.clone(), n.clone()))
+            .unzip();
+        let sql = rel.block.render(&proj(&there, &their), " ");
         let alias = self.alias(hint.unwrap_or("t"));
         let mut out = rel;
         out.block = Block::new(format!("({sql}) AS {}", qi(&alias)));
         for (c, n) in out.cols.iter_mut().zip(names) {
-            c.sql = format!("{}.{}", qi(&alias), qi(&n));
+            if c.sql != GONE {
+                c.sql = format!("{}.{}", qi(&alias), qi(&n));
+            }
         }
         out.sort = None;
         out.hidden.clear();
@@ -5764,6 +6121,7 @@ impl<'a> Cx<'a> {
             cases: Vec::new(),
             detail: None,
             rerun: None,
+            in_answer: None,
         });
     }
 
@@ -6299,7 +6657,9 @@ impl<'a> Cx<'a> {
                 .extend(hidden.into_iter().filter(|c| !names.contains(&c.name)));
             rel.keys = hidden_keys;
             let mut out = self.stage_inner(rel, st);
-            out.cols.retain(|c| kept.contains(&c.id));
+            let more = self.more_col;
+            out.cols
+                .retain(|c| kept.contains(&c.id) || Some(c.id) == more);
             out.keys.retain(|k| k.is_subset(&kept));
             return out;
         }
@@ -6589,6 +6949,7 @@ impl<'a> Cx<'a> {
                     let mut ctx = Ctx::row("make the comparison unknown");
                     self.window_ok = !in_place;
                     let mark = self.reads.len();
+                    let made = self.mark();
                     let atoms_mark = self.atoms.len();
                     self.percent_fraction(name, e, &rel);
                     let fraction = self.fraction(e, &rel);
@@ -6624,6 +6985,7 @@ impl<'a> Cx<'a> {
                     if fraction {
                         self.fraction_cols.insert(id);
                     }
+                    self.note_made(id, e, made);
                     if c.span != DaySpan::None {
                         self.day_spans.insert(id, c.span);
                     }
@@ -6875,6 +7237,12 @@ impl<'a> Cx<'a> {
                             ));
                         }
                     }
+                    picked.extend(
+                        before
+                            .iter()
+                            .filter(|c| Some(c.id) == self.more_col)
+                            .cloned(),
+                    );
                     rel.cols = picked;
                 }
                 let ids: BTreeSet<u32> = rel.cols.iter().map(|c| c.id).collect();
@@ -7015,7 +7383,10 @@ impl<'a> Cx<'a> {
         let mut checked: Vec<String> = Vec::new();
         for k in keys {
             let mut ctx = Ctx::row("make the comparison unknown");
+            let made = self.mark();
             let c = self.hosting(rel, |cx| cx.expr(rel, &k.expr, &mut ctx));
+            let summed = self.sums(&k.expr, self.read_since(made.0));
+            let loose = self.loose(made);
             let had = rel.block.joins.len();
             self.take_joins(&mut rel.block);
             before.joins.extend(rel.block.joins[had..].iter().cloned());
@@ -7122,14 +7493,80 @@ impl<'a> Cx<'a> {
                 );
             }
             rel.block.order_by.push(format!("{}{suffix}", paren(&c, 4)));
+            let rounded =
+                rounds(&k.expr) || c.col.is_some_and(|id| self.rounded_cols.contains(&id));
+            let (from, to) = k.expr.span;
             out.push(SortC {
                 sql: paren(&c, 4),
                 col: c.col,
                 suffix,
+                ty: c.ty,
+                loose,
+                summed,
+                rounded: rounded.then(|| self.src.get(from..to).unwrap_or("").trim().to_string()),
             });
         }
         rel.block.phase = Phase::Sorted;
         rel.sort = Some(out);
+    }
+
+    /// Whether a sum or average is part of `e`'s value, which reads the columns `read`.
+    fn sums(&self, e: &Expr, read: &[u32]) -> bool {
+        read.iter().any(|id| self.summed_cols.contains(id))
+            || any_expr(e, &|x| {
+                let func = match &x.kind {
+                    ExprKind::Agg { func, .. } => func,
+                    ExprKind::Scalar(p) => return self.sums_inside(p),
+                    _ => return false,
+                };
+                !picks(&func.name)
+            })
+    }
+
+    /// Whether a sub-pipeline's groups or computed columns add anything up.
+    fn sums_inside(&self, p: &Pipeline) -> bool {
+        p.stages.iter().any(|st| match &st.kind {
+            StageKind::Group { aggs, .. } => aggs.iter().any(|(_, e)| self.sums(e, &[])),
+            StageKind::Derive(items) => items.iter().any(|(_, e)| self.sums(e, &[])),
+            _ => false,
+        })
+    }
+
+    /// Where the reading of an expression starts, for [`Self::note_made`].
+    fn mark(&self) -> (usize, usize) {
+        (self.reads.len(), self.loose_reads)
+    }
+
+    /// Whether what was read since `mark` has a type that a computed value can hide.
+    fn loose(&self, (reads, loose): (usize, usize)) -> bool {
+        self.loose_reads > loose
+            || self
+                .read_since(reads)
+                .iter()
+                .any(|id| self.loose_cols.contains(id))
+    }
+
+    fn read_since(&self, mark: usize) -> &[u32] {
+        &self.reads[mark.min(self.reads.len())..]
+    }
+
+    /// Remember how column `id` was made of `e`, compiled since `mark`.
+    fn note_made(&mut self, id: u32, e: &Expr, mark: (usize, usize)) {
+        if rounds(e)
+            || self
+                .read_since(mark.0)
+                .iter()
+                .any(|c| self.rounded_cols.contains(c))
+                && matches!(e.kind, ExprKind::Path(_))
+        {
+            self.rounded_cols.insert(id);
+        }
+        if self.sums(e, self.read_since(mark.0)) {
+            self.summed_cols.insert(id);
+        }
+        if self.loose(mark) {
+            self.loose_cols.insert(id);
+        }
     }
 
     fn take(&mut self, mut rel: Rel, t: &Take, span: Span) -> Rel {
@@ -7177,11 +7614,24 @@ impl<'a> Cx<'a> {
         }
         let sort = rel.sort.clone().unwrap_or_default();
         let mut ids: BTreeSet<u32> = sort.iter().filter_map(|s| s.col).collect();
-        let deterministic = rel.keys.iter().any(|k| k.is_subset(&ids));
-        let mut base = rel.block.clone();
-        base.order_by.clear();
+        let sorted_by = ids.clone();
         let n = t.n;
+        let deterministic = n == 0 || rel.keys.iter().any(|k| k.is_subset(&ids));
+        let base = rel.block.clone();
         // Do the rows at positions n and n+1 agree on every one of `keys` (sql, order suffix)?
+        // The rows after them are not ranked: a top n+1 costs what a top n does.
+        // With no rule stated, or `ties: error`, near floating-point numbers tie.
+        let near = matches!(t.ties, None | Some(Ties::Error));
+        let maybe_float: Vec<Near> = sort
+            .iter()
+            .map(
+                |s| match near && s.summed && matches!(s.ty, Type::Num | Type::Unknown) {
+                    false => Near::No,
+                    true if self.real_sum => Near::Real,
+                    true => Near::Sum,
+                },
+            )
+            .collect();
         let tie_sql_of = |keys: &[(String, String)]| {
             let items: Vec<String> = keys
                 .iter()
@@ -7194,12 +7644,15 @@ impl<'a> Cx<'a> {
                 .enumerate()
                 .map(|(i, s)| format!("s{i}{}", s.1))
                 .collect();
+            let m = n.saturating_add(1);
+            let mut top = base.clone();
+            top.order_by = order.clone();
+            top.limit = Some(format!("LIMIT {m}"));
+            let (tie, exact) = tie_tests(&names, &maybe_float);
             format!(
-                "SELECT COUNT(*) AS k FROM (SELECT 1 FROM (SELECT {names}, ROW_NUMBER() OVER (ORDER BY {order}) AS rn FROM ({inner}) q) r WHERE rn IN ({n}, {m}) GROUP BY {names} HAVING COUNT(*) = 2) x",
-                names = names.join(", "),
+                "SELECT COUNT(*) AS k, NULLIF(COUNT(*) FILTER (WHERE NOT exact), 0) AS n FROM (SELECT ROW_NUMBER() OVER w AS rn, ({tie}) AS tie, ({exact}) AS exact FROM ({inner}) q WINDOW w AS (ORDER BY {order})) r WHERE rn = {m} AND tie",
                 order = order.join(", "),
-                inner = base.render(&items.join(", "), " "),
-                m = n.saturating_add(1),
+                inner = top.render(&items.join(", "), " "),
             )
         };
         let sort_keys: Vec<(String, String)> = sort
@@ -7207,23 +7660,65 @@ impl<'a> Cx<'a> {
             .map(|s| (s.sql.clone(), s.suffix.clone()))
             .collect();
         let tie_sql = tie_sql_of(&sort_keys);
+        // The whole order of the rows, and how many of its keys the tie check compares.
+        let mut order_keys = sort_keys.clone();
+        let mut compared = sort_keys.len();
+        // Ranking by a rounded value makes ties the values themselves may not have.
+        let rounded = sort.iter().find_map(|s| s.rounded.clone());
+        let made_by_rounding = |message: String| match &rounded {
+            Some(key) => {
+                format!("the sort key `{key}` is rounded, which may have made this tie: {message}")
+            }
+            None => message,
+        };
+        let look = sort
+            .iter()
+            .map(|s| alike(s.ty, s.loose))
+            .max()
+            .unwrap_or(Alike::No);
         match &t.ties {
-            None if deterministic => rel.block.limit = Some(format!("LIMIT {n}")),
-            None => {
+            None | Some(Ties::Error)
+                if self.keep_open && !deterministic && !self.settled.contains(&span) =>
+            {
+                rel.block.limit = Some(format!("FETCH FIRST {n} ROWS WITH TIES"));
+            }
+            None if deterministic || self.settled.contains(&span) => {
+                rel.block.limit = Some(format!("LIMIT {n}"));
+            }
+            // No check can run inside `in (...)`, `has` or `scalar`.
+            None if self.depth > 0 => {
+                self.open_takes.push((span, look));
                 self.err(
-                    Diagnostic::error("take_ties", span, format!("rows can tie on the sort keys, so which {n} are taken is not determined"))
-                        .fixes(&[
-                            "`ties: keep` returns every row tied with the last one",
-                            "`ties: break(<columns>)` orders tied rows by columns that identify a row",
-                            "`ties: error` fails if there is a tie at the cut",
-                        ]),
+                    Diagnostic::error("take_ties", span, format!("rows can tie on the sort keys, so which {n} are taken is not determined, and inside a sub-pipeline no check can ask the data"))
+                        .fixes(&TIE_RULES[..2]),
                 );
                 return rel;
+            }
+            None => {
+                self.open_takes.push((span, look));
+                rel.block.limit = Some(format!("LIMIT {n}"));
+                let which = if n == 1 {
+                    "which one is taken is".to_string()
+                } else {
+                    format!("which {n} are taken is")
+                };
+                let mut fixes: Vec<String> = TIE_RULES.iter().map(|f| f.to_string()).collect();
+                if rounded.is_some() {
+                    fixes.insert(
+                        0,
+                        "take by the unrounded value, and round it after the `take`".to_string(),
+                    );
+                }
+                let message = made_by_rounding(format!(
+                    "rows {n} and {} tie on the sort keys, so {which} not determined",
+                    n.saturating_add(1)
+                ));
+                self.probe("take_ties", "fail", span, message, fixes, tie_sql);
             }
             Some(Ties::Keep) => {
                 rel.block.limit = Some(format!("FETCH FIRST {n} ROWS WITH TIES"));
                 if !deterministic {
-                    self.probe("tie_at_cut", "observe", span, "rows tie at the cut, so more than the requested number are returned (`ties: keep`)".into(), vec![], tie_sql);
+                    self.probe("tie_at_cut", "observe", span, made_by_rounding("rows tie at the cut, so more than the requested number are returned (`ties: keep`)".into()), vec![], tie_sql);
                 }
             }
             Some(Ties::Error) => {
@@ -7233,7 +7728,9 @@ impl<'a> Cx<'a> {
                         "tie_at_cut",
                         "fail",
                         span,
-                        "rows tie at the cut and the program says `ties: error`".into(),
+                        made_by_rounding(
+                            "rows tie at the cut and the program says `ties: error`".into(),
+                        ),
                         vec![],
                         tie_sql,
                     );
@@ -7270,6 +7767,7 @@ impl<'a> Cx<'a> {
                         .map(|s| (s.sql.clone(), s.suffix.clone()))
                         .collect();
                     all.extend(extra.iter().cloned());
+                    compared = all.len();
                     self.probe(
                         "tie_at_cut",
                         "fail",
@@ -7284,6 +7782,7 @@ impl<'a> Cx<'a> {
                 } else if !deterministic {
                     self.probe("tie_at_cut", "observe", span, "rows tie on the sort keys at the cut; the tie-break columns decided which were taken".into(), vec![], tie_sql);
                 }
+                order_keys.extend(extra.iter().cloned());
                 rel.block
                     .order_by
                     .extend(extra.into_iter().map(|(x, suffix)| format!("{x}{suffix}")));
@@ -7292,6 +7791,73 @@ impl<'a> Cx<'a> {
         }
         rel.block.phase = Phase::Limited;
         rel.sort = None;
+        if self.only_keys == Some(span) {
+            for c in &mut rel.cols {
+                if !sorted_by.contains(&c.id) {
+                    c.sql = GONE.to_string();
+                }
+            }
+            // A joined parent's columns are read by its alias.
+            rel.block.navs.clear();
+        }
+        if self.row_more == Some(span) {
+            rel = self.one_row_more(rel, &order_keys, compared, &maybe_float, n);
+        }
+        rel
+    }
+
+    /// The taken rows with one more, and a column that says what that row is
+    /// ([`InAnswer::sql`]). `keys`: the order's (sql, suffix), of which the first
+    /// `compared` say whether two rows tie.
+    fn one_row_more(
+        &mut self,
+        mut rel: Rel,
+        keys: &[(String, String)],
+        compared: usize,
+        maybe_float: &[Near],
+        n: u64,
+    ) -> Rel {
+        let names = out_names(&rel.cols);
+        let mut items = vec![proj(&rel.cols, &names)];
+        items.extend(
+            keys.iter()
+                .enumerate()
+                .map(|(i, k)| format!("{} AS pipette_k{i}", k.0)),
+        );
+        rel.block.limit = Some(format!("LIMIT {}", n.saturating_add(1)));
+        let taken = rel.block.render(&items.join(", "), " ");
+        let order: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| format!("pipette_k{i}{}", k.1))
+            .collect();
+        let compared: Vec<String> = (0..compared).map(|i| format!("pipette_k{i}")).collect();
+        let (tie, exact) = tie_tests(&compared, maybe_float);
+        let alias = qi(&self.alias("t"));
+        rel.block = Block::new(format!(
+            "(SELECT q.*, ROW_NUMBER() OVER w AS pipette_rn, ({tie}) AS pipette_same, ({exact}) AS pipette_exact FROM ({taken}) q WINDOW w AS (ORDER BY {})) AS {alias}",
+            order.join(", ")
+        ));
+        rel.block.order_by = vec![format!("{alias}.pipette_rn")];
+        rel.block.phase = Phase::Sorted;
+        for (c, n) in rel.cols.iter_mut().zip(names) {
+            c.sql = format!("{alias}.{}", qi(&n));
+        }
+        let id = self.col_id();
+        self.more_col = Some(id);
+        rel.cols.push(Col {
+            id,
+            qual: None,
+            name: "pipette_more".to_string(),
+            sql: format!("(CASE WHEN {alias}.pipette_rn <= {n} THEN 0 WHEN {alias}.pipette_exact THEN 2 WHEN {alias}.pipette_same THEN 3 ELSE 1 END)"),
+            ty: Type::Int,
+            nullable: false,
+            origin: None,
+            ranges: BTreeSet::new(),
+            values: None,
+            json_composite: None,
+            json_mixed: None,
+        });
         rel
     }
 
@@ -7335,6 +7901,7 @@ impl<'a> Cx<'a> {
             let mut ctx = Ctx::row("make the comparison unknown");
             let errs_before = self.diags.len();
             let atoms_mark = self.atoms.len();
+            let made = self.mark();
             let c = self.hosting(&rel, |cx| cx.expr(&rel, &k.expr, &mut ctx));
             keys_agg |= self.atoms[atoms_mark..].contains(&Atom::Agg);
             self.take_joins(&mut rel.block);
@@ -7476,6 +8043,7 @@ impl<'a> Cx<'a> {
             }
             group_by.push(paren(&c, 4));
             let id = self.col_id();
+            self.note_made(id, &k.expr, made);
             if c.span != DaySpan::None {
                 self.day_spans.insert(id, c.span);
             }
@@ -7563,6 +8131,7 @@ impl<'a> Cx<'a> {
         for (name, e) in aggs {
             let before = self.diags.len();
             let mark = self.reads.len();
+            let made = self.mark();
             self.percent_fraction(name, e, &rel);
             let fraction = self.fraction(e, &rel);
             let pending = self.where_probes.len();
@@ -7586,6 +8155,7 @@ impl<'a> Cx<'a> {
             if fraction {
                 self.fraction_cols.insert(id);
             }
+            self.note_made(id, e, made);
             for w in &mut self.where_probes[pending..] {
                 w.col = Some((id, name.name.clone()));
             }
@@ -9738,6 +10308,11 @@ impl<'a> Cx<'a> {
         // under the same span: the outermost expression, compiled last, is the
         // one recorded.
         self.span_types.insert(e.span, c.ty);
+        if (c.ty == Type::Unknown && !c.is_null_lit)
+            || self.column_of(rel, &c).is_some_and(|x| !x.deterministic)
+        {
+            self.loose_reads += 1;
+        }
         // `doc ->> 'k'`: the path is its own value, not `doc`.
         if let ExprKind::Call { name, .. } = &e.kind {
             if name.name == "->" || name.name == "->>" {
@@ -13646,7 +14221,9 @@ impl<'a> Cx<'a> {
         );
         out.has_agg = true;
         if let Some(a) = &a {
-            self.real_agg |= self.single(rel, a);
+            let real = self.single(rel, a);
+            self.real_agg |= real;
+            self.real_sum |= real && !picks(f);
             if matches!(f, "min" | "max") {
                 out.span = a.span;
             }

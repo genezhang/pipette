@@ -37,8 +37,9 @@ SQL, relational algebra).
   larger operator vocabulary costs no human learning time, so each recurring pattern can carry a
   native physical implementation, with its SQL expansion as the reference semantics and the test
   oracle (§6.6).
-- **Silent defaults become required arguments, and a choice that mattered is reported.** Ties,
-  `LIMIT` without an order, window frames and outer-join preservation are stated in the program.
+- **Silent defaults become required arguments, and a choice that mattered is reported.**
+  `LIMIT` without an order, window frames and outer-join preservation are stated in the program,
+  and so is what a tie does, where rows really tie.
   Nulls, ties and fan-out are also *observed* at run time: the result says when one of them
   changed the answer on this data (§5.4, §8.1).
 - **A feedback channel designed for an agent loop:** structured diagnostics with candidate
@@ -141,9 +142,10 @@ implementation never changes results (G1); it is kept only if it measurably beat
 - **P3. Every stage has a known schema.** Any pipeline prefix can be run and inspected.
 - **P4. Say the intent, not the mechanism.** "Customers with no orders", not
   `LEFT JOIN … WHERE o.id IS NULL`.
-- **P5. A silent default that changes the answer becomes a required argument** (ties, window
-  frame, ordering of a limit). A required argument does not give the model information the
-  question lacked, so it is paired with P12.
+- **P5. A silent default that changes the answer becomes a required argument** (window
+  frame, ordering of a limit). Where the data can show cheaply that it changes nothing, it is
+  required only when it does (ties, T1). A required argument does not give the model
+  information the question lacked, so it is paired with P12.
 - **P6. Position, not reservation.** Structural words are recognized by position, and any
   identifier that collides with one is written quoted (§7.1). No name is unusable.
 - **P7. One definition mechanism.** The standard library and each database's domain definitions
@@ -357,8 +359,10 @@ Notes:
     input. When `explain` puts the probe over the caller's budget, N1 falls back to the static
     rule: an unhandled site is an error before running. How often that happens is OQ1.
 - **`take` rule (T1).** `take n` without a preceding `sort` is an error; write `take any n` to
-  ask for an arbitrary n. With a sort, a tie policy is required:
-  `take 5 by revenue desc ties: keep | break(<cols>) | error`. `keep` is `WITH TIES`;
+  ask for an arbitrary n. With a sort, a tie policy can be stated:
+  `take 5 by revenue desc ties: keep | break(<cols>) | error`. With none, the answer is withheld
+  when rows n and n+1 tie and any column but the sort keys is read or returned afterwards
+  (`default_settings.md`, §3); where no check can run, the policy is required. `keep` is `WITH TIES`;
   `break` is a tie-break and is accepted only when the sort keys plus `<cols>` contain a key of
   the relation (§5.6), since otherwise it is not deterministic; `error` fails if rows n and n+1
   tie. Under `keep` and `break`, the result's `observations` say whether a tie occurred at the
@@ -568,7 +572,7 @@ pred active_customer on customer
   expands   has(orders | filter placed_at in last(90d))
 ```
 
-- **`ties` has no default** (P5). `ROW_NUMBER` vs `RANK` is F2 in one word. The expansion uses
+- **`ties` has no default here** (P5; `take` asks only when rows tie, T1). `ROW_NUMBER` vs `RANK` is F2 in one word. The expansion uses
   `RANK` so ties are *visible*, then `expect` turns the unwanted case into a loud failure.
   `first` is deliberately not an option: it is nondeterministic. `break(cols)` expands to
   `row_number()` ordered by `by` then `cols`, and is accepted only when `key`, `by` and `cols`
@@ -1363,7 +1367,7 @@ data checks in one read-only snapshot, and catalog introspection from a live ser
 |---|---|---|---|
 | Null rule (N1, D1) | An unacknowledged nullable operand fails when nulls reached it | Checked on the data by a probe; an inner `join` over a nullable link reports the rows it drops as an observation instead of failing | An inner join already says unmatched rows go; the failing form cost a repair turn on most joins and caught nothing |
 | Nulls in a sort | Policy required | Nulls sort last in both directions unless `nulls: first` | SQL's default put a row with no value first in a descending `take` |
-| Ties (T1) | `ties:` always required on `take` | May be omitted when the keys identify a row; a tie-break that is not provably unique is checked on the data | Removes the most common rejection without losing the guarantee |
+| Ties (T1) | `ties:` always required on `take` | May be omitted: the answer is withheld where rows really tie and it could show, and the rule is required where no check can run; a tie-break that is not provably unique is checked on the data | Removes the most common rejection without losing the guarantee |
 | Relationship names | From the catalog | Also: in a `join`, a table name is accepted when exactly one relationship leads to it; a self-reference's inverse is named `<table>_by_<fk>` | Models reach for the table name; accepting it everywhere produced silent wrong answers, so it is limited to `join` |
 | `scalar(T)`, `x in (T)` | Unspecified | Read the whole table, as SQL does; `has` / `lacks` and per-row aggregates read related rows | A bare table name correlating silently returned one row's answer for all |
 | Sub-pipeline scope | Unspecified | A bare column is the inner row; the outer row must be qualified; comparing a column with itself is an error | The first review found bare names binding to the outer row |

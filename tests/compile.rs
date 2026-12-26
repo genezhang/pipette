@@ -239,7 +239,16 @@ fn count_of_an_outer_joined_entity_counts_its_key() {
 #[test]
 fn take_needs_an_order_and_a_tie_policy() {
     assert_eq!(errors("orders | take 3"), ["take_unordered"]);
-    assert_eq!(errors("orders | take 3 by total desc"), ["take_ties"]);
+    // Nothing said about ties: the data decides (`tests/ties.rs`), except where no
+    // check can run.
+    assert_eq!(
+        probe_kinds("orders | take 3 by total desc"),
+        [("take_ties".to_string(), "fail".to_string())]
+    );
+    assert_eq!(
+        errors("orders | filter id in (orders | take 3 by total desc | keep id)"),
+        ["take_ties"]
+    );
     // Tie-break columns that do not provably identify a row: the data decides.
     let out = compile(
         "orders | take 3 by total desc ties: break(status)",
