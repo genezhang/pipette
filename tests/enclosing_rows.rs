@@ -405,6 +405,8 @@ fn an_aggregate_that_reads_only_the_enclosing_row_is_refused() {
         "orders | derive k = scalar(rates as r | group : n = count() where has(orders as o | filter o.customer_id = orders.customer_id and o.id != orders.id)) | keep k",
         "orders as v | derive k = scalar(rates as r | group : n = count() where v.customer_id in (customer | filter region = 'n' | keep id)) | keep k",
         "orders as q | derive k = scalar(rates as r | group : n = count() where q.customer_id in (customer | filter region = 'n' | keep id)) | keep k",
+        // `q` is also what the generated SQL calls the list beside that filter.
+        "orders as q | derive k = scalar(rates as r | group : n = count() where 'n' in (customer | filter customer.id = q.customer_id | keep region)) | keep k",
     ] {
         assert_eq!(firm_error(p).kind, "outer_aggregate", "{p}");
     }
@@ -494,6 +496,12 @@ fn a_value_no_row_holds_stays_an_error_where_less_found_means_more_answered() {
         "customer | filter (max(orders.total where status in ('paid', 'shipped')) ?? 1000) > 60 | keep id",
         "customer | derive x = count(orders where status in ('paid', 'shipped')) > 0 | keep id, x",
         "customer | filter bool_and(orders.total > 60 where status in ('paid', 'shipped')) | keep id",
+        // The rows of a binding, used where the missing ones show.
+        "let paid = orders | filter status in ('paid', 'shipped')\npaid | join keep_right customer | filter paid.id is null | keep customer.id",
+        "let paid = orders | filter status in ('paid', 'shipped')\ncustomer | join keep_left paid as p on p.customer_id = customer.id expect one_to_many | filter p.id is null | keep customer.id",
+        "let paid = orders | filter status in ('paid', 'shipped')\ncustomer | filter lacks(paid as p | filter p.customer_id = customer.id) | keep id",
+        "let paid = orders | filter status in ('paid', 'shipped')\ncustomer | filter id not in (paid | keep customer_id) | keep id",
+        "let paid = orders | filter status in ('paid', 'shipped')\nlet big = paid | filter total > 60\ncustomer | filter id not in (big | keep customer_id) | keep id",
         "customer | take 1 by count(orders where status in ('paid', 'shipped')), id | keep id",
         "orders | filter status in ('paid', 'shipped') | join keep_right customer | filter orders.id is null | keep customer.id",
         "customer | derive x = case when count(orders where status in ('paid', 'shipped')) > 0 then 1 else 0 end | keep id, x",
@@ -508,6 +516,7 @@ fn a_value_no_row_holds_stays_an_error_where_less_found_means_more_answered() {
         "customer | derive n = count(orders where status in ('paid', 'shipped')) | keep id, n",
         "customer | join (orders | filter status in ('paid', 'shipped')) via orders | keep customer.id, orders.id",
         "customer | filter 1 < count(orders where status in ('paid', 'shipped')) | keep id",
+        "let paid = orders | filter status in ('paid', 'shipped')\ncustomer | filter id in (paid | keep customer_id) | keep id",
         "customer | filter id in (orders | filter status in ('paid', 'shipped') | keep customer_id) | keep id",
         "customer | derive n = scalar(orders as o | filter o.customer_id = customer.id and status in ('paid', 'shipped') | group : n = count()) | keep id, n",
     ] {
@@ -594,6 +603,62 @@ fn a_renamed_rows_old_name_is_refused_where_it_is_also_its_own_relationship() {
         ),
     ] {
         assert_eq!(firm_sql(old), firm_sql(new));
+    }
+}
+
+#[test]
+fn a_renamed_rows_old_name_works_in_every_stage() {
+    for stages in [
+        "keep o.id, o.total | filter total > 60",
+        "keep o.id, o.total as t | filter t > 60",
+        "keep except o.total | filter id > 3",
+        "take 1 by o.total desc ties: break(o.id) | filter total > 60",
+        "sort o.total desc, o.id | take 1 | filter total > 60",
+        "expect unique(o.id) | filter total > 60",
+        "group status : n = count(o) | filter n > 0",
+        "group status : n = count(o) + 1 | filter n > 0",
+        "group o.status : n = sum(o.total) | filter n > 0",
+        "derive t = o.total * 2 | filter t > 60",
+        "join items on items.order_id = o.id | filter items.qty > 2",
+        "filter o.total is not null and o.total != 60",
+    ] {
+        let own = format!("customer | filter has(orders as o | {stages}) | keep id");
+        let old = own.replace("o.", "orders.").replace("(o)", "(orders)");
+        assert_ne!(own, old);
+        let old_out = firm(&old);
+        assert_eq!(firm_sql(&own), firm_sql(&old), "{stages}");
+        let kinds = |o: &Output| {
+            o.diagnostics
+                .iter()
+                .map(|d| d.kind.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&firm(&own)), kinds(&old_out), "{stages}");
+    }
+    // A test for null under the old name is one for the same column.
+    let null_sites = |c: &str| {
+        let out = firm(&format!("orders | filter has(customer as c | filter {c}.rep_id is not null and c.rep_id != 3) | keep id"));
+        out.diagnostics
+            .iter()
+            .filter(|d| d.kind == "null_site")
+            .count()
+    };
+    assert_eq!((null_sites("c"), null_sites("customer")), (0, 0));
+    // Rows joined later under the old name are the ones it names.
+    let s = firm_sql("customer | filter has(orders as o | join orders on orders.id = o.id expect one_to_one | filter orders.total > 60) | keep id");
+    assert!(!s.contains("o.total"), "{s}");
+}
+
+#[test]
+fn a_renamed_rows_old_name_does_not_change_its_meaning() {
+    // The boss's own salary was left out: not the boss's boss's instead.
+    for p in [
+        "staff | filter has(boss as m | keep id, boss_id | filter boss.name = 'n') | keep id",
+        "staff | filter has(boss as m | keep except name | filter boss.name = 'n') | keep id",
+    ] {
+        let d = firm_error(p);
+        assert_eq!(d.kind, "ambiguous_row", "{p}: {d:#?}");
+        assert_eq!(d.candidates, ["m.boss.name"], "{p}");
     }
 }
 

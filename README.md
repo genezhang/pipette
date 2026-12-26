@@ -102,7 +102,8 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   `count` or `max` on the greater side (`count(... where ...) > 1`): `count(...) = 0`,
   `count(...) < 3`, `min(...) > 5` and `count(orders) - count(... where ...) > 0` may pass
   because of what was not found. (A value given a name first and tested later, as in
-  `derive n = count(... where ...) | filter n = 0`, is not followed: that is the warning.) The error's fix compares without the
+  `derive n = count(... where ...) | filter n = 0`, is not followed: that is the warning; the rows of a `let` are: `lacks(paid | ...)` checks the filters
+  in `let paid = ...`.) The error's fix compares without the
   list, naming the value and the comparison as the program wrote them
   (`cast(customer.status as text) = 'returned'`, `!=`, the whole list of an `in` or
   `not in`): a cast is not checked against the list,

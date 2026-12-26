@@ -391,6 +391,8 @@ fn compile_program(
         lacked: Vec::new(),
         fraction_cols: HashSet::new(),
         chasm_lets: HashMap::new(),
+        noted: Vec::new(),
+        let_noted: HashMap::new(),
         last_chasm: None,
         bare_groups: Vec::new(),
         group_row_aggs: 0,
@@ -410,7 +412,10 @@ fn compile_program(
         }
         cx.last_chasm = None;
         cx.ctx_name = name.clone();
+        cx.noted.clear();
         let rel = cx.pipeline(&l.pipeline, None);
+        cx.let_noted
+            .insert(name.clone(), std::mem::take(&mut cx.noted));
         cx.ctx_name = String::new();
         if let Some(j) = cx.last_chasm.take() {
             cx.chasm_lets.insert(name.clone(), j);
@@ -1454,6 +1459,10 @@ struct Cx<'a> {
     /// Bindings whose rows are the unreduced pairs of a `many_to_many` join:
     /// the join's text.
     chasm_lets: HashMap<String, String>,
+    /// The unlisted values only mentioned so far (see [`Cx::ground`]): the note, and
+    /// the error it is where rows left out show; and those of each binding.
+    noted: Vec<(Diagnostic, Diagnostic)>,
+    let_noted: HashMap<String, Vec<(Diagnostic, Diagnostic)>>,
     /// The unreduced `many_to_many` join at the end of the last pipeline.
     last_chasm: Option<String>,
     /// Key sets of `group`s with no aggregates (or `distinct`s): the rows are one
@@ -2086,6 +2095,39 @@ fn paths_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Vec<Ident>)) {
     }
 }
 
+/// The relation name of every `count(<name>)` in an expression.
+fn counted_rows_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Ident)) {
+    match &mut e.kind {
+        ExprKind::Agg {
+            func,
+            arg: Some(AggArg::Expr(x)),
+            ..
+        } if func.name == "count" => {
+            if let ExprKind::Path(p) = &mut x.kind {
+                if let [n] = p.as_mut_slice() {
+                    f(n);
+                }
+            }
+        }
+        ExprKind::Not(x) | ExprKind::Neg(x) => counted_rows_mut(x, f),
+        ExprKind::Binary(_, a, b) => {
+            counted_rows_mut(a, f);
+            counted_rows_mut(b, f);
+        }
+        ExprKind::Call { args, .. } => args.iter_mut().for_each(|x| counted_rows_mut(x, f)),
+        ExprKind::Case { arms, otherwise } => {
+            for (c, v) in arms {
+                counted_rows_mut(c, f);
+                counted_rows_mut(v, f);
+            }
+            if let Some(o) = otherwise {
+                counted_rows_mut(o, f);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The dotted paths an expression reads on its own row (not inside a
 /// sub-pipeline, an aggregate or a window, which have rows of their own).
 fn nav_paths<'e>(e: &'e Expr, out: &mut Vec<&'e [Ident]>) {
@@ -2237,6 +2279,8 @@ fn names_read(sql: &str) -> BTreeSet<String> {
     let p = sql_pieces(sql);
     // Every parenthesis: its parent, whether it is a sub-query, its rows' names.
     let mut groups: Vec<(usize, bool, BTreeSet<String>)> = vec![(0, false, BTreeSet::new())];
+    // A sub-query in a `FROM` sees no row beside it, itself included, unless `LATERAL`.
+    let mut apart: BTreeSet<usize> = BTreeSet::new();
     let mut at = 0;
     let mut reads: Vec<(usize, String)> = Vec::new();
     // Until a clause ends it, a comma in a `FROM` starts another item.
@@ -2246,8 +2290,15 @@ fn names_read(sql: &str) -> BTreeSet<String> {
         match x {
             Piece::Open => {
                 let query = word(i + 1, "SELECT") || word(i + 1, "WITH");
+                let item = i > 0
+                    && (word(i - 1, "FROM")
+                        || word(i - 1, "JOIN")
+                        || p[i - 1] == Piece::Comma && from.contains(&at));
                 groups.push((at, query, BTreeSet::new()));
                 at = groups.len() - 1;
+                if query && item {
+                    apart.insert(at);
+                }
             }
             Piece::Close => at = groups[at].0,
             Piece::Comma if from.contains(&at) => {
@@ -2282,7 +2333,11 @@ fn names_read(sql: &str) -> BTreeSet<String> {
             if groups[at].2.contains(&name) {
                 return None;
             }
+            let skip = apart.contains(&at);
             at = groups[at].0;
+            if skip {
+                at = groups[at].0;
+            }
         }
         Some(name)
     };
@@ -4139,6 +4194,16 @@ impl<'a> Cx<'a> {
     fn instantiate(&mut self, name: &str, qual: &str) -> Rel {
         self.let_uses
             .push((self.ctx_name.clone(), name.to_string()));
+        // An unlisted value in the binding, where what its rows leave out shows
+        // (`lacks(paid | ...)`, `join keep_left paid`).
+        for (note, d) in self.let_noted.get(name).cloned().unwrap_or_default() {
+            if self.denied > 0 {
+                self.diags.retain(|x| *x != note);
+                self.err(d);
+            } else {
+                self.noted.push((note, d));
+            }
+        }
         let mut r = self.lets[name].clone();
         // What a binding's last `keep` dropped lived in its own block, not here.
         r.hidden.clear();
@@ -6082,7 +6147,86 @@ impl<'a> Cx<'a> {
         rel
     }
 
+    /// The stage with the old name of a renamed row (`orders` in `orders as o`)
+    /// replaced by the row's own, wherever this row is read; where it has two
+    /// readings it stays, for the error that says so.
+    fn own_names(&self, rel: &Rel, st: &Stage) -> Option<Stage> {
+        rel.ents.iter().find(|e| e.was.is_some())?;
+        let own = |p: &mut Vec<Ident>| {
+            if let Some(Ok(named)) = self.old_name(rel, p) {
+                *p = named;
+            }
+        };
+        let mut st = st.clone();
+        match &mut st.kind {
+            StageKind::Distinct => {}
+            StageKind::Filter(x) => paths_mut(x, &mut { own }),
+            StageKind::Derive(items) => {
+                items
+                    .iter_mut()
+                    .for_each(|(_, x)| paths_mut(x, &mut { own }));
+            }
+            StageKind::Keep { items, .. } => {
+                for it in items {
+                    match &mut it.expr {
+                        Some(x) => paths_mut(x, &mut { own }),
+                        None => own(&mut it.path),
+                    }
+                }
+            }
+            StageKind::Group { keys, aggs } => {
+                keys.iter_mut()
+                    .for_each(|k| paths_mut(&mut k.expr, &mut { own }));
+                // `group status : n = count(orders)`: this pipeline's own rows.
+                for (_, x) in aggs {
+                    counted_rows_mut(x, &mut |n| {
+                        let ent = rel.ents.iter().find(|e| e.was.as_ref() == Some(&n.name));
+                        let Some(e) = ent.filter(|e| {
+                            self.cat.relationship(&e.table, &n.name).is_none()
+                                && !rel.ents.iter().any(|e| e.qual == n.name)
+                                && !rel.cols.iter().any(|c| c.name == n.name)
+                        }) else {
+                            return;
+                        };
+                        n.name = e.qual.clone();
+                    });
+                }
+            }
+            StageKind::Join(j) => {
+                // (The joined rows' own name comes first.)
+                let right = match (&j.right.alias, &j.right.kind) {
+                    (Some(a), _) => Some(&a.name),
+                    (None, SourceKind::Path(p)) => p.last().map(|n| &n.name),
+                    _ => None,
+                };
+                if let Some(on) = &mut j.on {
+                    paths_mut(on, &mut |p| {
+                        if Some(&p[0].name) != right {
+                            own(p);
+                        }
+                    });
+                }
+            }
+            StageKind::Sort(keys) => {
+                keys.iter_mut()
+                    .for_each(|k| paths_mut(&mut k.expr, &mut { own }));
+            }
+            StageKind::Take(t) => {
+                t.by.iter_mut()
+                    .for_each(|k| paths_mut(&mut k.expr, &mut { own }));
+                if let Some(Ties::Break(cols)) = &mut t.ties {
+                    cols.iter_mut().for_each(|(p, _)| own(p));
+                }
+            }
+            StageKind::Expect(Expect::Unique(cols)) => cols.iter_mut().for_each(own),
+            StageKind::Expect(Expect::NotEmpty) => {}
+        }
+        Some(st)
+    }
+
     fn stage(&mut self, rel: Rel, st: &Stage) -> Rel {
+        let named = self.own_names(&rel, st);
+        let st = named.as_ref().unwrap_or(st);
         let top = self.answer && self.depth == 0;
         if top {
             if matches!(
@@ -8599,17 +8743,14 @@ impl<'a> Cx<'a> {
                 "!=" => got.is_empty(),
                 _ => false,
             };
-        if harmless && !spelled_like(got, values) {
-            self.err(
-                Diagnostic::warning(
-                    "unknown_value",
-                    span,
-                    format!("'{got}' is not one of this column's known values: that part of the condition changes nothing"),
-                )
-                .candidates(nearest(got, values)),
-            );
-            return;
-        }
+        let note = (harmless && !spelled_like(got, values)).then(|| {
+            Diagnostic::warning(
+                "unknown_value",
+                span,
+                format!("'{got}' is not one of this column's known values: that part of the condition changes nothing"),
+            )
+            .candidates(nearest(got, values))
+        });
         // Another column may list it: the literal was looked up in the wrong one.
         let here = match (&col.base, &col.json_at) {
             (Some((t, c)), _) => Some(format!("{t}.{c}")),
@@ -8676,7 +8817,11 @@ impl<'a> Cx<'a> {
         )
         .candidates(nearest(got, values))
         .fix_strings(vec![fix]);
-        self.err(d);
+        let Some(note) = note else {
+            return self.err(d);
+        };
+        self.err(note.clone());
+        self.noted.push((note, d));
     }
 
     /// The parts of an `or` that test one column (`x is null or x = 'a' or x in
@@ -11163,27 +11308,47 @@ impl<'a> Cx<'a> {
             return None;
         }
         // One value, or many rows or their values.
-        let kind = |p: &[Ident]| match self.resolve_named(rel, p) {
+        let hops = |p: &[Ident]| match self.resolve_named(rel, p) {
             RelPath::Found { hops, .. } => Some(hops.iter().all(|h| h.to_one)),
             _ => None,
         };
         let mut own = path.to_vec();
         own[0].name = rel.ents[i].qual.clone();
-        let as_row = match path {
-            [_, n] if ent_col(rel, i, &n.name).is_some() => Some(true),
-            _ => kind(&own),
-        };
+        let column = |n: &str| ent_col(rel, i, n).is_some();
+        match rel.ents.iter().position(|e| &e.qual == first) {
+            // `manager.manager as m`: the row on the way has the name too.
+            Some(k) if k < i => {
+                let known = hops(&own).is_some() || path.len() == 2 && column(&path[1].name);
+                return known.then(|| Err(vec![path_text(&own)]));
+            }
+            // A row joined later under that name.
+            Some(_) => return None,
+            None => {}
+        }
+        // (`manager.doc.level`: a key of a json column.)
+        let kind = |p: &[Ident]| hops(p).or_else(|| self.json_readable(rel, p).then_some(true));
         let mut further = own[..1].to_vec();
         further.extend(path.iter().cloned());
-        let beyond = self.cat.relationship(&rel.ents[i].table, first);
+        let table = &rel.ents[i].table;
+        let beyond = self.cat.relationship(table, first);
         let beyond = beyond.and_then(|_| kind(&further));
-        // (`manager.manager as m`: the row on the way has the name too.)
-        let on_the_way = rel.ents.iter().any(|e| &e.qual == first);
+        let as_row = match path {
+            [_, n] if column(&n.name) => Some(true),
+            _ => kind(&own),
+        };
+        // `has(manager as m | keep id, manager_id | filter manager.salary > 5)`: a
+        // column of the row a stage left out, not only the manager's manager's.
+        let dropped = as_row.is_none()
+            && path.len() == 2
+            && self
+                .cat
+                .table(table)
+                .is_some_and(|t| t.column(&path[1].name).is_some());
         match (as_row, beyond) {
-            (Some(_), _) if on_the_way => Some(Err(vec![path_text(&own)])),
             // `reports.salary` of `reports as r`: the reports of `r` have many.
             (Some(true), Some(false)) | (Some(_), None) => Some(Ok(own)),
             (Some(_), Some(_)) => Some(Err(vec![path_text(&own), path_text(&further)])),
+            (None, Some(_)) if dropped => Some(Err(vec![path_text(&further)])),
             (None, _) => None,
         }
     }
