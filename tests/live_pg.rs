@@ -3949,3 +3949,115 @@ fn a_tie_check_past_its_limit_asks_for_a_rule() {
     let out = live.run("big | take 1 by name desc | group : m = max(id)");
     assert_eq!(rows(&out), [["99999"]], "{out:#?}");
 }
+
+#[test]
+fn tied_rows_that_do_not_look_alike_are_not_settled() {
+    let Some(live) = Live::new("lookalike", 1) else {
+        return;
+    };
+    // Equal in order, not in what they say: which one is taken shows.
+    live.exec(
+        "CREATE TABLE m (id int PRIMARY KEY, iv interval NOT NULL, n numeric NOT NULL, f float8 NOT NULL, j jsonb NOT NULL, d date NOT NULL); \
+         INSERT INTO m VALUES (1, '30 days', 1.0, 0, '1.0', '2025-01-01'), (2, '1 mon', 1.00, '-0', '1.00', '2025-01-01')",
+    );
+    for src in [
+        "m | take 1 by iv desc | derive d2 = date '2025-01-31' + iv | keep d2",
+        "m | take 1 by n desc | derive t = cast(n as text) | keep t",
+        "m | take 1 by f desc | derive t = cast(f as text) | keep t",
+        "m | take 1 by n desc | derive t = 'n: ' || cast(n as text) | keep t",
+    ] {
+        let out = live.run_read(src);
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
+    }
+    // The same number or day, returned or computed with.
+    for src in [
+        "m | take 1 by n desc | keep n",
+        "m | take 1 by n desc | derive x = n * 2 | keep x",
+        "m | take 1 by d desc | derive t = cast(d as text) | keep t",
+    ] {
+        let out = live.run_read(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        assert!(out.observations.is_empty(), "{src}: {out:#?}");
+    }
+}
+
+#[test]
+fn float_sums_that_differ_by_their_rounding_error_tie() {
+    let Some(live) = Live::new("floatties", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE fl (id int PRIMARY KEY, k text NOT NULL, v float8 NOT NULL, big float8 NOT NULL, r real NOT NULL); \
+         INSERT INTO fl VALUES (1, 'A', 0.1, 1234567890.1, 1000000), (2, 'A', 0.2, 0, 0), (3, 'A', 0.3, 0, 0), \
+           (4, 'B', 0.3, 1234567890.2, 1000001), (5, 'B', 0.2, 0, 0), (6, 'B', 0.1, 0, 0), \
+           (7, 'C', 'Infinity', 5, 5), (8, 'D', 'NaN', 5, 5)",
+    );
+    let small = "fl | filter k in ('A', 'B') | group k : s = sum(v)";
+    for rest in [
+        "take 1 by s desc | keep k",
+        "take 1 by s desc ties: error | keep k",
+        // A stage follows: a check of its own.
+        "take 1 by s desc | group : m = max(k)",
+        "take 1 by s desc ties: error | group : m = max(k)",
+    ] {
+        let out = live.run_read(&format!("{small} | {rest}"));
+        let kind = if rest.contains("error") {
+            "tie_at_cut"
+        } else {
+            "take_ties"
+        };
+        assert_eq!(failed_kinds(&out), [kind], "{rest}: {out:#?}");
+        assert!(
+            out.failures[0].message.contains("floating-point"),
+            "{rest}: {out:#?}"
+        );
+    }
+    // What the message suggests finds both.
+    let out = live.run_read(&format!(
+        "{small} | take 1 by round(s, 6) desc ties: keep | keep k | sort k"
+    ));
+    assert_eq!(rows(&out), [["A"], ["B"]], "{out:#?}");
+    // Values that differ by more, infinite and undefined ones do not tie.
+    for (src, want) in [
+        ("fl | take 1 by big desc | keep k", "B"),
+        ("fl | take 1 by r desc | keep k", "B"),
+        (
+            "fl | filter k in ('B', 'C') | take 1 by v desc | keep k",
+            "C",
+        ),
+        (
+            "fl | filter k in ('C', 'D') | take 1 by v desc | keep k",
+            "D",
+        ),
+        (
+            "fl | filter k in ('C', 'D') | take 1 by v desc | group : m = max(k)",
+            "D",
+        ),
+    ] {
+        let out = live.run_read(src);
+        assert_eq!(rows(&out), [[want]], "{src}: {out:#?}");
+    }
+}
+
+#[test]
+fn a_comparison_program_with_a_tie_of_its_own_does_not_pass_by_luck() {
+    let Some(live) = Live::new("lucktie", 1) else {
+        return;
+    };
+    // The sale later on the last day ties for the top once its day counts whole.
+    let set = |first: i32, second: i32| {
+        live.exec(&format!(
+            "DROP TABLE IF EXISTS ev; CREATE TABLE ev (id int PRIMARY KEY, at timestamp NOT NULL, amt numeric NOT NULL); \
+             INSERT INTO ev SELECT * FROM (VALUES (1, timestamp '2025-01-10 10:00', 50), (2, '2025-01-31 15:00', 50)) v(id, at, amt) \
+             ORDER BY id = {first} DESC, id = {second} DESC"
+        ));
+    };
+    for (a, b) in [(1, 2), (2, 1)] {
+        set(a, b);
+        for ties in ["", " ties: error"] {
+            let src = format!("ev | filter at <= date_trunc('month', date '2025-01-15') + 1mo - 1d | take 1 by amt desc{ties} | keep id");
+            let out = live.run_read(&src);
+            assert_eq!(failed_kinds(&out), ["partial_day"], "{src} {a}: {out:#?}");
+        }
+    }
+}

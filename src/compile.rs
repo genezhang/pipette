@@ -95,7 +95,8 @@ pub struct InAnswer {
     pub rows: u64,
     /// The program's query with one row more, and a last column that is 0 on
     /// the rows taken and, on the row more, 2 where it ties with the last of
-    /// them and 1 where it does not. Absent for `ties: keep`: the program's own
+    /// them, 3 where it does but for the rounding error of floating-point
+    /// numbers, and 1 where it does not. Absent for `ties: keep`: the program's own
     /// query then returns more than `rows` rows when, and only when, rows tie.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sql: Option<String>,
@@ -197,6 +198,91 @@ const TIE_RULES: [&str; 3] = [
     "`ties: break(<columns>)` orders tied rows by columns that identify a row",
     "`ties: error` fails if there is a tie at the cut",
 ];
+
+/// What values that are equal in order say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Alike {
+    /// The same: whole numbers, text, days and times.
+    Same,
+    /// The same number, but not always the same text (1.0 and 1.00, 0 and -0).
+    Number,
+    /// Not always the same: `30 days` and `1 mon` are equal in order, and lead
+    /// to different days. So are types the compiler does not know (`citext`).
+    No,
+}
+
+fn alike(ty: Type) -> Alike {
+    match ty {
+        Type::Int | Type::Text | Type::Bool | Type::Timestamp | Type::Date | Type::Time => {
+            Alike::Same
+        }
+        Type::Num => Alike::Number,
+        Type::Interval | Type::Json | Type::Unknown => Alike::No,
+    }
+}
+
+/// Whether a query may turn a number into text (or json), as it is written:
+/// on the safe side, since a text literal can contain any of these too.
+fn numbers_to_text(sql: &str) -> bool {
+    let sql = sql.to_lowercase();
+    [
+        "as text)",
+        "||",
+        "::text",
+        "varchar",
+        "char(",
+        "concat",
+        "format(",
+        "json",
+        "string_agg",
+    ]
+    .iter()
+    .any(|t| sql.contains(t))
+}
+
+/// SQL: whether two values of a sort key tie. `near`: floating-point numbers
+/// that differ only by the rounding error of adding them up do too, since
+/// which of them is larger then depends on the order the rows were added in.
+fn ties_with(a: &str, b: &str, near: bool) -> String {
+    let same = format!("{a} IS NOT DISTINCT FROM {b}");
+    if near {
+        format!("({same} OR {})", nearly(a, b))
+    } else {
+        same
+    }
+}
+
+/// SQL over a window `w`: whether a row ties with the one before it on every
+/// one of `keys`, and whether it does exactly. `maybe_float`: by key, near ones count.
+fn tie_tests(keys: &[String], maybe_float: &[bool]) -> (String, String) {
+    let all = |near: bool| {
+        let tests: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let near = near && maybe_float.get(i).copied().unwrap_or(false);
+                ties_with(k, &format!("LAG({k}) OVER w"), near)
+            })
+            .collect();
+        tests.join(" AND ")
+    };
+    (all(true), all(false))
+}
+
+/// SQL: whether two floating-point numbers differ by no more than rounding error.
+fn nearly(a: &str, b: &str) -> String {
+    let float = |x: &str| format!("CAST(CAST({x} AS text) AS double precision)");
+    let finite = |x: &str| format!("CAST({x} AS text) NOT IN ('NaN', 'Infinity', '-Infinity')");
+    format!(
+        "CASE WHEN pg_typeof({a}) IN ('double precision'::regtype, 'real'::regtype) AND {} AND {} \
+         THEN abs({x} - {y}) <= (CASE WHEN pg_typeof({a}) = 'real'::regtype THEN 5e-7 ELSE 1e-12 END) * greatest(abs({x}), abs({y})) \
+         ELSE FALSE END",
+        finite(a),
+        finite(b),
+        x = float(a),
+        y = float(b),
+    )
+}
 
 /// Stands for a column no longer to be read ([`Form::only_keys`]).
 const GONE: &str = "\"\u{1}\"";
@@ -361,6 +447,9 @@ struct Form {
     row_more: Option<Span>,
     /// The take whose tie-break this compilation reverses.
     reversed_at: Option<Span>,
+    /// Takes that state no rule, or `ties: error`, keep every tied row: a form
+    /// the answer is compared with must not pass by the luck of its own ties.
+    keep_open: bool,
     /// The comparisons with a computed midnight that take in its whole day.
     whole_day: HashSet<Span>,
 }
@@ -415,6 +504,7 @@ fn compile_program(
         more_col: None,
         rounded_cols: HashSet::new(),
         reversed_at: form.reversed_at,
+        keep_open: form.keep_open,
         whole_day: form.whole_day.clone(),
         midnights: Vec::new(),
         real_agg: false,
@@ -577,7 +667,8 @@ fn compile_program(
 
 /// The takes (of `open`: no rule stated, and rows can tie) after which no stage
 /// reads, and the program does not return, anything but their sort keys. Tied
-/// rows are then the same rows, so which are taken cannot show. Each is found by
+/// rows are then the same rows, so which are taken cannot show, unless values
+/// equal in order can say different things ([`Alike`]). Each is found by
 /// compiling the program with every other column's SQL marked: the mark is in
 /// the program's SQL (or a check's) exactly where such a column is used.
 fn takes_without_visible_ties(
@@ -586,17 +677,23 @@ fn takes_without_visible_ties(
     cat: &Catalog,
     opts: &Options,
     form: &Form,
-    open: &[Span],
+    open: &[(Span, Alike)],
 ) -> HashSet<Span> {
-    let all: HashSet<Span> = open.iter().copied().collect();
+    let all: HashSet<Span> = open.iter().map(|(span, _)| *span).collect();
     let same = |span: Span| {
+        let look = open.iter().filter(|(s, _)| *s == span).map(|(_, a)| *a);
+        let look = look.max().unwrap_or(Alike::No);
+        if look == Alike::No {
+            return false;
+        }
         let form = Form {
             settled: Some(all.clone()),
             only_keys: Some(span),
             ..form.clone()
         };
         let out = compile_program(program, src, cat, opts, false, &form);
-        out.sql.is_some_and(|s| !s.contains(GONE))
+        out.sql
+            .is_some_and(|s| !s.contains(GONE) && (look == Alike::Same || !numbers_to_text(&s)))
             && !out.probes.iter().any(|p| p.sql.contains(GONE))
     };
     all.iter().copied().filter(|s| same(*s)).collect()
@@ -810,6 +907,7 @@ fn tie_variant_probe(
     // too: otherwise both versions take the same null rows.
     let form = Form {
         reversed_at: (!rows_out).then_some(span),
+        keep_open: true,
         ..form.clone()
     };
     let var_sql = compile_program(&variant, src, cat, opts, false, &form).sql?;
@@ -946,6 +1044,7 @@ fn midnight_probe(
         }
         let form = Form {
             whole_day,
+            keep_open: true,
             ..base.clone()
         };
         let sql = compile_program(program, src, cat, opts, false, &form).sql?;
@@ -1110,6 +1209,7 @@ struct SortC {
     suffix: String,
     /// A rounded value, as the program names it.
     rounded: Option<String>,
+    ty: Type,
 }
 
 #[derive(Debug, Clone)]
@@ -1512,7 +1612,7 @@ struct Cx<'a> {
     /// whether the tie-break decided the answer (`tie_changes_answer`).
     break_takes: Vec<Span>,
     /// The takes whose rows can tie and that state no rule, wherever they are.
-    open_takes: Vec<Span>,
+    open_takes: Vec<(Span, Alike)>,
     /// Those that need none ([`takes_without_visible_ties`]).
     settled: HashSet<Span>,
     /// [`Form::only_keys`] and [`Form::row_more`].
@@ -1526,6 +1626,8 @@ struct Cx<'a> {
     /// The take whose tie-break is reversed (a `tie_changes_answer` variant):
     /// its nullable break columns put nulls first.
     reversed_at: Option<Span>,
+    /// [`Form::keep_open`].
+    keep_open: bool,
     /// The comparisons compiled to take in the whole day of a computed midnight.
     whole_day: HashSet<Span>,
     midnights: Vec<Midnight>,
@@ -7340,6 +7442,7 @@ impl<'a> Cx<'a> {
                 sql: paren(&c, 4),
                 col: c.col,
                 suffix,
+                ty: c.ty,
                 rounded: rounded.then(|| self.src.get(from..to).unwrap_or("").trim().to_string()),
             });
         }
@@ -7398,6 +7501,12 @@ impl<'a> Cx<'a> {
         let base = rel.block.clone();
         // Do the rows at positions n and n+1 agree on every one of `keys` (sql, order suffix)?
         // The rows after them are not ranked: a top n+1 costs what a top n does.
+        // With no rule stated, or `ties: error`, near floating-point numbers tie.
+        let near = matches!(t.ties, None | Some(Ties::Error));
+        let maybe_float: Vec<bool> = sort
+            .iter()
+            .map(|s| near && matches!(s.ty, Type::Num | Type::Unknown))
+            .collect();
         let tie_sql_of = |keys: &[(String, String)]| {
             let items: Vec<String> = keys
                 .iter()
@@ -7414,9 +7523,9 @@ impl<'a> Cx<'a> {
             let mut top = base.clone();
             top.order_by = order.clone();
             top.limit = Some(format!("LIMIT {m}"));
+            let (tie, exact) = tie_tests(&names, &maybe_float);
             format!(
-                "SELECT COUNT(*) AS k FROM (SELECT 1 FROM (SELECT {names}, ROW_NUMBER() OVER (ORDER BY {order}) AS rn FROM ({inner}) q) r WHERE rn IN ({n}, {m}) GROUP BY {names} HAVING COUNT(*) = 2) x",
-                names = names.join(", "),
+                "SELECT COUNT(*) AS k, NULLIF(COUNT(*) FILTER (WHERE NOT exact), 0) AS n FROM (SELECT ROW_NUMBER() OVER w AS rn, ({tie}) AS tie, ({exact}) AS exact FROM ({inner}) q WINDOW w AS (ORDER BY {order})) r WHERE rn = {m} AND tie",
                 order = order.join(", "),
                 inner = top.render(&items.join(", "), " "),
             )
@@ -7437,13 +7546,19 @@ impl<'a> Cx<'a> {
             }
             None => message,
         };
+        let look = sort.iter().map(|s| alike(s.ty)).max().unwrap_or(Alike::No);
         match &t.ties {
+            None | Some(Ties::Error)
+                if self.keep_open && !deterministic && !self.settled.contains(&span) =>
+            {
+                rel.block.limit = Some(format!("FETCH FIRST {n} ROWS WITH TIES"));
+            }
             None if deterministic || self.settled.contains(&span) => {
                 rel.block.limit = Some(format!("LIMIT {n}"));
             }
             // No check can run inside `in (...)`, `has` or `scalar`.
             None if self.depth > 0 => {
-                self.open_takes.push(span);
+                self.open_takes.push((span, look));
                 self.err(
                     Diagnostic::error("take_ties", span, format!("rows can tie on the sort keys, so which {n} are taken is not determined, and inside a sub-pipeline no check can ask the data"))
                         .fixes(&TIE_RULES[..2]),
@@ -7451,7 +7566,7 @@ impl<'a> Cx<'a> {
                 return rel;
             }
             None => {
-                self.open_takes.push(span);
+                self.open_takes.push((span, look));
                 rel.block.limit = Some(format!("LIMIT {n}"));
                 let which = if n == 1 {
                     "which one is taken is".to_string()
@@ -7557,7 +7672,7 @@ impl<'a> Cx<'a> {
             rel.block.navs.clear();
         }
         if self.row_more == Some(span) {
-            rel = self.one_row_more(rel, &order_keys, compared, n);
+            rel = self.one_row_more(rel, &order_keys, compared, &maybe_float, n);
         }
         rel
     }
@@ -7570,6 +7685,7 @@ impl<'a> Cx<'a> {
         mut rel: Rel,
         keys: &[(String, String)],
         compared: usize,
+        maybe_float: &[bool],
         n: u64,
     ) -> Rel {
         let names = out_names(&rel.cols);
@@ -7586,13 +7702,11 @@ impl<'a> Cx<'a> {
             .enumerate()
             .map(|(i, k)| format!("pipette_k{i}{}", k.1))
             .collect();
-        let same: Vec<String> = (0..compared)
-            .map(|i| format!("pipette_k{i} IS NOT DISTINCT FROM LAG(pipette_k{i}) OVER w"))
-            .collect();
+        let compared: Vec<String> = (0..compared).map(|i| format!("pipette_k{i}")).collect();
+        let (tie, exact) = tie_tests(&compared, maybe_float);
         let alias = qi(&self.alias("t"));
         rel.block = Block::new(format!(
-            "(SELECT q.*, ROW_NUMBER() OVER w AS pipette_rn, {} AS pipette_same FROM ({taken}) q WINDOW w AS (ORDER BY {})) AS {alias}",
-            same.join(" AND "),
+            "(SELECT q.*, ROW_NUMBER() OVER w AS pipette_rn, ({tie}) AS pipette_same, ({exact}) AS pipette_exact FROM ({taken}) q WINDOW w AS (ORDER BY {})) AS {alias}",
             order.join(", ")
         ));
         rel.block.order_by = vec![format!("{alias}.pipette_rn")];
@@ -7606,7 +7720,7 @@ impl<'a> Cx<'a> {
             id,
             qual: None,
             name: "pipette_more".to_string(),
-            sql: format!("(CASE WHEN {alias}.pipette_rn <= {n} THEN 0 WHEN {alias}.pipette_same THEN 2 ELSE 1 END)"),
+            sql: format!("(CASE WHEN {alias}.pipette_rn <= {n} THEN 0 WHEN {alias}.pipette_exact THEN 2 WHEN {alias}.pipette_same THEN 3 ELSE 1 END)"),
             ty: Type::Int,
             nullable: false,
             origin: None,

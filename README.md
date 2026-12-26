@@ -521,7 +521,11 @@ matters:
 
 - **No tie is possible, or none could show.** The sort keys contain a key of the relation, or
   no later stage reads, and the program does not return, any column but the sort keys: in
-  `orders | take 3 by total desc | keep total` the tied rows are the same row.
+  `orders | take 3 by total desc | keep total` the tied rows look the same. That needs sort
+  keys that are columns, and whose equal values say the same: not intervals (`30 days` and
+  `1 mon` are equal in order), json or unknown types, nor numbers the program turns into text
+  (1.0 and 1.00). Text is taken to be the same where it is equal, which a case-insensitive
+  collation breaks.
 - **Otherwise the data decides.** Rows `n` and `n+1` tie: the answer is withheld (`take_ties`)
   with the three rules to choose from. They do not: the answer comes, with no note.
 - **Where no check can run, the rule must be stated**: in a sub-pipeline (`in (...)`, `has`,
@@ -535,6 +539,12 @@ change its answer with a row more (`group`, `filter`, `join`), a separate query 
 top `n+1` rows. For a `take` with no rule stated it runs under `--probe-timeout-ms`, and one
 that does not finish withholds the answer and asks for the rule. A sort key that was rounded
 may have made the tie itself; the message then says so first.
+
+Floating-point sums that ought to be equal can differ in their last digits, depending on the
+order the rows were added up in. With no rule stated, or `ties: error`, two values that differ
+only by that much (one part in 10^12, for `real` one in two million) tie, and the message says
+to round the sort key first. `ties: keep` and `ties: break` compare exactly, so on unrounded
+floating-point sums they can miss such a tie; `numeric` columns do not have the problem.
 
 These checks exist because of answers that were silently wrong in evaluation runs:
 

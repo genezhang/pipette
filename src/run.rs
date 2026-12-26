@@ -204,6 +204,19 @@ fn fill(message: &str, k: u64, n: Option<u64>) -> String {
     }
 }
 
+/// A tie only by the rounding error of floating-point sums: `ties: keep` and
+/// `break` compare exactly, so stating a rule alone would not see it.
+fn near_tie(failure: &mut Failure) {
+    failure.of = None;
+    failure.message.push_str(
+        " (the values differ only by the rounding error of floating-point numbers, so which is larger depends on the order the rows were added up in)",
+    );
+    failure.fixes.insert(
+        0,
+        "round the sort key, which a tie rule alone does not do: `take <n> by round(<key>, 6) ties: keep`".to_string(),
+    );
+}
+
 pub fn run(db: &mut dyn Database, src: &str, catalog: &Catalog, opts: &RunOptions) -> RunOutput {
     let out = compile(src, catalog, &opts.compile);
     // A path read with skipped json keys filled in, or unchecked below a cut-off
@@ -794,14 +807,18 @@ impl Probing<'_> {
         }
         if p.on_hit == "fail" {
             if k > 0 {
-                result.failures.push(Failure {
+                let mut failure = Failure {
                     kind: p.kind.clone(),
                     span: p.span,
                     message: with_hint(fill(&p.message, k, n), row),
                     rows: k,
                     of: n,
                     fixes: p.fixes.clone(),
-                });
+                };
+                if p.kind == "tie_at_cut" && n.is_some() {
+                    near_tie(&mut failure);
+                }
+                result.failures.push(failure);
             }
         } else if k > 0 {
             // Reported only when the policy changed something on this data.
@@ -836,9 +853,13 @@ impl Probing<'_> {
             of: None,
             fixes: p.fixes.clone(),
         };
-        let k = match tolerant_probe(db, &p.sql, self.in_txn, limit)? {
-            Ok(r) => count(r.rows.first().and_then(|r| r.first()))
-                .ok_or_else(|| format!("probe {} did not return a count", p.kind))?,
+        let (k, near) = match tolerant_probe(db, &p.sql, self.in_txn, limit)? {
+            Ok(r) => {
+                let row = r.rows.first();
+                let k = count(row.and_then(|r| r.first()))
+                    .ok_or_else(|| format!("probe {} did not return a count", p.kind))?;
+                (k, count(row.and_then(|r| r.get(1))).is_some())
+            }
             Err(e) if timed_out(&e) => {
                 failure.message = format!(
                     "whether rows tie at this `take` could not be found out ({}), so say what a tie should do",
@@ -852,6 +873,9 @@ impl Probing<'_> {
         };
         if k > 0 {
             failure.rows = k;
+            if near {
+                near_tie(&mut failure);
+            }
             result.failures.push(failure);
         }
         Ok(Some(k))
@@ -923,13 +947,14 @@ impl Probing<'_> {
                 return ask(db, sql).map(Some);
             }
         };
-        let mut tie = false;
+        let (mut tie, mut near) = (false, false);
         let mut rows = Vec::with_capacity(r.rows.len());
         for mut row in r.rows {
             match row.pop().flatten().as_deref() {
                 Some("0") => rows.push(row),
                 Some("1") => {}
                 Some("2") => tie = true,
+                Some("3") => (tie, near) = (true, true),
                 _ => return Err(format!("probe {}: the row more is not marked", p.kind)),
             }
         }
@@ -939,14 +964,18 @@ impl Probing<'_> {
             return Ok(Some(r));
         }
         if p.on_hit == "fail" {
-            result.failures.push(Failure {
+            let mut failure = Failure {
                 kind: p.kind.clone(),
                 span: p.span,
                 message: p.message.clone(),
                 rows: 1,
                 of: None,
                 fixes: p.fixes.clone(),
-            });
+            };
+            if near {
+                near_tie(&mut failure);
+            }
+            result.failures.push(failure);
             return Ok(None);
         }
         result.observations.push(found(1, p.message.clone()));

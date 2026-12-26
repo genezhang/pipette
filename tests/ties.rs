@@ -78,7 +78,7 @@ fn go(
 /// The answer's own query with one row more.
 const MORE: &str = "pipette_same";
 /// A tie check of its own.
-const CHECK: &str = "HAVING COUNT(*) = 2";
+const CHECK: &str = " AND tie";
 
 // ---- rule 2: a tie that cannot show ------------------------------------------
 
@@ -131,9 +131,7 @@ fn a_column_read_or_returned_after_the_take_keeps_the_question_open() {
 fn a_check_on_another_column_keeps_the_question_open_too() {
     // The expectation reads which rows were taken, though the answer does not.
     let src = "orders | take 3 by total desc | expect unique(customer_id) | keep total";
-    if comp(src).is_ok() {
-        assert_eq!(ties(src), open());
-    }
+    assert_eq!(ties(src), open());
 }
 
 #[test]
