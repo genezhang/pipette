@@ -50,6 +50,7 @@ The model is Qwen4-35B, untrained, thinking on. Sonnet answers once for referenc
 | 10 | 0.62 | **0.80** | 0.91 |
 
 - **The same first answer** is what makes C1 affordable. Checks and the coverage step act after the model has written a query, so all three arms start from one saved first
+- **What "the first answer" is:** the last query of the saved run, the one that ran. A query the database itself refused was already repaired in that run, without our steps, so all arms share that repair. A saved run that ended without an answer stays failed in every arm.
   answer and differ only from there on. In separate runs, noise would hide a gain of this size. The harness needs a small addition to continue from saved answers.
 - **C1 depends on breaking almost nothing.** Hence the gate in §6.
 - **C3 cannot share an answer.** In the pilot, 12 to 13% of the questions were silently wrong only in Pipette or only in SQL, each way, and the second table assumes that.
