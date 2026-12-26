@@ -455,6 +455,17 @@ impl Parser {
                 let mut items = Vec::new();
                 loop {
                     let start = self.peek().span.0;
+                    let from = self.pos;
+                    // `keep id, total = round(total, 2)` names a value, as `derive`
+                    // and `group` do; `total = 5 as five` is the comparison.
+                    let named = !except && self.is_name_at(0) && self.is_sym_at(1, "=");
+                    if named && !self.item_has_alias() {
+                        items.push(self.named_item()?);
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                        continue;
+                    }
                     let (path, expr) = if except {
                         (self.path("a column")?, None)
                     } else {
@@ -475,12 +486,19 @@ impl Parser {
                     } else {
                         None
                     };
-                    items.push(KeepItem {
-                        expr,
-                        path,
-                        alias,
-                        span: (start, self.prev_end()),
-                    });
+                    if named && alias.is_none() {
+                        // The `as` seen ahead was the next statement's.
+                        self.pos = from;
+                        items.push(self.named_item()?);
+                    } else {
+                        items.push(KeepItem {
+                            expr,
+                            path,
+                            alias,
+                            named: false,
+                            span: (start, self.prev_end()),
+                        });
+                    }
                     if !self.eat_sym(",") {
                         break;
                     }
@@ -551,6 +569,61 @@ impl Parser {
         Ok(Stage {
             kind,
             span: (head.span.0, self.prev_end()),
+        })
+    }
+
+    /// Whether the `keep` item that starts here ends in `as name`.
+    fn item_has_alias(&self) -> bool {
+        let mut open = 0usize;
+        for k in 0..self.toks.len() - self.pos {
+            match &self.peek_at(k).tok {
+                Tok::Sym("(" | "[" | "{") => open += 1,
+                Tok::Sym(")" | "]" | "}") if open == 0 => return false,
+                Tok::Sym(")" | "]" | "}") => open -= 1,
+                Tok::Sym("," | "|") if open == 0 => return false,
+                Tok::Word(w) if open == 0 && w == "as" && self.is_name_at(k + 1) => {
+                    // `share = round(x, 1) as share` says the same name twice.
+                    let name = |k: usize| match &self.peek_at(k).tok {
+                        Tok::Word(w) | Tok::Quoted(w) => Some(w.clone()),
+                        _ => None,
+                    };
+                    return name(k + 1) != name(0);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// `name = expression` in a `keep`.
+    fn named_item(&mut self) -> PResult<KeepItem> {
+        let start = self.peek().span.0;
+        let name = self.ident("a column name")?;
+        self.next();
+        let wide = std::mem::replace(&mut self.wide_where, true);
+        let e = self.expr();
+        self.wide_where = wide;
+        let (path, expr) = match e? {
+            Expr {
+                kind: ExprKind::Path(p),
+                ..
+            } => (p, None),
+            e => (Vec::new(), Some(e)),
+        };
+        let again = match &self.peek_at(1).tok {
+            Tok::Word(w) | Tok::Quoted(w) => *w == name.name,
+            _ => false,
+        };
+        if self.is_word("as") && again {
+            self.next();
+            self.next();
+        }
+        Ok(KeepItem {
+            expr,
+            path,
+            alias: Some(name),
+            named: true,
+            span: (start, self.prev_end()),
         })
     }
 
@@ -1465,6 +1538,42 @@ impl Parser {
                                     span: ty.span,
                                 },
                                 args: vec![x],
+                            },
+                            span: (t.span.0, close.span.1),
+                        })
+                    }
+                    // SQL's `extract(year from x)` is `date_part('year', x)`.
+                    w if call && w.eq_ignore_ascii_case("extract") => {
+                        self.next();
+                        self.next();
+                        let unit = self.peek().clone();
+                        let name = match &unit.tok {
+                            Tok::Word(u) => u.to_lowercase(),
+                            Tok::Str(u) => u.to_lowercase(),
+                            _ => return Err(self.unexpected("a unit (write extract(year from x))")),
+                        };
+                        self.next();
+                        let from = matches!(&self.peek().tok, Tok::Word(w) if w.eq_ignore_ascii_case("from"));
+                        if from {
+                            self.next();
+                        } else {
+                            return Err(self.unexpected("`from` (write extract(year from x))"));
+                        }
+                        let x = self.expr()?;
+                        let close = self.expect_sym(")")?;
+                        Ok(Expr {
+                            kind: ExprKind::Call {
+                                name: Ident {
+                                    name: "date_part".into(),
+                                    span: t.span,
+                                },
+                                args: vec![
+                                    Expr {
+                                        kind: ExprKind::Str(name),
+                                        span: unit.span,
+                                    },
+                                    x,
+                                ],
                             },
                             span: (t.span.0, close.span.1),
                         })

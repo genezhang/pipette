@@ -91,7 +91,19 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   (`--values N`, default 20), so a mistyped literal is caught. `char(n)`, `uuid` and
   `citext` columns get none. The list is every distinct value at the time it is read,
   whatever N is; in a saved catalog file it is a snapshot, and a value inserted later is
-  rejected as unknown until the file is refreshed. The error's fix compares without the
+  rejected as unknown until the file is refreshed. It is only a warning where other rows
+  come through without it: beside a listed value (`status in ('paid', 'done')` with no
+  'paid' row yet, or two parts of an `or` on that column), beside `is null` if the column
+  may be null, and for `status != ''`. It stays an error if a listed value is spelled much
+  like it, or if what does not match is in the answer: under `not`, in `not in` and
+  `lacks(...)`, in a `case` or a shown test (`derive paid = has(...)`), on the side
+  of a join whose missing matches are kept (the right of `keep_left`, what comes before
+  `keep_right`), in the order a `take` picks by, in `bool_and`, and in an aggregate that a filter compares, unless that is a bare
+  `count` or `max` on the greater side (`count(... where ...) > 1`): `count(...) = 0`,
+  `count(...) < 3`, `min(...) > 5` and `count(orders) - count(... where ...) > 0` may pass
+  because of what was not found. (A value given a name first and tested later, as in
+  `derive n = count(... where ...) | filter n = 0`, is not followed: that is the warning; the rows of a `let` are: `lacks(paid | ...)` checks the filters
+  in `let paid = ...`.) The error's fix compares without the
   list, naming the value and the comparison as the program wrote them
   (`cast(customer.status as text) = 'returned'`, `!=`, the whole list of an `in` or
   `not in`): a cast is not checked against the list,
@@ -153,7 +165,7 @@ by stages after `|`. `--` starts a comment.
 |---|---|
 | `filter` | `filter <condition>`. After a `group` it filters groups (SQL's `HAVING`). |
 | `derive` | `derive name = <expr>, ...` adds columns. |
-| `keep` | `keep a, b as c` projects; `keep except a, b` drops. |
+| `keep` | `keep a, b as c, d = a * 2` projects: `name = expression` names a value, as in `derive` (`keep a = 5 as is_five` is the comparison). A constant under the name of a column (`keep id, status = 'paid'`) is refused (`keep_constant`): it reads like the test. `keep except a, b` drops. |
 | `group` | `group <keys> : name = <aggregate>, ...`. Keys may be `name = <expr>`. No keys: one row. |
 | `join` | `join [pair\|keep_left\|keep_right\|keep_both] <relationship>`, or `join ... (<pipeline>) via <relationship>`, or `join ... <source> on <condition> [expect <cardinality>]`. |
 | `sort` | `sort a desc, b nulls: last`. Must be directly before `take`, or last (only `keep` may follow it, so a sort key need not be returned). Before a `take ... by ...`, which states its own order, a sort is redundant and ignored. Directly after a `keep`, a sort (or `take ... by`) may name a column the keep dropped, as SQL's `ORDER BY` can (`keep text \| sort date desc`); it is not returned. |
@@ -164,7 +176,7 @@ by stages after `|`. `--` starts a comment.
 Expressions: `and or not`, `= != < <= > >=`, `same` (null-safe equality), `is [not] null`,
 `[not] in (...)`, `[not] like` / `ilike`, `in last(90d)`, `cast(x as int|num|text|date|timestamp|time|bool)`
 (also written `x::int`), `+ - * / %`, `a ^ b` (power), `x ?? default`, `case when .. then .. else ..`,
-`div(a, b)`,
+`div(a, b)`, `extract(year from x)` (as `date_part('year', x)`),
 functions (`lower upper length char_length trim ltrim rtrim btrim lpad rpad initcap replace
 translate regexp_replace substr substring split_part left right strpos concat concat_ws abs round
 trunc floor ceil sign mod power pow sqrt ln exp log log10 date_trunc date_part to_char to_date
@@ -449,6 +461,32 @@ to the inner relation, or to a column the program itself named with `derive` or
 sub-pipeline reads the same table as the enclosing row, a qualified name fits both and
 is refused (`same_name_rows`): rename the inner source (`orders as o`), after which
 `orders.` is the enclosing row.
+
+A to-one relationship path may start at the enclosing row too, and reads that row's one
+value: in `order_lines | ... scalar(rates as r | filter r.currency_id =
+order_lines.order.currency_id | ...)`, the currency of this line's order. The enclosing
+row may be any number of sub-pipelines out. A path that two rows could mean is refused:
+
+- `same_name_rows`: the enclosing row is called what the inner row's own relationship is
+  (`staff as boss | ... staff as e | filter boss.area.name = ...`), unless both are one
+  row (a `customer`'s `orders`, whose `customer` it is).
+- `ambiguous_row`: the row's name is left out (`customer.region` for
+  `orders.customer.region`), and another enclosing row has that relationship too, a row
+  nearer by leads to one of that name another way, or its json column has such a key. The
+  error lists each reading in full. With no other reading the short form is accepted; if
+  the inner row has that relationship, it is its own.
+- `ambiguous_row` too for the old name of a renamed row that has a relationship called the
+  same: in `employees | filter has(manager as m | filter manager.salary > 5)`, the manager
+  (`m.salary`) or the manager's manager (`m.manager.salary`). A renamed row's old name is
+  otherwise still its name in its own pipeline (`has(items as i | filter items.qty > 1)`);
+  a pipeline or an aggregate's `where` inside that one writes the new name (`i.qty`).
+
+An aggregate over a group must read something of the rows it counts. One that reads only
+the enclosing row (`scalar(rates | group : n = count() where orders.total > 60)`) is
+refused (`outer_aggregate`), also when that value was named first (`derive v =
+orders.total`): PostgreSQL would compute it over the enclosing query, whose rows it folds
+into one. The condition goes in a `filter` before the `group`. The same holds for an
+aggregate over related rows (`sum(orders | keep v = customer.id)`).
 
 The source of `has(...)`, `lacks(...)` and an aggregate's sub-pipeline is a relationship
 of the enclosing row when one has that name (`has(orders)`: this customer's orders).

@@ -34,7 +34,7 @@ use crate::compile::{qi, str_lit, Options, Output, Probe};
 use crate::day::{
     date_sql, either_span, iso, loose_day, next_day, reads_as_day, truncated, Day, DaySpan,
 };
-use crate::diag::{near, nearest, Diagnostic, Severity};
+use crate::diag::{nearest, spelled_like, Diagnostic, Severity};
 use crate::rerun::{self, Answer, Late, Pick};
 
 /// Check one PostgreSQL query against the catalog. The SQL is returned as it
@@ -5434,23 +5434,7 @@ impl<'a> Ck<'a> {
         if values.contains(got) {
             return;
         }
-        // A code of one to three characters is a step or two from any other: it is
-        // close if one is the start or a part of the other, or a letter is misplaced.
-        let folded = |v: &str| v.trim().to_lowercase();
-        let short = |v: &str| {
-            let (a, b) = (folded(v), folded(got));
-            let sorted = |x: &str| {
-                let mut c: Vec<char> = x.chars().collect();
-                c.sort_unstable();
-                c
-            };
-            let part = |x: &str, y: &str| x.chars().count() > 1 && y.contains(x);
-            a == b || part(&a, &b) || part(&b, &a) || sorted(&a) == sorted(&b)
-        };
-        let close = match got.trim().chars().count() {
-            0..=3 => values.iter().any(|v| short(v)),
-            _ => !near(got, values).is_empty(),
-        };
+        let close = spelled_like(got, values);
         let d = if harmless && !close && self.denied == 0 {
             Diagnostic::warning(
                 "unknown_value",

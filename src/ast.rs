@@ -112,6 +112,8 @@ pub struct KeepItem {
     pub expr: Option<Expr>,
     pub path: Vec<Ident>,
     pub alias: Option<Ident>,
+    /// Written `name = value`, not `value as name`.
+    pub named: bool,
     pub span: Span,
 }
 
