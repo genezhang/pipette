@@ -91,7 +91,12 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   (`--values N`, default 20), so a mistyped literal is caught. `char(n)`, `uuid` and
   `citext` columns get none. The list is every distinct value at the time it is read,
   whatever N is; in a saved catalog file it is a snapshot, and a value inserted later is
-  rejected as unknown until the file is refreshed. The error's fix compares without the
+  rejected as unknown until the file is refreshed. It is only a warning where other rows
+  come through without it: beside a listed value (`status in ('paid', 'done')` with no
+  'paid' row yet, or two parts of an `or` on that column), beside `is null` if the column
+  may be null, and for `status != ''`. It stays an error if a listed value is spelled much
+  like it, or if what does not match is in the answer: under `not`, in `not in` and
+  `lacks(...)`, in a `case` or another value, and in `count(...) = 0`. The error's fix compares without the
   list, naming the value and the comparison as the program wrote them
   (`cast(customer.status as text) = 'returned'`, `!=`, the whole list of an `in` or
   `not in`): a cast is not checked against the list,
@@ -153,7 +158,7 @@ by stages after `|`. `--` starts a comment.
 |---|---|
 | `filter` | `filter <condition>`. After a `group` it filters groups (SQL's `HAVING`). |
 | `derive` | `derive name = <expr>, ...` adds columns. |
-| `keep` | `keep a, b as c` projects; `keep except a, b` drops. |
+| `keep` | `keep a, b as c, d = a * 2` projects: `name = expression` names a value, as in `derive` (`keep a = 5 as is_five` is the comparison); `keep except a, b` drops. |
 | `group` | `group <keys> : name = <aggregate>, ...`. Keys may be `name = <expr>`. No keys: one row. |
 | `join` | `join [pair\|keep_left\|keep_right\|keep_both] <relationship>`, or `join ... (<pipeline>) via <relationship>`, or `join ... <source> on <condition> [expect <cardinality>]`. |
 | `sort` | `sort a desc, b nulls: last`. Must be directly before `take`, or last (only `keep` may follow it, so a sort key need not be returned). Before a `take ... by ...`, which states its own order, a sort is redundant and ignored. Directly after a `keep`, a sort (or `take ... by`) may name a column the keep dropped, as SQL's `ORDER BY` can (`keep text \| sort date desc`); it is not returned. |
@@ -164,7 +169,7 @@ by stages after `|`. `--` starts a comment.
 Expressions: `and or not`, `= != < <= > >=`, `same` (null-safe equality), `is [not] null`,
 `[not] in (...)`, `[not] like` / `ilike`, `in last(90d)`, `cast(x as int|num|text|date|timestamp|time|bool)`
 (also written `x::int`), `+ - * / %`, `a ^ b` (power), `x ?? default`, `case when .. then .. else ..`,
-`div(a, b)`,
+`div(a, b)`, `extract(year from x)` (as `date_part('year', x)`),
 functions (`lower upper length char_length trim ltrim rtrim btrim lpad rpad initcap replace
 translate regexp_replace substr substring split_part left right strpos concat concat_ws abs round
 trunc floor ceil sign mod power pow sqrt ln exp log log10 date_trunc date_part to_char to_date
@@ -449,6 +454,14 @@ to the inner relation, or to a column the program itself named with `derive` or
 sub-pipeline reads the same table as the enclosing row, a qualified name fits both and
 is refused (`same_name_rows`): rename the inner source (`orders as o`), after which
 `orders.` is the enclosing row.
+
+A to-one relationship path may start at the enclosing row too, and reads that row's one
+value: in `order_lines | ... scalar(rates as r | filter r.currency_id =
+order_lines.order.currency_id | ...)`, the currency of this line's order. The enclosing
+row's name comes before a relationship of the inner row that is called the same. It may be
+left out (`order.currency_id`) only if the inner row leads to no single row of that name;
+if the inner row has the relationship itself, the bare path is its own, and if it only
+leads there through others, the path is refused until one of the two is named.
 
 The source of `has(...)`, `lacks(...)` and an aggregate's sub-pipeline is a relationship
 of the enclosing row when one has that name (`has(orders)`: this customer's orders).

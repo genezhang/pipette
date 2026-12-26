@@ -3697,3 +3697,59 @@ fn a_backslash_in_a_programs_literal_is_a_character_whatever_the_server_is_set_t
         ["no row of 'cust' has cname = '{hint}', but the column holds '{HINT}'; text comparison is exact"]
     );
 }
+
+#[test]
+fn a_path_from_the_enclosing_row_reads_that_row_on_the_server() {
+    let Some(live) = Live::new("enclosing", 1) else {
+        return;
+    };
+    // Sales of a store of the enclosing sale's region: 1-4 are in North, 5 in South.
+    // The bare path where the inner rows have no `store` of their own.
+    let out = live.run(
+        "sale | derive r = scalar(lap as g | filter g.id = store.region_id | group : v = max(g.id)) \
+         | sort id | keep id, r",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let regions: Vec<_> = out.rows.iter().filter_map(|r| r[1].as_deref()).collect();
+    assert_eq!(regions, ["1", "1", "1", "1", "2"]);
+    {
+        let (from, inner) = ("sale.store.region_id", "sale.store");
+        let out = live.run(&format!(
+            "sale | derive r = scalar(region as g | filter g.id = {from} | group : v = max(g.name)), \
+               same = scalar(region as g | filter g.name = {inner}.region.name | group : n = count()) \
+             | sort id | keep id, r, same"
+        ));
+        assert_eq!(out.status, "ok", "{from}: {out:#?}");
+        let names: Vec<_> = out.rows.iter().map(|r| r[1].as_deref()).collect();
+        let north = Some("North");
+        assert_eq!(names, [north, north, north, north, Some("South")], "{from}");
+        assert!(
+            out.rows.iter().all(|r| r[2].as_deref() == Some("1")),
+            "{out:#?}"
+        );
+    }
+    // The inner row has a `store` too: `sale.store` is still the enclosing sale's.
+    let out = live.run(
+        "sale | filter has(sale as o | filter o.id != sale.id and o.amount = sale.amount and o.store.size > sale.store.size) \
+         | keep id",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(ids(&out), ["2"]);
+}
+
+#[test]
+fn extract_reads_the_same_part_as_date_part_on_the_server() {
+    let Some(live) = Live::new("extract", 1) else {
+        return;
+    };
+    let out = live.run(
+        "sale | derive d = date '2025-02-03' + id * interval '1 month' | sort id \
+         | keep id, y = extract(year from d), q = extract(quarter from d), same = (extract(dow from d) = date_part('dow', d))",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let part =
+        |i: usize| -> Vec<&str> { out.rows.iter().filter_map(|r| r[i].as_deref()).collect() };
+    assert_eq!(part(1), ["2025"; 5]);
+    assert_eq!(part(2), ["1", "2", "2", "2", "3"]);
+    assert_eq!(part(3), ["t"; 5]);
+}
