@@ -209,7 +209,7 @@ fn fill(message: &str, k: u64, n: Option<u64>) -> String {
 fn near_tie(failure: &mut Failure) {
     failure.of = None;
     failure.message.push_str(
-        " (the values differ only by the rounding error of floating-point numbers, so which is larger depends on the order the rows were added up in)",
+        " (the values are so close that they may differ only by the rounding error of floating-point sums, and then which is larger depends on the order the rows were added up in)",
     );
     failure.fixes.insert(
         0,

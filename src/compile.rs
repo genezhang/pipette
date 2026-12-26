@@ -211,16 +211,15 @@ enum Alike {
     No,
 }
 
-/// `stored`: the value of a table column, so that its type is the catalog's
-/// ([`SortC::stored`]).
-/// The type of a computed value may hide one the compiler does not know
-/// (`x ?? 'none'` is text to it, whatever `x` is).
-fn alike(ty: Type, stored: bool) -> Alike {
+/// `loose`: a value of another type may be behind it (`x ?? 'none'` is text to
+/// the compiler, whatever `x` is), so that `ty` says little.
+fn alike(ty: Type, loose: bool) -> Alike {
     match ty {
-        Type::Bool | Type::Timestamp | Type::Date | Type::Time => Alike::Same,
-        Type::Int | Type::Text if stored => Alike::Same,
-        Type::Int | Type::Num => Alike::Number,
-        Type::Text => Alike::No,
+        _ if loose => Alike::No,
+        Type::Int | Type::Text | Type::Bool | Type::Timestamp | Type::Date | Type::Time => {
+            Alike::Same
+        }
+        Type::Num => Alike::Number,
         Type::Interval | Type::Json | Type::Unknown => Alike::No,
     }
 }
@@ -244,27 +243,37 @@ fn numbers_to_text(sql: &str) -> bool {
     .any(|t| sql.contains(t))
 }
 
+/// Which values of a sort key that are not equal tie as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Near {
+    No,
+    /// Sums, if they turn out to be floating-point numbers.
+    Sum,
+    /// A sum of `real` numbers.
+    Real,
+}
+
 /// SQL: whether two values of a sort key tie. `near`: floating-point numbers
 /// that differ only by the rounding error of adding them up do too, since
 /// which of them is larger then depends on the order the rows were added in.
-fn ties_with(a: &str, b: &str, near: bool) -> String {
+fn ties_with(a: &str, b: &str, near: Near) -> String {
     let same = format!("{a} IS NOT DISTINCT FROM {b}");
-    if near {
-        format!("({same} OR {})", nearly(a, b))
-    } else {
-        same
+    match near {
+        Near::No => same,
+        near => format!("({same} OR {})", nearly(a, b, near == Near::Real)),
     }
 }
 
 /// SQL over a window `w`: whether a row ties with the one before it on every
 /// one of `keys`, and whether it does exactly. `maybe_float`: by key, near ones count.
-fn tie_tests(keys: &[String], maybe_float: &[bool]) -> (String, String) {
+fn tie_tests(keys: &[String], maybe_float: &[Near]) -> (String, String) {
     let all = |near: bool| {
         let tests: Vec<String> = keys
             .iter()
             .enumerate()
             .map(|(i, k)| {
-                let near = near && maybe_float.get(i).copied().unwrap_or(false);
+                let near = maybe_float.get(i).copied().filter(|_| near);
+                let near = near.unwrap_or(Near::No);
                 ties_with(k, &format!("LAG({k}) OVER w"), near)
             })
             .collect();
@@ -275,10 +284,20 @@ fn tie_tests(keys: &[String], maybe_float: &[bool]) -> (String, String) {
 
 /// SQL: whether two floating-point sums differ by no more than the rounding
 /// error of adding them up, which for `real` grows fast with the rows. Compared
-/// as `numeric`, which neither overflows nor underflows.
-fn nearly(a: &str, b: &str) -> String {
+/// as `numeric`, which neither overflows nor underflows. `real`: a `real` was
+/// added up, whatever type the value has now (`s * 2` is a `double precision`).
+fn nearly(a: &str, b: &str, real: bool) -> String {
     let exact = |x: &str| format!("CAST(CAST({x} AS text) AS numeric)");
     let finite = |x: &str| format!("CAST({x} AS text) NOT IN ('NaN', 'Infinity', '-Infinity')");
+    if real {
+        return format!(
+            "CASE WHEN {} AND {} THEN abs({x} - {y}) <= 0.001 * greatest(abs({x}), abs({y})) ELSE FALSE END",
+            finite(a),
+            finite(b),
+            x = exact(a),
+            y = exact(b),
+        );
+    }
     format!(
         "CASE WHEN pg_typeof({a}) IN ('double precision'::regtype, 'real'::regtype) AND {} AND {} \
          THEN abs({x} - {y}) <= (CASE WHEN pg_typeof({a}) = 'real'::regtype THEN 0.001 ELSE 0.000000000001 END) * greatest(abs({x}), abs({y})) \
@@ -510,11 +529,14 @@ fn compile_program(
         more_col: None,
         rounded_cols: HashSet::new(),
         summed_cols: HashSet::new(),
+        loose_cols: HashSet::new(),
+        loose_reads: 0,
         reversed_at: form.reversed_at,
         keep_open: form.keep_open,
         whole_day: form.whole_day.clone(),
         midnights: Vec::new(),
         real_agg: false,
+        real_sum: false,
         parent_aggs: Vec::new(),
         parent_agg_cols: HashMap::new(),
         agg_null_cols: HashSet::new(),
@@ -1217,9 +1239,8 @@ struct SortC {
     /// A rounded value, as the program names it.
     rounded: Option<String>,
     ty: Type,
-    /// The value of a table column (not of one whose collation calls different
-    /// texts equal).
-    stored: bool,
+    /// Its type may hide another ([`Cx::loose_cols`]).
+    loose: bool,
     /// A sum or average is part of it.
     summed: bool,
 }
@@ -1638,6 +1659,10 @@ struct Cx<'a> {
     /// Columns a sum or average is part of: of floating-point numbers, their last
     /// digits depend on the order the rows were added up in.
     summed_cols: HashSet<u32>,
+    /// Columns made of a value whose type the compiler does not know, or whose
+    /// collation calls different texts equal; and how many such values were read.
+    loose_cols: HashSet<u32>,
+    loose_reads: usize,
     /// The take whose tie-break is reversed (a `tie_changes_answer` variant):
     /// its nullable break columns put nulls first.
     reversed_at: Option<Span>,
@@ -1648,6 +1673,8 @@ struct Cx<'a> {
     midnights: Vec<Midnight>,
     /// A `real` is aggregated.
     real_agg: bool,
+    /// A `real` is added up.
+    real_sum: bool,
     /// Per-row aggregates over a to-one parent's to-many rows (`count(molecule.atom)`
     /// on a bond): span, and what it is.
     parent_aggs: Vec<(Span, String)>,
@@ -3052,6 +3079,11 @@ fn first_path(e: &Expr) -> Option<&Expr> {
         return Some(e);
     }
     sub_exprs(e).into_iter().find_map(first_path)
+}
+
+/// An aggregate whose result is one of the values it reads, or a count of them.
+fn picks(aggregate: &str) -> bool {
+    matches!(aggregate, "min" | "max" | "count" | "any")
 }
 
 /// Does `e`, or any expression inside it (outside sub-pipelines), satisfy `f`?
@@ -4527,7 +4559,11 @@ impl<'a> Cx<'a> {
             if let Some(s) = self.day_spans.get(&c.id).copied() {
                 self.day_spans.insert(id, s);
             }
-            for made in [&mut self.rounded_cols, &mut self.summed_cols] {
+            for made in [
+                &mut self.rounded_cols,
+                &mut self.summed_cols,
+                &mut self.loose_cols,
+            ] {
                 if made.contains(&c.id) {
                     made.insert(id);
                 }
@@ -6913,6 +6949,7 @@ impl<'a> Cx<'a> {
                     let mut ctx = Ctx::row("make the comparison unknown");
                     self.window_ok = !in_place;
                     let mark = self.reads.len();
+                    let made = self.mark();
                     let atoms_mark = self.atoms.len();
                     self.percent_fraction(name, e, &rel);
                     let fraction = self.fraction(e, &rel);
@@ -6948,9 +6985,7 @@ impl<'a> Cx<'a> {
                     if fraction {
                         self.fraction_cols.insert(id);
                     }
-                    if rounds(e) {
-                        self.rounded_cols.insert(id);
-                    }
+                    self.note_made(id, e, made);
                     if c.span != DaySpan::None {
                         self.day_spans.insert(id, c.span);
                     }
@@ -6958,9 +6993,6 @@ impl<'a> Cx<'a> {
                         self.int_div_cols.insert(id, ops);
                     }
                     let read = self.reads.split_off(mark.min(self.reads.len()));
-                    if self.sums(e, &read) {
-                        self.summed_cols.insert(id);
-                    }
                     self.deps.push((id, read));
                     let atoms = dedup_atoms(&self.atoms[atoms_mark.min(self.atoms.len())..]);
                     #[cfg(test)]
@@ -7351,9 +7383,10 @@ impl<'a> Cx<'a> {
         let mut checked: Vec<String> = Vec::new();
         for k in keys {
             let mut ctx = Ctx::row("make the comparison unknown");
-            let mark = self.reads.len();
+            let made = self.mark();
             let c = self.hosting(rel, |cx| cx.expr(rel, &k.expr, &mut ctx));
-            let summed = self.sums(&k.expr, &self.reads[mark.min(self.reads.len())..]);
+            let summed = self.sums(&k.expr, self.read_since(made.0));
+            let loose = self.loose(made);
             let had = rel.block.joins.len();
             self.take_joins(&mut rel.block);
             before.joins.extend(rel.block.joins[had..].iter().cloned());
@@ -7468,7 +7501,7 @@ impl<'a> Cx<'a> {
                 col: c.col,
                 suffix,
                 ty: c.ty,
-                stored: self.column_of(rel, &c).is_some_and(|x| x.deterministic),
+                loose,
                 summed,
                 rounded: rounded.then(|| self.src.get(from..to).unwrap_or("").trim().to_string()),
             });
@@ -7481,11 +7514,59 @@ impl<'a> Cx<'a> {
     fn sums(&self, e: &Expr, read: &[u32]) -> bool {
         read.iter().any(|id| self.summed_cols.contains(id))
             || any_expr(e, &|x| {
-                let ExprKind::Agg { func, .. } = &x.kind else {
-                    return false;
+                let func = match &x.kind {
+                    ExprKind::Agg { func, .. } => func,
+                    ExprKind::Scalar(p) => return self.sums_inside(p),
+                    _ => return false,
                 };
-                !matches!(func.name.as_str(), "min" | "max" | "count" | "any")
+                !picks(&func.name)
             })
+    }
+
+    /// Whether a sub-pipeline's groups or computed columns add anything up.
+    fn sums_inside(&self, p: &Pipeline) -> bool {
+        p.stages.iter().any(|st| match &st.kind {
+            StageKind::Group { aggs, .. } => aggs.iter().any(|(_, e)| self.sums(e, &[])),
+            StageKind::Derive(items) => items.iter().any(|(_, e)| self.sums(e, &[])),
+            _ => false,
+        })
+    }
+
+    /// Where the reading of an expression starts, for [`Self::note_made`].
+    fn mark(&self) -> (usize, usize) {
+        (self.reads.len(), self.loose_reads)
+    }
+
+    /// Whether what was read since `mark` has a type that a computed value can hide.
+    fn loose(&self, (reads, loose): (usize, usize)) -> bool {
+        self.loose_reads > loose
+            || self
+                .read_since(reads)
+                .iter()
+                .any(|id| self.loose_cols.contains(id))
+    }
+
+    fn read_since(&self, mark: usize) -> &[u32] {
+        &self.reads[mark.min(self.reads.len())..]
+    }
+
+    /// Remember how column `id` was made of `e`, compiled since `mark`.
+    fn note_made(&mut self, id: u32, e: &Expr, mark: (usize, usize)) {
+        if rounds(e)
+            || self
+                .read_since(mark.0)
+                .iter()
+                .any(|c| self.rounded_cols.contains(c))
+                && matches!(e.kind, ExprKind::Path(_))
+        {
+            self.rounded_cols.insert(id);
+        }
+        if self.sums(e, self.read_since(mark.0)) {
+            self.summed_cols.insert(id);
+        }
+        if self.loose(mark) {
+            self.loose_cols.insert(id);
+        }
     }
 
     fn take(&mut self, mut rel: Rel, t: &Take, span: Span) -> Rel {
@@ -7541,9 +7622,15 @@ impl<'a> Cx<'a> {
         // The rows after them are not ranked: a top n+1 costs what a top n does.
         // With no rule stated, or `ties: error`, near floating-point numbers tie.
         let near = matches!(t.ties, None | Some(Ties::Error));
-        let maybe_float: Vec<bool> = sort
+        let maybe_float: Vec<Near> = sort
             .iter()
-            .map(|s| near && s.summed && matches!(s.ty, Type::Num | Type::Unknown))
+            .map(
+                |s| match near && s.summed && matches!(s.ty, Type::Num | Type::Unknown) {
+                    false => Near::No,
+                    true if self.real_sum => Near::Real,
+                    true => Near::Sum,
+                },
+            )
             .collect();
         let tie_sql_of = |keys: &[(String, String)]| {
             let items: Vec<String> = keys
@@ -7586,7 +7673,7 @@ impl<'a> Cx<'a> {
         };
         let look = sort
             .iter()
-            .map(|s| alike(s.ty, s.stored))
+            .map(|s| alike(s.ty, s.loose))
             .max()
             .unwrap_or(Alike::No);
         match &t.ties {
@@ -7727,7 +7814,7 @@ impl<'a> Cx<'a> {
         mut rel: Rel,
         keys: &[(String, String)],
         compared: usize,
-        maybe_float: &[bool],
+        maybe_float: &[Near],
         n: u64,
     ) -> Rel {
         let names = out_names(&rel.cols);
@@ -7814,6 +7901,7 @@ impl<'a> Cx<'a> {
             let mut ctx = Ctx::row("make the comparison unknown");
             let errs_before = self.diags.len();
             let atoms_mark = self.atoms.len();
+            let made = self.mark();
             let c = self.hosting(&rel, |cx| cx.expr(&rel, &k.expr, &mut ctx));
             keys_agg |= self.atoms[atoms_mark..].contains(&Atom::Agg);
             self.take_joins(&mut rel.block);
@@ -7955,6 +8043,7 @@ impl<'a> Cx<'a> {
             }
             group_by.push(paren(&c, 4));
             let id = self.col_id();
+            self.note_made(id, &k.expr, made);
             if c.span != DaySpan::None {
                 self.day_spans.insert(id, c.span);
             }
@@ -8042,6 +8131,7 @@ impl<'a> Cx<'a> {
         for (name, e) in aggs {
             let before = self.diags.len();
             let mark = self.reads.len();
+            let made = self.mark();
             self.percent_fraction(name, e, &rel);
             let fraction = self.fraction(e, &rel);
             let pending = self.where_probes.len();
@@ -8065,16 +8155,11 @@ impl<'a> Cx<'a> {
             if fraction {
                 self.fraction_cols.insert(id);
             }
-            if rounds(e) {
-                self.rounded_cols.insert(id);
-            }
+            self.note_made(id, e, made);
             for w in &mut self.where_probes[pending..] {
                 w.col = Some((id, name.name.clone()));
             }
             let read = self.reads.split_off(mark.min(self.reads.len()));
-            if self.sums(e, &read) {
-                self.summed_cols.insert(id);
-            }
             self.deps.push((id, read));
             self.aggregate_value(id, e, &c);
             new_cols.push(Col {
@@ -10223,6 +10308,11 @@ impl<'a> Cx<'a> {
         // under the same span: the outermost expression, compiled last, is the
         // one recorded.
         self.span_types.insert(e.span, c.ty);
+        if (c.ty == Type::Unknown && !c.is_null_lit)
+            || self.column_of(rel, &c).is_some_and(|x| !x.deterministic)
+        {
+            self.loose_reads += 1;
+        }
         // `doc ->> 'k'`: the path is its own value, not `doc`.
         if let ExprKind::Call { name, .. } = &e.kind {
             if name.name == "->" || name.name == "->>" {
@@ -14131,7 +14221,9 @@ impl<'a> Cx<'a> {
         );
         out.has_agg = true;
         if let Some(a) = &a {
-            self.real_agg |= self.single(rel, a);
+            let real = self.single(rel, a);
+            self.real_agg |= real;
+            self.real_sum |= real && !picks(f);
             if matches!(f, "min" | "max") {
                 out.span = a.span;
             }

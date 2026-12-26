@@ -159,6 +159,10 @@ impl Live {
         run(&mut db, src, &catalog, &opts)
     }
 
+    fn run_read_observed(&self, src: &str) -> RunOutput {
+        self.run_def_observed(src, self.read_catalog())
+    }
+
     fn run_read(&self, src: &str) -> RunOutput {
         self.run_def(src, self.read_catalog())
     }
@@ -3969,11 +3973,34 @@ fn tied_rows_that_do_not_look_alike_are_not_settled() {
         let out = live.run_read(src);
         assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
     }
-    // A computed text may hide a type that is not compared as text.
-    let src = "m | derive z = case when id < 9 then cast(iv as text) else 'q' end | derive o = 1 | take 2 by o, z | keep z";
-    assert_eq!(live.run_read(src).status, "ok");
-    let src = "m | derive z = case when id < 9 then 'p' else 'q' end | take 1 by z | keep z";
-    assert_eq!(failed_kinds(&live.run_read(src)), ["take_ties"]);
+    // A computed text may hide a type that is not compared as text; one made
+    // of known types says the same where it is equal.
+    live.exec("CREATE TYPE mood AS ENUM ('low', 'high'); CREATE TABLE md (id int PRIMARY KEY, m mood NOT NULL, t text NOT NULL, d date NOT NULL); \
+               INSERT INTO md VALUES (1, 'low', 'a', '2025-01-01'), (2, 'low', 'a', '2025-01-20')");
+    for src in [
+        "md | derive z = m ?? 'high' | take 1 by z | keep z",
+        "md | derive z = case when id < 9 then m else 'high' end | derive y = z | take 1 by y | keep y",
+        "let a = md | derive z = m ?? 'high'\na | take 1 by z | keep z",
+        "md | group id, z = m ?? 'high' : n = count() | take 1 by z | keep z",
+    ] {
+        let out = live.run_read_observed(src);
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
+    }
+    for (src, want) in [
+        (
+            "md | derive z = to_char(d, 'YYYY-MM') | take 1 by z desc | keep z",
+            "2025-01",
+        ),
+        ("md | derive z = lower(t) | take 1 by z | keep z", "a"),
+        ("md | derive z = t | take 1 by z | keep z", "a"),
+        (
+            "md | derive z = case when id < 9 then t else 'q' end | take 1 by z | keep z",
+            "a",
+        ),
+    ] {
+        let out = live.run_read(src);
+        assert_eq!(rows(&out), [[want]], "{src}: {out:#?}");
+    }
     // The same number or day, returned or computed with.
     for src in [
         "m | take 1 by n desc | keep n",
@@ -4042,14 +4069,33 @@ fn float_sums_that_differ_by_their_rounding_error_tie() {
             assert_eq!(rows(&out), [[want]], "{src}: {out:#?}");
         }
     }
-    // A `real` sum of many rows is off by more.
+    // The sum as a group key, and from a query inside the program.
+    live.exec("CREATE TABLE kk (k text PRIMARY KEY); INSERT INTO kk VALUES ('A'), ('B')");
+    for src in [
+        "fl | filter k in ('A', 'B') | group k : s = sum(v) | group k, s : n = count() | take 1 by s desc | keep k",
+        "fl | filter k in ('A', 'B') | group k : s = sum(v) | group k, h = s * 2 | take 1 by h desc | keep k",
+        "kk | derive s = scalar(fl as f | filter f.k = kk.k | group : t = sum(f.v)) | take 1 by s desc | keep k",
+    ] {
+        let out = live.run_read_observed(src);
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
+    }
+    // A `real` sum of many rows is off by more, and stays so when computed with.
     live.exec(
         "CREATE TABLE ls (id int PRIMARY KEY, k text NOT NULL, r real NOT NULL); \
-         INSERT INTO ls SELECT g, 'A', (g % 97) / 10.0 FROM generate_series(1, 50000) g; \
-         INSERT INTO ls SELECT 100001 - g, 'B', (g % 97) / 10.0 FROM generate_series(1, 50000) g",
+         INSERT INTO ls SELECT g, 'A', ((g::bigint * 7919) % 100003) / 7.0 FROM generate_series(1, 100000) g; \
+         INSERT INTO ls SELECT 200001 - g, 'B', ((g::bigint * 7919) % 100003) / 7.0 FROM generate_series(1, 100000) g",
     );
-    let out = live.run_read("ls | group k : s = sum(r) | take 1 by s desc | keep k");
-    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+    for key in ["s", "s * 2", "s / n", "cast(s as num)"] {
+        let src = format!(
+            "ls | group k : s = sum(r), n = count() | derive h = {key} | take 1 by h desc | keep k"
+        );
+        let out = live.run_read(&src);
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{key}: {out:#?}");
+    }
+    let out = live.run_read(
+        "ls | group k : s = sum(cast(r as num)) | take 1 by s desc ties: keep | keep k | sort k",
+    );
+    assert_eq!(rows(&out), [["A"], ["B"]], "{out:#?}");
 }
 
 #[test]
@@ -4075,10 +4121,10 @@ fn stored_floating_point_values_are_compared_exactly() {
             assert_eq!(rows(&out), [["1"]], "{src}: {out:#?}");
         }
         // Sums at the ends of the range do not stop the query.
-        for key in ["p", "v"] {
-            let src = format!("fx | group id : m = sum({key}) | take 1 by m desc{ties} | keep id");
+        for (key, ids, want) in [("p", "2, 3", "3"), ("v", "1, 2", "1")] {
+            let src = format!("fx | filter id in ({ids}) | group id : m = sum({key}) | take 1 by m desc{ties} | keep id");
             let out = live.run_read(&src);
-            assert_eq!(rows(&out), [["1"]], "{src}: {out:#?}");
+            assert_eq!(rows(&out), [[want]], "{src}: {out:#?}");
         }
     }
 }

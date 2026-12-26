@@ -135,6 +135,29 @@ fn a_check_on_another_column_keeps_the_question_open_too() {
 }
 
 #[test]
+fn text_that_is_equal_but_not_the_same_keeps_the_question_open() {
+    let tag = |deterministic: bool| {
+        let cat = format!(
+            r#"{{"tables": [{{"name": "tag", "primary_key": ["id"], "columns": [
+                {{"name": "id", "type": "int"}},
+                {{"name": "word", "type": "text", "nullable": false, "deterministic": {deterministic}}}]}}]}}"#
+        );
+        let cat = Catalog::from_json(&cat).expect("catalog");
+        ["keep word", "derive w = word || '.' | keep w"].map(|rest| {
+            let out = compile(
+                &format!("tag | take 2 by word | {rest}"),
+                &cat,
+                &Options::default(),
+            );
+            assert!(out.is_ok(), "{:#?}", out.diagnostics);
+            out.probes.iter().any(|p| p.kind == "take_ties")
+        })
+    };
+    assert_eq!(tag(true), [false, false]);
+    assert_eq!(tag(false), [true, true]);
+}
+
+#[test]
 fn inside_a_sub_pipeline_a_rule_is_needed_unless_no_tie_can_show() {
     assert_eq!(
         errors("orders | filter customer_id in (orders | take 3 by total desc | keep customer_id) | keep id"),

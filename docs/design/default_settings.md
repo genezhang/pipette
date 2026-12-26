@@ -68,7 +68,7 @@ In this order:
 1. **A stated rule is followed,** as today.
 2. **No rule is needed where a tie cannot show:** every column that any stage after the `take` reads or returns is one of the `take`'s own sort
    keys, as a plain column. Tied rows then look the same, so `take n` takes exactly n and says nothing. That holds only for types whose equal values say the same: not for
-   intervals, json, unknown types or computed text, nor for numbers turned into text (1.0 and 1.00). Reading matters as much as returning: in `take 5 by n desc | filter
+   intervals, json, unknown types or text whose collation is not deterministic, nor for numbers turned into text (1.0 and 1.00). Reading matters as much as returning: in `take 5 by n desc | filter
    customer_id < 150 | keep n` the answer depends on which tied customers were taken.
 3. **Nothing stated: the data decides.** If no rows tie at the cut, the answer is shown. This replaces today's refusal before running, with or without a default,
    wherever a tie can be looked for: in the main pipeline, a `let`, a join's right side, a branch of `fork` or `readings`. **Inside `in (...)`, `has` and `scalar` it cannot

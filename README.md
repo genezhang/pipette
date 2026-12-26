@@ -523,9 +523,9 @@ matters:
   no later stage reads, and the program does not return, any column but the sort keys: in
   `orders | take 3 by total desc | keep total` the tied rows look the same. That needs sort
   keys that are columns, and whose equal values say the same: not intervals (`30 days` and
-  `1 mon` are equal in order), json, unknown types or computed text, nor numbers the program
-  turns into text (1.0 and 1.00). A text column whose collation the catalog says is not
-  deterministic does not count either.
+  `1 mon` are equal in order), json, types the compiler does not know or values computed from
+  one (`x ?? 'none'`), text whose collation is not deterministic, nor numbers the program turns
+  into text (1.0 and 1.00).
 - **Otherwise the data decides.** Rows `n` and `n+1` tie: the answer is withheld (`take_ties`)
   with the three rules to choose from. They do not: the answer comes, with no note.
 - **Where no check can run, the rule must be stated**: in a sub-pipeline (`in (...)`, `has`,
