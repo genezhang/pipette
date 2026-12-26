@@ -233,6 +233,16 @@ stock 75, staff 9. New fingerprint of the question file: `5509552b7270cc6859c9e3
 - **Cost:** 320 coverage calls, about 118 s each; 5.2 hours at two at a time.
 - **Since then** `main` has the fixes for the three Pipette gaps. The SQL checks answer the same on all 395 different queries of these runs.
 
+**Frozen for C1, 25 December 2026, before any of its answers.** The user approved the run.
+
+- **What:** the files in `eval/newq/C1_FROZEN.sha256`: the compiler built from `1f1a2bb`, harness, executors, prompts, scorer, the test (`eval/newq/c1_test.py`) and the closed set with its definitions. The run script compares
+  them before every step and stops if one has changed.
+- **Model:** Qwen4-35B (Q4_K_XL), untrained, thinking on, temperature 0, at most 16,000 tokens a reply, two questions at a time.
+- **Order:** run 1 (first answers, then checks and coverage step on them), then run 2 in the same way. All 292 first answers are new: the 36 of the earlier look are not reused.
+- **Only the model's backend failing is retried.** A question that still has no answer after three tries is left out of all versions, and the number is given.
+- **C2 and C3 are not part of this run.** The set stays closed for them until C1's result is written down and the user has decided about them.
+- **Counts only,** also during the run. No total is looked at before both runs are complete.
+
 ## 10. Order of work and cost
 
 | Step | What | Needs |
