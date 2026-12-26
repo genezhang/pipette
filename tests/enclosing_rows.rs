@@ -43,7 +43,7 @@ fn extract_is_date_part() {
             "date_part('year', placed_at)",
         ),
         (
-            "extract(QUARTER from placed_at)",
+            "EXTRACT(QUARTER FROM placed_at)",
             "date_part('quarter', placed_at)",
         ),
         (
@@ -119,11 +119,11 @@ fn the_inner_rows_own_relationship_is_not_the_enclosing_rows() {
     // An item leads to one `customer` by its order: say which is meant.
     let d =
         error("orders | filter has(items | filter qty > 1 and customer.region = 'x') | keep id");
-    assert_eq!(d.kind, "unknown_column", "{d:#?}");
-    assert_eq!(d.message, "no column 'customer.region' at this stage");
-    let fix = |d: &Diagnostic, f: &str| d.fixes.iter().any(|x| x.contains(f));
-    assert!(fix(&d, "write `order.customer.region`"), "{d:#?}");
-    assert!(fix(&d, "`orders.customer.region`"), "{d:#?}");
+    assert_eq!(d.kind, "ambiguous_row", "{d:#?}");
+    assert_eq!(
+        d.candidates,
+        ["order.customer.region", "orders.customer.region"]
+    );
     sql("orders | filter has(items | filter qty > 1 and orders.customer.region = 'x') | keep id");
     // Two rows of one name.
     let d = error("orders | filter has(orders | filter orders.customer.region = 'x') | keep id");
@@ -278,4 +278,222 @@ fn keep_names_a_value_as_derive_does() {
     assert!(!s.contains("total ="), "{s}");
     let d = error("orders | keep except total = 5");
     assert_eq!(d.kind, "syntax", "{d:#?}");
+}
+
+// ---- review round 1 ------------------------------------------------------------------
+
+/// Two-step links, a table reached by a relationship of another name
+/// (`product.supplier` is a customer), and a json column.
+const FIRM: &str = r#"{"tables": [
+  {"name": "area", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int"}, {"name": "name", "type": "text", "nullable": false}]},
+  {"name": "staff", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int"}, {"name": "name", "type": "text", "nullable": false},
+    {"name": "boss_id", "type": "int"}, {"name": "area_id", "type": "int", "nullable": false}],
+   "foreign_keys": [{"columns": ["boss_id"], "references": "staff", "ref_columns": ["id"], "name": "boss"},
+     {"columns": ["area_id"], "references": "area", "ref_columns": ["id"]}]},
+  {"name": "customer", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int"}, {"name": "name", "type": "text", "nullable": false},
+    {"name": "region", "type": "text", "nullable": false}, {"name": "rep_id", "type": "int", "nullable": false}],
+   "foreign_keys": [{"columns": ["rep_id"], "references": "staff", "ref_columns": ["id"], "name": "rep"}]},
+  {"name": "product", "primary_key": ["sku"], "columns": [
+    {"name": "sku", "type": "text"}, {"name": "name", "type": "text", "nullable": false},
+    {"name": "supplier_id", "type": "int", "nullable": false}],
+   "foreign_keys": [{"columns": ["supplier_id"], "references": "customer", "ref_columns": ["id"], "name": "supplier"}]},
+  {"name": "orders", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int"}, {"name": "customer_id", "type": "int", "nullable": false},
+    {"name": "total", "type": "numeric", "nullable": false},
+    {"name": "status", "type": "text", "nullable": false, "values": ["pending", "shipped", "cancelled"]}],
+   "foreign_keys": [{"columns": ["customer_id"], "references": "customer", "ref_columns": ["id"]}]},
+  {"name": "items", "primary_key": ["order_id", "sku"], "columns": [
+    {"name": "order_id", "type": "int"}, {"name": "sku", "type": "text"}, {"name": "qty", "type": "int", "nullable": false}],
+   "foreign_keys": [{"columns": ["order_id"], "references": "orders", "ref_columns": ["id"], "name": "order"},
+     {"columns": ["sku"], "references": "product", "ref_columns": ["sku"]}]},
+  {"name": "logs", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int"},
+    {"name": "doc", "type": "jsonb", "nullable": false, "json": {"sampled": 10, "paths": [
+      {"path": ["product"], "types": ["object"]}, {"path": ["product", "name"], "types": ["string"]}]}}]},
+  {"name": "rates", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int"}, {"name": "region_name", "type": "text", "nullable": false}]}
+]}"#;
+
+fn firm(src: &str) -> Output {
+    compile(
+        src,
+        &Catalog::from_json(FIRM).expect("catalog"),
+        &Options::default(),
+    )
+}
+
+fn firm_sql(src: &str) -> String {
+    let out = firm(src);
+    assert!(out.errors().is_empty(), "{src}: {:#?}", out.diagnostics);
+    let text = out.sql.expect("sql");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn firm_error(src: &str) -> Diagnostic {
+    let out = firm(src);
+    let first = out.errors().first().map(|d| (*d).clone());
+    first.unwrap_or_else(|| panic!("no error for {src}: {:#?}", out.sql))
+}
+
+#[test]
+fn a_named_row_is_found_past_a_nearer_row_with_a_relationship_of_that_name() {
+    // `o` has a `customer` too; the program names the outermost row.
+    let s = firm_sql("customer | derive k = scalar(orders as o | filter has(rates as r | filter r.region_name = customer.rep.area.name) | group : n = count()) | keep id, k");
+    assert!(s.contains("= customer.rep_id"), "{s}");
+    assert!(!s.contains("o.customer_id"), "{s}");
+    let s = firm_sql("product | derive k = scalar(items as i | filter has(rates as r | filter r.region_name = product.supplier.region) | group : n = count()) | keep sku, k");
+    assert!(s.contains("= product.supplier_id"), "{s}");
+    let s = firm_sql("customer | derive k = scalar(orders as o | filter has(items | filter customer.rep.area.name = 'n') | group : n = count()) | keep id, k");
+    assert!(s.contains("= customer.rep_id"), "{s}");
+}
+
+#[test]
+fn a_path_two_rows_could_mean_is_refused() {
+    // The product's supplier is a customer, and so is the order's.
+    let d = firm_error("orders | filter has(items | filter has(product | filter has(rates as r | filter r.region_name = customer.region))) | keep id");
+    assert_eq!(d.kind, "ambiguous_row", "{d:#?}");
+    assert!(
+        d.candidates.contains(&"orders.customer.region".to_string()),
+        "{d:#?}"
+    );
+    assert!(
+        d.candidates
+            .contains(&"product.supplier.region".to_string()),
+        "{d:#?}"
+    );
+    // A key of this row's json, or the enclosing item's product.
+    let d = firm_error("items | derive k = scalar(logs as l | filter product.name = 'a' | group : n = count()) | keep sku, k");
+    assert_eq!(d.kind, "ambiguous_row", "{d:#?}");
+    assert_eq!(d.candidates, ["doc.product.name", "items.product.name"]);
+    // The enclosing row is called what this row's relationship is.
+    for p in [
+        "staff as boss | derive k = scalar(staff as e | filter boss.area.name = 'n' | group : n = count()) | keep id, k",
+        "staff as boss | derive k = scalar(staff as e | group : n = max(boss.area.name)) | keep id, k",
+        "customer | derive k = scalar(orders as o | group customer.rep.name : n = count() | group : m = sum(n)) | keep id, k",
+    ] {
+        assert_eq!(firm_error(p).kind, "same_name_rows", "{p}");
+    }
+}
+
+#[test]
+fn a_joined_row_that_lost_a_column_does_not_lend_another_rows() {
+    let d = firm_error("orders | join (customer | filter region = 's' | keep id, name) via customer | derive k = scalar(rates as r | filter r.region_name = customer.region | group : n = count()) | keep orders.id, k");
+    assert_eq!(d.kind, "outer_path", "{d:#?}");
+}
+
+#[test]
+fn an_aggregate_that_reads_only_the_enclosing_row_is_refused() {
+    // PostgreSQL computes it over the enclosing query: one row for all orders.
+    for p in [
+        "orders | derive k = scalar(rates as r | group : n = count() where orders.total > 60) | keep k",
+        "orders | derive k = scalar(rates as r | group : n = count() where orders.customer.region = 'n') | keep k",
+        "orders | derive k = scalar(rates as r | group : n = count() where has(logs as l | filter l.id = orders.id)) | keep k",
+        "orders | derive k = scalar(rates as r | group : n = max(orders.total)) | keep k",
+        "orders | derive k = scalar(rates as r | derive one = 1 | group : n = sum(one * orders.total)) | keep k",
+    ] {
+        assert_eq!(firm_error(p).kind, "outer_aggregate", "{p}");
+    }
+    for p in [
+        "orders | derive k = scalar(rates as r | group : n = count() where r.id > orders.total) | keep k",
+        "orders | derive k = scalar(rates as r | filter orders.total > 60 | group : n = count()) | keep k",
+        "orders | derive k = scalar(rates as r | group : n = count() where has(logs as l | filter l.id = r.id and l.id > orders.id)) | keep k",
+        "orders | derive k = scalar(items as i | group : n = count() where has(product | filter name = orders.status)) | keep k",
+        "orders | derive k = scalar(items as i | filter i.order_id = orders.id | group : n = max(i.qty * orders.total)) | keep k",
+    ] {
+        firm_sql(p);
+    }
+}
+
+#[test]
+fn the_tables_name_starts_a_path_from_a_renamed_row() {
+    let a = firm_sql("orders | filter has(items as i | filter items.product.name = 't') | keep id");
+    let b = firm_sql("orders | filter has(items as i | filter i.product.name = 't') | keep id");
+    assert_eq!(a, b);
+}
+
+#[test]
+fn a_value_of_the_enclosing_row_is_not_said_to_be_missing() {
+    for p in [
+        "orders | derive k = scalar(rates as r | take 1 by r.id | keep orders.customer.region) | keep id, k",
+        "orders | derive k = scalar(rates as r | take 1 by r.id | keep v = orders.total) | keep id, k",
+    ] {
+        let d = firm_error(p);
+        assert_eq!(d.kind, "outer_path", "{p}: {d:#?}");
+        assert!(d.message.contains("not read in this place"), "{p}: {d:#?}");
+    }
+}
+
+#[test]
+fn keep_refuses_a_constant_in_place_of_a_column() {
+    for p in [
+        "orders | keep id, status = 'shipped'",
+        "orders | keep id, status = 'shipped' as status",
+        "orders | keep id, total = 5",
+    ] {
+        assert_eq!(firm_error(p).kind, "keep_constant", "{p}");
+    }
+    firm_sql("orders | keep id, kind = 'order', \"n\" = 1 as \"n\"");
+    firm_sql("orders | keep id, (status = 'shipped') as is_shipped");
+}
+
+#[test]
+fn a_value_no_row_holds_stays_an_error_where_less_found_means_more_answered() {
+    let severities = |p: &str| -> Vec<Severity> {
+        let out = firm(p);
+        let found = out.diagnostics.iter().filter(|d| d.kind == "unknown_value");
+        found.map(|d| d.severity).collect()
+    };
+    for p in [
+        "customer | derive x = has(orders | filter status in ('paid', 'shipped')) | keep id, x",
+        "customer | derive x = case when has(orders | filter status in ('paid', 'shipped')) then 1 else 0 end | keep id, x",
+        "customer | filter count(orders where status in ('paid', 'shipped')) in (0) | keep id",
+        "customer | filter count(orders where status in ('paid', 'shipped')) between 0 and 1 | keep id",
+        "customer | filter count(orders where status in ('paid', 'shipped')) < 2 | keep id",
+        "customer | filter 2 >= count(orders where status in ('paid', 'shipped')) | keep id",
+        "customer | filter count(orders) > count(orders where status in ('paid', 'shipped')) | keep id",
+        "customer | derive x = id in (orders | filter status in ('paid', 'shipped') | keep customer_id) | keep id, x",
+    ] {
+        assert_eq!(severities(p), [Severity::Error], "{p}");
+    }
+    for p in [
+        "customer | filter has(orders | filter status in ('paid', 'shipped')) = true | keep id",
+        "customer | filter count(orders where status in ('paid', 'shipped')) > 1 | keep id",
+        "customer | filter 1 < count(orders where status in ('paid', 'shipped')) | keep id",
+        "customer | filter id in (orders | filter status in ('paid', 'shipped') | keep customer_id) | keep id",
+        "customer | derive n = scalar(orders as o | filter o.customer_id = customer.id and status in ('paid', 'shipped') | group : n = count()) | keep id, n",
+    ] {
+        assert_eq!(severities(p), [Severity::Warning], "{p}");
+    }
+}
+
+#[test]
+fn the_way_back_to_the_enclosing_row_is_that_row() {
+    // The orders of this customer: `customer` is one row, whichever way it is read.
+    for p in [
+        "customer | filter lacks(orders | filter customer.rep.area.name = 'n') | keep id",
+        "customer | derive n = count(orders where customer.rep.area.name = 'n') | keep id, n",
+        "customer | filter has(orders as o | filter customer.rep.area.name = 'n') | keep id",
+    ] {
+        firm_sql(p);
+    }
+    // Not the orders of this customer but all orders: each has its own customer.
+    for p in [
+        "customer | filter has(orders as o | filter o.id > 1 and has(orders as p | filter p.id != o.id and customer.rep.name = 'n')) | keep id",
+        "customer | derive k = scalar(orders as o | filter customer.rep.name = 'n' | group : n = count()) | keep id, k",
+    ] {
+        assert_eq!(firm_error(p).kind, "same_name_rows", "{p}");
+    }
+}
+
+#[test]
+fn an_aggregate_over_this_rows_many_is_not_the_enclosing_rows() {
+    // The enclosing `orders` has no `total` left: the customer's orders are meant.
+    let s = firm_sql("orders | keep id, customer_id | filter customer_id in (customer | derive t = max(orders.total) | filter t > 5 | keep id) | keep id");
+    assert!(s.contains("customer_id = customer.id"), "{s}");
+    // The enclosing order leads to a region, and so do this customer's many.
+    let d = firm_error("orders | filter customer_id in (customer | derive t = max(orders.customer.region) | keep id) | keep id");
+    assert_eq!(d.kind, "same_name_rows", "{d:#?}");
 }

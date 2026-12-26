@@ -495,6 +495,7 @@ impl Parser {
                             expr,
                             path,
                             alias,
+                            named: false,
                             span: (start, self.prev_end()),
                         });
                     }
@@ -582,7 +583,11 @@ impl Parser {
                 Tok::Sym("," | "|") if open == 0 => return false,
                 Tok::Word(w) if open == 0 && w == "as" && self.is_name_at(k + 1) => {
                     // `share = round(x, 1) as share` says the same name twice.
-                    return self.peek_at(k + 1).tok != self.peek().tok;
+                    let name = |k: usize| match &self.peek_at(k).tok {
+                        Tok::Word(w) | Tok::Quoted(w) => Some(w.clone()),
+                        _ => None,
+                    };
+                    return name(k + 1) != name(0);
                 }
                 _ => {}
             }
@@ -605,7 +610,11 @@ impl Parser {
             } => (p, None),
             e => (Vec::new(), Some(e)),
         };
-        if self.is_word("as") && self.peek_at(1).tok == Tok::Word(name.name.clone()) {
+        let again = match &self.peek_at(1).tok {
+            Tok::Word(w) | Tok::Quoted(w) => *w == name.name,
+            _ => false,
+        };
+        if self.is_word("as") && again {
             self.next();
             self.next();
         }
@@ -613,6 +622,7 @@ impl Parser {
             expr,
             path,
             alias: Some(name),
+            named: true,
             span: (start, self.prev_end()),
         })
     }
@@ -1533,7 +1543,7 @@ impl Parser {
                         })
                     }
                     // SQL's `extract(year from x)` is `date_part('year', x)`.
-                    "extract" if call => {
+                    w if call && w.eq_ignore_ascii_case("extract") => {
                         self.next();
                         self.next();
                         let unit = self.peek().clone();
@@ -1543,7 +1553,10 @@ impl Parser {
                             _ => return Err(self.unexpected("a unit (write extract(year from x))")),
                         };
                         self.next();
-                        if !self.eat_word("from") {
+                        let from = matches!(&self.peek().tok, Tok::Word(w) if w.eq_ignore_ascii_case("from"));
+                        if from {
+                            self.next();
+                        } else {
                             return Err(self.unexpected("`from` (write extract(year from x))"));
                         }
                         let x = self.expr()?;

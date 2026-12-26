@@ -3753,3 +3753,33 @@ fn extract_reads_the_same_part_as_date_part_on_the_server() {
     assert_eq!(part(2), ["1", "2", "2", "2", "3"]);
     assert_eq!(part(3), ["t"; 5]);
 }
+
+#[test]
+fn a_named_enclosing_row_is_read_from_two_sub_pipelines_deep_on_the_server() {
+    let Some(live) = Live::new("deep", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE agent (id int PRIMARY KEY, area text NOT NULL); \
+         CREATE TABLE client (id int PRIMARY KEY, agent_id int NOT NULL REFERENCES agent); \
+         CREATE TABLE deal (id int PRIMARY KEY, client_id int NOT NULL REFERENCES client); \
+         CREATE TABLE fee (id int PRIMARY KEY, area text NOT NULL); \
+         INSERT INTO agent VALUES (1, 'n'), (2, 's'); INSERT INTO client VALUES (1, 1), (2, 2), (3, 1); \
+         INSERT INTO deal VALUES (1, 1), (2, 2), (3, 2), (4, 3); INSERT INTO fee VALUES (1, 'n')",
+    );
+    // Every deal is counted for the clients whose own agent's area has a fee.
+    let out = live.run_read(
+        "client | derive k = scalar(deal as d | filter has(fee as f | filter f.area = client.agent.area) | group : n = count()) \
+         | sort id | keep id, k",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let k: Vec<_> = out.rows.iter().filter_map(|r| r[1].as_deref()).collect();
+    assert_eq!(k, ["4", "0", "4"]);
+    // The condition before the group, where the server keeps a row per client.
+    let out = live.run_read(
+        "client | derive k = scalar(fee as f | filter client.agent.area = 'n' | group : n = count()) | sort id | keep id, k",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let k: Vec<_> = out.rows.iter().filter_map(|r| r[1].as_deref()).collect();
+    assert_eq!(k, ["1", "0", "1"]);
+}
