@@ -3969,6 +3969,11 @@ fn tied_rows_that_do_not_look_alike_are_not_settled() {
         let out = live.run_read(src);
         assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
     }
+    // A computed text may hide a type that is not compared as text.
+    let src = "m | derive z = case when id < 9 then cast(iv as text) else 'q' end | derive o = 1 | take 2 by o, z | keep z";
+    assert_eq!(live.run_read(src).status, "ok");
+    let src = "m | derive z = case when id < 9 then 'p' else 'q' end | take 1 by z | keep z";
+    assert_eq!(failed_kinds(&live.run_read(src)), ["take_ties"]);
     // The same number or day, returned or computed with.
     for src in [
         "m | take 1 by n desc | keep n",
@@ -4013,29 +4018,68 @@ fn float_sums_that_differ_by_their_rounding_error_tie() {
         );
     }
     // What the message suggests finds both.
-    let out = live.run_read(&format!(
-        "{small} | take 1 by round(s, 6) desc ties: keep | keep k | sort k"
-    ));
+    let out = live.run_read(
+        "fl | filter k in ('A', 'B') | group k : s = sum(cast(v as num)) | take 1 by s desc ties: keep | keep k | sort k",
+    );
     assert_eq!(rows(&out), [["A"], ["B"]], "{out:#?}");
-    // Values that differ by more, infinite and undefined ones do not tie.
-    for (src, want) in [
-        ("fl | take 1 by big desc | keep k", "B"),
-        ("fl | take 1 by r desc | keep k", "B"),
-        (
-            "fl | filter k in ('B', 'C') | take 1 by v desc | keep k",
-            "C",
-        ),
-        (
-            "fl | filter k in ('C', 'D') | take 1 by v desc | keep k",
-            "D",
-        ),
-        (
-            "fl | filter k in ('C', 'D') | take 1 by v desc | group : m = max(k)",
-            "D",
-        ),
+    // The sum behind another step, a binding, and an average.
+    for src in [
+        "fl | filter k in ('A', 'B') | group k : s = sum(v) | derive h = s / 2 | take 1 by h desc | keep k",
+        "let t = fl | filter k in ('A', 'B') | group k : s = sum(v)\nt | take 1 by s desc | keep k",
+        "fl | filter k in ('A', 'B') | group k : s = avg(v) | take 1 by s desc | keep k",
+        "fl | filter k in ('A', 'B') | group k : s = sum(v) | take 1 by s * 3 desc | keep k",
     ] {
         let out = live.run_read(src);
-        assert_eq!(rows(&out), [[want]], "{src}: {out:#?}");
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
+    }
+    // Sums that differ by more, infinite and undefined ones do not tie.
+    for (ks, want) in [("'B', 'C'", "C"), ("'C', 'D'", "D"), ("'B', 'D'", "D")] {
+        for rest in ["keep k", "group : m = max(k)"] {
+            let src = format!(
+                "fl | filter k in ({ks}) | group k : s = sum(v) | take 1 by s desc | {rest}"
+            );
+            let out = live.run_read(&src);
+            assert_eq!(rows(&out), [[want]], "{src}: {out:#?}");
+        }
+    }
+    // A `real` sum of many rows is off by more.
+    live.exec(
+        "CREATE TABLE ls (id int PRIMARY KEY, k text NOT NULL, r real NOT NULL); \
+         INSERT INTO ls SELECT g, 'A', (g % 97) / 10.0 FROM generate_series(1, 50000) g; \
+         INSERT INTO ls SELECT 100001 - g, 'B', (g % 97) / 10.0 FROM generate_series(1, 50000) g",
+    );
+    let out = live.run_read("ls | group k : s = sum(r) | take 1 by s desc | keep k");
+    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+}
+
+#[test]
+fn stored_floating_point_values_are_compared_exactly() {
+    let Some(live) = Live::new("storedfloat", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE fx (id int PRIMARY KEY, ms float8 NOT NULL, n real NOT NULL, p float8 NOT NULL, v float8 NOT NULL); \
+         INSERT INTO fx VALUES (1, 1754000000123, 8336817, 0.01, 1e308), (2, 1754000000122, 8336815, 1e-320, -1e308), (3, 5, 5, 2e-320, 0)",
+    );
+    for ties in ["", " ties: error"] {
+        for key in ["ms", "n", "p", "v"] {
+            for (rest, col) in [("keep id", "id"), ("group : m = min(id)", "m")] {
+                let src = format!("fx | take 1 by {key} desc{ties} | {rest}");
+                let out = live.run_read(&src);
+                assert_eq!(rows(&out), [["1"]], "{src}: {out:#?}");
+                assert_eq!(out.columns.len(), 1, "{col}");
+            }
+            // The largest of a group is one of its values; a sum of one is itself.
+            let src = format!("fx | group id : m = max({key}) | take 1 by m desc{ties} | keep id");
+            let out = live.run_read(&src);
+            assert_eq!(rows(&out), [["1"]], "{src}: {out:#?}");
+        }
+        // Sums at the ends of the range do not stop the query.
+        for key in ["p", "v"] {
+            let src = format!("fx | group id : m = sum({key}) | take 1 by m desc{ties} | keep id");
+            let out = live.run_read(&src);
+            assert_eq!(rows(&out), [["1"]], "{src}: {out:#?}");
+        }
     }
 }
 
@@ -4059,5 +4103,27 @@ fn a_comparison_program_with_a_tie_of_its_own_does_not_pass_by_luck() {
             let out = live.run_read(&src);
             assert_eq!(failed_kinds(&out), ["partial_day"], "{src} {a}: {out:#?}");
         }
+    }
+}
+
+#[test]
+fn a_reversed_tie_break_that_leads_to_a_later_tie_does_not_pass_by_luck() {
+    let Some(live) = Live::new("latertie", 1) else {
+        return;
+    };
+    // `break(id)` takes rows 1 and 2, of which 1 has the larger b. The other
+    // tied row, 3, has the same b as 1: then either could be the answer.
+    for order in ["id", "id DESC"] {
+        live.exec(&format!(
+            "DROP TABLE IF EXISTS tt; CREATE TABLE tt (id int PRIMARY KEY, a int NOT NULL, b int NOT NULL); \
+             INSERT INTO tt SELECT * FROM (VALUES (1, 9, 5), (2, 5, 1), (3, 5, 5)) v(id, a, b) ORDER BY {order}"
+        ));
+        let out =
+            live.run_read("tt | take 2 by a desc ties: break(id) | take 1 by b desc | keep id");
+        assert_eq!(
+            failed_kinds(&out),
+            ["tie_changes_answer"],
+            "{order}: {out:#?}"
+        );
     }
 }

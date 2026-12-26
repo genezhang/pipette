@@ -68,7 +68,7 @@ In this order:
 1. **A stated rule is followed,** as today.
 2. **No rule is needed where a tie cannot show:** every column that any stage after the `take` reads or returns is one of the `take`'s own sort
    keys, as a plain column. Tied rows then look the same, so `take n` takes exactly n and says nothing. That holds only for types whose equal values say the same: not for
-   intervals, json or unknown types, nor for numbers turned into text (1.0 and 1.00). Reading matters as much as returning: in `take 5 by n desc | filter
+   intervals, json, unknown types or computed text, nor for numbers turned into text (1.0 and 1.00). Reading matters as much as returning: in `take 5 by n desc | filter
    customer_id < 150 | keep n` the answer depends on which tied customers were taken.
 3. **Nothing stated: the data decides.** If no rows tie at the cut, the answer is shown. This replaces today's refusal before running, with or without a default,
    wherever a tie can be looked for: in the main pipeline, a `let`, a join's right side, a branch of `fork` or `readings`. **Inside `in (...)`, `has` and `scalar` it cannot
@@ -118,7 +118,7 @@ runs today can be stopped tomorrow, when two rows tie.
 **What the default costs.** If the question says "exactly ten" and the model does not, the answer has eleven rows and a note.
 
 **Floating-point sums** that ought to be equal can differ in the last digits, and which is larger depends on the order the rows were added up in. With nothing stated, or `error`, the check counts them as
-tied and advises rounding the sort key. A stated `keep` or `break` still compares exactly; when rule 4 is built, `keep` should read one row more first too, which also spares the full sort of
+tied where a sum or average is part of the sort key, and advises adding exact numbers up. A stated `keep` or `break` still compares exactly; when rule 4 is built, `keep` should read one row more first too, which also spares the full sort of
 `WITH TIES` where nothing ties.
 
 **Still to build for the note:** the check says today *that* rows tie, not how many more were returned. With the tied rows fetched, the number is known.

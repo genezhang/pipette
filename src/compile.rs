@@ -211,12 +211,16 @@ enum Alike {
     No,
 }
 
-fn alike(ty: Type) -> Alike {
+/// `stored`: the value of a table column, so that its type is the catalog's
+/// ([`SortC::stored`]).
+/// The type of a computed value may hide one the compiler does not know
+/// (`x ?? 'none'` is text to it, whatever `x` is).
+fn alike(ty: Type, stored: bool) -> Alike {
     match ty {
-        Type::Int | Type::Text | Type::Bool | Type::Timestamp | Type::Date | Type::Time => {
-            Alike::Same
-        }
-        Type::Num => Alike::Number,
+        Type::Bool | Type::Timestamp | Type::Date | Type::Time => Alike::Same,
+        Type::Int | Type::Text if stored => Alike::Same,
+        Type::Int | Type::Num => Alike::Number,
+        Type::Text => Alike::No,
         Type::Interval | Type::Json | Type::Unknown => Alike::No,
     }
 }
@@ -269,18 +273,20 @@ fn tie_tests(keys: &[String], maybe_float: &[bool]) -> (String, String) {
     (all(true), all(false))
 }
 
-/// SQL: whether two floating-point numbers differ by no more than rounding error.
+/// SQL: whether two floating-point sums differ by no more than the rounding
+/// error of adding them up, which for `real` grows fast with the rows. Compared
+/// as `numeric`, which neither overflows nor underflows.
 fn nearly(a: &str, b: &str) -> String {
-    let float = |x: &str| format!("CAST(CAST({x} AS text) AS double precision)");
+    let exact = |x: &str| format!("CAST(CAST({x} AS text) AS numeric)");
     let finite = |x: &str| format!("CAST({x} AS text) NOT IN ('NaN', 'Infinity', '-Infinity')");
     format!(
         "CASE WHEN pg_typeof({a}) IN ('double precision'::regtype, 'real'::regtype) AND {} AND {} \
-         THEN abs({x} - {y}) <= (CASE WHEN pg_typeof({a}) = 'real'::regtype THEN 5e-7 ELSE 1e-12 END) * greatest(abs({x}), abs({y})) \
+         THEN abs({x} - {y}) <= (CASE WHEN pg_typeof({a}) = 'real'::regtype THEN 0.001 ELSE 0.000000000001 END) * greatest(abs({x}), abs({y})) \
          ELSE FALSE END",
         finite(a),
         finite(b),
-        x = float(a),
-        y = float(b),
+        x = exact(a),
+        y = exact(b),
     )
 }
 
@@ -503,6 +509,7 @@ fn compile_program(
         row_more: form.row_more,
         more_col: None,
         rounded_cols: HashSet::new(),
+        summed_cols: HashSet::new(),
         reversed_at: form.reversed_at,
         keep_open: form.keep_open,
         whole_day: form.whole_day.clone(),
@@ -1210,6 +1217,11 @@ struct SortC {
     /// A rounded value, as the program names it.
     rounded: Option<String>,
     ty: Type,
+    /// The value of a table column (not of one whose collation calls different
+    /// texts equal).
+    stored: bool,
+    /// A sum or average is part of it.
+    summed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1623,6 +1635,9 @@ struct Cx<'a> {
     /// Columns computed with `round` (or `trunc`, `floor`, `ceil`): rounding
     /// before ranking makes ties.
     rounded_cols: HashSet<u32>,
+    /// Columns a sum or average is part of: of floating-point numbers, their last
+    /// digits depend on the order the rows were added up in.
+    summed_cols: HashSet<u32>,
     /// The take whose tie-break is reversed (a `tie_changes_answer` variant):
     /// its nullable break columns put nulls first.
     reversed_at: Option<Span>,
@@ -4512,6 +4527,11 @@ impl<'a> Cx<'a> {
             if let Some(s) = self.day_spans.get(&c.id).copied() {
                 self.day_spans.insert(id, s);
             }
+            for made in [&mut self.rounded_cols, &mut self.summed_cols] {
+                if made.contains(&c.id) {
+                    made.insert(id);
+                }
+            }
             c.id = id;
             c.sql = format!("{}.{}", qi(&alias), qi(&c.sql));
             c.qual = Some(qual.to_string());
@@ -6938,6 +6958,9 @@ impl<'a> Cx<'a> {
                         self.int_div_cols.insert(id, ops);
                     }
                     let read = self.reads.split_off(mark.min(self.reads.len()));
+                    if self.sums(e, &read) {
+                        self.summed_cols.insert(id);
+                    }
                     self.deps.push((id, read));
                     let atoms = dedup_atoms(&self.atoms[atoms_mark.min(self.atoms.len())..]);
                     #[cfg(test)]
@@ -7328,7 +7351,9 @@ impl<'a> Cx<'a> {
         let mut checked: Vec<String> = Vec::new();
         for k in keys {
             let mut ctx = Ctx::row("make the comparison unknown");
+            let mark = self.reads.len();
             let c = self.hosting(rel, |cx| cx.expr(rel, &k.expr, &mut ctx));
+            let summed = self.sums(&k.expr, &self.reads[mark.min(self.reads.len())..]);
             let had = rel.block.joins.len();
             self.take_joins(&mut rel.block);
             before.joins.extend(rel.block.joins[had..].iter().cloned());
@@ -7443,11 +7468,24 @@ impl<'a> Cx<'a> {
                 col: c.col,
                 suffix,
                 ty: c.ty,
+                stored: self.column_of(rel, &c).is_some_and(|x| x.deterministic),
+                summed,
                 rounded: rounded.then(|| self.src.get(from..to).unwrap_or("").trim().to_string()),
             });
         }
         rel.block.phase = Phase::Sorted;
         rel.sort = Some(out);
+    }
+
+    /// Whether a sum or average is part of `e`'s value, which reads the columns `read`.
+    fn sums(&self, e: &Expr, read: &[u32]) -> bool {
+        read.iter().any(|id| self.summed_cols.contains(id))
+            || any_expr(e, &|x| {
+                let ExprKind::Agg { func, .. } = &x.kind else {
+                    return false;
+                };
+                !matches!(func.name.as_str(), "min" | "max" | "count" | "any")
+            })
     }
 
     fn take(&mut self, mut rel: Rel, t: &Take, span: Span) -> Rel {
@@ -7505,7 +7543,7 @@ impl<'a> Cx<'a> {
         let near = matches!(t.ties, None | Some(Ties::Error));
         let maybe_float: Vec<bool> = sort
             .iter()
-            .map(|s| near && matches!(s.ty, Type::Num | Type::Unknown))
+            .map(|s| near && s.summed && matches!(s.ty, Type::Num | Type::Unknown))
             .collect();
         let tie_sql_of = |keys: &[(String, String)]| {
             let items: Vec<String> = keys
@@ -7546,7 +7584,11 @@ impl<'a> Cx<'a> {
             }
             None => message,
         };
-        let look = sort.iter().map(|s| alike(s.ty)).max().unwrap_or(Alike::No);
+        let look = sort
+            .iter()
+            .map(|s| alike(s.ty, s.stored))
+            .max()
+            .unwrap_or(Alike::No);
         match &t.ties {
             None | Some(Ties::Error)
                 if self.keep_open && !deterministic && !self.settled.contains(&span) =>
@@ -8030,6 +8072,9 @@ impl<'a> Cx<'a> {
                 w.col = Some((id, name.name.clone()));
             }
             let read = self.reads.split_off(mark.min(self.reads.len()));
+            if self.sums(e, &read) {
+                self.summed_cols.insert(id);
+            }
             self.deps.push((id, read));
             self.aggregate_value(id, e, &c);
             new_cols.push(Col {

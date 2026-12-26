@@ -213,7 +213,7 @@ fn near_tie(failure: &mut Failure) {
     );
     failure.fixes.insert(
         0,
-        "round the sort key, which a tie rule alone does not do: `take <n> by round(<key>, 6) ties: keep`".to_string(),
+        "add exact numbers up instead, as in `sum(cast(<column> as num))`, and then state a tie rule: alone it does not see such a tie".to_string(),
     );
 }
 

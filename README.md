@@ -523,9 +523,9 @@ matters:
   no later stage reads, and the program does not return, any column but the sort keys: in
   `orders | take 3 by total desc | keep total` the tied rows look the same. That needs sort
   keys that are columns, and whose equal values say the same: not intervals (`30 days` and
-  `1 mon` are equal in order), json or unknown types, nor numbers the program turns into text
-  (1.0 and 1.00). Text is taken to be the same where it is equal, which a case-insensitive
-  collation breaks.
+  `1 mon` are equal in order), json, unknown types or computed text, nor numbers the program
+  turns into text (1.0 and 1.00). A text column whose collation the catalog says is not
+  deterministic does not count either.
 - **Otherwise the data decides.** Rows `n` and `n+1` tie: the answer is withheld (`take_ties`)
   with the three rules to choose from. They do not: the answer comes, with no note.
 - **Where no check can run, the rule must be stated**: in a sub-pipeline (`in (...)`, `has`,
@@ -541,10 +541,12 @@ that does not finish withholds the answer and asks for the rule. A sort key that
 may have made the tie itself; the message then says so first.
 
 Floating-point sums that ought to be equal can differ in their last digits, depending on the
-order the rows were added up in. With no rule stated, or `ties: error`, two values that differ
-only by that much (one part in 10^12, for `real` one in two million) tie, and the message says
-to round the sort key first. `ties: keep` and `ties: break` compare exactly, so on unrounded
-floating-point sums they can miss such a tie; `numeric` columns do not have the problem.
+order the rows were added up in. Where a sum or average of floating-point numbers is (part of)
+the sort key and no rule is stated, or `ties: error`, two values that differ only by about that
+much (one part in 10^12, for `real` one in 1,000) tie, and the message advises adding exact
+numbers up, `sum(cast(x as num))`. `numeric` columns do not have the problem. Not seen are
+such ties under a stated `ties: keep` or `break`, before a second sort key, and between sums
+that cancel out to nearly zero.
 
 These checks exist because of answers that were silently wrong in evaluation runs:
 
@@ -973,7 +975,8 @@ under `rerun`: with `k > 0` a host may simply not use the answer, or run `each` 
 which comparison matters (and whether one that leaves rows out does at all), and where the probe is refused or
 the program is `unstable`, run `count` and warn. A `take_ties` or `tie_at_cut` probe with
 `in_answer` need not run: `in_answer.sql` is the program's query with one row more and a last
-column that is 0 on the rows of the answer and, on the row more, 2 if it ties and 1 if not;
+column that is 0 on the rows of the answer and, on the row more, 2 if it ties, 3 if it ties but
+for the rounding error of floating-point sums, and 1 if not;
 without an `sql`, the program's own query returned more than `in_answer.rows` rows if rows
 tie. `tie_changes_answer` matters only where the `tie_at_cut` probe of the same `span` found
 a tie. `pipette run` does all of it.
