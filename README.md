@@ -169,7 +169,7 @@ by stages after `|`. `--` starts a comment.
 | `group` | `group <keys> : name = <aggregate>, ...`. Keys may be `name = <expr>`. No keys: one row. |
 | `join` | `join [pair\|keep_left\|keep_right\|keep_both] <relationship>`, or `join ... (<pipeline>) via <relationship>`, or `join ... <source> on <condition> [expect <cardinality>]`. |
 | `sort` | `sort a desc, b nulls: last`. Must be directly before `take`, or last (only `keep` may follow it, so a sort key need not be returned). Before a `take ... by ...`, which states its own order, a sort is redundant and ignored. Directly after a `keep`, a sort (or `take ... by`) may name a column the keep dropped, as SQL's `ORDER BY` can (`keep text \| sort date desc`); it is not returned. |
-| `take` | `take n by <keys> ties: keep \| break(<cols>) \| error`, `sort ... \| take n ...`, or `take any n`. A tie-break column may say `desc` (`break(order_id desc)`). |
+| `take` | `take n by <keys> ties: keep \| break(<cols>) \| error`, `sort ... \| take n ...`, or `take any n`. A tie-break column may say `desc` (`break(order_id desc)`). With no `ties:`, the answer is withheld only where rows really tie at the cut and which of them are taken could show (*Ties*, below). |
 | `expect` | `expect unique(<cols>)`, `expect not_empty`. |
 | `distinct` | One row per distinct combination of the current columns (`keep a, b \| distinct`). A null counts as one value. |
 
@@ -512,6 +512,29 @@ qualifier after a join by a differently named relationship, and `group name = <e
 reusing an existing column's name. `ties: break(<cols>)` with columns that are not known
 to identify a row is accepted and checked on the data: the answer is withheld only when
 rows really tie at the cut on the sort keys and those columns together.
+
+### Ties
+
+`take 5 by revenue desc` does not say what to do when rows 5 and 6 have the same revenue.
+Pipette asks for a rule (`ties: keep`, `ties: break(<cols>)` or `ties: error`) only when it
+matters:
+
+- **No tie is possible, or none could show.** The sort keys contain a key of the relation, or
+  no later stage reads, and the program does not return, any column but the sort keys: in
+  `orders | take 3 by total desc | keep total` the tied rows are the same row.
+- **Otherwise the data decides.** Rows `n` and `n+1` tie: the answer is withheld (`take_ties`)
+  with the three rules to choose from. They do not: the answer comes, with no note.
+- **Where no check can run, the rule must be stated**: in a sub-pipeline (`in (...)`, `has`,
+  `scalar`), and for `compile --sql`, which prints SQL for someone else to run.
+
+Where the `take` is the last stage that chooses rows (only `keep`, `sort` and row-wise
+`derive` follow), `pipette run` finds the tie in the answer's own query, which reads one row
+more; no second query runs. This also serves `ties: error`, and `ties: break` on columns that
+identify a row; for `ties: keep`, more than `n` rows came. Where a stage follows that would
+change its answer with a row more (`group`, `filter`, `join`), a separate query looks at the
+top `n+1` rows. For a `take` with no rule stated it runs under `--probe-timeout-ms`, and one
+that does not finish withholds the answer and asks for the rule. A sort key that was rounded
+may have made the tie itself; the message then says so first.
 
 These checks exist because of answers that were silently wrong in evaluation runs:
 
@@ -915,7 +938,7 @@ customer | readings
 |---|---|---|
 | Fan-out | `customer \| join orders \| join items \| group customer.id : n = count()` | a to-many join came first; say `count(distinct orders)` or `count(items)` |
 | Fan-out | `... \| group customer.id : s = sum(orders.total)` | the join to `items` repeated each order. `min`, `max` and `distinct` aggregates pass |
-| Take | `orders \| take 3`, `orders \| take 3 by total desc` | no order, or ties not decided |
+| Take | `orders \| take 3`, `filter id in (orders \| take 3 by total desc \| keep id)` | no order, or ties not decided where no check can run |
 | Order | `orders \| sort total \| filter ...` | nothing keeps the order |
 | Join | `a \| join b on a.x = b.y` when no key proves the cardinality | add `expect many_to_one` (checked) |
 | Values | `filter status = 'Shipped'` when the catalog lists the column's (or a json path's) values | candidates are returned; for a json path the values are listed |
@@ -938,7 +961,12 @@ matched, and report. A probe marked `optional` that the server refuses or cancel
 skipped (`probe_skipped`) instead of stopping the run. A `partial_day` probe has more to ask,
 under `rerun`: with `k > 0` a host may simply not use the answer, or run `each` and `all` to say
 which comparison matters (and whether one that leaves rows out does at all), and where the probe is refused or
-the program is `unstable`, run `count` and warn. `pipette run` does all of it.
+the program is `unstable`, run `count` and warn. A `take_ties` or `tie_at_cut` probe with
+`in_answer` need not run: `in_answer.sql` is the program's query with one row more and a last
+column that is 0 on the rows of the answer and, on the row more, 2 if it ties and 1 if not;
+without an `sql`, the program's own query returned more than `in_answer.rows` rows if rows
+tie. `tie_changes_answer` matters only where the `tie_at_cut` probe of the same `span` found
+a tie. `pipette run` does all of it.
 
 | Probe | When |
 |---|---|
@@ -950,6 +978,7 @@ the program is `unstable`, run `count` and warn. `pipette run` does all of it.
 | `all_null` (fail) | carried by a `null_effect` or `null_policy` probe (`all_null` holds its message): the operand is null on all `n` (at least 5) rows that reach it; fails also with `--observe-nulls` |
 | `case_null_else` (fail) | a `case` with two or more `when`s whose tests a null makes unknown: rows that match no `when` only because of a null; fails also with `--observe-nulls` |
 | `null_policy` (observe) | how many rows a `??` or `nulls:` policy applied to, an inner `join` left out because their link was null (`join keep_left` keeps them), or a group key through a relationship left out because the related row was missing (`nulls: group` keeps them) |
+| `take_ties` (fail) | rows tie at the cut of a `take` that states no `ties:` rule |
 | `tie_at_cut` | rows tie at a `take` cut: observe for `keep` and `break`, fail for `error` |
 | `tie_changes_answer` (fail) | a `take ... ties: break(...)` whose sort keys alone can tie, anywhere in the program (a sub-pipeline's too): does the answer depend on which tied rows `break` takes? Where the answer is the taken rows themselves (only `keep`, `sort` and row-wise `derive` follow the take), the program is run again with `ties: keep` there and the check fails when that adds distinct answer rows (tied rows that print the same pass). Where more rows would change the answer by themselves (an aggregate after the take, a take in a sub-pipeline), it is run again with the tie-break reversed (each `break` column's direction flipped, and its nulls moved to the other end: the other tied rows) and the check fails when the answer differs, so a sum of the sort key over tied rows passes. Up to 5 differing rows are shown. The first fix follows the program's shape: for one row or an aggregate, sort by the column that decides; for a listing of several rows, `ties: keep`. Tied rows that give the same answer pass with the `tie_at_cut` note; a server that refuses or cancels the comparison skips it (`probe_skipped`) |
 | `expect_unique`, `expect_not_empty`, `join_cardinality` (fail) | an expectation the keys do not prove |
@@ -1134,8 +1163,8 @@ Differences from design draft 0.4, to settle there:
 
 - Arithmetic on a nullable operand is not itself a null site. The result is nullable,
   and the site is reported where it is compared, aggregated, grouped or sorted.
-- `ties:` may be omitted when the sort keys contain a key of the relation, since no tie
-  is possible.
+- `ties:` may be omitted: the answer is withheld where rows really tie and it could show
+  (*Ties*, above).
 - A null site inside a sub-pipeline (`has(...)`, an aggregate's `where`, an aggregate
   over a relationship) is a warning, not a probe. A check that must fail on the data
   (`ties: error`, `expect ...`, an unproven `on ... expect`) is refused there with

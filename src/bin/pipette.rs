@@ -12,7 +12,8 @@
 //!
 //! `compile` checks and translates a program and prints JSON: the SQL, the
 //! output columns, the probes to run beside it, and the diagnostics (`--sql`
-//! prints only the SQL). `run` also executes the probes and the SQL and prints
+//! prints only the SQL, so it asks for a tie rule at a `take` that otherwise
+//! only the data can show to need one). `run` also executes the probes and the SQL and prints
 //! the rows with observations, or why the answer is withheld; without
 //! `--catalog` it reads the schema from the server. `catalog` prints the
 //! server's schema as a catalog file, with the key paths of each json column
@@ -57,7 +58,8 @@ struct Args {
     static_nulls: bool,
     observe_nulls: bool,
     sql_only: bool,
-    /// `--lang sql`: the longest a probe may run (0: no limit).
+    /// `--lang sql`: the longest a probe may run (0: no limit); otherwise the
+    /// longest the check of a `take` with no tie rule may.
     probe_timeout_ms: Option<u64>,
     optional_probe_timeout_ms: Option<u64>,
     /// The input is SQL (checked with `check_sql`), not Pipette.
@@ -190,6 +192,9 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                 compile(&text, &catalog, &opts)
             };
             if a.sql_only {
+                // Only the SQL is printed, so no one would run the checks.
+                let mut out = out;
+                out.refuse_unchecked_ties();
                 for d in &out.diagnostics {
                     eprintln!("{}", serde_json::to_string(d).unwrap_or_default());
                 }
@@ -204,9 +209,9 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                     // A quoted branch name may hold anything: keep it inside the comment.
                     println!("-- branch {}\n{};", b.name.escape_debug(), b.sql);
                 }
-            } else {
-                print_json(&out);
+                return Ok(out.is_ok());
             }
+            print_json(&out);
             Ok(out.is_ok())
         }
         "describe" if a.catalog.is_some() => {

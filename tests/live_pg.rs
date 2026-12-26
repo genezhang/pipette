@@ -313,9 +313,14 @@ fn a_slow_optional_probe_is_skipped_with_a_note_and_the_answer_still_comes() {
         optional_probe_timeout_ms: Some(1),
         ..RunOptions::default()
     };
-    // The tie probe runs before the program, under the 1 ms limit: comparing
-    // 300,000 rows takes longer, so the server cancels it.
-    let out = live.run_with("big | take 1 by name desc ties: break(id) | keep id", opts);
+    // Two rows tie for the last name, so the program is compared with one that
+    // takes the other. That runs before the program, under the 1 ms limit:
+    // ranking 300,000 rows takes longer, so the server cancels it.
+    live.exec("UPDATE big SET name = 'name 99999' WHERE id = 1");
+    let out = live.run_with(
+        "big | take 1 by name desc ties: break(id) | group : m = max(id)",
+        opts,
+    );
     assert!(
         out.observations.iter().any(|o| o.kind == "probe_skipped"
             && o.message.contains("tie_changes_answer")
@@ -326,7 +331,7 @@ fn a_slow_optional_probe_is_skipped_with_a_note_and_the_answer_still_comes() {
     // The limit did not reach the program that ran after it: the answer came.
     assert_eq!(out.status, "ok", "{out:#?}");
     assert!(out.failures.is_empty(), "{out:#?}");
-    assert_eq!(out.rows, [[Some("99999".to_string())]]);
+    assert_eq!(out.rows, [[Some("1".to_string())]]);
     // With the default limit the lookup completes on this table.
     let out = live.run("big | filter name = 'name 7x' | keep id");
     assert!(
@@ -3782,4 +3787,165 @@ fn a_named_enclosing_row_is_read_from_two_sub_pipelines_deep_on_the_server() {
     assert_eq!(out.status, "ok", "{out:#?}");
     let k: Vec<_> = out.rows.iter().filter_map(|r| r[1].as_deref()).collect();
     assert_eq!(k, ["1", "0", "1"]);
+}
+
+// ---- a tie rule nobody stated: the data decides --------------------------------
+
+/// `[["90", "1"]]` as the rows of an answer.
+fn rows(out: &RunOutput) -> Vec<Vec<&str>> {
+    out.rows
+        .iter()
+        .map(|r| r.iter().map(|c| c.as_deref().unwrap_or("null")).collect())
+        .collect()
+}
+
+#[test]
+fn an_unstated_tie_rule_is_asked_for_only_where_rows_tie() {
+    let Some(live) = Live::new("openties", 1) else {
+        return;
+    };
+    // Sales: 90, 80, 80, 70, 60. No tie after the first and the third.
+    let out = live.run("sale | take 1 by amount desc");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(rows(&out), [["1", "1", "90"]]);
+    let out = live.run("sale | take 3 by amount desc | keep id | sort id desc");
+    assert_eq!(rows(&out), [["3"], ["2"], ["1"]], "{out:#?}");
+    let out = live.run("sale | take 4 by amount desc | derive d = amount * 2 | keep id, d");
+    assert_eq!(out.row_count, 4, "{out:#?}");
+    assert_eq!(rows(&out)[3], ["4", "140"]);
+    // Fewer rows than asked for, and exactly as many.
+    for n in [5, 9] {
+        let out = live.run(&format!("sale | take {n} by amount desc | keep id"));
+        assert_eq!(out.row_count, 5, "{out:#?}");
+    }
+    // Rows 2 and 3 tie: withheld, whatever follows.
+    for rest in [
+        "keep id",
+        "keep id, amount | sort id",
+        "derive d = amount + id | keep d",
+        "group : m = max(id)",
+        "filter id > 0 | keep amount",
+        "join store on store_id = store.id expect many_to_one | keep store.code",
+        "keep except amount",
+    ] {
+        let src = format!("sale | take 2 by amount desc | {rest}");
+        let out = live.run(&src);
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
+        assert!(out.rows.is_empty());
+    }
+    // Ordered by a column a `keep` just dropped, which is no part of the answer.
+    let out = live.run("sale | keep id | take 1 by amount desc");
+    assert_eq!(out.columns.len(), 1);
+    assert_eq!(rows(&out), [["1"]], "{out:#?}");
+    let out = live.run("sale | keep id | take 2 by amount desc");
+    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+    let out = live.run("sale | keep id | take 2 by amount desc ties: break(id) | sort id desc");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    // Read afterwards: only the sort key, so the tie cannot show.
+    let out = live.run("sale | take 2 by amount desc | keep amount");
+    assert_eq!(rows(&out), [["90"], ["80"]], "{out:#?}");
+    assert!(out.observations.is_empty());
+    let out = live.run("sale | take 2 by amount desc | group : s = sum(amount)");
+    assert_eq!(rows(&out), [["170"]], "{out:#?}");
+    let out = live
+        .run("sale | filter amount = scalar(sale | take 1 by amount desc | keep amount) | keep id");
+    assert_eq!(rows(&out), [["1"]], "{out:#?}");
+    // In a binding, a joined side and a fork's branch, the data decides too.
+    let out =
+        live.run("let top = sale | take 2 by amount desc | keep id\ntop | group : n = count()");
+    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+    let out =
+        live.run("let top = sale | take 3 by amount desc | keep id\ntop | group : m = max(id)");
+    assert_eq!(rows(&out), [["3"]], "{out:#?}");
+    let out = live.run("sale | fork a = (take 2 by amount desc), b = (take 3 by amount desc)");
+    assert_eq!(out.status, "partial", "{out:#?}");
+    assert_eq!(failed_kinds(&out.branches[0].result), ["take_ties"]);
+    assert_eq!(out.branches[1].result.row_count, 3);
+    // Two sort keys: a tie on both is one.
+    let out = live.run("sale | take 2 by amount desc, store_id desc | keep id");
+    assert_eq!(rows(&out), [["1"], ["3"]], "{out:#?}");
+    let out = live.run("sale | derive one = 1 | take 2 by amount desc, one | keep id");
+    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+}
+
+#[test]
+fn rows_without_a_value_tie_with_each_other() {
+    let Some(live) = Live::new("nullties", 1) else {
+        return;
+    };
+    live.exec("INSERT INTO store VALUES (5, 2, 30, '7', NULL)");
+    let run = |src: &str| live.run_observed(src);
+    // Emails a, b, c, null, null: rows 3 and 4 differ, 4 and 5 are both null.
+    let out = run("store | take 3 by email | keep id");
+    assert_eq!(rows(&out), [["1"], ["2"], ["3"]], "{out:#?}");
+    let out = run("store | take 4 by email | keep id");
+    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+    let out = run("store | take 4 by email | keep email");
+    assert_eq!(out.row_count, 4, "{out:#?}");
+}
+
+#[test]
+fn stated_tie_rules_find_the_tie_in_the_answers_own_query() {
+    let Some(live) = Live::new("stated", 1) else {
+        return;
+    };
+    let out = live.run("sale | take 2 by amount desc ties: keep | keep id | sort id");
+    assert_eq!(rows(&out), [["1"], ["2"], ["3"]], "{out:#?}");
+    assert_eq!(out.observations[0].kind, "tie_at_cut");
+    assert!(out.observations[0]
+        .message
+        .contains("3 rows are returned instead of 2"));
+    let out = live.run("sale | take 3 by amount desc ties: keep | keep id");
+    assert!(out.observations.is_empty(), "{out:#?}");
+    let out = live.run("sale | take 2 by amount desc ties: error | keep id");
+    assert_eq!(failed_kinds(&out), ["tie_at_cut"], "{out:#?}");
+    let out = live.run("sale | take 3 by amount desc ties: error | keep id");
+    assert_eq!(out.row_count, 3, "{out:#?}");
+    // `break` decides which come, and in which order.
+    let out = live.run("sale | take 3 by amount desc ties: break(id desc) | keep id");
+    assert_eq!(rows(&out), [["1"], ["3"], ["2"]], "{out:#?}");
+    // Store 1 has the sales 90 and 80, store 2 80 and 70: the break column does not identify a row.
+    live.exec("INSERT INTO sale VALUES (6, 1, 80)");
+    let out = live.run("sale | take 2 by amount desc ties: break(store_id) | keep id");
+    assert!(failed_kinds(&out).contains(&"tie_at_cut"), "{out:#?}");
+    // The tie is noted where the tied rows give the same answer.
+    let out = live.run("sale | take 2 by amount desc ties: break(id) | keep amount");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.observations[0].kind, "tie_at_cut");
+}
+
+#[test]
+fn a_row_more_that_cannot_be_computed_does_not_cost_the_answer() {
+    let Some(live) = Live::new("rowmore", 1) else {
+        return;
+    };
+    // The code of the smallest store is no number; the two taken are.
+    live.exec("UPDATE store SET code = 'x', size = 5 WHERE id = 1");
+    let out = live.run(
+        "store | filter id <> 4 | take 2 by size desc | derive n = cast(code as int) | keep id, n",
+    );
+    assert_eq!(rows(&out), [["3", "100"], ["2", "8"]], "{out:#?}");
+}
+
+#[test]
+fn a_tie_check_past_its_limit_asks_for_a_rule() {
+    let Some(live) = Live::new("tietime", 300_000) else {
+        return;
+    };
+    let opts = || RunOptions {
+        probe_timeout_ms: Some(1),
+        ..RunOptions::default()
+    };
+    let out = live.run_with("big | take 1 by name desc | group : m = max(id)", opts());
+    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(
+        m.contains("could not be found out") && m.contains("1 ms"),
+        "{m}"
+    );
+    // The answer's own query has no such limit.
+    let out = live.run_with("big | take 1 by name desc | keep id", opts());
+    assert_eq!(rows(&out), [["99999"]], "{out:#?}");
+    let out = live.run("big | take 1 by name desc | group : m = max(id)");
+    assert_eq!(rows(&out), [["99999"]], "{out:#?}");
 }

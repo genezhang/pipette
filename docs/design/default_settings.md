@@ -1,6 +1,7 @@
 # Default settings: say it once
 
-Status: approved 26 December 2026 (§6). Not built yet.
+Status: approved 26 December 2026 (§6). Built: rules 1 to 3 and 5 of §3, with the tie looked for in the answer's own query. Not built: the catalog's defaults
+(rule 4) and `form`.
 
 A company settles some things once: a "top 5" with a tie for fifth place shows six, amounts have two decimals, a month is written
 2026-05. Today every question or every program has to say so again. This note puts such choices in the catalog as defaults that a

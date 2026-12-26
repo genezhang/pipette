@@ -1323,6 +1323,7 @@ impl<'a> Ck<'a> {
             cases: Vec::new(),
             detail: None,
             rerun: None,
+            in_answer: None,
         };
         if let Some(col) = defer {
             self.deferred.push((col, p));
@@ -5595,6 +5596,7 @@ impl<'a> Ck<'a> {
             cases: Vec::new(),
             detail: Some(detail),
             rerun: None,
+            in_answer: None,
         };
         // Once for a condition written twice.
         if !self.probes.iter().any(|q| q.sql == p.sql) {

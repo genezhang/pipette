@@ -44,7 +44,7 @@ mod sqlcheck;
 
 pub use catalog::Catalog;
 pub use compile::{
-    compile, BranchOutput, ForkOutput, Options, OutColumn, Output, Probe, ProbeCase,
+    compile, BranchOutput, ForkOutput, InAnswer, Options, OutColumn, Output, Probe, ProbeCase,
 };
 pub use describe::describe;
 pub use diag::{Diagnostic, Severity};

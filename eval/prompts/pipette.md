@@ -28,7 +28,7 @@ Stages:
 - `group <keys> : name = <aggregate>, ...` One row per key combination. `group : n = count()` (no keys) gives one row. A computed key needs a name: `group month = date_trunc('month', placed_at) : ...`.
 - `join <relationship>` follows a named relationship (listed with the schema). `join keep_left <relationship>` keeps left rows with no match (LEFT JOIN); also `keep_right`, `keep_both`. To filter the right side of an outer join, filter the operand: `join keep_left (orders | filter status = 'open') via orders`. For a condition that is not a relationship: `join <table> as x on <condition> expect many_to_one` (or `one_to_one`, `one_to_many`, `many_to_many`).
 - `sort a desc, b` orders the result. It must be directly before `take`, or last; only a `keep` may follow it (so you can sort by a column you do not return). `take N by ...` states its own order, so no `sort` is needed before it.
-- `take n by <keys> ties: keep | break(<cols>) | error` takes the first n rows. `ties: keep` also returns rows tied with the last; `break(cols)` orders tied rows by columns that identify a row. `ties:` may be omitted only if the keys identify a row. `take any n` takes arbitrary rows.
+- `take n by <keys> ties: keep | break(<cols>) | error` takes the first n rows. `ties: keep` also returns rows tied with the last; `break(cols)` orders tied rows by columns that identify a row. Without `ties:`, the answer is withheld if rows really tie at the cut; inside `in (...)`, `has` or `scalar` it may be omitted only if the keys identify a row. `take any n` takes arbitrary rows.
 
 Expressions: `and or not`, `= != < <= > >=`, `+ - * / %`, `is null`, `is not null`, `in ('a', 'b')`, `not in (...)`, `between a and b`, `like` / `ilike` (SQL patterns), `cast(x as int|num|text|date|timestamp)`, `x ?? default` (value when x is null), `case when c then v else w end`, `a same b` (equal, treating two nulls as equal). Functions: `lower upper length trim replace substr left right strpos concat abs round floor ceil power sqrt date_trunc date_part to_char date now coalesce nullif greatest least`. Strings use single quotes; dates are `date '2024-03-31'`, timestamps `timestamp '2024-03-31 23:59:59'`. Durations: `90d`, `12h`, `3mo`, `1y`; `placed_at in last(90d)`. `scalar(<pipeline>)` is a one-column, one-row sub-query as a value.
 
@@ -61,7 +61,7 @@ Names: a table or column name that is not a plain lower-case word is written in 
 ## Rules the checker enforces (the error tells you the fix)
 
 - After a to-many join, `count()` or `sum(x)` of a repeated table is rejected: say `count(distinct orders)`, or aggregate per row with a relationship aggregate before joining.
-- `take` needs an order and, unless the keys identify a row, a `ties:` policy.
+- `take` needs an order, and a `ties:` policy where rows tie at the cut.
 - A column that can be null, used in a comparison, aggregate, group key or sort key, fails **if nulls are actually present** and you stated no policy. Policies: `x ?? 0`, `x is not null and ...`, `x is null or ...`, `avg(x) nulls: skip`, `group k nulls: group` (or `nulls: drop`), `sort x nulls: last`. Choose the one the question implies.
 - A string literal must be one of the column's listed values.
 
