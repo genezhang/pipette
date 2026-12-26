@@ -4080,10 +4080,11 @@ fn float_sums_that_differ_by_their_rounding_error_tie() {
         assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
     }
     // A `real` sum of many rows is off by more, and stays so when computed with.
+    // The same numbers, added up in the opposite order.
     live.exec(
         "CREATE TABLE ls (id int PRIMARY KEY, k text NOT NULL, r real NOT NULL); \
          INSERT INTO ls SELECT g, 'A', ((g::bigint * 7919) % 100003) / 7.0 FROM generate_series(1, 100000) g; \
-         INSERT INTO ls SELECT 200001 - g, 'B', ((g::bigint * 7919) % 100003) / 7.0 FROM generate_series(1, 100000) g",
+         INSERT INTO ls SELECT 200001 - g, 'B', ((g::bigint * 7919) % 100003) / 7.0 FROM generate_series(100000, 1, -1) g",
     );
     for key in ["s", "s * 2", "s / n", "cast(s as num)"] {
         let src = format!(
