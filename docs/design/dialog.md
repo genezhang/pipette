@@ -26,26 +26,25 @@ Each step is easy. The mistakes are in between:
 | **An earlier step changes** | later steps keep the old one | step 5 changes the date in one place out of two |
 | **The grain changes** | the old grain stays inside | from products to categories by averaging the averages |
 
-None of them gives an error message. A dropped condition is the kind of silent error this language exists for.
+None of them has to give an error message. A dropped condition is the kind of silent error this language exists for.
 
-A worked example from TPC-D: "the minimum cost of brass parts of size 15 from suppliers in Europe", then "the suppliers in Europe who
-supply at that cost". If the second step leaves out "in Europe", it can list a supplier elsewhere with the same price.
+An example: "the lowest price of each part from suppliers in Europe", then "the suppliers who charge it". If the second query leaves out "in Europe", it
+can list a supplier elsewhere with the same price.
 
 ## 2. What others have
 
 | Source | What it is | Use for us |
 |---|---|---|
-| **SParC** (2019) | about 4,300 sequences of questions, CC BY-SA 4.0. The two models tested in the paper fell from 31 and 39% right on the first question to 1 to 2% from the fourth on | the kinds of steps people take. Small databases, and surely in every model's training |
+| **SParC** (2019) | about 4,300 sequences of questions, CC BY-SA 4.0. The two models tested in the paper fell from 31 and 39% right on the first question to 1 to 2% from the fourth on | the kinds of steps people take. Small databases, and public since 2019, so models have probably seen it |
 | **CoSQL** (2019) | about 3,000 dialogues, CC BY-SA 4.0 | as above |
-| **MTSQL-R1** (2025) | training for long dialogues. Its judge has a class for our first two rows: "under-carry" and "over-carry" | the names, so that results can be compared |
+| **MTSQL-R1** (2025) | training for long dialogues. Its judge has one class for our first three rows, with "under-carry" and "over-carry" as cases | the names, so that results can be compared |
 | **BIRD-Interact** (ICLR 2026) | 600 tasks with a simulated user | **not used.** It is built on LiveSQLBench's tasks, and half of LiveSQLBench is kept closed for our final check |
 | **DySQL-Bench** (2025) | 1,072 tasks with a simulated user, on BIRD and Spider 2 databases | later, perhaps |
-| **TPC-DS** | 99 query templates: three sales channels, returns, stock, dimensions with history | practice, taken apart into steps. Its text stays on our machines: the licence does not cover passing it on. No timings and no benchmark results |
+| **TPC-DS** | 99 query templates: three sales channels, returns, stock, dimensions with history | practice, taken apart into steps. We keep its text on our machines, since the licence attaches conditions to passing it on. No timings and no benchmark results |
 
-The idea is much older than language models: an incremental session in which each query uses the results before it, with sequence, branch and
-repetition, and with going back to an earlier step.
+`fork_and_save.md` §5 already plans tasks of 3 to 5 programs to measure saved results. The dialogs here can serve for that too.
 
-What we have not found is a measurement of *where* in a dialog silent errors begin, or whether a pipeline language helps there.
+SParC gives accuracy by turn. What we have not found is how many of the errors are silent, of which kind they are, or whether a pipeline language helps.
 
 ## 3. The questions this test answers
 
@@ -55,46 +54,55 @@ What we have not found is a measurement of *where* in a dialog silent errors beg
 
 ## 4. The pilot
 
-**30 dialogs from the practice questions.** Those 158 are open, have checked answers, and we have saved runs of the finished questions in both
-languages. We take questions with at least three conditions, at random.
+**40 dialogs from the practice questions.** Those 158 are open and have checked answers. We take questions with at least three conditions, at random.
 
-- **Taking apart.** A session that does not know our rules splits a question into 3 to 5 steps as a person would say them. All steps together state
-  what the finished question states, no more and no less. A second session checks that.
-- **Turns that a finished question does not have.** In 10 of the 30, one step ends a condition; in another 10, a late step changes an
-  earlier one. Their final answers differ from the finished question's, so they count for question 2 only. That leaves 10 plain ones, too few for
-  question 1, so those two kinds also have a plain version without the extra step.
-- **Every step has its own reference answer,** written twice and compared, as before. It states the full meaning so far: "resellers, 2013, by category".
-- **Form.** Steps are short. Names, rounding and ties come from the catalog's `says` lines (`default_settings.md`). Steps before the last may show extra
-  columns; the last one states its columns.
-
-**Running it.** The model sees the earlier questions, its own queries and the first rows of their answers. It goes on from its own answer even if
-that was wrong, as in real life.
-
-| Version | Language | How it is asked |
+| Kind | Number | Counts for |
 |---|---|---|
-| L-S | SQL | all at once (saved) |
-| D-S | SQL | in steps |
-| L-P | Pipette | all at once (saved) |
-| D-P | Pipette | in steps |
+| Plain: the steps build up the finished question | 30 | all three questions |
+| One step ends a condition | 5 | questions 2 and 3 |
+| A late step changes an earlier one | 5 | questions 2 and 3 |
 
-Two runs each with Qwen4-35B, about 240 answers per language: roughly 2.5 hours for SQL and 9 for Pipette.
+- **Taking apart.** A session that does not know our rules splits a question into 3 to 5 steps as a person would say them. In a plain dialog all steps together state
+  what the finished question states, no more and no less. The last step also states the form of the answer (columns, rounding, ties), as the finished question
+  does. A second session checks both.
+- **Every step has its own reference answer** and one correct query in each language. The answer is written twice and compared, as before. It is for the full meaning so far:
+  "resellers, 2013, by category".
+
+**Two ways to run the steps**
+
+- **From its own history.** The model sees the earlier questions, its own queries and the first rows of their answers, and goes on from there even if they were wrong, as in
+  real life. After a failed step it sees that there was no answer.
+- **From a correct history.** Each step is asked once with correct earlier queries. A mistake here belongs to this step, so mistakes can be counted by step without an
+  earlier one hiding or causing them.
+
+| Version | Asked | Used for |
+|---|---|---|
+| All at once | the 30 finished questions | question 1 |
+| Steps, own history | 40 dialogs | question 1 |
+| Steps, correct history | 40 dialogs | questions 2 and 3 |
+
+Each in SQL and in Pipette, with Qwen4-35B, one run each. **Everything is run anew** with one compiler and one catalog; the saved runs had others. **SQL gets our
+checks too,** so question 3 compares the languages and not "with checks" against "without".
+
+**Cost.** At 4 steps a dialog, 350 answers per language. Two at a time that is 2 to 4 hours for SQL and 7 to 16 for Pipette, depending on what else the machine does.
 
 **What we count**
 
-- the final answer: right, silently wrong, failed;
-- the first wrong step of each dialog, and its kind from the table in §1. Two sessions sort them without knowing the language's results;
-- steps that are wrong only because an earlier one was. They are not counted as new errors.
+- **The final answer:** right, silently wrong or failed, own history against all at once, on the 30 plain dialogs.
+- **Each step from a correct history:** right, silently wrong or failed. Two sessions sort the wrong ones into the kinds of §1 or "ordinary mistake". They see the queries,
+  so they know the language, but not our expectation or any totals.
+- **An answer is right** if it has the reference's rows and columns. Before the last step more columns are allowed, since nobody said which to show.
 
-**What 30 dialogs can show.** The kinds of mistakes, and very large differences. Not whether Pipette is better than SQL. If the pilot says a larger test is worth it, that one gets
-new dialogs, kept closed, and its size is worked out from the pilot's numbers.
+**What this can show:** which kinds of mistakes there are, how often they occur, and very large differences. Not whether steps or Pipette are better. If the numbers call for a larger test, it gets
+new dialogs, kept closed, and its size is worked out from these.
 
 ## 5. What Pipette may need
 
 In this order, and only if the pilot shows the mistake it is for.
 
 1. **A change note.** Both programs are at hand, so the runner can compare them: `Since the last step: added channel = 'reseller'; no longer there:
-   year = 2013`. It works for SQL as well, needs no model, and can be tried on the pilot's saved answers. **We build it if carry-over
-   mistakes are at least a third of the first errors.** It is a note and never a refusal, since dropping a condition is often what was asked.
+   year = 2013`. It works for SQL as well, needs no model, and can be tried on the pilot's saved answers. **We build it if** the first four kinds of §1 make up at least a third of the
+   wrong answers from a correct history, after the first step and in either language, **and** there are at least 8 of them. It is a note and never a refusal, since dropping a condition is often what was asked.
 2. **Reading the program back.** One sentence saying what was computed: "Reseller sales before tax by category, 2013 against 2012, by order date." It has to be
    made from the program and not by the model, because a model describes what it meant to write. A person who sees "by order date" can object.
 3. **`save`** (`fork_and_save.md` §4) lets a step start from an earlier result. A dialog shows a gap in that design: `refresh paid` runs one saved result again,
@@ -104,11 +112,12 @@ In this order, and only if the pilot shows the mistake it is for.
 
 ## 6. Decisions
 
-1. **Start from the practice questions, with 30 dialogs?** Proposed: yes. No new closed questions are used up.
+1. **Start from the practice questions, with 40 dialogs?** Proposed: yes. No new closed questions are used up.
 2. **Add practice dialogs from TPC-DS?** Proposed: after the pilot, about 15, kept on our machines.
-3. **Would the user write a few?** Taking two or three of the 20 opened questions and writing down how one would really arrive at them would show whether the
-   sessions' way of taking questions apart is realistic. It is the only human evidence we can get.
-4. **Pipette and SQL both, although Pipette takes most of the time?** Proposed: yes. If time is short, SQL first: it already answers questions 1 and 2.
+3. **Would the user write a few?** 20 of the new questions were set aside for a person to read (`new_questions.md` §9). Taking two or three of them and writing down how one would
+   really arrive there would show whether the sessions take questions apart in a realistic way. It is the only human evidence we can get.
+4. **Pipette and SQL both, although Pipette takes most of the time?** Proposed: yes, SQL first. It already shows which mistakes occur, and Pipette's run can wait
+   for a free machine.
 
 ## Sources
 
