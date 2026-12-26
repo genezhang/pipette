@@ -243,6 +243,9 @@ stock 75, staff 9. New fingerprint of the question file: `5509552b7270cc6859c9e3
 - **C2 and C3 are not part of this run.** The set stays closed for them until C1's result is written down and the user has decided about them.
 - **Counts only,** also during the run. No total is looked at before both runs are complete.
 
+**A slip during the run, 26 December 2026.** A count over the `source` field printed text: in 107 of the 292 closed questions a writer had put the public question it was adapted from there, not the name of the set. Whoever
+works on Pipette has now seen those 107 public originals, but none of the closed questions, their references or a model's reply. C1 is not affected, as everything was frozen and running. For later work on the language it is a small leak, and it is to be stated beside C2 and C3.
+
 ## 10. Order of work and cost
 
 | Step | What | Needs |
