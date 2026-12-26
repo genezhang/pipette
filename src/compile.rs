@@ -836,6 +836,12 @@ impl Block {
         }
     }
 
+    /// The names its rows are read by.
+    fn aliases(&self) -> Vec<String> {
+        let texts = std::iter::once(&self.from).chain(&self.joins);
+        texts.filter_map(|t| from_alias(t)).collect()
+    }
+
     fn is_bare(&self) -> bool {
         self.joins.is_empty() && self.wheres.is_empty() && self.phase == Phase::Rows
     }
@@ -913,6 +919,8 @@ struct Ent {
     /// The rows of a relationship of an enclosing row (`lacks(sale | ...)` on a
     /// `store`): that row's name, and the columns that tie them, its own first.
     of: Option<(String, Vec<(String, String)>)>,
+    /// The relationship a renamed row was reached by: `manager` in `manager as m`.
+    was: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2112,6 +2120,88 @@ fn text_of_literal(e: &Expr) -> Option<String> {
     }
 }
 
+/// The words of generated SQL outside its string literals: (name, quoted, depth of
+/// parentheses, followed by a dot, after a dot).
+fn sql_words(sql: &str) -> Vec<(String, bool, usize, bool, bool)> {
+    let c: Vec<char> = sql.chars().collect();
+    let (mut i, mut depth, mut out) = (0, 0usize, Vec::new());
+    while i < c.len() {
+        let start = i;
+        match c[i] {
+            '\'' => {
+                let escapes = i > 0
+                    && matches!(c[i - 1], 'E' | 'e')
+                    && (i < 2 || !(c[i - 2].is_alphanumeric() || c[i - 2] == '_'));
+                i += 1;
+                while i < c.len() && c[i] != '\'' {
+                    i += if escapes && c[i] == '\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            '(' => {
+                depth += 1;
+                i += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            '"' => {
+                let mut name = String::new();
+                i += 1;
+                while i < c.len() {
+                    if c[i] == '"' {
+                        if c.get(i + 1) != Some(&'"') {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    name.push(c[i]);
+                    i += 1;
+                }
+                i += 1;
+                let dots = (c.get(i) == Some(&'.'), start > 0 && c[start - 1] == '.');
+                out.push((name, true, depth, dots.0, dots.1));
+            }
+            x if x.is_alphabetic() || x == '_' => {
+                while i < c.len() && (c[i].is_alphanumeric() || matches!(c[i], '_' | '$')) {
+                    i += 1;
+                }
+                let dots = (c.get(i) == Some(&'.'), start > 0 && c[start - 1] == '.');
+                out.push((c[start..i].iter().collect(), false, depth, dots.0, dots.1));
+            }
+            x if x.is_ascii_digit() => {
+                while i < c.len() && (c[i].is_ascii_alphanumeric() || c[i] == '.') {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// The name a `FROM` item or a join gives its rows: the last word before `ON`.
+fn from_alias(text: &str) -> Option<String> {
+    let words = sql_words(text);
+    let top = words.iter().filter(|w| w.2 == 0);
+    top.take_while(|w| w.1 || !matches!(w.0.as_str(), "ON" | "USING"))
+        .last()
+        .map(|w| w.0.clone())
+}
+
+/// The names whose columns generated SQL reads (`a` of `a.b`), and those it makes
+/// itself, in its own sub-queries.
+fn sql_names(sql: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let words = sql_words(sql);
+    let read = words.iter().filter(|w| w.3 && !w.4).map(|w| w.0.clone());
+    let made = words.windows(2).filter_map(|w| {
+        let opens = !w[0].1 && matches!(w[0].0.as_str(), "AS" | "FROM" | "JOIN");
+        (opens && !w[1].3).then(|| w[1].0.clone())
+    });
+    (read.collect(), made.collect())
+}
+
 /// `x = true`, `x != false`: the same test as `x`.
 fn is_true(op: BinOp, l: &Expr, r: &Expr) -> bool {
     let is = |b: bool| {
@@ -2126,15 +2216,19 @@ fn is_true(op: BinOp, l: &Expr, r: &Expr) -> bool {
     }
 }
 
-/// The sides of a comparison for which finding less can make it true, so that
-/// what a condition there does not take in is in the answer, as under `lacks`:
-/// `count(...) = 0`, `count(...) < 3`, `total > sum(...)`, `has(...) = false`.
-fn less_is_met(op: BinOp, l: &Expr, r: &Expr) -> (bool, bool) {
+/// The sides of a comparison for which what a condition there does not take in may
+/// be in the answer, as under `lacks`: `count(...) = 0`, `count(...) < 3`, `total >
+/// sum(...)`, `has(...) = false`. Only a bare `count` or `max` on the greater side
+/// can just lose rows by finding less (`min`, `avg` and a negative `sum` may rise,
+/// and so may what is computed from any: `count(orders) - count(... where ...)`).
+/// Not where the comparison is `shown`: there both of its outcomes are.
+fn less_is_met(op: BinOp, l: &Expr, r: &Expr, shown: bool) -> (bool, bool) {
+    let falls = |e: &Expr| matches!(&e.kind, ExprKind::Agg { func, .. } if matches!(func.name.as_str(), "count" | "max"));
     match op {
-        _ if is_true(op, l, r) => (false, false),
+        _ if is_true(op, l, r) => (shown, shown),
         BinOp::Eq | BinOp::Same | BinOp::Ne => (true, true),
-        BinOp::Gt | BinOp::Ge => (false, true),
-        BinOp::Lt | BinOp::Le => (true, false),
+        BinOp::Gt | BinOp::Ge => (shown || !falls(l), true),
+        BinOp::Lt | BinOp::Le => (true, shown || !falls(r)),
         _ => (false, false),
     }
 }
@@ -2353,6 +2447,18 @@ fn has_agg_where(e: &Expr) -> bool {
             ..
         }
     ) || sub_exprs(e).into_iter().any(has_agg_where)
+}
+
+/// A constant: no column, no row and no aggregate is read (`-5`, `lower('A')`).
+fn reads_nothing(e: &Expr) -> bool {
+    !matches!(
+        e.kind,
+        ExprKind::Path(_)
+            | ExprKind::Agg { .. }
+            | ExprKind::Window { .. }
+            | ExprKind::Exists { .. }
+            | ExprKind::Scalar(_)
+    ) && sub_exprs(e).into_iter().all(reads_nothing)
 }
 
 /// The expressions directly inside `e`, aggregate arguments and conditions
@@ -3684,6 +3790,15 @@ impl<'a> Cx<'a> {
                 }
             }
         }
+        // `has(reports as r | filter reports.salary > 5)`: the name it was reached by,
+        // unless that is a relationship of its own (`which_row`).
+        if let [_, n] = path {
+            if let Some((i, true, false)) = self.renamed(rel, path) {
+                if let Some(c) = ent_col(rel, i, &n.name) {
+                    return Found::Col(c.clone(), false);
+                }
+            }
+        }
         for cols in self.outer.iter().rev() {
             // A bare name reaches the enclosing row only for a column the
             // program itself named (a derived or aggregate column). A table
@@ -3912,6 +4027,7 @@ impl<'a> Cx<'a> {
                 null_ext: false,
                 grouped: false,
                 of: None,
+                was: None,
             }],
             keys,
             had_to_many: false,
@@ -4027,6 +4143,7 @@ impl<'a> Cx<'a> {
                 null_ext: false,
                 grouped: false,
                 of: None,
+                was: None,
             }],
             keys,
             had_to_many: false,
@@ -4297,6 +4414,7 @@ impl<'a> Cx<'a> {
                                 (&s.alias, rows.ents.len().checked_sub(1))
                             {
                                 rows.ents[last].qual = a.name.clone();
+                                rows.ents[last].was = Some(path[path.len() - 1].name.clone());
                                 for c in &mut rows.cols {
                                     if c.origin.as_ref().is_some_and(|(e, _)| *e == last) {
                                         c.qual = Some(a.name.clone());
@@ -4485,8 +4603,19 @@ impl<'a> Cx<'a> {
                 }
             }
         }
-        // `has(items as i | filter items.product.category = 'toys')`: the table's name
-        // for the one row that reads it, as before a plain column (`lookup`).
+        // `has(items as i | filter items.product.category = 'toys')`: the name the row
+        // was reached by, or the table's name for the one row that reads it, as
+        // before a plain column (`lookup`).
+        let was = |e: &&Ent| e.was.as_ref() == Some(first) && &e.qual != first;
+        if path.len() > 2 && starts.is_empty() && !self.outer_named(first) {
+            let own = |e: &Ent| self.cat.relationship(&e.table, first).is_some();
+            if let Some(i) = rel.ents.iter().position(|e| was(&e) && !own(e)) {
+                if let Some(r) = self.cat.relationship(&rel.ents[i].table, &path[1].name) {
+                    starts.push((i, r.clone()));
+                    rest = 2;
+                }
+            }
+        }
         if path.len() > 2
             && starts.is_empty()
             && !rel
@@ -5201,7 +5330,7 @@ impl<'a> Cx<'a> {
                 }
             });
         let right = if j.via.is_some() {
-            let mut right = self.source(&j.right, None);
+            let mut right = self.joined_source(j);
             if right.ents.first().map(|e| e.table.as_str()) != Some(r.to.as_str()) {
                 self.err(Diagnostic::error(
                     "join_condition",
@@ -5221,9 +5350,19 @@ impl<'a> Cx<'a> {
         self.join_relationship(rel, ent, &r, j.how, right, span)
     }
 
+    /// The right side of a join. Where the join keeps rows without a match, what
+    /// its filters do not take in shows as such a row.
+    fn joined_source(&mut self, j: &Join) -> Rel {
+        let kept = usize::from(matches!(j.how, How::KeepLeft | How::KeepBoth));
+        self.denied += kept;
+        let right = self.source(&j.right, None);
+        self.denied -= kept;
+        right
+    }
+
     fn join_on(&mut self, rel: Rel, j: &Join, on: &Expr, span: Span) -> Rel {
         let left = self.prep_left(rel, j.how);
-        let right = self.source(&j.right, None);
+        let right = self.joined_source(j);
         let right = self.prep_right(right);
         // Both sides in one scope, to compile the condition.
         let off = left.ents.len();
@@ -6300,7 +6439,7 @@ impl<'a> Cx<'a> {
             }
             StageKind::Keep { items, .. }
                 if items.iter().any(|it| {
-                    let constant = it.expr.as_ref().is_some_and(is_literal);
+                    let constant = it.expr.as_ref().is_some_and(reads_nothing);
                     let column = |a: &Ident| !find(&rel.cols, std::slice::from_ref(a)).is_empty();
                     it.named && constant && it.alias.as_ref().is_some_and(column)
                 }) =>
@@ -6310,7 +6449,7 @@ impl<'a> Cx<'a> {
                     let (Some(x), Some(a)) = (&it.expr, &it.alias) else {
                         continue;
                     };
-                    if is_literal(x) && !find(&rel.cols, std::slice::from_ref(a)).is_empty() {
+                    if reads_nothing(x) && !find(&rel.cols, std::slice::from_ref(a)).is_empty() {
                         let lit = &self.src[x.span.0..x.span.1];
                         let name = &a.name;
                         let d = Diagnostic::error(
@@ -9649,7 +9788,7 @@ impl<'a> Cx<'a> {
                     saved
                 });
                 let n0 = ctx.sites.len();
-                let (left_out, right_out) = less_is_met(*op, l, r);
+                let (left_out, right_out) = less_is_met(*op, l, r, !plain);
                 self.denied += usize::from(left_out);
                 let a = self.expr(rel, l, ctx);
                 self.denied -= usize::from(left_out);
@@ -10220,7 +10359,6 @@ impl<'a> Cx<'a> {
                 nulls_skip,
             } => {
                 let ok = std::mem::take(&mut self.window_ok);
-                let hits = self.outer_hits.len();
                 let over_group = ctx.group_cols.is_some() && !ctx.in_agg;
                 let out = self.agg(
                     rel,
@@ -10233,18 +10371,8 @@ impl<'a> Cx<'a> {
                     ctx,
                 );
                 self.window_ok = ok;
-                if over_group && out.has_agg && self.outer_only(rel, e, hits) {
-                    self.err(
-                        Diagnostic::error(
-                            "outer_aggregate",
-                            e.span,
-                            "this aggregate reads only the enclosing row, nothing of the rows it counts: the server would compute it over the enclosing rows and return one row for all of them",
-                        )
-                        .fixes(&[
-                            "a condition on the enclosing row goes before the group: `| filter <condition> | group ...`",
-                            "a value of the enclosing row is the same on every row here: use it outside `scalar(...)`",
-                        ]),
-                    );
+                if over_group && out.has_agg && self.outer_only(&rel.block, None, &out.sql) {
+                    self.outer_aggregate(e.span);
                     return CExpr::unknown();
                 }
                 out
@@ -10349,7 +10477,10 @@ impl<'a> Cx<'a> {
                 }
                 let mut spans = Vec::new();
                 for (cond, val) in arms {
+                    // Which arm a row falls in is shown, found or not.
+                    self.denied += 1;
                     let c = self.expr(rel, cond, ctx);
+                    self.denied -= 1;
                     self.need_bool(&c, cond.span);
                     tests.push(c.sql.clone());
                     agg_test |= c.has_agg;
@@ -10830,6 +10961,14 @@ impl<'a> Cx<'a> {
         if path.len() < 2 || self.outer_rels.is_empty() || named(rel) {
             return Row::Own;
         }
+        if let Some((i, true, true)) = self.renamed(rel, path) {
+            // `manager as m | filter manager.salary > 5`: this row, or its manager?
+            let q = &rel.ents[i].qual;
+            return Row::Unclear(vec![
+                format!("{q}.{}", path_text(&path[1..])),
+                format!("{q}.{}", path_text(path)),
+            ]);
+        }
         if let Some(level) = self.outer_rels.iter().rposition(named) {
             if path.len() > 2 && self.one_value(rel, path) {
                 // The inner row has a relationship called as the enclosing row is: the
@@ -10848,35 +10987,42 @@ impl<'a> Cx<'a> {
                             .iter()
                             .all(|(own, up)| ties.iter().any(|(a, b)| a == up && b == own))
                 };
+                let from = match self.resolve_rel_path(rel, path) {
+                    RelPath::Found { ent, .. } => rel.ents.get(ent),
+                    _ => None,
+                };
+                let ents = &self.outer_rels[level].ents;
                 let same = level + 1 == self.outer_rels.len()
-                    && matches!(rel.ents.as_slice(), [e] if back(e))
-                    && self.outer_rels[level]
-                        .ents
-                        .iter()
-                        .filter(|e| &e.qual == first)
-                        .count()
-                        == 1;
+                    && from.is_some_and(back)
+                    && ents.iter().filter(|e| &e.qual == first).count() == 1;
                 return if same { Row::Own } else { Row::Unclear(vec![]) };
             }
             return Row::Enclosing(level);
         }
-        if !matches!(self.resolve_rel_path(rel, path), RelPath::NotRel) {
-            return Row::Own;
+        match self.resolve_rel_path(rel, path) {
+            RelPath::NotRel => {}
+            // By its table's name only (`customer` for the product's `supplier`): a
+            // reading like the longer ones.
+            RelPath::Found { hops, .. }
+                if &hops[0].name != first && hops[0].name != path[1].name => {}
+            _ => return Row::Own,
         }
         let mut others = self.longer_ways(rel, path);
         let json = self.json_candidates(rel, path);
         others.extend(json.iter().map(|(full, _)| path_text(full)));
+        let mut direct = Vec::new();
         for (level, r) in self.outer_rels.iter().enumerate().rev() {
             let from = |e: &&Ent| self.cat.relationship(&e.table, first).is_some();
-            if let Some(e) = r.ents.iter().find(from) {
+            let mut has = false;
+            for e in r.ents.iter().filter(from) {
+                has = true;
+                others.push(format!("{}.{}", e.qual, path_text(path)));
                 if self.one_value(r, path) {
-                    if others.is_empty() {
-                        return Row::Enclosing(level);
-                    }
-                    others.push(format!("{}.{}", e.qual, path_text(path)));
-                    return Row::Unclear(others);
+                    direct.push(level);
                 }
-                return Row::Own;
+            }
+            if has || !direct.is_empty() {
+                continue;
             }
             let from = match r.ents.as_slice() {
                 [e] => format!("{}.", e.qual),
@@ -10885,7 +11031,37 @@ impl<'a> Cx<'a> {
             let ways = self.longer_ways(r, path);
             others.extend(ways.iter().map(|w| format!("{from}{w}")));
         }
-        Row::Own
+        match direct.as_slice() {
+            [] => Row::Own,
+            [level] if others.len() == 1 => Row::Enclosing(*level),
+            _ => Row::Unclear(others),
+        }
+    }
+
+    /// Whether an enclosing row goes by the name.
+    fn outer_named(&self, name: &str) -> bool {
+        let named = |r: &Rel| r.ents.iter().any(|e| e.qual == name);
+        self.outer_rels.iter().any(named)
+    }
+
+    /// A row of `rel` that was reached by the path's first name and then renamed
+    /// (`manager as m`): which, whether the path is a value of it under the old
+    /// name, and whether it is one by a relationship of the row called the same.
+    fn renamed(&self, rel: &Rel, path: &[Ident]) -> Option<(usize, bool, bool)> {
+        let first = &path[0].name;
+        if path.len() < 2 || self.outer_named(first) {
+            return None;
+        }
+        let was = |e: &Ent| e.was.as_ref() == Some(first) && &e.qual != first;
+        let i = rel.ents.iter().position(was)?;
+        let mut own = path.to_vec();
+        own[0].name = rel.ents[i].qual.clone();
+        let as_row = match path {
+            [_, n] => ent_col(rel, i, &n.name).is_some(),
+            _ => self.one_value(rel, &own),
+        };
+        let further = self.cat.relationship(&rel.ents[i].table, first).is_some();
+        Some((i, as_row, further && self.one_value(rel, path)))
     }
 
     /// [`Self::which_row`] for what an aggregate reads: `min(orders.total)` is over
@@ -10897,12 +11073,13 @@ impl<'a> Cx<'a> {
             return row;
         };
         match self.resolve_rel_path(rel, path) {
-            RelPath::Found {
-                hops,
-                column: Some(_),
-                ..
-            } if hops.iter().any(|h| !h.to_one) => {
-                if self.one_value(&self.outer_rels[level], path) {
+            RelPath::Found { hops, column, .. } if hops.iter().any(|h| !h.to_one) => {
+                let there = self.resolve_rel_path(&self.outer_rels[level], path);
+                let both = match column {
+                    Some(_) => self.one_value(&self.outer_rels[level], path),
+                    None => matches!(there, RelPath::Found { .. }),
+                };
+                if both {
                     Row::Unclear(vec![])
                 } else {
                     Row::Own
@@ -10990,48 +11167,34 @@ impl<'a> Cx<'a> {
 
     /// Whether an aggregate over a group reads enclosing rows and nothing of its
     /// own: `count() where orders.total > 5`. PostgreSQL then takes it for an
-    /// aggregate of the enclosing query, whose rows it folds into one.
-    fn outer_only(&self, rel: &Rel, e: &Expr, hits: usize) -> bool {
-        let ExprKind::Agg { arg, filter, .. } = &e.kind else {
-            return false;
-        };
-        let value = match arg {
-            Some(AggArg::Pipeline(_)) => return false,
-            Some(AggArg::Expr(x)) => Some(&**x),
-            None => None,
-        };
-        let seen = &self.outer_hits[hits.min(self.outer_hits.len())..];
-        let own = |id: &u32| rel.cols.iter().any(|c| c.id == *id);
-        if seen.is_empty() || seen.iter().any(own) {
-            return false;
+    /// aggregate of the enclosing query, whose rows it folds into one. Decided on
+    /// the SQL, as the server does: a value named before (`derive v =
+    /// orders.total`) stands there as what it is.
+    fn outer_only(&self, own: &Block, near: Option<&Block>, sql: &str) -> bool {
+        let (read, made) = sql_names(sql);
+        let mut around: BTreeSet<String> = BTreeSet::new();
+        for b in self.outer_rels.iter().map(|r| &r.block).chain(near) {
+            around.extend(b.aliases());
         }
-        let mut todo: Vec<&Expr> = value.into_iter().chain(filter.as_deref()).collect();
-        while let Some(x) = todo.pop() {
-            let reads = match &x.kind {
-                ExprKind::Path(p) => match self.lookup(rel, p) {
-                    // (A derived constant is no column to the server.)
-                    Found::Col(c, false) => c.origin.is_some() || !c.ranges.is_empty(),
-                    Found::Col(_, true) => false,
-                    Found::None => matches!(self.which_row(rel, p), Row::Own),
-                    _ => true,
-                },
-                ExprKind::Exists { pipeline, .. } => match &pipeline.source.kind {
-                    SourceKind::Path(p) => {
-                        !matches!(self.resolve_rel_path(rel, p), RelPath::NotRel)
-                    }
-                    _ => false,
-                },
-                ExprKind::Agg { .. } => true,
-                _ => {
-                    todo.extend(sub_exprs(x));
-                    false
-                }
-            };
-            if reads {
-                return false;
-            }
+        for a in own.aliases() {
+            around.remove(&a);
         }
-        true
+        let mut read = read.iter().filter(|n| !made.contains(*n)).peekable();
+        read.peek().is_some() && read.all(|n| around.contains(n))
+    }
+
+    fn outer_aggregate(&mut self, span: Span) {
+        self.err(
+            Diagnostic::error(
+                "outer_aggregate",
+                span,
+                "this aggregate reads only the enclosing row, nothing of the rows it counts: the server would compute it over the enclosing rows and return one row for all of them",
+            )
+            .fixes(&[
+                "a condition on the enclosing row goes before the group: `| filter <condition> | group ...`",
+                "a value of the enclosing row is the same on every row here: use it outside the sub-pipeline",
+            ]),
+        );
     }
 
     /// As `no_sub_in_group`, but a test (`has`, `lacks`, `in (...)`) is allowed
@@ -12901,6 +13064,10 @@ impl<'a> Cx<'a> {
             let mut c = match joined {
                 Some(sql) => CExpr::new(sql, 7, ty),
                 None => {
+                    if self.outer_only(&sub.block, Some(&rel.block), &inner) {
+                        self.outer_aggregate(e.span);
+                        return CExpr::unknown();
+                    }
                     let t: Vec<String> = ties.iter().map(|(i, o)| format!("{i} = {o}")).collect();
                     sub.block.wheres.splice(0..0, t);
                     CExpr::new(format!("({})", sub.block.render(&inner, " ")), 7, ty)

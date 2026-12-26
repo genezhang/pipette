@@ -393,6 +393,12 @@ fn an_aggregate_that_reads_only_the_enclosing_row_is_refused() {
         "orders | derive k = scalar(rates as r | group : n = count() where has(logs as l | filter l.id = orders.id)) | keep k",
         "orders | derive k = scalar(rates as r | group : n = max(orders.total)) | keep k",
         "orders | derive k = scalar(rates as r | derive one = 1 | group : n = sum(one * orders.total)) | keep k",
+        // Named first: the server still reads the enclosing row's value.
+        "orders | derive k = scalar(rates as r | derive v = orders.total > 60 | group : n = count() where v) | keep k",
+        "orders | derive k = scalar(rates as r | derive v = orders.customer.rep_id | group : n = max(v)) | keep k",
+        "orders | derive k = scalar(rates as r | derive v = orders.total | group r.region_name : n = max(v) | group : m = sum(n)) | keep k",
+        "orders | derive k = scalar(rates as r | keep r.id, v = orders.total + 0 | group : n = max(v)) | keep k",
+        "customer | derive k = sum(orders | keep v = customer.id) | keep k",
     ] {
         assert_eq!(firm_error(p).kind, "outer_aggregate", "{p}");
     }
@@ -401,6 +407,12 @@ fn an_aggregate_that_reads_only_the_enclosing_row_is_refused() {
         "orders | derive k = scalar(rates as r | filter orders.total > 60 | group : n = count()) | keep k",
         "orders | derive k = scalar(rates as r | group : n = count() where has(logs as l | filter l.id = r.id and l.id > orders.id)) | keep k",
         "orders | derive k = scalar(items as i | group : n = count() where has(product | filter name = orders.status)) | keep k",
+        "orders | derive k = scalar(items as i | group i.sku : n = count() | group : m = sum(n * orders.id)) | keep k",
+        "orders | derive k = scalar(items as i | group i.sku : q = sum(i.qty) | group : m = count() where q > orders.id) | keep k",
+        "orders | derive k = scalar((rates | group region_name : n = count()) as g | group : m = max(n) where n <= orders.id) | keep k",
+        "let o2 = orders | group customer_id : n = count()\ncustomer | derive k = scalar(o2 | group : m = sum(n * customer.id)) | keep id, k",
+        "customer | derive k = sum(orders | keep v = customer.id * total) | keep id, k",
+        "orders | derive k = scalar(rates as r | filter r.region_name != 'orders.x' | group : n = count() where r.region_name = 'orders.x') | keep k",
         "orders | derive k = scalar(items as i | filter i.order_id = orders.id | group : n = max(i.qty * orders.total)) | keep k",
     ] {
         firm_sql(p);
@@ -411,6 +423,9 @@ fn an_aggregate_that_reads_only_the_enclosing_row_is_refused() {
 fn the_tables_name_starts_a_path_from_a_renamed_row() {
     let a = firm_sql("orders | filter has(items as i | filter items.product.name = 't') | keep id");
     let b = firm_sql("orders | filter has(items as i | filter i.product.name = 't') | keep id");
+    assert_eq!(a, b);
+    let a = firm_sql("orders | derive k = scalar(items as i | filter items.product.name = 't' | group : n = count()) | keep id, k");
+    let b = firm_sql("orders | derive k = scalar(items as i | filter i.product.name = 't' | group : n = count()) | keep id, k");
     assert_eq!(a, b);
 }
 
@@ -432,6 +447,10 @@ fn keep_refuses_a_constant_in_place_of_a_column() {
         "orders | keep id, status = 'shipped'",
         "orders | keep id, status = 'shipped' as status",
         "orders | keep id, total = 5",
+        "orders | keep id, total = -5",
+        "orders | keep id, total = 2 + 3",
+        "orders | keep id, status = lower('Shipped')",
+        "orders | keep id, total = cast(5 as num)",
     ] {
         assert_eq!(firm_error(p).kind, "keep_constant", "{p}");
     }
@@ -455,12 +474,23 @@ fn a_value_no_row_holds_stays_an_error_where_less_found_means_more_answered() {
         "customer | filter 2 >= count(orders where status in ('paid', 'shipped')) | keep id",
         "customer | filter count(orders) > count(orders where status in ('paid', 'shipped')) | keep id",
         "customer | derive x = id in (orders | filter status in ('paid', 'shipped') | keep customer_id) | keep id, x",
+        "customer | filter count(orders) - count(orders where status in ('paid', 'shipped')) > 0 | keep id",
+        "customer | filter -count(orders where status in ('paid', 'shipped')) > -1 | keep id",
+        "customer | filter min(orders.total where status in ('paid', 'shipped')) > 60 | keep id",
+        "customer | filter avg(orders.total where status in ('paid', 'shipped')) > 60 | keep id",
+        "customer | filter (max(orders.total where status in ('paid', 'shipped')) ?? 1000) > 60 | keep id",
+        "customer | derive x = count(orders where status in ('paid', 'shipped')) > 0 | keep id, x",
+        "customer | derive x = case when count(orders where status in ('paid', 'shipped')) > 0 then 1 else 0 end | keep id, x",
+        "customer | join keep_left (orders | filter status in ('paid', 'shipped')) via orders | filter orders.id is null | keep customer.id",
     ] {
         assert_eq!(severities(p), [Severity::Error], "{p}");
     }
     for p in [
         "customer | filter has(orders | filter status in ('paid', 'shipped')) = true | keep id",
         "customer | filter count(orders where status in ('paid', 'shipped')) > 1 | keep id",
+        "customer | filter max(orders.total where status in ('paid', 'shipped')) > 60 | keep id",
+        "customer | derive n = count(orders where status in ('paid', 'shipped')) | keep id, n",
+        "customer | join (orders | filter status in ('paid', 'shipped')) via orders | keep customer.id, orders.id",
         "customer | filter 1 < count(orders where status in ('paid', 'shipped')) | keep id",
         "customer | filter id in (orders | filter status in ('paid', 'shipped') | keep customer_id) | keep id",
         "customer | derive n = scalar(orders as o | filter o.customer_id = customer.id and status in ('paid', 'shipped') | group : n = count()) | keep id, n",
@@ -495,5 +525,60 @@ fn an_aggregate_over_this_rows_many_is_not_the_enclosing_rows() {
     assert!(s.contains("customer_id = customer.id"), "{s}");
     // The enclosing order leads to a region, and so do this customer's many.
     let d = firm_error("orders | filter customer_id in (customer | derive t = max(orders.customer.region) | keep id) | keep id");
+    assert_eq!(d.kind, "same_name_rows", "{d:#?}");
+}
+
+#[test]
+fn a_renamed_rows_old_name_is_refused_where_it_is_also_its_own_relationship() {
+    // The boss renamed `m`, or that boss's own boss?
+    for p in [
+        "staff | filter has(boss as m | filter boss.name = 'n') | keep id",
+        "staff | filter lacks(boss as m | filter boss.name = 'n') | keep id",
+        "staff | filter has(boss as m | filter boss.area.name = 'n') | keep id",
+    ] {
+        let d = firm_error(p);
+        assert_eq!(d.kind, "ambiguous_row", "{p}: {d:#?}");
+        assert!(
+            d.candidates[0].starts_with("m.") && d.candidates[1].starts_with("m.boss."),
+            "{d:#?}"
+        );
+    }
+    let s = firm_sql("staff | filter has(boss as m | filter m.boss.name = 'n') | keep id");
+    assert_eq!(s.matches("boss_id").count(), 2, "{s}");
+    // No such relationship of its own: the old name is still the row's.
+    for (old, new) in [
+        (
+            "product | filter has(supplier as s | filter supplier.region = 'n') | keep sku",
+            "product | filter has(supplier as s | filter s.region = 'n') | keep sku",
+        ),
+        (
+            "customer | filter has(orders.items as i | filter items.product.name = 'n') | keep id",
+            "customer | filter has(orders.items as i | filter i.product.name = 'n') | keep id",
+        ),
+        (
+            "orders | filter has(customer as c | filter customer.rep.name = 'n') | keep id",
+            "orders | filter has(customer as c | filter c.rep.name = 'n') | keep id",
+        ),
+    ] {
+        assert_eq!(firm_sql(old), firm_sql(new));
+    }
+}
+
+#[test]
+fn every_reading_of_a_short_path_counts() {
+    // Two enclosing rows have a `customer`.
+    let d = firm_error("orders | filter has(orders as o | filter o.id = 3 and has(rates as r | filter r.region_name = customer.region and r.id < orders.id)) | keep id");
+    assert_eq!(d.kind, "ambiguous_row", "{d:#?}");
+    assert_eq!(
+        d.candidates,
+        ["o.customer.region", "orders.customer.region"]
+    );
+    // The product leads to a customer too, by another name.
+    let d = firm_error("orders | derive k = scalar(product as p | filter customer.region = 's' | group : n = count()) | keep id, k");
+    assert_eq!(d.kind, "ambiguous_row", "{d:#?}");
+    // The way back from two relationships on.
+    firm_sql("customer | filter has(orders.items | filter customer.rep.name = 'n') | keep id");
+    // This customer's orders' items, or the enclosing order's?
+    let d = firm_error("orders | filter customer_id in (customer as c | filter count(orders.items) > 1 | keep c.id) | keep id");
     assert_eq!(d.kind, "same_name_rows", "{d:#?}");
 }
