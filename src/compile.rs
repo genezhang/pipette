@@ -5528,7 +5528,8 @@ impl<'a> Cx<'a> {
         let mut named = on.clone();
         paths_mut(&mut named, &mut |p| {
             let first = &p[0].name;
-            let joined = right.ents.iter().any(|e| &e.qual == first)
+            let goes_by = |e: &Ent| &e.qual == first || !e.grouped && &e.table == first;
+            let joined = right.ents.iter().any(goes_by)
                 || right.cols.iter().any(|c| c.qual.as_ref() == Some(first));
             if let (false, Some(Ok(own))) = (joined, self.old_name(&left, p)) {
                 *p = own;
@@ -11302,7 +11303,7 @@ impl<'a> Cx<'a> {
         let was = |e: &Ent| e.was.as_ref() == Some(first) && &e.qual != first;
         let i = rel.ents.iter().position(was)?;
         // (`derive rep = p.doc | filter rep.tag = 'x'`: a key of the program's own json.)
-        let json = |c: &Col| c.qual.is_none() && &c.name == first && c.ty == Type::Json;
+        let json = |c: &Col| &c.name == first && c.ty == Type::Json;
         if path.len() < 2 || self.outer_named(first) || rel.cols.iter().any(json) {
             return None;
         }
@@ -11323,6 +11324,14 @@ impl<'a> Cx<'a> {
             // A row joined later under that name.
             Some(_) => return None,
             None => {}
+        }
+        // `orders as o | join (items | join order)`: the joined `order` answers to
+        // its table's name too.
+        let mut rows = rel.ents.iter().enumerate();
+        if let Some((_, e)) = rows.find(|(k, e)| *k != i && !e.grouped && &e.table == first) {
+            let mut other = path.to_vec();
+            other[0].name = e.qual.clone();
+            return Some(Err(vec![path_text(&own), path_text(&other)]));
         }
         // (`manager.doc.level`: a key of a json column.)
         let kind = |p: &[Ident]| hops(p).or_else(|| self.json_readable(rel, p).then_some(true));

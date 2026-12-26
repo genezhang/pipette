@@ -667,6 +667,33 @@ fn a_renamed_rows_old_name_works_in_every_stage() {
 }
 
 #[test]
+fn a_renamed_rows_old_name_is_refused_beside_another_row_of_that_table() {
+    for p in [
+        "customer | filter has(orders as o | join (items | join order) on orders.id = o.customer_id expect many_to_many | filter order.total > 150) | keep id",
+        "customer | filter has(orders as o | join items as i on i.order_id = o.customer_id expect many_to_many | join i.order | filter orders.total > 150) | keep id",
+        "customer | filter has(orders as o | join orders as p on p.id = o.customer_id | filter orders.total > 150) | keep id",
+    ] {
+        let d = firm_error(p);
+        assert_eq!(d.kind, "ambiguous_row", "{p}: {d:#?}");
+        assert!(d.candidates[0].starts_with("o."), "{d:#?}");
+        assert_eq!(d.candidates.len(), 2, "{d:#?}");
+    }
+    // Grouped, the joined table has no row left to name.
+    let grouped = |n: &str| {
+        firm_sql(&format!("customer | filter has(orders as o | join (orders | group customer_id : n = count()) as g on g.customer_id = {n}.id | filter n > 1 and {n}.total > 5) | keep id"))
+    };
+    assert_eq!(grouped("orders"), grouped("o"));
+    // A joined json column of that name.
+    let made = |n: &str| {
+        firm_sql(&format!("memo | filter has(log as l | join (logs | derive {n} = doc | keep {n}, eid = id) as e on e.eid = l.id | filter {n}.product.name = 'x') | keep id"))
+    };
+    assert_eq!(
+        made("log").replace("log", "v"),
+        made("v").replace("log", "v")
+    );
+}
+
+#[test]
 fn a_renamed_rows_old_name_does_not_change_its_meaning() {
     // The boss's own salary was left out: not the boss's boss's instead.
     for p in [
