@@ -26,7 +26,7 @@ have further errors, or failed in the database.
 The three real ties:
 
 - Two are the same question, "what is the highest number in a day?", written as `sort n desc | take 1 | keep n`. With `ties: keep` it gave
-  the number nine times. The tie does not matter there (§3, rule 1).
+  the number nine times. The tie does not matter there (§3, rule 2).
 - One asks for ten rows and got eleven. The program had rounded the ratio before ranking, so the tie was its own doing.
 
 **Models mostly write `break`:** 107 times against 3 for `keep` in the runs with definitions, 92 against 5 without. The first example in our prompt uses
@@ -46,13 +46,14 @@ The three real ties:
 
 | Field | Values | Who acts on it |
 |---|---|---|
-| `ties` | `keep` or `error` | the compiler |
+| `ties` | `keep` | the compiler. Without it, a real tie is asked about (§3) |
 | `form` | sentences | the model; `describe` prints them under "Unless the question says otherwise" |
 
 All of it is optional.
 
 - **Empty values in a sort need no setting.** Pipette already puts them last in both directions, and `nulls: first` overrides it. A default of `first` would
-  bring back the trap this removed: a "top 5" made of rows without a value.
+  bring back the trap this removed: a "top 5" made of rows without a value. What a setting could spare is one attempt in strict mode, where a sort key that has
+  empty values must state its choice. Our runs use the lenient mode, which only notes it, so we have no number for that.
 - **`break` cannot be a default.** Which columns break a tie differs from table to table.
 - **Rounding is a sentence for now.** It depends on whether a number is money, a share or a count, which the catalog does not know yet
   (`column_facts.md` plans units).
@@ -63,22 +64,30 @@ All of it is optional.
 
 In this order:
 
-1. **No rule is needed where a tie cannot show:** every column of the answer, and every later sort key, is one of the `take`'s own sort
-   expressions. Tied rows then look the same, so `take n` takes exactly n and says nothing. A stated rule is still followed.
-2. **A stated rule is followed,** as today.
+1. **A stated rule is followed,** as today.
+2. **No rule is needed where a tie cannot show:** every column that any stage after the `take` reads or returns is one of the `take`'s own sort
+   expressions. Tied rows then look the same, so `take n` takes exactly n and says nothing. Reading matters as much as returning: in `take 5 by n desc | filter
+   customer_id < 150 | keep n` the answer depends on which tied customers were taken.
 3. **Nothing stated: the data decides.** The compiler adds the check it already has for `ties: error`. If no rows tie at the cut, the answer is
-   shown. This replaces today's refusal before running, for everybody, with or without a default.
-4. **Rows do tie, and the catalog says `keep`:** all tied rows are shown, with a note: `6 rows instead of 5: rows tie at the cut (default ties:
+   shown. This replaces today's refusal before running, with or without a default, wherever that check can run: in the main pipeline, a `let`, a join's right side, a branch of
+   `fork` or `readings`. **Inside `in (...)`, `has` and `scalar` it cannot run yet,** so there the refusal stays.
+4. **Rows do tie, and the catalog says `ties: keep`:** all tied rows are shown, with a note: `6 rows instead of 5: rows tie at the cut (default ties:
    keep)`. Only if the taken rows are the answer: the `take` is in the program's main pipeline, and after it come only `keep`, `sort` and a `derive`
    that looks at one row at a time. No default is used
-   - before a `group`, a `join`, a window (`sum(n) over ()`) or `scalar`, where one more row changes other numbers;
-   - inside `in (...)`, `has`, `let` or a branch of `fork`;
-   - if the tied rows have no value in the sort key. `take 40 by ended_on desc` would otherwise return every row without a date.
+   - before a `group`, a `join`, a `filter`, another `take`, a window (`sum(n) over ()`) or `scalar`, where one more row changes something else;
+   - in a `let` or a branch of `fork` or `readings`;
+   - if the tied rows have no value in *any* sort key. `take 40 by ended_on desc` would otherwise return every row without a date;
+   - if a sort key is rounded, since the rounding may have made the tie.
 5. **Rows do tie, and none of that applies:** the answer is withheld with today's three suggestions. If a sort key is rounded, the message says so first.
 
-**Is rule 3 a step back?** A program that ran today can be stopped tomorrow, when two rows tie. That is already how Pipette treats empty values,
-and for the same reason: a check on the data is exact, and a refusal in advance is mostly noise (`pipette.md`, P12 and the rule on nulls). P5
-stands: a tie that changes the answer is never passed over in silence.
+**If the check itself cannot finish** (it timed out), the answer is withheld as today, and the message asks for a tie rule. An expensive query then costs an attempt, never a silent tie.
+
+**If nobody runs the check:** `compile --sql` only prints SQL. A program with an unstated rule is still refused there, because no one would look at the data.
+
+**This changes a principle.** P5 in `pipette.md` says a silent default "becomes a required argument" and names ties first. With rule 3 the argument is required only when rows
+tie. The aim of P5 is kept, since a tie that changes the answer is never passed over in silence. Nulls went the same way, from a refusal in advance to a check on the data, because the check is
+exact and the refusal was mostly noise. To be updated with it: P5 and T1 in `pipette.md`, "`ties` has no default" in its §6, and the table of refusals in the README. The cost: a program that
+runs today can be stopped tomorrow, when two rows tie.
 
 **What the default costs.** If the question says "exactly ten" and the model does not, the answer has eleven rows and a note.
 
@@ -98,7 +107,8 @@ The compiler does not change SQL text, so a default cannot be applied to it.
 2. **With Qwen4,** the 158 practice questions, two runs before and two after: attempts per question, refusals for ties, right and silently wrong answers.
    We expect fewer attempts and the same accuracy. If silent errors go up, the refusal comes back.
 
-Order: rules 1 and 3, then `ties` in the catalog with rule 4, then `form`.
+Order: rules 2 and 3, then `ties` in the catalog with rule 4, then `form`. A check inside `scalar` and `in (...)` comes later: some of the replayed programs have
+their `take` there.
 
 ## 6. Decisions
 

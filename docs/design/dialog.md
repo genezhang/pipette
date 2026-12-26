@@ -49,7 +49,7 @@ SParC gives accuracy by turn. What we have not found is how many of the errors a
 ## 3. The questions this test answers
 
 1. Is the final answer less often silently wrong when the question comes in steps than when it comes all at once?
-2. At which step does the first error happen, and is it a carry-over mistake or an ordinary one?
+2. At which steps do mistakes arise, and are they carry-over mistakes or ordinary ones?
 3. Is that different in Pipette and in SQL? A step often adds a stage at the end of a pipeline, where SQL has to be rebuilt. That is our guess, and it can be wrong.
 
 ## 4. The pilot
@@ -63,7 +63,7 @@ SParC gives accuracy by turn. What we have not found is how many of the errors a
 | A late step changes an earlier one | 5 | questions 2 and 3 |
 
 - **Taking apart.** A session that does not know our rules splits a question into 3 to 5 steps as a person would say them. In a plain dialog all steps together state
-  what the finished question states, no more and no less. The last step also states the form of the answer (columns, rounding, ties), as the finished question
+  what the finished question states, no more and no less. It also marks which kinds of §1 each step gives a chance for. The last step also states the form of the answer (columns, rounding, ties), as the finished question
   does. A second session checks both.
 - **Every step has its own reference answer** and one correct query in each language. The answer is written twice and compared, as before. It is for the full meaning so far:
   "resellers, 2013, by category".
@@ -79,10 +79,14 @@ SParC gives accuracy by turn. What we have not found is how many of the errors a
 |---|---|---|
 | All at once | the 30 finished questions | question 1 |
 | Steps, own history | 40 dialogs | question 1 |
-| Steps, correct history | 40 dialogs | questions 2 and 3 |
+| Steps, correct history | 40 dialogs | question 2, and question 3 beside the own history |
 
 Each in SQL and in Pipette, with Qwen4-35B, one run each. **Everything is run anew** with one compiler and one catalog; the saved runs had others. **SQL gets our
-checks too,** so question 3 compares the languages and not "with checks" against "without".
+checks too,** so question 3 compares the languages and not "with checks" against "without". The compiler and catalog are fixed before the SQL run and stay the same for
+Pipette's, even if that runs later.
+
+**A correct history helps Pipette more.** The correct earlier queries are also examples of a language the model does not know. So question 3 is reported from both histories, with
+the first step, which has none, apart.
 
 **Cost.** At 4 steps a dialog, 350 answers per language. Two at a time that is 2 to 4 hours for SQL and 7 to 16 for Pipette, depending on what else the machine does.
 
@@ -90,10 +94,12 @@ checks too,** so question 3 compares the languages and not "with checks" against
 
 - **The final answer:** right, silently wrong or failed, own history against all at once, on the 30 plain dialogs.
 - **Each step from a correct history:** right, silently wrong or failed. Two sessions sort the wrong ones into the kinds of §1 or "ordinary mistake". They see the queries,
-  so they know the language, but not our expectation or any totals.
-- **An answer is right** if it has the reference's rows and columns. Before the last step more columns are allowed, since nobody said which to show.
+  so they know the language, but not our expectation or any totals. Mistakes are given per chance: a condition that must end comes up about five times in each language.
+- **An answer is right** if it has the reference's rows and columns. Steps before the last do not state their form, so there more columns, another rounding, another name for the same
+  thing, empty for 0 and rows tied at a cut are not counted as wrong, but listed apart.
 
-**What this can show:** which kinds of mistakes there are, how often they occur, and very large differences. Not whether steps or Pipette are better. If the numbers call for a larger test, it gets
+**What this can show:** which of the common kinds of mistakes occur and roughly how often, and very large differences. With 30 pairs, all at once and in steps would have to differ on about 8 to 1 questions, and two runs of the
+same setup already differed on about 15% of the practice questions in SQL and 22% in Pipette. It cannot show whether steps or Pipette are better. If the numbers call for a larger test, it gets
 new dialogs, kept closed, and its size is worked out from these.
 
 ## 5. What Pipette may need
@@ -114,7 +120,7 @@ In this order, and only if the pilot shows the mistake it is for.
 
 1. **Start from the practice questions, with 40 dialogs?** Proposed: yes. No new closed questions are used up.
 2. **Add practice dialogs from TPC-DS?** Proposed: after the pilot, about 15, kept on our machines.
-3. **Would the user write a few?** 20 of the new questions were set aside for a person to read (`new_questions.md` §9). Taking two or three of them and writing down how one would
+3. **Would the user write a few?** 20 of the new questions have been taken out of the closed set for a person to read. Taking two or three of them and writing down how one would
    really arrive there would show whether the sessions take questions apart in a realistic way. It is the only human evidence we can get.
 4. **Pipette and SQL both, although Pipette takes most of the time?** Proposed: yes, SQL first. It already shows which mistakes occur, and Pipette's run can wait
    for a free machine.
