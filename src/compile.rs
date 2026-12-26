@@ -2333,11 +2333,10 @@ fn names_read(sql: &str) -> BTreeSet<String> {
             if groups[at].2.contains(&name) {
                 return None;
             }
-            let skip = apart.contains(&at);
-            at = groups[at].0;
-            if skip {
+            while apart.contains(&at) {
                 at = groups[at].0;
             }
+            at = groups[at].0;
         }
         Some(name)
     };
@@ -5525,6 +5524,17 @@ impl<'a> Cx<'a> {
         let left = self.prep_left(rel, j.how);
         let right = self.joined_source(j);
         let right = self.prep_right(right);
+        // The old name of a renamed row on the left, unless the joined rows go by it.
+        let mut named = on.clone();
+        paths_mut(&mut named, &mut |p| {
+            let first = &p[0].name;
+            let joined = right.ents.iter().any(|e| &e.qual == first)
+                || right.cols.iter().any(|c| c.qual.as_ref() == Some(first));
+            if let (false, Some(Ok(own))) = (joined, self.old_name(&left, p)) {
+                *p = own;
+            }
+        });
+        let on = &named;
         // Both sides in one scope, to compile the condition.
         let off = left.ents.len();
         let mut both = left.clone();
@@ -6192,21 +6202,8 @@ impl<'a> Cx<'a> {
                     });
                 }
             }
-            StageKind::Join(j) => {
-                // (The joined rows' own name comes first.)
-                let right = match (&j.right.alias, &j.right.kind) {
-                    (Some(a), _) => Some(&a.name),
-                    (None, SourceKind::Path(p)) => p.last().map(|n| &n.name),
-                    _ => None,
-                };
-                if let Some(on) = &mut j.on {
-                    paths_mut(on, &mut |p| {
-                        if Some(&p[0].name) != right {
-                            own(p);
-                        }
-                    });
-                }
-            }
+            // (Its condition is read once both sides are known.)
+            StageKind::Join(_) => {}
             StageKind::Sort(keys) => {
                 keys.iter_mut()
                     .for_each(|k| paths_mut(&mut k.expr, &mut { own }));
@@ -11304,7 +11301,9 @@ impl<'a> Cx<'a> {
         let first = &path[0].name;
         let was = |e: &Ent| e.was.as_ref() == Some(first) && &e.qual != first;
         let i = rel.ents.iter().position(was)?;
-        if path.len() < 2 || self.outer_named(first) {
+        // (`derive rep = p.doc | filter rep.tag = 'x'`: a key of the program's own json.)
+        let json = |c: &Col| c.qual.is_none() && &c.name == first && c.ty == Type::Json;
+        if path.len() < 2 || self.outer_named(first) || rel.cols.iter().any(json) {
             return None;
         }
         // One value, or many rows or their values.

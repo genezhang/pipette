@@ -478,7 +478,8 @@ row may be any number of sub-pipelines out. A path that two rows could mean is r
 - `ambiguous_row` too for the old name of a renamed row that has a relationship called the
   same: in `employees | filter has(manager as m | filter manager.salary > 5)`, the manager
   (`m.salary`) or the manager's manager (`m.manager.salary`). A renamed row's old name is
-  otherwise still its name (`has(items as i | filter items.qty > 1)`).
+  otherwise still its name in its own pipeline (`has(items as i | filter items.qty > 1)`);
+  a pipeline or an aggregate's `where` inside that one writes the new name (`i.qty`).
 
 An aggregate over a group must read something of the rows it counts. One that reads only
 the enclosing row (`scalar(rates | group : n = count() where orders.total > 60)`) is

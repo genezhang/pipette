@@ -313,6 +313,9 @@ const FIRM: &str = r#"{"tables": [
     {"name": "id", "type": "int"},
     {"name": "doc", "type": "jsonb", "nullable": false, "json": {"sampled": 10, "paths": [
       {"path": ["product"], "types": ["object"]}, {"path": ["product", "name"], "types": ["string"]}]}}]},
+  {"name": "memo", "primary_key": ["id"], "columns": [
+    {"name": "id", "type": "int"}, {"name": "log_id", "type": "int", "nullable": false}],
+   "foreign_keys": [{"columns": ["log_id"], "references": "logs", "ref_columns": ["id"], "name": "log"}]},
   {"name": "rates", "primary_key": ["id"], "columns": [
     {"name": "id", "type": "int"}, {"name": "region_name", "type": "text", "nullable": false}]}
 ]}"#;
@@ -407,6 +410,8 @@ fn an_aggregate_that_reads_only_the_enclosing_row_is_refused() {
         "orders as q | derive k = scalar(rates as r | group : n = count() where q.customer_id in (customer | filter region = 'n' | keep id)) | keep k",
         // `q` is also what the generated SQL calls the list beside that filter.
         "orders as q | derive k = scalar(rates as r | group : n = count() where 'n' in (customer | filter customer.id = q.customer_id | keep region)) | keep k",
+        "orders as q | derive k = scalar(rates as r | group : n = count() where 'n' in (customer | filter customer.id = q.customer_id | take 1 by id | filter id > 0 | keep region)) | keep k",
+        "orders as q | derive k = scalar(rates as r | group : n = count() where 'n' in (customer | filter customer.id = q.customer_id | group region : n = count() | group region : m = sum(n) | keep region)) | keep k",
     ] {
         assert_eq!(firm_error(p).kind, "outer_aggregate", "{p}");
     }
@@ -645,8 +650,20 @@ fn a_renamed_rows_old_name_works_in_every_stage() {
     };
     assert_eq!((null_sites("c"), null_sites("customer")), (0, 0));
     // Rows joined later under the old name are the ones it names.
-    let s = firm_sql("customer | filter has(orders as o | join orders on orders.id = o.id expect one_to_one | filter orders.total > 60) | keep id");
-    assert!(!s.contains("o.total"), "{s}");
+    for alias in ["", " as orders"] {
+        let s = firm_sql(&format!("customer | filter has(orders as o | join (orders | filter total > 60){alias} on orders.id = o.customer_id expect many_to_many | filter orders.total > 150) | keep id"));
+        assert!(!s.contains("orders.id = orders.customer_id"), "{s}");
+    }
+    // A json value the program made under the old name is that value.
+    let made = |n: &str| {
+        let out = firm(&format!("memo | filter has(log as l | derive {n} = l.doc | filter {n}.product.name = 'x') | keep id"));
+        assert!(
+            out.diagnostics.iter().all(|d| d.kind != "json_path"),
+            "{out:#?}"
+        );
+        out.sql.expect("sql")
+    };
+    assert_eq!(made("log"), made("v"));
 }
 
 #[test]
