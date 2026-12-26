@@ -86,6 +86,12 @@ fn a_path_from_the_enclosing_row_reads_that_rows_value() {
     assert!(s.contains("LEFT JOIN customer"), "{s}");
     let s = sql("orders | filter has(product as p | filter has(product as q | filter q.sku = p.sku and q.name = orders.customer.name)) | keep id");
     assert!(s.contains("customer.id = orders.customer_id"), "{s}");
+    // The same where that row's own block has joined the relation already.
+    let s = sql("orders | derive c = customer.name | filter has(product as p | filter p.name = orders.customer.name) | keep id, c");
+    assert!(
+        s.contains("WHERE customer_2.id = orders.customer_id"),
+        "{s}"
+    );
     // Under an alias the row goes by the alias.
     let s =
         sql("orders as o | filter has(product as p | filter p.name = o.customer.name) | keep id");
@@ -193,6 +199,8 @@ fn a_value_no_row_holds_beside_one_that_rows_hold_is_a_warning() {
         "orders | derive x = case when status in ('paid', 'shipped') then 0 else total end | keep id, x",
         "orders | derive x = status in ('paid', 'shipped') | keep id, x",
         "orders | filter (status in ('paid', 'shipped')) = false | keep id",
+        "orders | filter case when status in ('paid', 'shipped') then false else true end | keep id",
+        "orders | filter total > 5 or case when status in ('paid', 'shipped') then false else true end | keep id",
         "customer | filter count(orders where status in ('paid', 'shipped')) = 0 | keep id",
         "customer | filter count(orders where status in ('paid', 'shipped')) < 1 | keep id",
         "customer | filter 0 >= count(orders where status in ('paid', 'shipped')) | keep id",
@@ -245,6 +253,7 @@ fn keep_names_a_value_as_derive_does() {
         ),
         ("y = total = 5", "(total = 5) as y"),
         ("y = cast(total as int)", "cast(total as int) as y"),
+        ("y = round(total, 1) as y", "round(total, 1) as y"),
         ("a = total, b = discount", "total as a, discount as b"),
     ] {
         assert_eq!(

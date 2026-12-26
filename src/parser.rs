@@ -580,7 +580,10 @@ impl Parser {
                 Tok::Sym(")" | "]" | "}") if open == 0 => return false,
                 Tok::Sym(")" | "]" | "}") => open -= 1,
                 Tok::Sym("," | "|") if open == 0 => return false,
-                Tok::Word(w) if open == 0 && w == "as" && self.is_name_at(k + 1) => return true,
+                Tok::Word(w) if open == 0 && w == "as" && self.is_name_at(k + 1) => {
+                    // `share = round(x, 1) as share` says the same name twice.
+                    return self.peek_at(k + 1).tok != self.peek().tok;
+                }
                 _ => {}
             }
         }
@@ -602,6 +605,10 @@ impl Parser {
             } => (p, None),
             e => (Vec::new(), Some(e)),
         };
+        if self.is_word("as") && self.peek_at(1).tok == Tok::Word(name.name.clone()) {
+            self.next();
+            self.next();
+        }
         Ok(KeepItem {
             expr,
             path,
