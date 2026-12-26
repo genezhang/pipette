@@ -96,8 +96,9 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   'paid' row yet, or two parts of an `or` on that column), beside `is null` if the column
   may be null, and for `status != ''`. It stays an error if a listed value is spelled much
   like it, or if what does not match is in the answer: under `not`, in `not in` and
-  `lacks(...)`, in a `case` or a shown test (`derive paid = has(...)`), in the right side
-  of a `join keep_left`, and in an aggregate that a filter compares, unless that is a bare
+  `lacks(...)`, in a `case` or a shown test (`derive paid = has(...)`), on the side
+  of a join whose missing matches are kept (the right of `keep_left`, what comes before
+  `keep_right`), in the order a `take` picks by, in `bool_and`, and in an aggregate that a filter compares, unless that is a bare
   `count` or `max` on the greater side (`count(... where ...) > 1`): `count(...) = 0`,
   `count(...) < 3`, `min(...) > 5` and `count(orders) - count(... where ...) > 0` may pass
   because of what was not found. (A value given a name first and tested later, as in
@@ -475,7 +476,8 @@ row may be any number of sub-pipelines out. A path that two rows could mean is r
   the inner row has that relationship, it is its own.
 - `ambiguous_row` too for the old name of a renamed row that has a relationship called the
   same: in `employees | filter has(manager as m | filter manager.salary > 5)`, the manager
-  (`m.salary`) or the manager's manager (`m.manager.salary`).
+  (`m.salary`) or the manager's manager (`m.manager.salary`). A renamed row's old name is
+  otherwise still its name (`has(items as i | filter items.qty > 1)`).
 
 An aggregate over a group must read something of the rows it counts. One that reads only
 the enclosing row (`scalar(rates | group : n = count() where orders.total > 60)`) is

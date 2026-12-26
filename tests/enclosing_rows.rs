@@ -399,6 +399,12 @@ fn an_aggregate_that_reads_only_the_enclosing_row_is_refused() {
         "orders | derive k = scalar(rates as r | derive v = orders.total | group r.region_name : n = max(v) | group : m = sum(n)) | keep k",
         "orders | derive k = scalar(rates as r | keep r.id, v = orders.total + 0 | group : n = max(v)) | keep k",
         "customer | derive k = sum(orders | keep v = customer.id) | keep k",
+        // A sub-query in it that reads the same table by another name.
+        "staff | derive k = scalar(rates as r | group : n = max(staff.boss.area_id)) | keep k",
+        "staff | derive k = scalar(rates as r | group : n = count() where staff.boss.name = 'n') | keep k",
+        "orders | derive k = scalar(rates as r | group : n = count() where has(orders as o | filter o.customer_id = orders.customer_id and o.id != orders.id)) | keep k",
+        "orders as v | derive k = scalar(rates as r | group : n = count() where v.customer_id in (customer | filter region = 'n' | keep id)) | keep k",
+        "orders as q | derive k = scalar(rates as r | group : n = count() where q.customer_id in (customer | filter region = 'n' | keep id)) | keep k",
     ] {
         assert_eq!(firm_error(p).kind, "outer_aggregate", "{p}");
     }
@@ -412,6 +418,13 @@ fn an_aggregate_that_reads_only_the_enclosing_row_is_refused() {
         "orders | derive k = scalar((rates | group region_name : n = count()) as g | group : m = max(n) where n <= orders.id) | keep k",
         "let o2 = orders | group customer_id : n = count()\ncustomer | derive k = scalar(o2 | group : m = sum(n * customer.id)) | keep id, k",
         "customer | derive k = sum(orders | keep v = customer.id * total) | keep id, k",
+        "staff as e | derive k = scalar(staff | group : n = count() where staff.area_id > e.area_id and staff.id in (staff as x | filter x.boss_id is not null | keep x.boss_id)) | keep id, k",
+        "customer | derive k = scalar(orders | group : n = count() where orders.total > customer.id * 60 and has(orders as p | filter p.id > orders.id)) | keep id, k",
+        "customer | derive k = max(orders | derive v = total + customer.id + scalar(orders as p | group : m = max(p.id)) | keep v) | keep id, k",
+        "customer | derive k = scalar(orders as v | group : n = count() where v.id in (items | filter qty > 1 | keep order_id) and v.total > customer.id) | keep id, k",
+        "customer | derive k = scalar(orders as q | group : n = count() where q.id in (items | filter qty > 1 | keep order_id) and q.total > customer.id) | keep id, k",
+        "customer | derive k = scalar(orders as numeric | group : n = count() where cast(numeric.id as numeric) > customer.id) | keep id, k",
+        "orders | derive k = scalar(customer | group : n = count() where customer.region = orders.customer.region) | keep id, k",
         "orders | derive k = scalar(rates as r | filter r.region_name != 'orders.x' | group : n = count() where r.region_name = 'orders.x') | keep k",
         "orders | derive k = scalar(items as i | filter i.order_id = orders.id | group : n = max(i.qty * orders.total)) | keep k",
     ] {
@@ -480,6 +493,9 @@ fn a_value_no_row_holds_stays_an_error_where_less_found_means_more_answered() {
         "customer | filter avg(orders.total where status in ('paid', 'shipped')) > 60 | keep id",
         "customer | filter (max(orders.total where status in ('paid', 'shipped')) ?? 1000) > 60 | keep id",
         "customer | derive x = count(orders where status in ('paid', 'shipped')) > 0 | keep id, x",
+        "customer | filter bool_and(orders.total > 60 where status in ('paid', 'shipped')) | keep id",
+        "customer | take 1 by count(orders where status in ('paid', 'shipped')), id | keep id",
+        "orders | filter status in ('paid', 'shipped') | join keep_right customer | filter orders.id is null | keep customer.id",
         "customer | derive x = case when count(orders where status in ('paid', 'shipped')) > 0 then 1 else 0 end | keep id, x",
         "customer | join keep_left (orders | filter status in ('paid', 'shipped')) via orders | filter orders.id is null | keep customer.id",
     ] {
@@ -535,6 +551,10 @@ fn a_renamed_rows_old_name_is_refused_where_it_is_also_its_own_relationship() {
         "staff | filter has(boss as m | filter boss.name = 'n') | keep id",
         "staff | filter lacks(boss as m | filter boss.name = 'n') | keep id",
         "staff | filter has(boss as m | filter boss.area.name = 'n') | keep id",
+        "staff | filter has(boss as m | filter count(boss.boss) > 0) | keep id",
+        "staff | filter has(boss as m | filter has(boss.area | filter name = 'n')) | keep id",
+        "staff | filter has(boss as m | filter lacks(boss.area | filter name = 'n')) | keep id",
+        "staff | filter has(boss as m | join boss.area | filter area.name = 'n') | keep id",
     ] {
         let d = firm_error(p);
         assert_eq!(d.kind, "ambiguous_row", "{p}: {d:#?}");
@@ -546,7 +566,20 @@ fn a_renamed_rows_old_name_is_refused_where_it_is_also_its_own_relationship() {
     let s = firm_sql("staff | filter has(boss as m | filter m.boss.name = 'n') | keep id");
     assert_eq!(s.matches("boss_id").count(), 2, "{s}");
     // No such relationship of its own: the old name is still the row's.
+    // The row on the way to it is called `boss` too.
+    let d = firm_error("staff | filter has(boss.boss as m | filter boss.name = 'n') | keep id");
+    assert_eq!(d.kind, "ambiguous_row", "{d:#?}");
+    assert_eq!(d.candidates, ["m.name"]);
     for (old, new) in [
+        // Its own relationship of that name has many rows: no value to compare.
+        ("staff | filter has(staff_by_boss as r | filter staff_by_boss.name = 'n') | keep id",
+         "staff | filter has(staff_by_boss as r | filter r.name = 'n') | keep id"),
+        ("staff | filter has(staff_by_boss as r | filter staff_by_boss.area.name = 'n') | keep id",
+         "staff | filter has(staff_by_boss as r | filter r.area.name = 'n') | keep id"),
+        ("product | filter has(supplier as s | filter count(supplier.orders) > 1) | keep sku",
+         "product | filter has(supplier as s | filter count(s.orders) > 1) | keep sku"),
+        ("product | filter has(supplier as s | filter has(supplier.orders | filter total > 1)) | keep sku",
+         "product | filter has(supplier as s | filter has(s.orders | filter total > 1)) | keep sku"),
         (
             "product | filter has(supplier as s | filter supplier.region = 'n') | keep sku",
             "product | filter has(supplier as s | filter s.region = 'n') | keep sku",
