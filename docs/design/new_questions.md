@@ -214,6 +214,9 @@ and are reported in US dollars. No model can know this from the schema alone, so
 - **What 312 can show for C1:** 4% mended against 0.5% broken is found with probability 0.83, 6% against 1% with 0.92, 4% against 1% with 0.60.
 - **Fingerprint** (SHA-256) of the question file with its references: `9740b2153e2a37ab71fc6efa046b85a8a28b989778e3879e318b1f987f3220aa`. All four files are in `eval/newq/FROZEN.sha256`.
 
+**Twenty for a person to read, 25 December 2026.** Drawn at random by area (`set_aside.py`: sales 7, ledger 8, stock 5) and taken out of the set, as they now count as opened. **292 questions stay closed:** ledger 112, sales 96,
+stock 75, staff 9. New fingerprint of the question file: `5509552b7270cc6859c9e3b2bf515e8f72a7031d8aa5b6fec2de95b4e5bcab91`. Chances for C1 with 292: 0.79 for 4% against 0.5%, 0.90 for 6% against 1%.
+
 ## 10. Order of work and cost
 
 | Step | What | Needs |
