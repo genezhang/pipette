@@ -1,6 +1,6 @@
 # Default settings: say it once
 
-Status: proposal, 26 December 2026. Nothing here is built.
+Status: approved 26 December 2026 (§6). Not built yet.
 
 A company settles some things once: a "top 5" with a tie for fifth place shows six, amounts have two decimals, a month is written
 2026-05. Today every question or every program has to say so again. This note puts such choices in the catalog as defaults that a
@@ -68,9 +68,9 @@ In this order:
 2. **No rule is needed where a tie cannot show:** every column that any stage after the `take` reads or returns is one of the `take`'s own sort
    expressions. Tied rows then look the same, so `take n` takes exactly n and says nothing. Reading matters as much as returning: in `take 5 by n desc | filter
    customer_id < 150 | keep n` the answer depends on which tied customers were taken.
-3. **Nothing stated: the data decides.** The compiler adds the check it already has for `ties: error`. If no rows tie at the cut, the answer is
-   shown. This replaces today's refusal before running, with or without a default, wherever that check can run: in the main pipeline, a `let`, a join's right side, a branch of
-   `fork` or `readings`. **Inside `in (...)`, `has` and `scalar` it cannot run yet,** so there the refusal stays.
+3. **Nothing stated: the data decides.** If no rows tie at the cut, the answer is shown. This replaces today's refusal before running, with or without a default,
+   wherever a tie can be looked for: in the main pipeline, a `let`, a join's right side, a branch of `fork` or `readings`. **Inside `in (...)`, `has` and `scalar` it cannot
+   be yet,** so there the refusal stays. How to look without paying for the query twice is below.
 4. **Rows do tie, and the catalog says `ties: keep`:** all tied rows are shown, with a note: `6 rows instead of 5: rows tie at the cut (default ties:
    keep)`. Only if the taken rows are the answer: the `take` is in the program's main pipeline, and after it come only `keep`, `sort` and a `derive`
    that looks at one row at a time. No default is used
@@ -80,7 +80,31 @@ In this order:
    - if a sort key is rounded, since the rounding may have made the tie.
 5. **Rows do tie, and none of that applies:** the answer is withheld with today's three suggestions. If a sort key is rounded, the message says so first.
 
-**If the check itself cannot finish** (it timed out), the answer is withheld as today, and the message asks for a tie rule. An expensive query then costs an attempt, never a silent tie.
+### Finding a tie without running the query twice
+
+Whether rows tie is only known once they are ranked, and ranking is most of the work. Today's check for `ties: error` and `ties: keep` is a query of its own that ranks everything again, so
+it can cost more than the answer. It must not become the normal case. Top 10 of three million rows in PostgreSQL, no index, warm cache:
+
+| | Time |
+|---|---|
+| the answer alone, `LIMIT 10` | 0.34 to 0.49 s |
+| **one row more, `LIMIT 11`** | **0.31 to 0.33 s** |
+| all tied rows, `FETCH FIRST 10 ROWS WITH TIES` | 0.97 to 1.01 s |
+| today's separate check, on top of the answer | 1.54 to 1.64 s |
+
+`WITH TIES` is slower because PostgreSQL then sorts all rows, instead of keeping the best few. With an index on the sort key it reads only a few rows. For totals per group the
+methods took about the same time, since adding up is the work, but the separate check still does it twice.
+
+So:
+
+- **The `take` is the last step that chooses rows** (after it only `keep`, `sort` and a row-wise `derive`): the answer's own query reads one row more, with the sort keys. If rows n and n+1
+  differ in a sort key, there is no tie, the extra row is dropped, and nothing was run twice. Only on a real tie, and only with `keep`, the query runs again to fetch all tied rows.
+- **Something follows that adds up, joins or filters:** a separate check is needed. It reads n+1 rows instead of ranking all of them, but repeats the work before the `take`. It
+  is still cheaper than a refusal as long as that work takes less than the model's next attempt (22 seconds at the median). It runs under a time limit.
+- **A stated `keep`** needs no check at all: more than n rows is the sign of a tie, where the `take` comes last.
+- **A stated `break`** on columns that identify a row runs today's check only to add a note. That is not worth a second run, so it goes, except where `tie_changes_answer` needs it.
+
+**If a separate check cannot finish** (it timed out), the answer is withheld as today, and the message asks for a tie rule. An expensive query then costs an attempt, never a silent tie.
 
 **If nobody runs the check:** `compile --sql` only prints SQL. A program with an unstated rule is still refused there, because no one would look at the data.
 
@@ -91,7 +115,7 @@ runs today can be stopped tomorrow, when two rows tie.
 
 **What the default costs.** If the question says "exactly ten" and the model does not, the answer has eleven rows and a note.
 
-**Still to build for the note:** the check says today *that* rows tie, not how many more were returned.
+**Still to build for the note:** the check says today *that* rows tie, not how many more were returned. With the tied rows fetched, the number is known.
 
 ## 4. When the model writes SQL
 
@@ -111,6 +135,8 @@ Order: rules 2 and 3, then `ties` in the catalog with rule 4, then `form`. A che
 their `take` there.
 
 ## 6. Decisions
+
+The user agreed to all four on 26 December 2026, and asked how a tie is found without an expensive extra query. The part on that in §3 is the answer.
 
 1. **Ask for a tie rule only when rows really tie (rule 3)?** Proposed: yes. This brings most of the gain, and no one has to set anything.
 2. **Recommend `keep` as the company default?** Proposed: yes. It hides nothing and explains the extra row. A catalog has none until someone sets it.

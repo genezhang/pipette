@@ -1,10 +1,13 @@
 # Dialogs: a question built from simple steps
 
-Status: proposal, 26 December 2026. A test plan; nothing here is built.
+Status: approved 26 December 2026 (§6). A test plan; nothing here is built.
 
 People do not ask for a complicated result in one breath. They ask something simple, look at the answer, and add the next piece. Our
 tests so far give the model the finished question: about 90 words, with every condition at once. This note plans a test in which
 the question grows step by step, and names what Pipette may need for it.
+
+The idea is not new. Zhang (1998) lets a user reach a complex query through a series of simple ones, where a session has sequence, branches and repetition, and a step can be changed and the later
+ones run again.
 
 ## 1. What is new in a dialog
 
@@ -118,6 +121,9 @@ In this order, and only if the pilot shows the mistake it is for.
 
 ## 6. Decisions
 
+The user agreed to all four on 26 December 2026, and will write a few dialogs. They are written from three practice questions, so that they can be compared with the
+sessions' versions of the same questions.
+
 1. **Start from the practice questions, with 40 dialogs?** Proposed: yes. No new closed questions are used up.
 2. **Add practice dialogs from TPC-DS?** Proposed: after the pilot, about 15, kept on our machines.
 3. **Would the user write a few?** 20 of the new questions have been taken out of the closed set for a person to read. Taking two or three of them and writing down how one would
@@ -126,6 +132,8 @@ In this order, and only if the pilot shows the mistake it is for.
    for a free machine.
 
 ## Sources
+
+G. Zhang, *Interactive Query Formulation Techniques for Databases*, PhD dissertation, University of California, Los Angeles, 1998.
 
 [SParC](https://arxiv.org/abs/1906.02285) · [CoSQL](https://arxiv.org/abs/1909.05378) · [MTSQL-R1](https://arxiv.org/abs/2510.12831) ·
 [BIRD-Interact](https://arxiv.org/abs/2510.05318) · [DySQL-Bench](https://arxiv.org/abs/2510.26495) · [TPC-DS](https://www.tpc.org/tpcds/)
