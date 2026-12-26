@@ -218,6 +218,21 @@ and are reported in US dollars. No model can know this from the schema alone, so
 **Twenty for a person to read, 25 December 2026.** Drawn at random by area (`set_aside.py`: sales 7, ledger 8, stock 5) and taken out of the set, as they now count as opened. **292 questions stay closed:** ledger 112, sales 96,
 stock 75, staff 9. New fingerprint of the question file: `5509552b7270cc6859c9e3b2bf515e8f72a7031d8aa5b6fec2de95b4e5bcab91`. Chances for C1 with 292: 0.79 for 4% against 0.5%, 0.90 for 6% against 1%.
 
+**The gate on the practice set, 25 December 2026: passed, narrowly.** Checks and coverage step (`eval/prompts/coverage.md`, first version) after the saved answers of Qwen4-35B, 158 questions, two runs:
+
+| | Right | Silently wrong |
+|---|---|---|
+| No steps | 122, 118 | 36, 40 |
+| Checks | 124, 119 | 34, 39 |
+| Checks and coverage step | 131, 125 | 27, 33 |
+
+- **17 of 316 answers mended (5.4%; at least 5% was asked, so 16), 1 broken (0.3%; at most 1%).** The checks mend 3, the coverage step 14. By question, 13 have fewer silent errors over the two runs and 1 has more.
+- **None of the 17 only changes a label:** all are other numbers or other rows. Most of what stays wrong is not reached by either step.
+- **The broken one:** in its coverage reply the model ran a lookup of account names, and the harness took that lookup as the new answer. Left as it is, because the step is not changed after the gate.
+- **How far to trust it:** the checks were made from these questions, and 24 of the 316 answers had been tried with this same prompt before. The prompt was not changed after that.
+- **Cost:** 320 coverage calls, about 118 s each; 5.2 hours at two at a time.
+- **Since then** `main` has the fixes for the three Pipette gaps. The SQL checks answer the same on all 395 different queries of these runs.
+
 ## 10. Order of work and cost
 
 | Step | What | Needs |
