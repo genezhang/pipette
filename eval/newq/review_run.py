@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""V2 (docs/design/coverage_step.md §7): saved Pipette conversations, continued with today's compiler and then the review.
+
+  python3 newq/review_run.py --questions Q.jsonl --saved RECORDS.jsonl --saved-arm A --out DIR --system DB=FILE [...] --catalog DB=FILE [...]
+      --openai-base-url URL --model NAME [--text FILE] [conn flags]
+
+  checks   the last program goes through `pipette run`. A refusal goes back to the model (at most --repairs times), and so does, once, an answer that
+           looks as if nothing matched.
+  both     the model gets the tool's own `review.text`, or --text FILE filled in the same way, and the reply is handled by the rules of §4.
+
+Writes DIR/checks.jsonl and DIR/both.jsonl, in the form of records.jsonl; `how` says what the review did. Resumable.
+"""
+import argparse, concurrent.futures as cf, json, os, random, re, sys, threading
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(1, os.path.join(HERE, ".."))
+import pg_scratch, run_eval as R  # noqa: E402
+
+EXEC = ["python3", "newq/pipette_exec.py"]
+SHOWN = 8
+
+
+def verdict(reply, stop):
+    """§4's table, first match: 'unfinished', 'no change', or the new program."""
+    if stop in ("length", "max_tokens"):
+        return "unfinished", None
+    if any(re.sub(r"[*`.\s]+", " ", line).strip().upper() == "NO CHANGE" for line in reply.split("\n")):
+        return "no change", None
+    if R._FENCE.search(reply):
+        return "program", R.extract_query(reply)
+    return "unfinished", None
+
+
+def nothing(rows):
+    return not rows or (len(rows) == 1 and all(v is None for v in rows[0]))
+
+
+def judge(first, got):
+    """What a new answer that ran does to the first one."""
+    if (got.get("readings") or {}).get("verdict") == "differ":
+        return "readings differ"
+    if nothing(got["rows"]) and not nothing(first["rows"]):
+        return "came back empty"
+    return "same rows" if got["rows"] == first["rows"] else "other rows"
+
+
+def filled(template, res):
+    cell = lambda v: "NULL" if v is None else re.sub(r"[\r\n]", " ", str(v)[:60])
+    n, shown = len(res["rows"]), res["rows"][:SHOWN]
+    table = "" if not n else "%s:\n\n%s\n%s" % ("The rows" if n <= SHOWN else "The first %d" % SHOWN, " | ".join(res["columns"]), "\n".join(" | ".join(map(cell, r)) for r in shown))
+    return template.replace("{{COUNT}}", "%d row%s" % (n, "" if n == 1 else "s")).replace("{{ROWS}}", table)
+
+
+class Talk:
+    def __init__(self, system, messages, backend, meta):
+        self.system, self.messages, self.backend, self.meta, self.turns = system, list(messages), backend, meta, []
+
+    def ask(self, text):
+        self.messages.append({"role": "user", "content": text})
+        r = self.backend.complete(self.system, self.messages, self.meta)
+        self.messages.append({"role": "assistant", "content": r["text"]})
+        self.turns.append(dict(asked=text, reply=r["text"], prompt_tokens=r.get("prompt_tokens"), completion_tokens=r.get("completion_tokens"),
+                               model_seconds=r.get("seconds"), stop=r.get("stop_reason")))
+        return r["text"], r.get("stop_reason")
+
+
+def run(query, env):
+    res = R.run_executor(EXEC, query, env)
+    if res.get("executor_fault"):
+        raise RuntimeError(res["diagnostic"])
+    return res
+
+
+def finish(rec, name, talk, query, res, **more):
+    ok = res["status"] == "ok"
+    last = dict(query=query, status="ok" if ok else "error")
+    if ok:
+        last.update(rows=res["rows"][:R.MAX_STORED_ROWS], row_count=len(res["rows"]), columns=res["columns"], notes=res.get("notes", []))
+    else:
+        last["diagnostic"] = res.get("diagnostic")
+    return dict(id=rec["id"], arm=name, outcome="answered" if ok else "failed", steps=talk.turns if talk else [], turns=[last],
+                same_query=query == rec["turns"][-1].get("query"), **more)
+
+
+def review(talk, res, query, env, text):
+    """One round (§4): the program and answer that stand, and what happened."""
+    kind, new = verdict(*talk.ask(text))
+    if kind != "program":
+        return query, res, kind
+    for left in (1, 0):
+        got = run(new, env)
+        if got["status"] == "ok":
+            how = judge(res, got)
+            return (new, got, how) if how in ("same rows", "other rows") else (query, res, how)
+        if left:
+            # The second reply is a program or it is not: NO CHANGE keeps the first answer too.
+            kind, new = verdict(*talk.ask(R.DEFAULT_REPAIR.replace("{{DIAGNOSTIC}}", got["diagnostic"])))
+            if kind != "program":
+                break
+    return query, res, "correction failed"
+
+
+def work(q, rec, system, env, backend, a, template):
+    start = rec["turns"][-1]
+    talk = Talk(system, rec["messages"] + [{"role": "assistant", "content": start["reply"]}], backend, dict(id=q["id"], turn=0, arm="checks"))
+    query, nudged = start["query"], False
+    for left in range(a.repairs, -1, -1):
+        res = run(query, env)
+        empty = res["status"] == "ok" and nothing(res["rows"])
+        if res["status"] == "ok" and (nudged or not (empty or res.get("feedback"))) or not left:
+            break
+        if res["status"] == "ok":
+            nudged = True
+            query = R.extract_query(talk.ask(R.empty_feedback_text(res["rows"], empty, res.get("feedback")))[0])
+        else:
+            query = R.extract_query(talk.ask(R.DEFAULT_REPAIR.replace("{{DIAGNOSTIC}}", res["diagnostic"]))[0])
+    checks = finish(rec, "checks", talk, query, res)
+    if res["status"] != "ok" or not res.get("review"):
+        return [checks, dict(checks, arm="both", steps=[], how="not asked")]
+    talk2 = Talk(system, talk.messages, backend, dict(id=q["id"], turn=0, arm="both"))
+    query2, res2, how = review(talk2, res, query, env, filled(template, res) if template else res["review"])
+    return [checks, finish(rec, "both", talk2, query2, res2, how=how)]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for f in ("questions", "saved", "saved-arm", "out", "openai-base-url", "model"):
+        ap.add_argument("--" + f, required=True)
+    pair = lambda s: s.split("=", 1)
+    ap.add_argument("--system", type=pair, nargs="+", required=True, help="the system prompt each database's saved run had")
+    ap.add_argument("--catalog", type=pair, nargs="+", required=True)
+    ap.add_argument("--text", help="another review text, with {{COUNT}} and {{ROWS}}")
+    ap.add_argument("--ids", default="")
+    ap.add_argument("--repairs", type=int, default=3)
+    ap.add_argument("--concurrency", type=int, default=2)
+    ap.add_argument("--max-tokens", type=int, default=16000)
+    ap.add_argument("--extra-body", default="{}")
+    pg_scratch.add_conn_args(ap)
+    a = ap.parse_args()
+    template = open(a.text).read() if a.text else None
+    system, catalog = {k: open(v).read() for k, v in a.system}, dict(a.catalog)
+    env = dict(pg_scratch.conn_env(a), PIPETTE_EVAL_STATEMENT_TIMEOUT_MS="30000", PIPETTE_RUN_FLAGS="--observe-nulls --review")
+    Q = {q["id"]: q for q in map(json.loads, open(a.questions, encoding="utf-8"))}
+    S = {r["id"]: r for r in map(json.loads, open(a.saved, encoding="utf-8")) if r["arm"] == a.saved_arm}
+    want = set(a.ids.split(",")) if a.ids else set(Q)
+    assert want <= set(S) and want <= set(Q), "questions without a saved answer: %d" % len(want - set(S))
+    os.makedirs(a.out, exist_ok=True)
+    paths = [os.path.join(a.out, n + ".jsonl") for n in ("checks", "both")]
+    done = {r["id"] for r in map(json.loads, open(paths[1]))} if os.path.exists(paths[1]) else set()
+    if os.path.exists(paths[0]):                  # a stop between the two lines
+        keep = [x for x in open(paths[0]) if json.loads(x)["id"] in done]
+        open(paths[0], "w").writelines(keep)
+    todo = sorted(want - done)
+    random.Random(1).shuffle(todo)
+    backend = R.OpenAiCompatBackend(a.model, a.openai_base_url, a.max_tokens, 0.0, json.loads(a.extra_body))
+    lock, faults = threading.Lock(), []
+
+    def one(i):
+        db = Q[i]["dbname"]
+        try:
+            out = work(Q[i], S[i], system[db], dict(R.question_env(env, Q[i]), PIPETTE_CATALOG_FILE=catalog[db]), backend, a, template)
+        except (R.BackendError, RuntimeError) as e:
+            with lock:
+                faults.append(i)
+            print("fault", type(e).__name__, str(e)[:120], file=sys.stderr)
+            return
+        with lock:
+            for p, r in zip(paths, out):
+                with open(p, "a") as f:
+                    f.write(json.dumps(r) + "\n")
+            print(i, out[1].get("how"), flush=True)
+
+    with cf.ThreadPoolExecutor(a.concurrency) as pool:
+        list(pool.map(one, todo))
+    print("continued", len(todo) - len(faults), "faults", len(faults))
+    sys.exit(bool(faults))
+
+
+if __name__ == "__main__":
+    main()
