@@ -1,6 +1,7 @@
 # The coverage step: check the answer against the question
 
-Status: agreed, 26 December 2026. `--review` (§3) and the README's rules for hosts (§4) are built; the tests V2 and V3 are not run. §8 has the decisions.
+Status: agreed, 26 December 2026. `--review` (§3) and the README's rules for hosts (§4) are built; tests V1 and V2 are done (§7), V3 is not. §8 has the decisions.
+Since V1, a plain "is the query right?" is known to do at least as well as the list; `--review` still sends the list.
 
 Pipette's checks find what is wrong with a query whatever the question was: a join that repeats amounts, a value no row has. They cannot know that the question said "resellers only" and the query does not.
 The model that wrote the query can. So after an answer has passed the checks, the model gets it back with one request: list every requirement of the question, name the part of the query that meets each one, and
@@ -38,7 +39,7 @@ practice questions, so this step is not stronger. The difference is that it mend
 - **The model often skips the list.** Of the 207 changes with no fault marked, 182 replies had nothing before the new query. (The model's thinking is not in the reply.)
 - **"No change" is no guarantee:** about 1 in 8 of those answers is silently wrong.
 
-**Not known:** whether the list matters or any second look would do (test V1, running); whether it works for Pipette programs, other models, agents or short questions. The test ran with `--observe-nulls` and a time limit of 30 seconds for the
+**Not known:** whether it works for other models, agents or short questions. (Whether the list matters, and Pipette programs: §7.) The test ran with `--observe-nulls` and a time limit of 30 seconds for the
 checks' own queries. The closed test used one database, long
 questions that state every condition, and references that were written and rechecked by one family of models.
 
@@ -60,8 +61,8 @@ Pipette calls no models, and that stays so. It has the answer and the wording; t
 { "status": "ok", "rows": [ ... ], "review": { "text": "Your query runs. Before its answer is used, check it against the question. ..." } }
 ```
 
-- `text` is the tested prompt with the number of rows and the first 8 of them filled in, each cell cut at 60 characters. The version for Pipette programs, which says "program" and asks for a `pipette` block, is new and
-  untested, and so is the version for `--review-rows 0`.
+- `text` is the tested prompt with the number of rows and the first 8 of them filled in, each cell cut at 60 characters. The version for Pipette programs, which says "program" and asks for a `pipette` block, is
+  untested: V2 tested the plain text. The version for `--review-rows 0` is untested too.
 - **No `review`** where the answer is withheld, rejected or in error (the model has something to mend already), and for `fork` and `readings`, also when the readings agree.
 - **An answer that looks as if nothing matched has one too,** but its note comes first (§4). These are the notes `empty_answer`, `null_answer`, `zero_answer`, `null_column`, `zero_column` and `value_elsewhere`.
 - The library has the same as `review_text(&RunOutput, sql, rows) -> Option<String>`.
@@ -126,12 +127,48 @@ Two to three minutes and 3,000 to 4,000 tokens an answer on Qwen4-35B, three to 
 
 | Test | What it settles | Rule |
 |---|---|---|
-| **V1, running** | the list against a plain "is the query right?", after the same first answers, practice questions, two runs | fixed before the run in `new_questions.md`: the list stays if it leaves significantly fewer silent errors; the plain look replaces it if it mends at least as many and breaks no more right answers; otherwise undecided, and the list stays |
-| **V2** | Pipette programs: the saved answers with definitions (`q4t_p1_r1` and `q4t_p1_r2`, 158 practice questions each), run again with today's compiler, repaired where it refuses them, then the review with the rules of §4 and the text that wins V1. After V1 | the coverage step alone mends at least 13 of 316 answers (4%), breaks at most 3 (1%), and more questions get better than worse (sign test per question over both runs, p < 0.05). In SQL the step alone mended 14 and broke 1: 10 questions better, 1 worse |
+| **V1, done** | the list against a plain "is the query right?", after the same first answers, practice questions, two runs | fixed before the run in `new_questions.md`: the list stays if it leaves significantly fewer silent errors; the plain look replaces it if it mends at least as many and breaks no more right answers; otherwise undecided, and the list stays |
+| **V2, done** | Pipette programs: the saved answers with definitions (`q4t_p1_r1` and `q4t_p1_r2`, 158 practice questions each), run again with today's compiler, repaired where it refuses them, then the review with the rules of §4 and the text that wins V1. After V1 | the review alone mends at least 13 of 316 answers (4%), breaks at most 3 (1%), and more questions get better than worse (sign test per question over both runs, p < 0.05). In SQL the step alone mended 14 and broke 1: 10 questions better, 1 worse |
 | **V3** | an agent that calls Pipette as a tool, with the text of §5 | to be written with that text |
 
-- **If the plain look wins V1,** the closed result is still that of the list. The plain text would then need its own closed test before the README recommends it.
-- **If Pipette passes V2,** the README says so with its limits: practice questions only.
+**V1: the plain look won, by the rule fixed beforehand.** 158 practice questions, SQL, two runs, the same first answers:
+
+| | No step | Checks and list | Checks and plain look |
+|---|---|---|---|
+| Silently wrong, of 316 | 76 | 60 | 55 |
+| Right | 240 | 256 | 261 |
+| Mended / broken | – | 17 / 1 | 21 / 0 |
+| Time and tokens a review | – | 120 s, 3,168 | 70 s, 1,755 |
+
+It is at least as good, not proven better: 9 questions had fewer silent errors with the plain look, 5 with the list (p = 0.42). What helps is the second look at the query beside the question and the first rows, not the
+list. The text, with the rows filled in as in §3 (for Pipette, "program" for "query" and a `pipette` block):
+
+> Your query runs. Before its answer is used, check it again.
+>
+> It returned {{COUNT}}. {{ROWS}}
+>
+> Read the question and your query once more. Is the query right?
+>
+> If it is, end with the single line NO CHANGE. Otherwise end with the corrected query in one \`\`\`sql fenced block. Change only what is wrong; a different way to write the same thing is no reason to change it.
+
+**V2: passed.** The same questions, Pipette programs, with the plain text:
+
+| | Checks | Checks and plain look |
+|---|---|---|
+| Silently wrong, of 316 | 86 | 60 |
+| Right | 226 | 252 |
+| Failed | 4 | 4 |
+
+- The review alone mended 28 answers (13 needed) and broke 2 (at most 3). 25 questions got better, 2 worse (p < 0.001). It took about 2 minutes and 2,800 tokens.
+- **Both broken answers were lookups.** The model wrote "let me verify the data", queried a list of invoices or subscriptions, and by the rules of §4 that became the answer. A rule that refuses a new answer with another number
+  of columns would have saved these 2 and lost 1 mended answer, too little to build it on.
+- **Against SQL with the same step,** Pipette is not ahead on these questions: 60 silent errors to 55 (22 questions with more in Pipette, 15 with more in SQL, p = 0.32), and 252 right answers to 261 (p = 0.12). Neither
+  difference is significant. The SQL runs used an older version of the checks and got the definitions as a page, not from the catalog.
+
+**What follows**
+
+- The closed result of §1 is that of the list. The plain text needs its own closed test before it replaces the list for SQL.
+- For Pipette programs only the plain text has been tested, and only on practice questions.
 - **Short questions and dialogs** come with `dialog.md`. The prompt goes through "the question", so conditions carried over from an earlier step need other words. That pilot is too small to settle it.
 
 ## 8. Decisions
