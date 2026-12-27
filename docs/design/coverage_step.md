@@ -67,7 +67,7 @@ Pipette calls no models, and that stays so. It has the answer and the wording; t
 - **No `review`** where the answer is withheld, rejected or in error (the model has something to mend already), and for `fork` and `readings`, also when the readings agree.
 - **An answer that looks as if nothing matched has one too,** but its note comes first (§4). These are the notes `empty_answer`, `null_answer`, `zero_answer`, `null_column`, `zero_column` and `value_elsewhere`.
 - The library has the same as `review_text(&RunOutput, sql, rows) -> Option<String>`.
-- A line break in a cell or a column name becomes a space, so that a row stays on its line. The test left it in.
+- A line break in a cell or a column name becomes a space, so that a row stays on its line. The SQL tests left it in; V2 did so only in column names.
 
 **`--review-rows N`** changes how many rows are in the text. With `0` it gives their number and the column names, and leaves out the request to look at them. **This alone does not keep data from a model:** the result
 still has `rows`, and notes may quote stored values, so a host with that need must send only `review.text`. Fewer rows than 8 have not been tested. Cells are data, and a text in one may read like an instruction. The

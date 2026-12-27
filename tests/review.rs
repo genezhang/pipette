@@ -168,9 +168,15 @@ fn rows_with_no_columns_are_only_counted() {
 #[test]
 fn a_cell_is_cut_and_stays_on_its_line() {
     let long = "é".repeat(61);
-    let rows = vec![vec![Some(long), Some("a\r\nb {{COUNT}} {{ROWS}}".into())]];
+    let rows = vec![vec![
+        Some(long),
+        Some("a\r\nb {{COUNT}} {{ROWS}} {{LOOK}}".into()),
+    ]];
     let text = review_text(&answer(rows, true, 200), true, 8).unwrap();
-    let row = format!("\n{} | a  b {{{{COUNT}}}} {{{{ROWS}}}}\n", "é".repeat(60));
+    let row = format!(
+        "\n{} | a  b {{{{COUNT}}}} {{{{ROWS}}}} {{{{LOOK}}}}\n",
+        "é".repeat(60)
+    );
     assert!(text.contains(&row), "{text}");
 }
 
