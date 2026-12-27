@@ -504,7 +504,11 @@ fn a_rounded_sort_key_is_named_first() {
         let p = out.probes.iter().find(|p| p.kind == "take_ties");
         let p = p.unwrap_or_else(|| panic!("{src}: {:#?}", out.diagnostics));
         assert!(p.message.starts_with("the sort key `r"), "{}", p.message);
-        assert!(p.message.contains("is rounded"), "{}", p.message);
+        assert!(
+            p.message.contains("is rounded, or made of"),
+            "{}",
+            p.message
+        );
         assert!(p.fixes[0].contains("unrounded"), "{:?}", p.fixes);
         assert_eq!(p.fixes.len(), 4);
     }

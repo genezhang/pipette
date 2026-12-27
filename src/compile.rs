@@ -97,8 +97,9 @@ pub struct InAnswer {
     /// the rows taken and, on the row more, 2 where it ties with the last of
     /// them, 3 where it does but for the rounding error of floating-point
     /// numbers, 4 where it does but neither has a value in any sort key (only
-    /// where the catalog's default would keep the tied rows), and 1 where it
-    /// does not. Absent where that query could not be made for a `ties: keep`: the
+    /// where the catalog's default would keep the tied rows), 5 where tied rows
+    /// are kept but sums of `real` numbers are only so close that they may tie,
+    /// and 1 where it does not. Absent where that query could not be made for a `ties: keep`: the
     /// program's own query then returns more than `rows` rows when rows tie.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sql: Option<String>,
@@ -115,6 +116,10 @@ pub struct Kept {
     pub sql: String,
     /// What to say beside the answer.
     pub message: String,
+    /// The program's checks that read the rows taken, for these rows: a null
+    /// may be in a tied row only. They run before `sql`, and withhold it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub probes: Vec<Probe>,
 }
 
 /// One finding of a probe with [`Probe::cases`].
@@ -266,6 +271,19 @@ enum Near {
     Sum,
     /// A sum of `real` numbers.
     Real,
+    /// Sums of either, by the rounding error of `double precision` only: for
+    /// keeping rows, where the wide margin of `real` would add rows that differ.
+    Double,
+}
+
+impl Near {
+    /// The margin by which a row is kept with the ones it ties with.
+    fn kept(self) -> Near {
+        match self {
+            Near::No => Near::No,
+            _ => Near::Double,
+        }
+    }
 }
 
 /// SQL: whether two values of a sort key tie. `near`: floating-point numbers
@@ -275,7 +293,7 @@ fn ties_with(a: &str, b: &str, near: Near) -> String {
     let same = format!("{a} IS NOT DISTINCT FROM {b}");
     match near {
         Near::No => same,
-        near => format!("({same} OR {})", nearly(a, b, near == Near::Real)),
+        near => format!("({same} OR {})", nearly(a, b, near)),
     }
 }
 
@@ -301,10 +319,10 @@ fn tie_tests(keys: &[String], maybe_float: &[Near]) -> (String, String) {
 /// error of adding them up, which for `real` grows fast with the rows. Compared
 /// as `numeric`, which neither overflows nor underflows. `real`: a `real` was
 /// added up, whatever type the value has now (`s * 2` is a `double precision`).
-fn nearly(a: &str, b: &str, real: bool) -> String {
+fn nearly(a: &str, b: &str, near: Near) -> String {
     let exact = |x: &str| format!("CAST(CAST({x} AS text) AS numeric)");
     let finite = |x: &str| format!("CAST({x} AS text) NOT IN ('NaN', 'Infinity', '-Infinity')");
-    if real {
+    if near == Near::Real {
         return format!(
             "CASE WHEN {} AND {} THEN abs({x} - {y}) <= 0.001 * greatest(abs({x}), abs({y})) ELSE FALSE END",
             finite(a),
@@ -313,9 +331,14 @@ fn nearly(a: &str, b: &str, real: bool) -> String {
             y = exact(b),
         );
     }
+    let real = if near == Near::Double {
+        "0.000000000001"
+    } else {
+        "0.001"
+    };
     format!(
         "CASE WHEN pg_typeof({a}) IN ('double precision'::regtype, 'real'::regtype) AND {} AND {} \
-         THEN abs({x} - {y}) <= (CASE WHEN pg_typeof({a}) = 'real'::regtype THEN 0.001 ELSE 0.000000000001 END) * greatest(abs({x}), abs({y})) \
+         THEN abs({x} - {y}) <= (CASE WHEN pg_typeof({a}) = 'real'::regtype THEN {real} ELSE 0.000000000001 END) * greatest(abs({x}), abs({y})) \
          ELSE FALSE END",
         finite(a),
         finite(b),
@@ -565,7 +588,8 @@ fn compile_program(
         whole_day: form.whole_day.clone(),
         midnights: Vec::new(),
         real_agg: false,
-        real_sum: false,
+        real_cols: HashSet::new(),
+        real_sums: 0,
         parent_aggs: Vec::new(),
         parent_agg_cols: HashMap::new(),
         agg_null_cols: HashSet::new(),
@@ -817,7 +841,12 @@ fn ties_in_answer(
         opts,
         form,
     } = asked;
+    // This is a form that keeps the tied rows.
+    if form.keep_near.is_some() {
+        return;
+    }
     let default = cat.default_ties == Some(DefaultTies::Keep);
+    let run_already = probes.to_vec();
     let starts_with = |cols: &[OutColumn]| {
         columns
             .iter()
@@ -867,14 +896,24 @@ fn ties_in_answer(
                 keep_near: Some(span),
                 ..form.clone()
             };
-            let out = compile_program(&kept, src, cat, opts, false, &form);
+            let out = compile_program(&kept, src, cat, opts, true, &form);
             let shape = out.columns.len() == columns.len() && starts_with(&out.columns);
             let message = if stated {
                 p.message.clone()
             } else {
                 format!("{KEPT_MORE} (the catalog's default, `ties: keep`; a program can state another rule)")
             };
-            out.sql.filter(|_| shape).map(|sql| Kept { sql, message })
+            let probes = out.probes.into_iter().filter(|q| {
+                !(run_already.contains(q)
+                    || q.on_hit == "explain"
+                    || q.span == p.span && q.kind == "tie_at_cut")
+            });
+            let probes = probes.collect();
+            out.sql.filter(|_| shape).map(|sql| Kept {
+                sql,
+                message,
+                probes,
+            })
         } else {
             None
         };
@@ -1338,8 +1377,29 @@ struct SortC {
     ty: Type,
     /// Its type may hide another ([`Cx::loose_cols`]).
     loose: bool,
-    /// A sum or average is part of it.
+    /// A sum or average is part of it, and one of `real` numbers.
     summed: bool,
+    real: bool,
+}
+
+/// How much had been read when the reading of an expression started.
+#[derive(Debug, Clone, Copy)]
+struct Mark {
+    reads: usize,
+    loose: usize,
+    real: usize,
+}
+
+/// A prefix for columns of our own that none of `names` starts with.
+fn own_prefix(names: &[String]) -> String {
+    let mut own = "pipette".to_string();
+    while names
+        .iter()
+        .any(|n| n.to_lowercase().starts_with(&format!("{own}_")))
+    {
+        own.push_str("_x");
+    }
+    own
 }
 
 #[derive(Debug, Clone)]
@@ -1774,8 +1834,10 @@ struct Cx<'a> {
     midnights: Vec<Midnight>,
     /// A `real` is aggregated.
     real_agg: bool,
-    /// A `real` is added up.
-    real_sum: bool,
+    /// Columns a sum or average of `real` numbers is part of, and how many such
+    /// sums were read.
+    real_cols: HashSet<u32>,
+    real_sums: usize,
     /// Per-row aggregates over a to-one parent's to-many rows (`count(molecule.atom)`
     /// on a bond): span, and what it is.
     parent_aggs: Vec<(Span, String)>,
@@ -3188,13 +3250,6 @@ fn picks(aggregate: &str) -> bool {
 }
 
 /// Does `e`, or any expression inside it (outside sub-pipelines), satisfy `f`?
-fn rounds(e: &Expr) -> bool {
-    any_expr(e, &|x| {
-        matches!(&x.kind, ExprKind::Call { name, .. }
-            if matches!(name.name.as_str(), "round" | "trunc" | "floor" | "ceil" | "ceiling"))
-    })
-}
-
 fn any_expr(e: &Expr, f: &dyn Fn(&Expr) -> bool) -> bool {
     f(e) || sub_exprs(e).into_iter().any(|x| any_expr(x, f))
 }
@@ -4664,6 +4719,7 @@ impl<'a> Cx<'a> {
                 &mut self.rounded_cols,
                 &mut self.summed_cols,
                 &mut self.loose_cols,
+                &mut self.real_cols,
             ] {
                 if made.contains(&c.id) {
                     made.insert(id);
@@ -7486,8 +7542,10 @@ impl<'a> Cx<'a> {
             let mut ctx = Ctx::row("make the comparison unknown");
             let made = self.mark();
             let c = self.hosting(rel, |cx| cx.expr(rel, &k.expr, &mut ctx));
-            let summed = self.sums(&k.expr, self.read_since(made.0));
+            let summed = self.sums(&k.expr, self.read_since(made.reads));
             let loose = self.loose(made);
+            let real = self.adds_real(made);
+            let rounded = self.rounded(&k.expr, made);
             let had = rel.block.joins.len();
             self.take_joins(&mut rel.block);
             before.joins.extend(rel.block.joins[had..].iter().cloned());
@@ -7594,8 +7652,6 @@ impl<'a> Cx<'a> {
                 );
             }
             rel.block.order_by.push(format!("{}{suffix}", paren(&c, 4)));
-            let rounded =
-                rounds(&k.expr) || c.col.is_some_and(|id| self.rounded_cols.contains(&id));
             let (from, to) = k.expr.span;
             out.push(SortC {
                 sql: paren(&c, 4),
@@ -7604,6 +7660,7 @@ impl<'a> Cx<'a> {
                 ty: c.ty,
                 loose,
                 summed,
+                real,
                 rounded: rounded.then(|| self.src.get(from..to).unwrap_or("").trim().to_string()),
             });
         }
@@ -7634,36 +7691,65 @@ impl<'a> Cx<'a> {
     }
 
     /// Where the reading of an expression starts, for [`Self::note_made`].
-    fn mark(&self) -> (usize, usize) {
-        (self.reads.len(), self.loose_reads)
+    fn mark(&self) -> Mark {
+        Mark {
+            reads: self.reads.len(),
+            loose: self.loose_reads,
+            real: self.real_sums,
+        }
     }
 
     /// Whether what was read since `mark` has a type that a computed value can hide.
-    fn loose(&self, (reads, loose): (usize, usize)) -> bool {
-        self.loose_reads > loose
-            || self
-                .read_since(reads)
-                .iter()
-                .any(|id| self.loose_cols.contains(id))
+    fn loose(&self, mark: Mark) -> bool {
+        self.loose_reads > mark.loose || self.read_one_of(mark, &self.loose_cols)
+    }
+
+    /// Whether a sum of `real` numbers was read since `mark`.
+    fn adds_real(&self, mark: Mark) -> bool {
+        self.real_sums > mark.real || self.read_one_of(mark, &self.real_cols)
+    }
+
+    /// Whether `e`, compiled since `mark`, is rounded or made of a rounded value,
+    /// so that values that differ may have become equal. A count is not.
+    fn rounded(&self, e: &Expr, mark: Mark) -> bool {
+        let whole = |x: &Expr| {
+            let ExprKind::Call { name, args } = &x.kind else {
+                return false;
+            };
+            match name.name.as_str() {
+                "round" | "trunc" | "floor" | "ceil" | "ceiling" | "div" => true,
+                c if c.starts_with("cast") => {
+                    self.span_types.get(&x.span) == Some(&Type::Int)
+                        && args.first().and_then(|a| self.span_types.get(&a.span))
+                            == Some(&Type::Num)
+                }
+                _ => false,
+            }
+        };
+        let counts = matches!(&e.kind, ExprKind::Agg { func, .. } if func.name == "count");
+        !counts && (any_expr(e, &whole) || self.read_one_of(mark, &self.rounded_cols))
     }
 
     fn read_since(&self, mark: usize) -> &[u32] {
         &self.reads[mark.min(self.reads.len())..]
     }
 
+    fn read_one_of(&self, mark: Mark, cols: &HashSet<u32>) -> bool {
+        self.read_since(mark.reads)
+            .iter()
+            .any(|id| cols.contains(id))
+    }
+
     /// Remember how column `id` was made of `e`, compiled since `mark`.
-    fn note_made(&mut self, id: u32, e: &Expr, mark: (usize, usize)) {
-        if rounds(e)
-            || self
-                .read_since(mark.0)
-                .iter()
-                .any(|c| self.rounded_cols.contains(c))
-                && matches!(e.kind, ExprKind::Path(_))
-        {
+    fn note_made(&mut self, id: u32, e: &Expr, mark: Mark) {
+        if self.rounded(e, mark) {
             self.rounded_cols.insert(id);
         }
-        if self.sums(e, self.read_since(mark.0)) {
+        if self.sums(e, self.read_since(mark.reads)) {
             self.summed_cols.insert(id);
+        }
+        if self.adds_real(mark) {
+            self.real_cols.insert(id);
         }
         if self.loose(mark) {
             self.loose_cols.insert(id);
@@ -7733,7 +7819,7 @@ impl<'a> Cx<'a> {
             .map(
                 |s| match near && s.summed && matches!(s.ty, Type::Num | Type::Unknown) {
                     false => Near::No,
-                    true if self.real_sum => Near::Real,
+                    true if s.real => Near::Real,
                     true => Near::Sum,
                 },
             )
@@ -7776,7 +7862,7 @@ impl<'a> Cx<'a> {
         }
         let made_by_rounding = |message: String| match &rounded {
             Some(key) => {
-                format!("the sort key `{key}` is rounded, which may have made this tie: {message}")
+                format!("the sort key `{key}` is rounded, or made of a rounded value, which may have made this tie: {message}")
             }
             None => message,
         };
@@ -7917,7 +8003,8 @@ impl<'a> Cx<'a> {
             rel.block.navs.clear();
         }
         if self.row_more == Some(span) {
-            rel = self.one_row_more(rel, &order_keys, compared, &maybe_float, n);
+            let keeps = self.by_default || matches!(t.ties, Some(Ties::Keep));
+            rel = self.one_row_more(rel, &order_keys, compared, &maybe_float, n, keeps);
         }
         // NTH_VALUE takes an int4.
         if self.keep_near == Some(span)
@@ -7939,32 +8026,33 @@ impl<'a> Cx<'a> {
         n: u64,
     ) -> Rel {
         let names = out_names(&rel.cols);
+        let own = own_prefix(&names);
         let mut items = vec![proj(&rel.cols, &names)];
         let (mut order, mut last, mut tie) = (Vec::new(), Vec::new(), Vec::new());
         let alias = qi(&self.alias("t"));
         for (i, (sql, suffix)) in keys.iter().enumerate() {
-            items.push(format!("{sql} AS pipette_k{i}"));
-            order.push(format!("pipette_k{i}{suffix}"));
-            last.push(format!("NTH_VALUE(pipette_k{i}, {n}) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS pipette_n{i}"));
+            items.push(format!("{sql} AS {own}_k{i}"));
+            order.push(format!("{own}_k{i}{suffix}"));
+            last.push(format!("NTH_VALUE({own}_k{i}, {n}) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS {own}_n{i}"));
             tie.push(ties_with(
-                &format!("{alias}.pipette_k{i}"),
-                &format!("{alias}.pipette_n{i}"),
-                maybe_float.get(i).copied().unwrap_or(Near::No),
+                &format!("{alias}.{own}_k{i}"),
+                &format!("{alias}.{own}_n{i}"),
+                maybe_float.get(i).map_or(Near::No, |f| f.kept()),
             ));
         }
         rel.block.limit = None;
         rel.block.order_by.clear();
         let all = rel.block.render(&items.join(", "), " ");
         rel.block = Block::new(format!(
-            "(SELECT q.*, ROW_NUMBER() OVER w AS pipette_rn, {} FROM ({all}) q WINDOW w AS (ORDER BY {})) AS {alias}",
+            "(SELECT q.*, ROW_NUMBER() OVER w AS {own}_rn, {} FROM ({all}) q WINDOW w AS (ORDER BY {})) AS {alias}",
             last.join(", "),
             order.join(", ")
         ));
         rel.block.wheres.push(format!(
-            "({alias}.pipette_rn <= {n} OR ({}))",
+            "({alias}.{own}_rn <= {n} OR ({}))",
             tie.join(" AND ")
         ));
-        rel.block.order_by = vec![format!("{alias}.pipette_rn")];
+        rel.block.order_by = vec![format!("{alias}.{own}_rn")];
         rel.block.phase = Phase::Sorted;
         for (c, n) in rel.cols.iter_mut().zip(names) {
             c.sql = format!("{alias}.{}", qi(&n));
@@ -7982,41 +8070,55 @@ impl<'a> Cx<'a> {
         compared: usize,
         maybe_float: &[Near],
         n: u64,
+        // The program or the catalog's default keeps the tied rows.
+        keeps: bool,
     ) -> Rel {
         let names = out_names(&rel.cols);
+        let own = own_prefix(&names);
         let mut items = vec![proj(&rel.cols, &names)];
         items.extend(
             keys.iter()
                 .enumerate()
-                .map(|(i, k)| format!("{} AS pipette_k{i}", k.0)),
+                .map(|(i, k)| format!("{} AS {own}_k{i}", k.0)),
         );
         rel.block.limit = Some(format!("LIMIT {}", n.saturating_add(1)));
         let taken = rel.block.render(&items.join(", "), " ");
         let order: Vec<String> = keys
             .iter()
             .enumerate()
-            .map(|(i, k)| format!("pipette_k{i}{}", k.1))
+            .map(|(i, k)| format!("{own}_k{i}{}", k.1))
             .collect();
-        let compared: Vec<String> = (0..compared).map(|i| format!("pipette_k{i}")).collect();
-        let (tie, exact) = tie_tests(&compared, maybe_float);
         let alias = qi(&self.alias("t"));
+        let compared: Vec<String> = (0..compared).map(|i| format!("{own}_k{i}")).collect();
+        let (tie, exact) = tie_tests(&compared, maybe_float);
+        // Where tied rows are kept, sums tie by a narrower margin.
+        let (close, may) = if keeps {
+            let narrow: Vec<Near> = maybe_float.iter().map(|f| f.kept()).collect();
+            let close = tie_tests(&compared, &narrow).0;
+            (
+                format!(", ({close}) AS {own}_close"),
+                format!("WHEN {alias}.{own}_close THEN 3 WHEN {alias}.{own}_same THEN 5"),
+            )
+        } else {
+            (String::new(), format!("WHEN {alias}.{own}_same THEN 3"))
+        };
         let no_value = if self.by_default {
             let nulls: Vec<String> = compared
                 .iter()
                 .map(|k| format!("{alias}.{k} IS NULL"))
                 .collect();
             format!(
-                "WHEN {alias}.pipette_exact AND {} THEN 4 ",
+                "WHEN {alias}.{own}_exact AND {} THEN 4 ",
                 nulls.join(" AND ")
             )
         } else {
             String::new()
         };
         rel.block = Block::new(format!(
-            "(SELECT q.*, ROW_NUMBER() OVER w AS pipette_rn, ({tie}) AS pipette_same, ({exact}) AS pipette_exact FROM ({taken}) q WINDOW w AS (ORDER BY {})) AS {alias}",
+            "(SELECT q.*, ROW_NUMBER() OVER w AS {own}_rn, ({tie}) AS {own}_same, ({exact}) AS {own}_exact{close} FROM ({taken}) q WINDOW w AS (ORDER BY {})) AS {alias}",
             order.join(", ")
         ));
-        rel.block.order_by = vec![format!("{alias}.pipette_rn")];
+        rel.block.order_by = vec![format!("{alias}.{own}_rn")];
         rel.block.phase = Phase::Sorted;
         for (c, n) in rel.cols.iter_mut().zip(names) {
             c.sql = format!("{alias}.{}", qi(&n));
@@ -8026,8 +8128,8 @@ impl<'a> Cx<'a> {
         rel.cols.push(Col {
             id,
             qual: None,
-            name: "pipette_more".to_string(),
-            sql: format!("(CASE WHEN {alias}.pipette_rn <= {n} THEN 0 {no_value}WHEN {alias}.pipette_exact THEN 2 WHEN {alias}.pipette_same THEN 3 ELSE 1 END)"),
+            name: format!("{own}_more"),
+            sql: format!("(CASE WHEN {alias}.{own}_rn <= {n} THEN 0 {no_value}WHEN {alias}.{own}_exact THEN 2 {may} ELSE 1 END)"),
             ty: Type::Int,
             nullable: false,
             origin: None,
@@ -14401,7 +14503,7 @@ impl<'a> Cx<'a> {
         if let Some(a) = &a {
             let real = self.single(rel, a);
             self.real_agg |= real;
-            self.real_sum |= real && !picks(f);
+            self.real_sums += usize::from(real && !picks(f));
             if matches!(f, "min" | "max") {
                 out.span = a.span;
             }

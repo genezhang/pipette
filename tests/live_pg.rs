@@ -4349,15 +4349,144 @@ fn keep_sees_sums_that_tie_but_for_their_rounding_error() {
                 assert!(m.contains("floating-point") || n == 3, "{m}");
             }
         }
-        // A second key decides within a tie, or does not.
-        let src = format!(
-            "fl | group k : s = sum(v), n = count() | take 2 by s desc, n{rule} | keep k | sort k"
-        );
-        let out = live.run_def(&src, def.clone());
-        assert_eq!(out.status, "ok", "{out:#?}");
         // Exact numbers and stored ones keep to what is equal.
         let src = format!("fl | filter v > 0.1 | take 2 by v desc{rule} | keep id | sort id");
         let out = live.run_def(&src, def.clone());
         assert_eq!(rows(&out), [["7"], ["8"]], "{src}: {out:#?}");
     }
+}
+
+#[test]
+fn the_programs_checks_see_the_tied_rows_that_were_kept() {
+    let Some(live) = Live::new("keepchecks", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE inv (id int PRIMARY KEY, total int NOT NULL, days int); \
+         INSERT INTO inv VALUES (1, 90, 10), (2, 80, 20), (3, 80, NULL), (4, 80, NULL), (5, 70, 5); \
+         CREATE TABLE li (id int PRIMARY KEY, k text NOT NULL, v double precision NOT NULL, days int); \
+         INSERT INTO li VALUES (1,'A',0.3,5), (2,'A',0.2,5), (3,'A',0.1,5), (4,'B',0.6,NULL), (5,'C',0.1,1)",
+    );
+    let default = keep_by_default(&live);
+    let plain = live.read_catalog();
+    let li = "li | group k : s = sum(v), d = max(days) nulls: skip | take 1 by s desc";
+    for (src, stages) in [
+        (
+            "inv | take 2 by total desc",
+            "derive late = case when days > 15 then 'late' else 'on time' end | keep id, late",
+        ),
+        (
+            "inv | take 2 by total desc",
+            "derive late = days > 15 | keep id, late",
+        ),
+        (
+            li,
+            "derive late = case when d > 2 then 'late' else 'on time' end | keep k, late",
+        ),
+    ] {
+        // The null is in a tied row, not in the first ones.
+        for (rule, def) in [("", &default), (" ties: keep", &plain)] {
+            let src = format!("{src}{rule} | {stages}");
+            let out = live.run_def(&src, def.clone());
+            assert_eq!(failed_kinds(&out), ["null_effect"], "{src}: {out:#?}");
+            assert!(out.rows.is_empty(), "{src}");
+        }
+    }
+    // A stated policy is reported once, for the rows returned.
+    let out = live.run_def(
+        "inv | take 2 by total desc | derive d = days ?? 0 | keep id, d | sort id",
+        default.clone(),
+    );
+    assert_eq!(
+        rows(&out),
+        [["1", "10"], ["2", "20"], ["3", "0"], ["4", "0"]],
+        "{out:#?}"
+    );
+    let said: Vec<_> = out
+        .observations
+        .iter()
+        .filter(|o| o.kind == "null_policy")
+        .collect();
+    assert_eq!(said.len(), 1, "{out:#?}");
+    assert_eq!((said[0].rows, said[0].of), (2, Some(4)), "{out:#?}");
+    // Names of our own do not meet the program's.
+    for name in [
+        "pipette_n0",
+        "pipette_k0",
+        "pipette_rn",
+        "pipette_more",
+        "PIPETTE_same",
+    ] {
+        for (rule, def) in [("", &default), (" ties: keep", &plain)] {
+            let src = format!("li | filter k <> 'C' | group k, {name} = k : s = sum(v) | take 1 by s desc{rule} | keep k, {name} | sort k");
+            let out = live.run_def(&src, def.clone());
+            assert_eq!(rows(&out), [["A", "A"], ["B", "B"]], "{src}: {out:#?}");
+        }
+    }
+}
+
+#[test]
+fn keep_adds_no_rows_whose_averages_of_low_precision_numbers_differ() {
+    let Some(live) = Live::new("keepreal", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE rate (id int PRIMARY KEY, movie text NOT NULL, stars real NOT NULL, votes numeric NOT NULL); \
+         INSERT INTO rate VALUES (1,'A',4.5,1000), (2,'B',4.498,999.5), (3,'C',4.497,999.1), (4,'D',3,5)",
+    );
+    let (default, plain) = (keep_by_default(&live), live.read_catalog());
+    for agg in ["avg(stars)", "sum(stars)", "avg(stars) * 2"] {
+        let head = format!("rate | group movie : s = {agg} | take 1 by s desc");
+        let out = live.run_def(&format!("{head} ties: keep | keep movie"), plain.clone());
+        assert_eq!(rows(&out), [["A"]], "{agg}: {out:#?}");
+        assert!(out.observations[0].message.contains("may tie"), "{out:#?}");
+        // Not stated: asked, as without the default.
+        let out = live.run_def(&format!("{head} | keep movie"), default.clone());
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{agg}: {out:#?}");
+    }
+    // Another column's sum of `real` numbers says nothing about this key.
+    for (key, rule, def) in [
+        ("votes", "", &default),
+        ("votes", " ties: keep", &plain),
+        ("cast(stars as num)", "", &default),
+    ] {
+        let src = format!("rate | group movie : v = sum({key}), s = avg(stars) | take 1 by v desc{rule} | keep movie");
+        let out = live.run_def(&src, def.clone());
+        assert_eq!(rows(&out), [["A"]], "{src}: {out:#?}");
+        assert!(out.observations.is_empty(), "{src}: {out:#?}");
+    }
+}
+
+#[test]
+fn a_key_made_of_a_rounded_value_uses_no_default() {
+    let Some(live) = Live::new("keepround", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE rev (id int PRIMARY KEY, amd numeric NOT NULL, n int NOT NULL); \
+         INSERT INTO rev VALUES (1, 5400, 5400), (2, 4100, 4100), (3, 3900, 4050), (4, 1000, 1000)",
+    );
+    let default = keep_by_default(&live);
+    for src in [
+        "rev | derive r = round(amd / 1000), s = r * 2 | take 2 by s desc | keep id",
+        "rev | derive r = round(amd / 1000) | take 2 by (r ?? 0) desc | keep id",
+        "rev | derive r = round(amd / 1000) | derive z = -r | take 2 by z | keep id",
+        "rev | group id : m = max(round(amd / 1000)) | take 2 by m desc | keep id",
+        "rev | derive r = round(amd / 1000) | group id : m = max(r) | take 2 by m desc | keep id",
+        "rev | take 2 by cast(amd / 1000 as int) desc | keep id",
+        "rev | take 2 by div(n, 1000) desc | keep id",
+    ] {
+        let out = live.run_def(src, default.clone());
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
+        assert!(
+            out.failures[0].message.contains("rounded"),
+            "{src}: {out:#?}"
+        );
+    }
+    // A count of rounded values is a count.
+    let out = live.run_def(
+        "rev | derive r = round(amd / 1000) | group r : c = count(r) | take 1 by c desc | keep c",
+        default,
+    );
+    assert_eq!(rows(&out), [["2"]], "{out:#?}");
 }

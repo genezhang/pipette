@@ -79,7 +79,9 @@ In this order:
    - before a `group`, a `join`, a `filter`, another `take`, a window (`sum(n) over ()`) or `scalar`, where one more row changes something else;
    - in a `let` or a branch of `fork` or `readings`;
    - if the tied rows have no value in *any* sort key. `take 40 by ended_on desc` would otherwise return every row without a date;
-   - if a sort key is rounded, since the rounding may have made the tie.
+   - if a sort key is rounded or made of a rounded value, since the rounding may have made the tie.
+
+   The program's other checks run for the tied rows too, before they are shown: a null, for example, may be in one of them only.
 5. **Rows do tie, and none of that applies:** the answer is withheld with today's three suggestions. If a sort key is rounded, the message says so first.
 
 ### Finding a tie without running the query twice
@@ -118,7 +120,8 @@ runs today can be stopped tomorrow, when two rows tie.
 **What the default costs.** If the question says "exactly ten" and the model does not, the answer has eleven rows and a note.
 
 **Floating-point sums** that ought to be equal can differ in the last digits, and which is larger depends on the order the rows were added up in. With nothing stated, or `error`, the check counts them as
-tied where a sum or average is part of the sort key, and advises adding exact numbers up. `keep`, stated or by default, returns such rows as tied where the taken rows are the answer. `WITH TIES` compares
+tied where a sum or average is part of the sort key, and advises adding exact numbers up. `keep`, stated or by default, returns such rows as tied where the taken rows are the answer, if they differ by no
+more than 1 part in 10^12. Sums of `real` numbers are off by more, but a margin that wide would return rows that really differ, so there a stated `keep` only notes it, and the default asks. `WITH TIES` compares
 exactly, so there the tied rows are found with a window. A stated `break`, and a `keep` that another stage follows, still compare exactly.
 
 ## 4. When the model writes SQL

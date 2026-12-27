@@ -539,8 +539,10 @@ matters:
   note: `rows tie at the cut, so 6 rows are returned instead of 5 (the catalog's default, ...)`.
   A rule the program states wins. The default is not used, and the question is asked, where a
   later stage would change its result with a row more (`group`, `filter`, `join`, another `take`, a
-  window), in a `let` or a branch, where the sort key is rounded, and where the tied rows have no
-  value in any sort key, which would return every row without one.
+  window or an aggregate), in a `let` or a branch, where the sort key is rounded or made of a rounded value (a
+  `cast(x as int)` and `div` round too), and where the tied rows have no
+  value in any sort key, which would return every row without one. The program's other checks
+  (a null in a comparison, say) run for the tied rows as well, before they are returned.
 - **Where no check can run, the rule must be stated**: in a sub-pipeline (`in (...)`, `has`,
   `scalar`), and for `compile --sql`, which prints SQL for someone else to run.
 
@@ -557,7 +559,8 @@ may have made the tie itself; the message then says so first.
 Floating-point sums that ought to be equal can differ in their last digits, depending on the
 order the rows were added up in. Where a sum or average of floating-point numbers is (part of)
 the sort key and no rule is stated, or `ties: error`, or `ties: keep` where the taken rows are the answer, two values that differ only by about that
-much (one part in 10^12, for `real` one in 1,000) tie, and the message advises adding exact
+much (one part in 10^12, for `real` one in 1,000) tie. Rows are kept only by the narrower margin: averages of
+`real` numbers such as 4.5 and 4.498 are not returned as tied, but a stated `keep` notes that they may be, and without a stated rule the question is asked. In each case the message advises adding exact
 numbers up, `sum(cast(x as num))`. `numeric` columns do not have the problem. Not seen are
 such ties under `ties: break`, under `ties: keep` where a stage that adds up or filters follows, before a second sort key, and between sums
 that cancel out to nearly zero.
@@ -991,8 +994,10 @@ the program is `unstable`, run `count` and warn. A `take_ties` or `tie_at_cut` p
 `in_answer` need not run: `in_answer.sql` is the program's query with one row more and a last
 column that is 0 on the rows of the answer and, on the row more, 2 if it ties, 3 if it ties but
 for the rounding error of floating-point sums, 4 if it ties but has no value in any sort key (only with
-the catalog's default), and 1 if not. With a 2 or a 3 and an `in_answer.keep`, run `keep.sql`: its rows are the
+the catalog's default), 5 if tied rows are kept but sums of `real` numbers are only so close that they may tie, and 1 if not.
+With a 2 or a 3 and an `in_answer.keep`, run `keep.probes`, which are probes like any other, and then `keep.sql`: its rows are the
 answer, and `keep.message` is reported beside it, whatever `on_hit` says; otherwise a tie does what `on_hit` says.
+If the server refuses `in_answer.sql` (the row more may divide by zero), run the probe's own `sql`, and then the program's query.
 Without an `sql`, the program's own query returned more than `in_answer.rows` rows if rows
 tie. `tie_changes_answer` matters only where the `tie_at_cut` probe of the same `span` found
 a tie. `pipette run` does all of it.

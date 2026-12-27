@@ -205,7 +205,7 @@ fn fill(message: &str, k: u64, n: Option<u64>) -> String {
 }
 
 /// Beside an answer that kept rows whose sums tie but for their rounding error.
-const NEAR_KEPT: &str = ". Sums that may differ only by the rounding error of floating-point numbers count as tied: which is larger depends on the order the rows were added up in, and `sum(cast(<column> as num))` tells them apart";
+const NEAR_KEPT: &str = ": the sums differ by no more than the rounding error of floating-point numbers, which depends on the order the rows were added up in, and `sum(cast(<column> as num))` is exact";
 
 /// A tie only by the rounding error of floating-point sums: a stated rule
 /// mostly compares exactly, so stating one alone would not see it.
@@ -956,6 +956,8 @@ impl Probing<'_> {
             }
         };
         let (mut tie, mut near, mut no_value) = (false, false, false);
+        // Sums of `real` numbers too close to say, but not close enough to keep.
+        let mut may = false;
         let mut rows = Vec::with_capacity(r.rows.len());
         for mut row in r.rows {
             match row.pop().flatten().as_deref() {
@@ -964,6 +966,7 @@ impl Probing<'_> {
                 Some("2") => tie = true,
                 Some("3") => (tie, near) = (true, true),
                 Some("4") => (tie, no_value) = (true, true),
+                Some("5") => (tie, near, may) = (true, true, true),
                 _ => return Err(format!("probe {}: the row more is not marked", p.kind)),
             }
         }
@@ -972,7 +975,23 @@ impl Probing<'_> {
         if !tie {
             return Ok(Some(r));
         }
-        if let (Some(all), false) = (&own.keep, no_value) {
+        if may && p.on_hit == "observe" {
+            let message = "the row after the last one taken is so close to it that the two may tie: sums of `real` numbers are off by up to about 1 in 1,000, depending on the order the rows were added up in, and `sum(cast(<column> as num))` is exact".to_string();
+            result.observations.push(found(1, message));
+            return Ok(Some(r));
+        }
+        if let (Some(all), false) = (&own.keep, no_value || may) {
+            // What the program's checks found on fewer rows, they find again.
+            result.observations.retain(|o| {
+                let again = |q: &Probe| q.kind == o.kind && q.span == o.span;
+                !all.probes.iter().any(again)
+            });
+            for q in &all.probes {
+                self.probe(db, q, result)?;
+            }
+            if !result.failures.is_empty() {
+                return Ok(None);
+            }
             let mut message = all.message.clone();
             if near {
                 message.push_str(NEAR_KEPT);
