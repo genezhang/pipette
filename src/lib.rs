@@ -39,6 +39,7 @@ pub mod parser;
 pub mod pg;
 mod prove;
 mod rerun;
+mod review;
 pub mod run;
 mod sqlcheck;
 
@@ -48,5 +49,6 @@ pub use compile::{
 };
 pub use describe::describe;
 pub use diag::{Diagnostic, Severity};
-pub use run::{run, run_sql, Database, QueryResult, RunOptions, RunOutput};
+pub use review::{review_text, REVIEW_ROWS};
+pub use run::{run, run_sql, Database, QueryResult, Review, RunOptions, RunOutput};
 pub use sqlcheck::check_sql;

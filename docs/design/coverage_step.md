@@ -1,6 +1,6 @@
 # The coverage step: check the answer against the question
 
-Status: agreed, 26 December 2026; `--review` is being built. §8 has the decisions.
+Status: agreed, 26 December 2026. `--review` (§3) and the README's rules for hosts (§4) are built; the tests V2 and V3 are not run. §8 has the decisions.
 
 Pipette's checks find what is wrong with a query whatever the question was: a join that repeats amounts, a value no row has. They cannot know that the question said "resellers only" and the query does not.
 The model that wrote the query can. So after an answer has passed the checks, the model gets it back with one request: list every requirement of the question, name the part of the query that meets each one, and
@@ -64,7 +64,8 @@ Pipette calls no models, and that stays so. It has the answer and the wording; t
   untested, and so is the version for `--review-rows 0`.
 - **No `review`** where the answer is withheld, rejected or in error (the model has something to mend already), and for `fork` and `readings`, also when the readings agree.
 - **An answer that looks as if nothing matched has one too,** but its note comes first (§4). These are the notes `empty_answer`, `null_answer`, `zero_answer`, `null_column`, `zero_column` and `value_elsewhere`.
-- The library has the same as `review_text(&RunOutput, lang, rows) -> Option<String>`.
+- The library has the same as `review_text(&RunOutput, sql, rows) -> Option<String>`.
+- A line break in a cell or a column name becomes a space, so that a row stays on its line. The test left it in.
 
 **`--review-rows N`** changes how many rows are in the text. With `0` it gives their number and the column names, and leaves out the request to look at them. **This alone does not keep data from a model:** the result
 still has `rows`, and notes may quote stored values, so a host with that need must send only `review.text`. Fewer rows than 8 have not been tested. Cells are data, and a text in one may read like an instruction. The

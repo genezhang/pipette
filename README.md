@@ -155,6 +155,66 @@ limits what is printed, not what the server sends. Library:
 implements `Database` (`pg::PgDatabase` for a server). The `runner` feature (on by
 default) holds the server client; without it the crate depends only on serde.
 
+### Checking the answer against the question
+
+The checks find what is wrong with a query whatever was asked: a join that repeats amounts, a value no row has.
+They cannot know that the question said "resellers only" and the query does not. The model that wrote the query
+can, so `pipette run --review` adds the request to a good answer, for Pipette programs and with `--lang sql`:
+
+```json
+{ "status": "ok", "rows": [ ... ], "review": { "text": "Your query runs. Before its answer is used, check it against the question. ..." } }
+```
+
+Pipette calls no model. The host (the script or application that calls Pipette and the model) sends `review.text` in the
+same conversation, where the model still has the question, the schema and the definitions. The text asks the model to list every requirement
+of the question, name the part of the query that meets each one, and end with NO CHANGE or with a corrected query. It
+holds the first 8 rows of the answer, each cell cut at 60 characters.
+
+**How well it works.** With Qwen4-35B (thinking on) writing SQL, on 292 questions nobody working on Pipette had read, asked
+twice each: silently wrong answers fell from 131 to 87 of 584, and right ones rose from 451 to 494. That is Pipette's
+checks and this step together; the checks alone account for a handful. It takes two to three minutes and 3,000 to 4,000 tokens an answer on that model, so it is off
+unless asked for. **Not tested yet:** the text for Pipette programs, other models, short questions, and agents. An agent that calls
+Pipette as a tool should not be given this text as it is: it asks for a reply that ends in NO CHANGE or in a query,
+and the agent might show just that to the person. Details: `docs/design/coverage_step.md`.
+
+**What the host does**
+
+1. If the answer has a note that nothing matched (`empty_answer`, `null_answer`, `zero_answer`, `null_column`,
+   `zero_column`, `value_elsewhere`), send that first, once. The model corrects the query or keeps it. What comes out is the first
+   answer below.
+2. Send that answer's `review.text`, and act on the reply by the first line of this table that fits. One round, not a loop.
+
+| The reply | Then |
+|---|---|
+| was cut off by a length limit | the first answer stands, and the check did not finish |
+| has a line that says only NO CHANGE, inside or outside a code block (`*`, backticks and a full stop do not count) | the first answer stands |
+| has a code block | the last one is the new query: run it with all checks. A good answer becomes the answer. If it is refused, the model may mend it once; if that is refused too, or the second reply has no query, the first answer stands and the correction failed |
+| anything else | the first answer stands, and the check did not finish |
+
+A new query does not replace the first answer if it returns no rows, or one row of nulls, where the first had more; nor if it is
+a `fork`, or `readings` that differ or did not all run.
+
+3. Tell the person what happened, by the rows and not by what the model says it did:
+
+| | |
+|---|---|
+| Not changed, or the same rows in the same order | nothing |
+| Other rows | the new answer, with "Changed after a check against the question", and the first one where the person can see it. Not "corrected": about 4 in 10 such changes did not mend a wrong answer |
+| The correction failed | the first answer, with "A check found something, but the corrected query did not run" |
+| The check did not finish | the first answer, with a note that the check did not finish |
+
+Never "verified": about 1 in 8 of the answers the model left alone was still wrong.
+
+**Options and limits**
+
+- `--review-rows N` sets how many rows the text shows. With 0 it gives only their number and the column names. That alone does not
+  keep data from a model: the result still has `rows`, and notes may quote stored values, so a host with that need sends only
+  `review.text`. Other numbers than 8 have not been tested. A `--max-rows` below it leaves fewer rows to show.
+- **Cells are data.** A text stored in a table may read like an instruction to the model that gets it.
+- There is no `review` for an answer that is `failed`, `rejected` or in `error` (the model has something to mend already), nor
+  for `fork` and `readings`.
+- Library: `pipette::review_text(&out, sql, rows)`, with `REVIEW_ROWS` for the 8.
+
 ## The language in this version
 
 A program is optional `let name = pipeline` bindings, then a pipeline. A pipeline is a

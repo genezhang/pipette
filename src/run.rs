@@ -130,6 +130,16 @@ pub struct RunOutput {
     pub branches: Vec<BranchResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub readings: Option<Readings>,
+    /// The request to check the answer against the question, where the caller
+    /// asked for one ([`crate::review_text`]); `run` leaves it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<Review>,
+}
+
+/// What to send the model that wrote the query, in the same conversation.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Review {
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -261,6 +271,7 @@ fn empty(status: &str, out: &crate::compile::Output) -> RunOutput {
         error: None,
         branches: Vec::new(),
         readings: None,
+        review: None,
     }
 }
 
