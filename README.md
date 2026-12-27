@@ -175,7 +175,13 @@ twice each: silently wrong answers fell from 131 to 87 of 584, and right ones ro
 the gain was smaller: from 76 to 60 of 316. That is Pipette's
 checks and this step together; the checks alone account for a handful. The 292 questions were on one database, and each stated every condition.
 The runs used `--observe-nulls --probe-timeout-ms 30000`; without `--observe-nulls` more answers and more corrected queries are withheld. It takes two to three minutes and 3,000 to 4,000 tokens an answer on that model, so it is off
-unless asked for. **Not tested yet:** the text for Pipette programs, other models, short questions, and agents. An agent that calls
+unless asked for. On the practice questions a plain "is the query right?" did at least as well as the list, in about 60% of the time (55 silent errors against 60). It has no test
+on unread questions yet, so `--review` keeps the list.
+
+**For Pipette programs** the step has been tested on the practice questions only, and with that plain text: silent errors fell from 86 to 60 of 316 and right answers rose
+from 226 to 252, both counted after Pipette's own checks. The text `--review` sends for a program has the list, and that has not been tested. The plain text is in `docs/design/coverage_step.md` §7.
+
+**Not tested yet:** other models, short questions, and agents. An agent that calls
 Pipette as a tool should not be given this text as it is: it asks for a reply that ends in NO CHANGE or in a query,
 and the agent might show just that to the person. Details: `docs/design/coverage_step.md`.
 
@@ -214,7 +220,8 @@ a `fork`, or `readings` that differ or did not all run. Then too the correction 
 
 Where `truncated` is true, a difference after the rows returned does not show; a higher `--max-rows` does.
 
-Never "verified": about 1 in 8 of the answers the model left alone was still wrong. (This and the 4 in 10 are counted over both sets of questions.)
+Never "verified": about 1 in 8 of the answers the model left alone was still wrong. (This and the 4 in 10 are for SQL
+with the list, over both sets of questions. For Pipette programs with the plain text it was about 1 in 6, and 1 in 4.)
 
 **Options and limits**
 
