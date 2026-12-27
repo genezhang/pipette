@@ -35,9 +35,11 @@ practice questions, so this step is not stronger. The difference is that it mend
 
 - **Whether the rows changed tells most.** Where they did, 55 of 89 answers were mended. Where they did not, the change was another way to write the same thing.
 - **Most mended answers had a fault marked** (48 of 55 had MISSING or WRONG in the list). But a marked fault is often a false alarm: of 115 replies with one, 44 answers had been right already and stayed right.
+- **The model often skips the list.** Of the 207 changes with no fault marked, 182 replies had nothing before the new query. (The model's thinking is not in the reply.)
 - **"No change" is no guarantee:** about 1 in 8 of those answers is silently wrong.
 
-**Not known:** whether the list matters or any second look would do (test V1, running); whether it works for Pipette programs, other models, agents or short questions. The closed test used one database, long
+**Not known:** whether the list matters or any second look would do (test V1, running); whether it works for Pipette programs, other models, agents or short questions. The test ran with `--observe-nulls` and a time limit of 30 seconds for the
+checks' own queries. The closed test used one database, long
 questions that state every condition, and references that were written and rechecked by one family of models.
 
 ## 2. Who does what
@@ -58,37 +60,45 @@ Pipette calls no models, and that stays so. It has the answer and the wording; t
 { "status": "ok", "rows": [ ... ], "review": { "text": "Your query runs. Before its answer is used, check it against the question. ..." } }
 ```
 
-- `text` is the tested prompt with the number of rows and the first 8 of them filled in, each cell cut at 60 characters. For Pipette programs it says "program" and asks for a `pipette` block.
-- **No `review`** where the answer is withheld, rejected or in error (the model has something to mend already), where it looks as if nothing matched (that note comes first, as in the test; the corrected query gets
-  the review), and for `fork` and `readings`, also when the readings agree.
+- `text` is the tested prompt with the number of rows and the first 8 of them filled in, each cell cut at 60 characters. The version for Pipette programs, which says "program" and asks for a `pipette` block, is new and
+  untested, and so is the version for `--review-rows 0`.
+- **No `review`** where the answer is withheld, rejected or in error (the model has something to mend already), and for `fork` and `readings`, also when the readings agree.
+- **An answer that looks as if nothing matched has one too,** but its note comes first (§4). These are the notes `empty_answer`, `null_answer`, `zero_answer`, `null_column`, `zero_column` and `value_elsewhere`.
 - The library has the same as `review_text(&RunOutput, lang, rows) -> Option<String>`.
 
 **`--review-rows N`** changes how many rows are in the text. With `0` it gives their number and the column names, and leaves out the request to look at them. **This alone does not keep data from a model:** the result
-still has `rows`, and notes may quote stored values, so a host with that need must send only `review.text`. Fewer rows than 8 have not been tested. Cells are data: a text in one may read like an instruction, and
-the prompt says to treat them as data.
+still has `rows`, and notes may quote stored values, so a host with that need must send only `review.text`. Fewer rows than 8 have not been tested. Cells are data, and a text in one may read like an instruction. The
+README says so to hosts; the prompt is left as it was tested.
 
-## 4. What the host does with the reply
+## 4. What the host does
 
-The README gets this table. It is one round, not a loop; a second has not been tested.
+**First, the note that nothing matched,** if the answer has one: the host sends it to the model, once. The model corrects the query or keeps it. The answer that comes out of this is the *first answer* below, and its
+`review.text` is sent next, in the same conversation. That is the order of the test.
+
+**Then the reply to the review.** The README gets this table. It is one round, not a loop; a second has not been tested.
 
 | The reply, first match | Then |
 |---|---|
 | was cut off by a length limit | the first answer stands, and the check did not finish |
-| has a line `NO CHANGE` outside a code block | the first answer stands |
-| has a code block | the last one is the new query. Run it without `--review`. Refused: the model may mend it once. Still refused, or no query in the second reply: the first answer stands |
+| has a line that says only NO CHANGE, inside or outside a code block (`*`, backticks and a full stop do not count) | the first answer stands |
+| has a code block | the last one is the new query. Run it with all checks. A good answer becomes the answer. If it is refused, the model may mend it once; if that is refused too, or the second reply has no query, the first answer stands and the correction failed |
 | anything else | the first answer stands, and the check did not finish |
 
-**One difference from the test.** 59 replies had both a query and `NO CHANGE`, and the test ran the query. None of the 59 mended anything and one broke a right answer, so here `NO CHANGE` wins.
+A Pipette program that comes back with `fork`, or with `readings` that differ or could not all run, does not replace the first answer either.
 
-A new query whose answer looks as if nothing matched does not replace one with rows. The test accepted it; it happened 3 times, and all 3 were wrong before and after.
+**Two differences from the test**
 
-**What the person is told** depends on the rows, not on what the model says it did:
+- 59 replies had both a query and NO CHANGE, nearly all on a line of its own, and the test ran the query. None of the 59 mended anything and one broke a right answer. So here NO CHANGE wins.
+- A new query that returns no rows, or one row of nulls, does not replace an answer that had more. This is a precaution: the case did not occur in the test.
+
+**What the person is told** depends on the rows, not on what the model says it did. "The same rows" means the rows returned, in the same order, and the same row count.
 
 | | |
 |---|---|
-| Not changed, or the same rows in the same order | nothing |
-| Other rows | "Changed after a check against the question", and the host keeps both answers. Not "corrected": 34 of 89 were not mended |
-| The check did not finish | that it did not finish |
+| Not changed, or the same rows | nothing |
+| Other rows | the new answer, with "Changed after a check against the question", and the first one kept where the person can see it. Not "corrected": 34 of 89 were not mended |
+| The correction failed | the first answer, with "A check found something, but the corrected query did not run" |
+| The check did not finish | the first answer, with a note that the check did not finish |
 
 Never "verified".
 
@@ -103,7 +113,7 @@ test, and it is not switched on by default anywhere before that.
 
 ## 6. Not built, and why
 
-- **Refusing a change that marks no fault.** It would have saved 2 right answers and lost 7 mended ones.
+- **Refusing a change that marks no fault.** It would have saved 2 right answers and lost 7 mended ones. (About 3 of the 7 named the fault in other words.)
 - **Checking that the parts the model names are in the query.** By a plain comparison of text, more than 40% of them are not, even where the query is right, and about half where it is wrong. That does not tell
   them apart.
 - **Withholding an answer whose check did not finish.** About half of them are right.
@@ -115,7 +125,7 @@ Two to three minutes and 3,000 to 4,000 tokens an answer on Qwen4-35B, three to 
 | Test | What it settles | Rule |
 |---|---|---|
 | **V1, running** | the list against a plain "is the query right?", after the same first answers, practice questions, two runs | fixed before the run in `new_questions.md`: the list stays if it leaves significantly fewer silent errors; the plain look replaces it if it mends at least as many and breaks no more right answers; otherwise undecided, and the list stays |
-| **V2** | Pipette programs: the saved answers with definitions (`q4t_p1_r1` and `q4t_p1_r2`, 158 practice questions each), run again with today's compiler, repaired where it refuses them, then the coverage step. Programs with `readings` count as unchanged | the coverage step alone mends at least 13 of 316 answers (4%), breaks at most 3 (1%), and more questions get better than worse (sign test, p < 0.05). In SQL the step alone mended 14 and broke 1 |
+| **V2** | Pipette programs: the saved answers with definitions (`q4t_p1_r1` and `q4t_p1_r2`, 158 practice questions each), run again with today's compiler, repaired where it refuses them, then the review with the rules of §4 and the text that wins V1. After V1 | the coverage step alone mends at least 13 of 316 answers (4%), breaks at most 3 (1%), and more questions get better than worse (sign test per question over both runs, p < 0.05). In SQL the step alone mended 14 and broke 1: 10 questions better, 1 worse |
 | **V3** | an agent that calls Pipette as a tool, with the text of §5 | to be written with that text |
 
 - **If the plain look wins V1,** the closed result is still that of the list. The plain text would then need its own closed test before the README recommends it.
@@ -127,6 +137,6 @@ Two to three minutes and 3,000 to 4,000 tokens an answer on Qwen4-35B, three to 
 1. **An option on `run` that adds the text, with the conversation left to the host?** The others: only publish the text in the README, which is less work but every host fills in the rows its own way; or a command
    that calls a model, which ties Pipette to a provider and its keys. *Pick: the option.*
 2. **Off by default?** *Pick: yes,* for the time it costs. Nothing for agents before V3.
-3. **Tell the person when the rows changed, and otherwise say nothing?** *Pick: yes.*
+3. **Tell the person when the rows changed or the check failed, and otherwise say nothing?** *Pick: yes.*
 4. **Build it now, and recommend it only for SQL until V2?** *Pick: yes.*
-5. **Run V2 on Qwen4 next?** *Pick: yes.* About 12 hours on the test machine: the step took two minutes in SQL, and a reply in Pipette takes about twice as long.
+5. **Run V2 on Qwen4 after V1?** *Pick: yes.* About 12 hours on the test machine: the step took two minutes in SQL, and a reply in Pipette takes about twice as long.
