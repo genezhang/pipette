@@ -496,12 +496,14 @@ fn sql_the_server_refuses_for_a_definitions_name_is_explained() {
 fn a_refreshed_catalog_keeps_the_text() {
     use pipette::catalog::{merge_from_server, CatalogDef};
     let live: CatalogDef = serde_json::from_value(plain()).expect("live");
-    let mut file = told();
+    let mut kept = told();
+    kept["defaults"] = json!({"ties": "keep", "form": ["Amounts have two decimals."]});
+    let mut file = kept.clone();
     merge_from_server(&mut file, &live);
-    assert_eq!(file, told());
+    assert_eq!(file, kept);
     // What a server gives has none of it, and the file it makes says nothing of it.
     let out = serde_json::to_string(&live).expect("json");
-    for k in ["about", "description", "definitions"] {
+    for k in ["about", "description", "definitions", "defaults"] {
         assert!(!out.contains(k), "{k}");
     }
 }

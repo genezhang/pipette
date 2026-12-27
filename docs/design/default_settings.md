@@ -40,8 +40,7 @@ The three real ties:
    "ties": "keep",
    "form": [
      "Amounts have two decimals, percentages one. Rank and compare before rounding.",
-     "Write a month as 2026-05 and a quarter as 2026 Q2.",
-     "List products without sales only if the question asks for all products."
+     "Write a month as 2026-05 and a quarter as 2026 Q2."
    ]}}
 ```
 

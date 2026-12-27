@@ -7,7 +7,7 @@
 //!
 //! `describe` prints the schema as text for a model's prompt: tables, columns
 //! (`?` marks one that can be null), known values, the named relationships, and
-//! the catalog's `about`, descriptions and definitions. With `--lang sql`, for a
+//! the catalog's `about`, `defaults`, descriptions and definitions. With `--lang sql`, for a
 //! model writing SQL: the tables as SQL declarations, and each definition's `sql`.
 //!
 //! `compile` checks and translates a program and prints JSON: the SQL, the

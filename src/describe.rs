@@ -11,7 +11,8 @@ use crate::lexer::{lex, Tok, Token};
 /// their descriptions, and the definitions. `sql`: for a model writing SQL,
 /// which gets SQL declarations, the stored types, and each definition's `sql`.
 ///
-/// Without `about`, descriptions and definitions it is the schema alone.
+/// Without `about`, `time_zone`, `defaults`, descriptions and definitions it is
+/// the schema alone.
 pub fn describe(cat: &Catalog, sql: bool) -> String {
     let mut out = String::new();
     let zone = zone_line(cat, sql);
