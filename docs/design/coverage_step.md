@@ -1,6 +1,6 @@
 # The coverage step: check the answer against the question
 
-Status: agreed, 26 December 2026; `--review` is being built. §8 has the decisions.
+Status: agreed, 26 December 2026. `--review` (§3) and the README's rules for hosts (§4) are built; the tests V2 and V3 are not run. §8 has the decisions.
 
 Pipette's checks find what is wrong with a query whatever the question was: a join that repeats amounts, a value no row has. They cannot know that the question said "resellers only" and the query does not.
 The model that wrote the query can. So after an answer has passed the checks, the model gets it back with one request: list every requirement of the question, name the part of the query that meets each one, and
@@ -64,7 +64,8 @@ Pipette calls no models, and that stays so. It has the answer and the wording; t
   untested, and so is the version for `--review-rows 0`.
 - **No `review`** where the answer is withheld, rejected or in error (the model has something to mend already), and for `fork` and `readings`, also when the readings agree.
 - **An answer that looks as if nothing matched has one too,** but its note comes first (§4). These are the notes `empty_answer`, `null_answer`, `zero_answer`, `null_column`, `zero_column` and `value_elsewhere`.
-- The library has the same as `review_text(&RunOutput, lang, rows) -> Option<String>`.
+- The library has the same as `review_text(&RunOutput, sql, rows) -> Option<String>`.
+- A line break in a cell or a column name becomes a space, so that a row stays on its line. The test left it in.
 
 **`--review-rows N`** changes how many rows are in the text. With `0` it gives their number and the column names, and leaves out the request to look at them. **This alone does not keep data from a model:** the result
 still has `rows`, and notes may quote stored values, so a host with that need must send only `review.text`. Fewer rows than 8 have not been tested. Cells are data, and a text in one may read like an instruction. The
@@ -84,7 +85,8 @@ README says so to hosts; the prompt is left as it was tested.
 | has a code block | the last one is the new query. Run it with all checks. A good answer becomes the answer. If it is refused, the model may mend it once; if that is refused too, or the second reply has no query, the first answer stands and the correction failed |
 | anything else | the first answer stands, and the check did not finish |
 
-A Pipette program that comes back with `fork`, or with `readings` that differ or could not all run, does not replace the first answer either.
+A Pipette program that comes back with `fork`, or with `readings` that differ or could not all run, does not replace the first answer either. In
+that case, and where the new query's answer is empty (below), the correction failed too.
 
 **Two differences from the test**
 
@@ -97,7 +99,7 @@ A Pipette program that comes back with `fork`, or with `readings` that differ or
 |---|---|
 | Not changed, or the same rows | nothing |
 | Other rows | the new answer, with "Changed after a check against the question", and the first one kept where the person can see it. Not "corrected": 34 of 89 were not mended |
-| The correction failed | the first answer, with "A check found something, but the corrected query did not run" |
+| The correction failed | the first answer, with "A check questioned this answer, but the corrected query gave no usable one" |
 | The check did not finish | the first answer, with a note that the check did not finish |
 
 Never "verified".
