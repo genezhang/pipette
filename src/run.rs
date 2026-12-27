@@ -204,8 +204,11 @@ fn fill(message: &str, k: u64, n: Option<u64>) -> String {
     }
 }
 
-/// A tie only by the rounding error of floating-point sums: `ties: keep` and
-/// `break` compare exactly, so stating a rule alone would not see it.
+/// Beside an answer that kept rows whose sums tie but for their rounding error.
+const NEAR_KEPT: &str = ". Sums that may differ only by the rounding error of floating-point numbers count as tied: which is larger depends on the order the rows were added up in, and `sum(cast(<column> as num))` tells them apart";
+
+/// A tie only by the rounding error of floating-point sums: a stated rule
+/// mostly compares exactly, so stating one alone would not see it.
 fn near_tie(failure: &mut Failure) {
     failure.of = None;
     failure.message.push_str(
@@ -213,7 +216,7 @@ fn near_tie(failure: &mut Failure) {
     );
     failure.fixes.insert(
         0,
-        "add exact numbers up instead, as in `sum(cast(<column> as num))`, and then state a tie rule: alone it does not see such a tie".to_string(),
+        "add exact numbers up instead, as in `sum(cast(<column> as num))`, and then state a tie rule: `break` alone does not see such a tie, nor does `keep` where a later stage adds up or filters the taken rows".to_string(),
     );
 }
 
@@ -918,26 +921,31 @@ impl Probing<'_> {
             rows,
             of: None,
         };
-        let Some(more) = &own.sql else {
-            // `ties: keep`: more rows than asked for are the tied ones.
+        // Tied rows are kept: more rows than asked for are the tied ones.
+        let kept = |db: &mut dyn Database, sql: &str, message: &str, result: &mut RunOutput| {
             let r = ask(db, sql)?;
             let extra = (r.rows.len() as u64).saturating_sub(own.rows);
             if extra > 0 {
                 let counted = format!(
-                    "so {} rows are returned instead of {}",
+                    "rows tie at the cut, so {} rows are returned instead of {}",
                     r.rows.len(),
                     own.rows
                 );
-                let message = p
-                    .message
-                    .replace("so more than the requested number are returned", &counted);
-                result.observations.push(found(extra, message));
+                let mut o = found(extra, message.replace(crate::compile::KEPT_MORE, &counted));
+                o.kind = "tie_at_cut".to_string();
+                result.observations.push(o);
             }
-            return Ok(Some(r));
+            Ok(Some(r))
+        };
+        let Some(more) = &own.sql else {
+            return kept(db, sql, &p.message, result);
         };
         let mut r = match tolerant_probe(db, more, self.in_txn, None)? {
             Ok(r) => r,
             Err(e) if timed_out(&e) => return Err(e),
+            Err(_) if own.keep.is_some() && p.on_hit == "observe" => {
+                return kept(db, sql, &p.message, result);
+            }
             Err(_) => {
                 // The row more may fail (a cast, a division) where the taken rows do not.
                 self.ties_apart(db, p, after, result)?;
@@ -947,7 +955,7 @@ impl Probing<'_> {
                 return ask(db, sql).map(Some);
             }
         };
-        let (mut tie, mut near) = (false, false);
+        let (mut tie, mut near, mut no_value) = (false, false, false);
         let mut rows = Vec::with_capacity(r.rows.len());
         for mut row in r.rows {
             match row.pop().flatten().as_deref() {
@@ -955,6 +963,7 @@ impl Probing<'_> {
                 Some("1") => {}
                 Some("2") => tie = true,
                 Some("3") => (tie, near) = (true, true),
+                Some("4") => (tie, no_value) = (true, true),
                 _ => return Err(format!("probe {}: the row more is not marked", p.kind)),
             }
         }
@@ -962,6 +971,15 @@ impl Probing<'_> {
         r.columns.pop();
         if !tie {
             return Ok(Some(r));
+        }
+        if let (Some(all), false) = (&own.keep, no_value) {
+            let mut message = all.message.clone();
+            if near {
+                message.push_str(NEAR_KEPT);
+            }
+            let r = kept(db, &all.sql, &message, result)?;
+            result.sql = Some(all.sql.clone());
+            return Ok(r);
         }
         if p.on_hit == "fail" {
             let mut failure = Failure {
@@ -974,6 +992,16 @@ impl Probing<'_> {
             };
             if near {
                 near_tie(&mut failure);
+            }
+            if no_value {
+                failure.message.push_str(
+                    " (they have no value there, so the catalog's default `ties: keep` is not used: it would return every row without one)",
+                );
+                failure.fixes.insert(
+                    0,
+                    "leave out the rows without a value first: `filter <sort key> is not null`"
+                        .to_string(),
+                );
             }
             result.failures.push(failure);
             return Ok(None);
@@ -1069,7 +1097,11 @@ fn execute(
     }
     if !result.failures.is_empty() {
         // The query does not run, so its tie check does: every finding at once.
-        if let Some(p) = own {
+        // Not one the catalog's default may settle: no rule is missing then.
+        let settled = |p: &Probe| {
+            p.kind == "take_ties" && p.in_answer.as_ref().is_some_and(|o| o.keep.is_some())
+        };
+        if let Some(p) = own.filter(|p| !settled(p)) {
             ctx.ties_apart(db, p, &after_own, result)?;
         }
         return Ok(withheld(result));

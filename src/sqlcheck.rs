@@ -4265,6 +4265,17 @@ impl<'a> Ck<'a> {
                 sql,
             );
         } else {
+            let mut fixes = vec![
+                "add columns that identify a row (the table's key) to the ORDER BY to break the tie"
+                    .to_string(),
+                format!("or `FETCH FIRST {n} ROWS WITH TIES` to return every row tied with the last one"),
+            ];
+            if self.cat.default_ties.is_some() {
+                fixes = vec![
+                    format!("`FETCH FIRST {n} ROWS WITH TIES` instead of the LIMIT returns every row tied with the last one, which is this business's default"),
+                    "or, if the question says how to break a tie, add those columns to the ORDER BY".to_string(),
+                ];
+            }
             self.probe(
                 "tie_at_cut",
                 "fail",
@@ -4273,10 +4284,7 @@ impl<'a> Ck<'a> {
                     "rows tie at the cut: the last row taken and the next one have the same ORDER BY values{}, so which rows are returned is arbitrary",
                     if differing.is_some() { " but different results" } else { "" }
                 ),
-                vec![
-                    "add columns that identify a row (the table's key) to the ORDER BY to break the tie".into(),
-                    format!("or `FETCH FIRST {n} ROWS WITH TIES` to return every row tied with the last one"),
-                ],
+                fixes,
                 differing.unwrap_or(sql),
             );
         }

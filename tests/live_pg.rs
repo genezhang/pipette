@@ -4174,3 +4174,190 @@ fn a_reversed_tie_break_that_leads_to_a_later_tie_does_not_pass_by_luck() {
         );
     }
 }
+
+fn keep_by_default(live: &Live) -> CatalogDef {
+    let mut def = live.read_catalog();
+    def.defaults = Some(pipette::catalog::Defaults {
+        ties: Some(pipette::catalog::DefaultTies::Keep),
+    });
+    def
+}
+
+#[test]
+fn the_catalogs_default_keeps_tied_rows_where_they_are_the_answer() {
+    let Some(live) = Live::new("defaultties", 1) else {
+        return;
+    };
+    let def = keep_by_default(&live);
+    let go = |src: &str| live.run_def_observed(src, def.clone());
+    let notes = |out: &RunOutput| -> Vec<String> {
+        out.observations
+            .iter()
+            .filter(|o| o.kind == "tie_at_cut")
+            .map(|o| o.message.clone())
+            .collect()
+    };
+    // Sales: 90, 80, 80, 70, 60. Rows 2 and 3 tie.
+    for (src, want) in [
+        (
+            "sale | take 2 by amount desc | keep id | sort id",
+            vec![["1"], ["2"], ["3"]],
+        ),
+        (
+            "sale | sort amount desc | take 2 | keep id | sort id desc",
+            vec![["3"], ["2"], ["1"]],
+        ),
+        (
+            "sale | take 2 by amount desc | derive d = id * 2 | keep d | sort d",
+            vec![["2"], ["4"], ["6"]],
+        ),
+        // An earlier choice of rows does not matter; the last one counts.
+        (
+            "sale | take 4 by id | take 2 by amount desc | keep id | sort id",
+            vec![["1"], ["2"], ["3"]],
+        ),
+    ] {
+        let out = go(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        assert_eq!(rows(&out), want, "{src}: {out:#?}");
+        assert_eq!(
+            notes(&out),
+            ["rows tie at the cut, so 3 rows are returned instead of 2 (the catalog's default, `ties: keep`; a program can state another rule)"],
+            "{src}"
+        );
+        // The SQL shown is the one that gave these rows.
+        assert!(
+            out.sql.as_deref().unwrap_or("").contains("WITH TIES"),
+            "{out:#?}"
+        );
+    }
+    // No tie: no note, and the program's own SQL.
+    for (src, n) in [
+        ("sale | take 1 by amount desc | keep id", 1),
+        ("sale | take 3 by amount desc | keep id", 3),
+        ("sale | take 5 by amount desc | keep id", 5),
+        ("sale | take 9 by amount desc | keep id", 5),
+        // The tie cannot show: exactly as many as asked for.
+        ("sale | take 2 by amount desc | keep amount", 2),
+    ] {
+        let out = go(src);
+        assert_eq!(out.row_count, n, "{src}: {out:#?}");
+        assert!(notes(&out).is_empty(), "{src}: {out:#?}");
+        assert!(!out.sql.as_deref().unwrap_or("").contains("WITH TIES"));
+    }
+    // A rule the program states wins.
+    let out = go("sale | take 2 by amount desc ties: error | keep id");
+    assert_eq!(failed_kinds(&out), ["tie_at_cut"], "{out:#?}");
+    let out = go("sale | take 2 by amount desc ties: break(id) | keep amount");
+    assert_eq!(rows(&out), [["90"], ["80"]], "{out:#?}");
+    let out = go("sale | take 2 by amount desc ties: break(id) | keep id");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    let out = go("sale | take 2 by amount desc ties: keep | keep id | sort id");
+    assert_eq!(rows(&out), [["1"], ["2"], ["3"]], "{out:#?}");
+    assert_eq!(
+        notes(&out),
+        ["rows tie at the cut, so 3 rows are returned instead of 2 (`ties: keep`)"]
+    );
+    // One more row would change something else, or the order was rounded.
+    for src in [
+        "sale | take 2 by amount desc | group : m = max(id)",
+        "sale | take 2 by amount desc | filter id > 0 | keep id",
+        "sale | take 2 by amount desc | join store on store_id = store.id expect many_to_one | keep sale.id",
+        "sale | take 2 by amount desc | take 1 by id desc | keep id",
+        "sale | take 2 by amount desc | derive t = sum(id) over () | keep id, t",
+        "let top = sale | take 2 by amount desc\ntop | keep id",
+        "sale | derive r = round(amount / 50) | take 1 by r desc | keep id",
+    ] {
+        let out = go(src);
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
+        let said = out.failures[0].message.contains("the catalog's default");
+        assert_eq!(said, !src.contains("round"), "{src}: {out:#?}");
+    }
+    let out = go("sale | fork a = (take 2 by amount desc | keep id), b = (group : n = count())");
+    assert_eq!(
+        failed_kinds(&out.branches[0].result),
+        ["take_ties"],
+        "{out:#?}"
+    );
+    // Without the default, the question is asked.
+    let out = live.run("sale | take 2 by amount desc | keep id");
+    assert_eq!(failed_kinds(&out), ["take_ties"]);
+    assert!(!out.failures[0].message.contains("default"), "{out:#?}");
+}
+
+#[test]
+fn the_default_does_not_return_every_row_without_a_value() {
+    let Some(live) = Live::new("defaultnull", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE ev (id int PRIMARY KEY, d date, n int); \
+         INSERT INTO ev VALUES (1, '2025-01-03', 1), (2, '2025-01-02', 1), (3, NULL, 1), (4, NULL, 1), (5, NULL, NULL), (6, NULL, NULL)",
+    );
+    let go = |src: &str| live.run_def_observed(src, keep_by_default(&live));
+    let out = go("ev | take 3 by d desc | keep id");
+    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+    assert!(
+        out.failures[0].message.contains("have no value there"),
+        "{out:#?}"
+    );
+    assert!(out.failures[0].fixes[0].contains("is not null"), "{out:#?}");
+    // Rows 2 and 3 do not tie. A value in one of the keys is a value.
+    let out = go("ev | take 2 by d desc | keep id");
+    assert_eq!(rows(&out), [["1"], ["2"]], "{out:#?}");
+    let out = go("ev | take 3 by d desc, n | keep id | sort id");
+    assert_eq!(rows(&out), [["1"], ["2"], ["3"], ["4"]], "{out:#?}");
+    let out = go("ev | take 5 by d desc, n | keep id");
+    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+    // Stated, it is what the program asks for.
+    let out = go("ev | take 3 by d desc ties: keep | keep id");
+    assert_eq!(out.row_count, 6, "{out:#?}");
+}
+
+#[test]
+fn keep_sees_sums_that_tie_but_for_their_rounding_error() {
+    let Some(live) = Live::new("keepfloat", 1) else {
+        return;
+    };
+    // Three sums that ought to be 0.6: 0.1+0.2+0.3, 0.3+0.2+0.1, 0.6. C is larger, D smaller.
+    live.exec(
+        "CREATE TABLE fl (id int PRIMARY KEY, k text NOT NULL, v double precision NOT NULL); \
+         INSERT INTO fl VALUES (1,'A',0.1),(2,'A',0.2),(3,'A',0.3),(4,'B',0.3),(5,'B',0.2),(6,'B',0.1),(7,'E',0.6),(8,'C',5),(9,'D',0.1)",
+    );
+    let sums = "fl | group k : s = sum(v)";
+    for (rule, def) in [
+        (" ties: keep", live.read_catalog()),
+        ("", keep_by_default(&live)),
+    ] {
+        for (n, want, noted) in [
+            (1, vec![["C"]], false),
+            (2, vec![["A"], ["B"], ["C"], ["E"]], true),
+            (3, vec![["A"], ["B"], ["C"], ["E"]], true),
+            (4, vec![["A"], ["B"], ["C"], ["E"]], false),
+            (5, vec![["A"], ["B"], ["C"], ["D"], ["E"]], false),
+        ] {
+            let src = format!("{sums} | take {n} by s desc{rule} | keep k | sort k");
+            let out = live.run_def(&src, def.clone());
+            assert_eq!(rows(&out), want, "{src}: {out:#?}");
+            assert_eq!(!out.observations.is_empty(), noted, "{src}: {out:#?}");
+            if noted {
+                let m = &out.observations[0].message;
+                assert!(
+                    m.contains(&format!("so 4 rows are returned instead of {n}")),
+                    "{m}"
+                );
+                assert!(m.contains("floating-point") || n == 3, "{m}");
+            }
+        }
+        // A second key decides within a tie, or does not.
+        let src = format!(
+            "fl | group k : s = sum(v), n = count() | take 2 by s desc, n{rule} | keep k | sort k"
+        );
+        let out = live.run_def(&src, def.clone());
+        assert_eq!(out.status, "ok", "{out:#?}");
+        // Exact numbers and stored ones keep to what is equal.
+        let src = format!("fl | filter v > 0.1 | take 2 by v desc{rule} | keep id | sort id");
+        let out = live.run_def(&src, def.clone());
+        assert_eq!(rows(&out), [["7"], ["8"]], "{src}: {out:#?}");
+    }
+}

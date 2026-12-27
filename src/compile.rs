@@ -12,7 +12,7 @@ use std::rc::Rc;
 use serde::Serialize;
 
 use crate::ast::*;
-use crate::catalog::{Catalog, JsonPathDef, JsonShape, Relationship, Type};
+use crate::catalog::{Catalog, DefaultTies, JsonPathDef, JsonShape, Relationship, Type};
 use crate::day::{
     date_sql, either_span, iso, loose_day, next_day, parse_day, reads_as_day, truncated, Day,
     DaySpan,
@@ -96,10 +96,25 @@ pub struct InAnswer {
     /// The program's query with one row more, and a last column that is 0 on
     /// the rows taken and, on the row more, 2 where it ties with the last of
     /// them, 3 where it does but for the rounding error of floating-point
-    /// numbers, and 1 where it does not. Absent for `ties: keep`: the program's own
-    /// query then returns more than `rows` rows when, and only when, rows tie.
+    /// numbers, 4 where it does but neither has a value in any sort key (only
+    /// where the catalog's default would keep the tied rows), and 1 where it
+    /// does not. Absent where that query could not be made for a `ties: keep`: the
+    /// program's own query then returns more than `rows` rows when rows tie.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sql: Option<String>,
+    /// Where tied rows are kept, by the program or by the catalog's default:
+    /// with a 2 or a 3 in the last column, this is the answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Kept>,
+}
+
+/// See [`InAnswer::keep`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Kept {
+    /// The program's query with every row that ties with the last one taken.
+    pub sql: String,
+    /// What to say beside the answer.
+    pub message: String,
 }
 
 /// One finding of a probe with [`Probe::cases`].
@@ -374,7 +389,11 @@ fn compile_fork(program: &Program, f: &Fork, src: &str, cat: &Catalog, opts: &Op
             },
             fork: None,
         };
-        let out = compile_program(&whole, src, cat, opts, true, &Form::default());
+        let form = Form {
+            branch: true,
+            ..Form::default()
+        };
+        let out = compile_program(&whole, src, cat, opts, true, &form);
         for d in out.diagnostics {
             push(d, &mut diagnostics);
         }
@@ -470,6 +489,13 @@ struct Form {
     /// The take that reads one row more, with a column that says what that row
     /// is ([`InAnswer::sql`]).
     row_more: Option<Span>,
+    /// With `row_more`: the catalog's default would keep the tied rows, so a tie
+    /// of rows without any value is marked.
+    by_default: bool,
+    /// The `ties: keep` that also keeps sums that tie but for their rounding error.
+    keep_near: Option<Span>,
+    /// This is a branch of a `fork` or `readings`: no default is used.
+    branch: bool,
     /// The take whose tie-break this compilation reverses.
     reversed_at: Option<Span>,
     /// Takes that state no rule, or `ties: error`, keep every tied row: a form
@@ -526,6 +552,9 @@ fn compile_program(
         settled: form.settled.clone().unwrap_or_default(),
         only_keys: form.only_keys,
         row_more: form.row_more,
+        by_default: form.by_default,
+        keep_near: form.keep_near,
+        rounded_takes: HashSet::new(),
         more_col: None,
         rounded_cols: HashSet::new(),
         summed_cols: HashSet::new(),
@@ -679,7 +708,14 @@ fn compile_program(
             }
         }
         probes.extend(midnight_probe(program, src, cat, opts, form, &cx, &columns));
-        ties_in_answer(&mut probes, &columns, program, src, cat, opts, form);
+        let asked = Asked {
+            program,
+            src,
+            cat,
+            opts,
+            form,
+        };
+        ties_in_answer(&mut probes, &columns, &asked, &cx.rounded_takes);
     }
     Output {
         sql: if failed {
@@ -755,51 +791,112 @@ fn rows_are_the_answer(program: &Program, span: Span) -> bool {
         })
 }
 
+/// The program being compiled, for compiling it again in another form.
+struct Asked<'a> {
+    program: &'a Program,
+    src: &'a str,
+    cat: &'a Catalog,
+    opts: &'a Options,
+    form: &'a Form,
+}
+
 /// Where the take is the last stage that chooses rows, its tie check reads the
-/// answer's own query ([`InAnswer`]).
+/// answer's own query ([`InAnswer`]), and the tied rows can be kept by the
+/// catalog's default. `rounded`: the takes whose tie rounding may have made,
+/// for which no default is used.
 fn ties_in_answer(
     probes: &mut [Probe],
     columns: &[OutColumn],
-    program: &Program,
-    src: &str,
-    cat: &Catalog,
-    opts: &Options,
-    form: &Form,
+    asked: &Asked,
+    rounded: &HashSet<Span>,
 ) {
+    let &Asked {
+        program,
+        src,
+        cat,
+        opts,
+        form,
+    } = asked;
+    let default = cat.default_ties == Some(DefaultTies::Keep);
+    let starts_with = |cols: &[OutColumn]| {
+        columns
+            .iter()
+            .zip(cols)
+            .all(|(a, b)| a.name == b.name && cols.len() >= columns.len())
+    };
     for p in probes.iter_mut() {
         let span = (p.span[0], p.span[1]);
-        if !matches!(p.kind.as_str(), "take_ties" | "tie_at_cut")
-            || !rows_are_the_answer(program, span)
-        {
+        if !matches!(p.kind.as_str(), "take_ties" | "tie_at_cut") {
             continue;
         }
         let take = program.body.stages.iter().find(|st| st.span == span);
-        let Some(StageKind::Take(t)) = take.map(|st| &st.kind) else {
+        let take = match take.map(|st| &st.kind) {
+            Some(StageKind::Take(t)) if rows_are_the_answer(program, span) => Some(t),
+            _ => None,
+        };
+        let by_default = default
+            && !form.branch
+            && !rounded.contains(&span)
+            && take.is_some_and(|t| t.ties.is_none());
+        if default && p.kind == "take_ties" && !by_default && !rounded.contains(&span) {
+            p.message.push_str(
+                " (the catalog's default `ties: keep` is used only where the taken rows are themselves the answer, and not in a branch)",
+            );
+        }
+        let Some(t) = take else {
             continue;
         };
-        let sql = match t.ties {
-            Some(Ties::Keep) => None,
-            _ => {
-                let form = Form {
-                    row_more: Some(span),
-                    ..form.clone()
-                };
-                let out = compile_program(program, src, cat, opts, false, &form);
-                // The program's columns and the one that marks the row more.
-                let shape = out.columns.len() == columns.len() + 1
-                    && columns
-                        .iter()
-                        .zip(&out.columns)
-                        .all(|(a, b)| a.name == b.name);
-                match out.sql {
-                    Some(sql) if shape => Some(sql),
-                    _ => continue,
+        let stated = matches!(t.ties, Some(Ties::Keep));
+        let more = Form {
+            row_more: Some(span),
+            by_default,
+            ..form.clone()
+        };
+        let more = compile_program(program, src, cat, opts, false, &more);
+        // The program's columns and the one that marks the row more.
+        let shape = more.columns.len() == columns.len() + 1 && starts_with(&more.columns);
+        let sql = more.sql.filter(|_| shape);
+        let keep = if stated || by_default {
+            let mut kept = program.clone();
+            for st in kept.body.stages.iter_mut().filter(|st| st.span == span) {
+                if let StageKind::Take(t) = &mut st.kind {
+                    t.ties = Some(Ties::Keep);
                 }
             }
+            let form = Form {
+                keep_near: Some(span),
+                ..form.clone()
+            };
+            let out = compile_program(&kept, src, cat, opts, false, &form);
+            let shape = out.columns.len() == columns.len() && starts_with(&out.columns);
+            let message = if stated {
+                p.message.clone()
+            } else {
+                format!("{KEPT_MORE} (the catalog's default, `ties: keep`; a program can state another rule)")
+            };
+            out.sql.filter(|_| shape).map(|sql| Kept { sql, message })
+        } else {
+            None
         };
-        p.in_answer = Some(InAnswer { rows: t.n, sql });
+        p.in_answer = match (sql, keep) {
+            (Some(sql), keep) if keep.is_some() || !stated => Some(InAnswer {
+                rows: t.n,
+                sql: Some(sql),
+                keep,
+            }),
+            _ if stated => Some(InAnswer {
+                rows: t.n,
+                sql: None,
+                keep: None,
+            }),
+            _ => continue,
+        };
     }
 }
+
+/// The note of a `take` that kept tied rows; a run puts the numbers in.
+pub(crate) const KEPT_MORE: &str =
+    "rows tie at the cut, so more than the requested number are returned";
 
 /// A group's null probes count every group. Where a stage after the group
 /// changes which rows there are (a `filter` is SQL's HAVING), or the group is
@@ -1651,6 +1748,10 @@ struct Cx<'a> {
     /// [`Form::only_keys`] and [`Form::row_more`].
     only_keys: Option<Span>,
     row_more: Option<Span>,
+    by_default: bool,
+    keep_near: Option<Span>,
+    /// The takes with a rounded sort key.
+    rounded_takes: HashSet<Span>,
     /// The column that says what the row more is, which every stage keeps.
     more_col: Option<u32>,
     /// Columns computed with `round` (or `trunc`, `floor`, `ceil`): rounding
@@ -7621,7 +7722,12 @@ impl<'a> Cx<'a> {
         // Do the rows at positions n and n+1 agree on every one of `keys` (sql, order suffix)?
         // The rows after them are not ranked: a top n+1 costs what a top n does.
         // With no rule stated, or `ties: error`, near floating-point numbers tie.
-        let near = matches!(t.ties, None | Some(Ties::Error));
+        // A `ties: keep` does so where the answer's own query shows the tie.
+        let near = match t.ties {
+            None | Some(Ties::Error) => true,
+            Some(Ties::Keep) => [self.row_more, self.keep_near].contains(&Some(span)),
+            Some(Ties::Break(_)) => false,
+        };
         let maybe_float: Vec<Near> = sort
             .iter()
             .map(
@@ -7665,6 +7771,9 @@ impl<'a> Cx<'a> {
         let mut compared = sort_keys.len();
         // Ranking by a rounded value makes ties the values themselves may not have.
         let rounded = sort.iter().find_map(|s| s.rounded.clone());
+        if rounded.is_some() {
+            self.rounded_takes.insert(span);
+        }
         let made_by_rounding = |message: String| match &rounded {
             Some(key) => {
                 format!("the sort key `{key}` is rounded, which may have made this tie: {message}")
@@ -7718,7 +7827,14 @@ impl<'a> Cx<'a> {
             Some(Ties::Keep) => {
                 rel.block.limit = Some(format!("FETCH FIRST {n} ROWS WITH TIES"));
                 if !deterministic {
-                    self.probe("tie_at_cut", "observe", span, made_by_rounding("rows tie at the cut, so more than the requested number are returned (`ties: keep`)".into()), vec![], tie_sql);
+                    self.probe(
+                        "tie_at_cut",
+                        "observe",
+                        span,
+                        made_by_rounding(format!("{KEPT_MORE} (`ties: keep`)")),
+                        vec![],
+                        tie_sql,
+                    );
                 }
             }
             Some(Ties::Error) => {
@@ -7803,6 +7919,56 @@ impl<'a> Cx<'a> {
         if self.row_more == Some(span) {
             rel = self.one_row_more(rel, &order_keys, compared, &maybe_float, n);
         }
+        // NTH_VALUE takes an int4.
+        if self.keep_near == Some(span)
+            && maybe_float.iter().any(|f| *f != Near::No)
+            && i32::try_from(n).is_ok()
+        {
+            rel = self.all_that_tie(rel, &sort_keys, &maybe_float, n);
+        }
+        rel
+    }
+
+    /// The first `n` rows and every one that ties with the last of them, sums
+    /// that differ only by their rounding error included, which `WITH TIES` leaves out.
+    fn all_that_tie(
+        &mut self,
+        mut rel: Rel,
+        keys: &[(String, String)],
+        maybe_float: &[Near],
+        n: u64,
+    ) -> Rel {
+        let names = out_names(&rel.cols);
+        let mut items = vec![proj(&rel.cols, &names)];
+        let (mut order, mut last, mut tie) = (Vec::new(), Vec::new(), Vec::new());
+        let alias = qi(&self.alias("t"));
+        for (i, (sql, suffix)) in keys.iter().enumerate() {
+            items.push(format!("{sql} AS pipette_k{i}"));
+            order.push(format!("pipette_k{i}{suffix}"));
+            last.push(format!("NTH_VALUE(pipette_k{i}, {n}) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS pipette_n{i}"));
+            tie.push(ties_with(
+                &format!("{alias}.pipette_k{i}"),
+                &format!("{alias}.pipette_n{i}"),
+                maybe_float.get(i).copied().unwrap_or(Near::No),
+            ));
+        }
+        rel.block.limit = None;
+        rel.block.order_by.clear();
+        let all = rel.block.render(&items.join(", "), " ");
+        rel.block = Block::new(format!(
+            "(SELECT q.*, ROW_NUMBER() OVER w AS pipette_rn, {} FROM ({all}) q WINDOW w AS (ORDER BY {})) AS {alias}",
+            last.join(", "),
+            order.join(", ")
+        ));
+        rel.block.wheres.push(format!(
+            "({alias}.pipette_rn <= {n} OR ({}))",
+            tie.join(" AND ")
+        ));
+        rel.block.order_by = vec![format!("{alias}.pipette_rn")];
+        rel.block.phase = Phase::Sorted;
+        for (c, n) in rel.cols.iter_mut().zip(names) {
+            c.sql = format!("{alias}.{}", qi(&n));
+        }
         rel
     }
 
@@ -7834,6 +8000,18 @@ impl<'a> Cx<'a> {
         let compared: Vec<String> = (0..compared).map(|i| format!("pipette_k{i}")).collect();
         let (tie, exact) = tie_tests(&compared, maybe_float);
         let alias = qi(&self.alias("t"));
+        let no_value = if self.by_default {
+            let nulls: Vec<String> = compared
+                .iter()
+                .map(|k| format!("{alias}.{k} IS NULL"))
+                .collect();
+            format!(
+                "WHEN {alias}.pipette_exact AND {} THEN 4 ",
+                nulls.join(" AND ")
+            )
+        } else {
+            String::new()
+        };
         rel.block = Block::new(format!(
             "(SELECT q.*, ROW_NUMBER() OVER w AS pipette_rn, ({tie}) AS pipette_same, ({exact}) AS pipette_exact FROM ({taken}) q WINDOW w AS (ORDER BY {})) AS {alias}",
             order.join(", ")
@@ -7849,7 +8027,7 @@ impl<'a> Cx<'a> {
             id,
             qual: None,
             name: "pipette_more".to_string(),
-            sql: format!("(CASE WHEN {alias}.pipette_rn <= {n} THEN 0 WHEN {alias}.pipette_exact THEN 2 WHEN {alias}.pipette_same THEN 3 ELSE 1 END)"),
+            sql: format!("(CASE WHEN {alias}.pipette_rn <= {n} THEN 0 {no_value}WHEN {alias}.pipette_exact THEN 2 WHEN {alias}.pipette_same THEN 3 ELSE 1 END)"),
             ty: Type::Int,
             nullable: false,
             origin: None,

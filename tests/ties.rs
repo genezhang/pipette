@@ -368,13 +368,20 @@ fn ties_error_reads_one_row_more_too() {
 }
 
 #[test]
-fn ties_keep_counts_the_rows_that_came() {
+fn ties_keep_ranks_again_only_where_rows_tie() {
     let src = "orders | take 2 by total desc ties: keep | keep id";
-    let three = vec![vec![Some("7")], vec![Some("8")], vec![Some("9")]];
-    let (out, log) = go(src, vec![("WITH TIES", Ok(three))]);
+    let more = |mark| {
+        Ok(vec![
+            vec![Some("7"), Some("0")],
+            vec![Some("8"), Some("0")],
+            vec![Some("9"), Some(mark)],
+        ])
+    };
+    let three = || vec![vec![Some("7")], vec![Some("8")], vec![Some("9")]];
+    let (out, log) = go(src, vec![(MORE, more("2")), ("WITH TIES", Ok(three()))]);
     assert_eq!(out.status, "ok", "{out:#?}");
     assert_eq!(out.row_count, 3);
-    assert_eq!(log.len(), 1, "{log:#?}");
+    assert_eq!(log.len(), 2, "{log:#?}");
     let o = &out.observations[0];
     assert_eq!((o.kind.as_str(), o.rows), ("tie_at_cut", 1));
     assert!(
@@ -382,10 +389,50 @@ fn ties_keep_counts_the_rows_that_came() {
         "{}",
         o.message
     );
-    let two = vec![vec![Some("7")], vec![Some("8")]];
-    let (out, log) = go(src, vec![("WITH TIES", Ok(two))]);
+    // No tie: one query, of three rows.
+    let (out, log) = go(src, vec![(MORE, more("1"))]);
+    assert_eq!(out.row_count, 2, "{out:#?}");
     assert!(out.observations.is_empty(), "{out:#?}");
-    assert_eq!(log.len(), 1);
+    assert_eq!(log.len(), 1, "{log:#?}");
+    assert!(log[0].contains("LIMIT 3"), "{}", log[0]);
+    // The row more cannot be read: the program's own query says how many tie.
+    let (out, log) = go(
+        src,
+        vec![
+            (MORE, Err("division by zero (SQLSTATE 22012)")),
+            ("WITH TIES", Ok(three())),
+        ],
+    );
+    assert_eq!((out.row_count, log.len()), (3, 2), "{out:#?}");
+    assert_eq!(out.observations.len(), 1);
+}
+
+#[test]
+fn a_missing_rule_the_default_settles_is_not_reported_beside_other_failures() {
+    let mut def: pipette::catalog::CatalogDef =
+        serde_json::from_str(include_str!("../examples/shop.json")).expect("def");
+    let mut kinds = |ties| {
+        def.defaults = Some(pipette::catalog::Defaults { ties });
+        let mut db = Fake {
+            rules: vec![
+                (CHECK, Ok(vec![vec![Some("1")]])),
+                ("AS k", Ok(vec![vec![Some("2"), Some("6")]])),
+            ],
+            log: vec![],
+        };
+        let cat = Catalog::from_def(def.clone()).expect("catalog");
+        let src = "orders | filter discount < 15 | take 2 by total desc | keep id";
+        let out = run(&mut db, src, &cat, &RunOptions::default());
+        out.failures
+            .iter()
+            .map(|f| f.kind.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(None), ["null_effect", "take_ties"]);
+    assert_eq!(
+        kinds(Some(pipette::catalog::DefaultTies::Keep)),
+        ["null_effect"]
+    );
 }
 
 #[test]
