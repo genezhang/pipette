@@ -412,7 +412,10 @@ fn a_missing_rule_the_default_settles_is_not_reported_beside_other_failures() {
     let mut def: pipette::catalog::CatalogDef =
         serde_json::from_str(include_str!("../examples/shop.json")).expect("def");
     let mut kinds = |ties| {
-        def.defaults = Some(pipette::catalog::Defaults { ties });
+        def.defaults = Some(pipette::catalog::Defaults {
+            ties,
+            ..Default::default()
+        });
         let mut db = Fake {
             rules: vec![
                 (CHECK, Ok(vec![vec![Some("1")]])),

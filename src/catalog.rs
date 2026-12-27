@@ -282,6 +282,10 @@ pub struct Defaults {
     /// What a `take` that states no `ties:` does with rows that tie at the cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ties: Option<DefaultTies>,
+    /// How an answer is written, as sentences for the model: "Amounts have two
+    /// decimals." Shown by `describe`; the compiler does not act on them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub form: Vec<String>,
 }
 
 /// `break` is no default: which columns break a tie differs by table.
@@ -673,6 +677,8 @@ pub struct Catalog {
     pub time_zone: Option<String>,
     /// See [`Defaults::ties`].
     pub default_ties: Option<DefaultTies>,
+    /// See [`Defaults::form`].
+    pub form: Vec<String>,
     pub tables: Vec<Table>,
     pub relationships: Vec<Relationship>,
 }
@@ -786,6 +792,7 @@ impl Catalog {
             definitions: def.definitions.clone(),
             time_zone: def.time_zone.clone(),
             default_ties: def.defaults.as_ref().and_then(|d| d.ties),
+            form: def.defaults.iter().flat_map(|d| d.form.clone()).collect(),
             tables,
             relationships: Vec::new(),
         };

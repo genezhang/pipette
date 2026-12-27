@@ -1,7 +1,7 @@
 # Default settings: say it once
 
 Status: approved 26 December 2026 (§6). Built: the tie rule of §3, with the tie looked for in the answer's own query and the catalog's default
-`ties: keep`. Not built: `form`.
+`ties: keep`, and `form` (printed as "How answers are written, unless the question says otherwise").
 
 A company settles some things once: a "top 5" with a tie for fifth place shows six, amounts have two decimals, a month is written
 2026-05. Today every question or every program has to say so again. This note puts such choices in the catalog as defaults that a
@@ -48,7 +48,7 @@ The three real ties:
 | Field | Values | Who acts on it |
 |---|---|---|
 | `ties` | `keep` | the compiler. Without it, a real tie is asked about (§3) |
-| `form` | sentences | the model; `describe` prints them under "Unless the question says otherwise" |
+| `form` | sentences | the model; `describe` prints them under "How answers are written, unless the question says otherwise" |
 
 All of it is optional.
 
