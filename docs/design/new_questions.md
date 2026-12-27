@@ -291,3 +291,13 @@ What this does not show:
 - About one answer in seven is still silently wrong.
 
 The set stays closed for C2 and C3 until the user decides on them.
+
+**Is it the list, or the second look? Fixed on 26 December 2026, before the run.** On the practice set, the same saved first answers go through the checks and then through a plain second look, `eval/prompts/recheck.md`: "Read the
+question and your query once more. Is the query right?" It shows the same rows and asks for the same ending; only the list of requirements is missing. Everything else is as in the practice run of the
+coverage step: 158 questions, two runs, the same compiler, model and settings. Scored by `eval/newq/compare_prompts.py`, per question over both runs.
+
+- **The list matters** if it leaves fewer silent errors on more questions than the plain look does (sign test, p < 0.05). Then the coverage step is what we build.
+- **The plain look is enough** if it mends at least as many silent errors and breaks no more right answers. Then we build that, as it is shorter.
+- **Anything between is undecided:** 158 questions show only a large difference. Then we build the coverage step, which is the one that has passed a test on closed questions, and say so.
+
+The coverage step was chosen on these same questions, which favours it a little. The closed questions are not used.
