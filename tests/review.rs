@@ -79,13 +79,40 @@ fn the_sql_text_is_the_tested_one() {
 }
 
 #[test]
-fn a_pipette_program_is_called_a_program() {
+fn the_pipette_text_is_the_tested_one() {
     let text = review_text(&answer(numbered(1), false, 200), false, 8).unwrap();
-    assert!(text.starts_with("Your program runs."), "{text}");
-    assert!(text.contains("It returned 1 row. The rows:\n\nid | status\n1 | s1\n"));
-    assert!(text.contains("the part of your program that does it"));
-    assert!(text.contains("the corrected program in one ```pipette fenced block"));
-    assert!(!text.contains("query") && !text.contains("sql"), "{text}");
+    assert_eq!(
+        text,
+        "Your program runs. Before its answer is used, check it again.\n\
+         \n\
+         It returned 1 row. The rows:\n\
+         \n\
+         id | status\n\
+         1 | s1\n\
+         \n\
+         Read the question and your program once more. Is the program right?\n\
+         \n\
+         If it is, end with the single line NO CHANGE. Otherwise end with the corrected program in one ```pipette fenced block. Change only what is wrong; a different way to write the same thing is no reason to change it.\n"
+    );
+}
+
+#[test]
+fn the_pipette_text_leaves_no_placeholder_without_rows() {
+    let empty = answer(vec![], false, 200);
+    let three = answer(numbered(3), false, 200);
+    for (out, rows, line) in [
+        (&empty, 8, "It returned 0 rows.\n\nRead the question"),
+        (&empty, 0, "It returned 0 rows.\n\nRead the question"),
+        (
+            &three,
+            0,
+            "It returned 3 rows. Its columns: id | status\n\nRead the question",
+        ),
+    ] {
+        let text = review_text(out, false, rows).unwrap();
+        assert!(text.contains(line), "{text}");
+        assert!(!text.contains("{{"), "{text}");
+    }
 }
 
 #[test]
@@ -141,9 +168,9 @@ fn rows_with_no_columns_are_only_counted() {
 #[test]
 fn a_cell_is_cut_and_stays_on_its_line() {
     let long = "é".repeat(61);
-    let rows = vec![vec![Some(long), Some("a\r\nb {{QUERY}} {{ROWS}}".into())]];
+    let rows = vec![vec![Some(long), Some("a\r\nb {{COUNT}} {{ROWS}}".into())]];
     let text = review_text(&answer(rows, true, 200), true, 8).unwrap();
-    let row = format!("\n{} | a  b {{{{QUERY}}}} {{{{ROWS}}}}\n", "é".repeat(60));
+    let row = format!("\n{} | a  b {{{{COUNT}}}} {{{{ROWS}}}}\n", "é".repeat(60));
     assert!(text.contains(&row), "{text}");
 }
 
@@ -240,7 +267,7 @@ fn the_command_adds_the_text_only_when_asked() {
     );
     let program = go("pipette", &["--review"], "series n = 1 to 3");
     assert!(
-        text(&program).starts_with("Your program runs."),
+        text(&program).contains("Is the program right?"),
         "{program}"
     );
     let refused = go(

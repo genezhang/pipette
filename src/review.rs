@@ -8,7 +8,10 @@ use crate::run::RunOutput;
 /// Rows shown in the text, as in the test of its wording.
 pub const REVIEW_ROWS: usize = 8;
 
-const TEXT: &str = include_str!("review.txt");
+/// Each language has the wording that was tested for it: SQL a list of the
+/// requirements, Pipette the plain question whether the program is right.
+const SQL: &str = include_str!("review_sql.txt");
+const PIPETTE: &str = include_str!("review_pipette.txt");
 const LOOK: &str = "3. Look at the rows above: could they be the answer? Think of a sign, an empty cell, a row too many or too few, a first period without the one before it.\n";
 
 /// The longest a cell is in the text, in characters.
@@ -48,15 +51,8 @@ pub fn review_text(out: &RunOutput, sql: bool, rows: usize) -> Option<String> {
             .collect();
         (format!("{head}:\n\n{names}\n{}", lines.join("\n")), LOOK)
     };
-    let (query, fence) = if sql {
-        ("query", "sql")
-    } else {
-        ("program", "pipette")
-    };
-    // The rows go in last: a cell may hold anything, `{{QUERY}}` too.
-    let text = TEXT
-        .replace("{{QUERY}}", query)
-        .replace("{{FENCE}}", fence)
+    // The rows go in last: a cell may hold anything, `{{COUNT}}` too.
+    let text = if sql { SQL } else { PIPETTE }
         .replace("{{LOOK}}", look)
         .replace("{{COUNT}}", &count);
     let text = if table.is_empty() {
