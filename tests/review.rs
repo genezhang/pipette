@@ -125,6 +125,17 @@ fn an_empty_answer_has_a_text_too() {
 }
 
 #[test]
+fn rows_with_no_columns_are_only_counted() {
+    let mut out = answer(vec![vec![], vec![]], true, 200);
+    out.columns.clear();
+    for rows in [0, 8] {
+        let text = review_text(&out, true, rows).unwrap();
+        assert!(text.contains("It returned 2 rows.\n\n1. Go"), "{text}");
+        assert!(!text.contains("rows above"), "{text}");
+    }
+}
+
+#[test]
 fn a_cell_is_cut_and_stays_on_its_line() {
     let long = "é".repeat(61);
     let rows = vec![vec![Some(long), Some("a\r\nb {{QUERY}} {{ROWS}}".into())]];

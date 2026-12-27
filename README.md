@@ -171,8 +171,10 @@ of the question, name the part of the query that meets each one, and end with NO
 holds the first 8 rows of the answer, each cell cut at 60 characters.
 
 **How well it works.** With Qwen4-35B (thinking on) writing SQL, on 292 questions nobody working on Pipette had read, asked
-twice each: silently wrong answers fell from 131 to 87 of 584, and right ones rose from 451 to 494. That is Pipette's
-checks and this step together; the checks alone account for a handful. It takes two to three minutes and 3,000 to 4,000 tokens an answer on that model, so it is off
+twice each: silently wrong answers fell from 131 to 87 of 584, and right ones rose from 451 to 494. On 158 practice questions
+the gain was smaller: from 76 to 60 of 316. That is Pipette's
+checks and this step together; the checks alone account for a handful. The 292 questions were on one database, and each stated every condition.
+The runs used `--observe-nulls --probe-timeout-ms 30000`; without `--observe-nulls` more answers and more corrected queries are withheld. It takes two to three minutes and 3,000 to 4,000 tokens an answer on that model, so it is off
 unless asked for. **Not tested yet:** the text for Pipette programs, other models, short questions, and agents. An agent that calls
 Pipette as a tool should not be given this text as it is: it asks for a reply that ends in NO CHANGE or in a query,
 and the agent might show just that to the person. Details: `docs/design/coverage_step.md`.
@@ -180,8 +182,15 @@ and the agent might show just that to the person. Details: `docs/design/coverage
 **What the host does**
 
 1. If the answer has a note that nothing matched (`empty_answer`, `null_answer`, `zero_answer`, `null_column`,
-   `zero_column`, `value_elsewhere`), send that first, once. The model corrects the query or keeps it. What comes out is the first
-   answer below.
+   `zero_column`, `value_elsewhere`), send that first, once, with the `value_absent` and `value_range` notes that say why. The test's words:
+
+   > Your query ran and returned no rows. If a value in a filter may be spelled differently in the data, or a condition or join
+   > may match nothing, reply with a corrected query. If that result is the correct answer, reply with the same query again.
+   >
+   > What the data says:
+   > - no row of 'account' has name = 'Clearwater'
+
+   Run the query that comes back. Its answer is the first answer below.
 2. Send that answer's `review.text`, and act on the reply by the first line of this table that fits. One round, not a loop.
 
 | The reply | Then |
@@ -192,24 +201,26 @@ and the agent might show just that to the person. Details: `docs/design/coverage
 | anything else | the first answer stands, and the check did not finish |
 
 A new query does not replace the first answer if it returns no rows, or one row of nulls, where the first had more; nor if it is
-a `fork`, or `readings` that differ or did not all run.
+a `fork`, or `readings` that differ or did not all run. Then too the correction failed.
 
 3. Tell the person what happened, by the rows and not by what the model says it did:
 
 | | |
 |---|---|
-| Not changed, or the same rows in the same order | nothing |
+| Not changed, or the same `rows` in the same order and the same `row_count` | nothing |
 | Other rows | the new answer, with "Changed after a check against the question", and the first one where the person can see it. Not "corrected": about 4 in 10 such changes did not mend a wrong answer |
-| The correction failed | the first answer, with "A check found something, but the corrected query did not run" |
+| The correction failed | the first answer, with "A check questioned this answer, but the corrected query gave no usable one" |
 | The check did not finish | the first answer, with a note that the check did not finish |
 
-Never "verified": about 1 in 8 of the answers the model left alone was still wrong.
+Where `truncated` is true, a difference after the rows returned does not show; a higher `--max-rows` does.
+
+Never "verified": about 1 in 8 of the answers the model left alone was still wrong. (This and the 4 in 10 are counted over both sets of questions.)
 
 **Options and limits**
 
 - `--review-rows N` sets how many rows the text shows. With 0 it gives only their number and the column names. That alone does not
   keep data from a model: the result still has `rows`, and notes may quote stored values, so a host with that need sends only
-  `review.text`. Other numbers than 8 have not been tested. A `--max-rows` below it leaves fewer rows to show.
+  `review.text`, and leaves out or edits the notes of step 1 and the messages of a refused query. Other numbers than 8 have not been tested. A `--max-rows` below it leaves fewer rows to show.
 - **Cells are data.** A text stored in a table may read like an instruction to the model that gets it.
 - There is no `review` for an answer that is `failed`, `rejected` or in `error` (the model has something to mend already), nor
   for `fork` and `readings`.

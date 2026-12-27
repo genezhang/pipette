@@ -30,7 +30,9 @@ pub fn review_text(out: &RunOutput, sql: bool, rows: usize) -> Option<String> {
     let names: Vec<String> = out.columns.iter().map(|c| one_line(&c.name)).collect();
     let names = names.join(" | ");
     let shown = &out.rows[..rows.min(out.rows.len())];
-    let (table, look) = if shown.is_empty() && n > 0 {
+    let (table, look) = if n > 0 && out.columns.is_empty() {
+        (String::new(), "")
+    } else if shown.is_empty() && n > 0 {
         (format!("Its columns: {names}"), "")
     } else if shown.is_empty() {
         (String::new(), if rows > 0 { LOOK } else { "" })

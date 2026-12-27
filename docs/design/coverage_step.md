@@ -85,7 +85,8 @@ README says so to hosts; the prompt is left as it was tested.
 | has a code block | the last one is the new query. Run it with all checks. A good answer becomes the answer. If it is refused, the model may mend it once; if that is refused too, or the second reply has no query, the first answer stands and the correction failed |
 | anything else | the first answer stands, and the check did not finish |
 
-A Pipette program that comes back with `fork`, or with `readings` that differ or could not all run, does not replace the first answer either.
+A Pipette program that comes back with `fork`, or with `readings` that differ or could not all run, does not replace the first answer either. In
+that case, and where the new query's answer is empty (below), the correction failed too.
 
 **Two differences from the test**
 
@@ -98,7 +99,7 @@ A Pipette program that comes back with `fork`, or with `readings` that differ or
 |---|---|
 | Not changed, or the same rows | nothing |
 | Other rows | the new answer, with "Changed after a check against the question", and the first one kept where the person can see it. Not "corrected": 34 of 89 were not mended |
-| The correction failed | the first answer, with "A check found something, but the corrected query did not run" |
+| The correction failed | the first answer, with "A check questioned this answer, but the corrected query gave no usable one" |
 | The check did not finish | the first answer, with a note that the check did not finish |
 
 Never "verified".
