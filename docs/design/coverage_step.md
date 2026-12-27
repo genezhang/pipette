@@ -1,6 +1,6 @@
 # The coverage step: check the answer against the question
 
-Status: proposal, 26 December 2026. Nothing is built. §8 has the decisions.
+Status: agreed, 26 December 2026; `--review` is being built. §8 has the decisions.
 
 Pipette's checks find what is wrong with a query whatever the question was: a join that repeats amounts, a value no row has. They cannot know that the question said "resellers only" and the query does not.
 The model that wrote the query can. So after an answer has passed the checks, the model gets it back with one request: list every requirement of the question, name the part of the query that meets each one, and
@@ -133,6 +133,8 @@ Two to three minutes and 3,000 to 4,000 tokens an answer on Qwen4-35B, three to 
 - **Short questions and dialogs** come with `dialog.md`. The prompt goes through "the question", so conditions carried over from an earlier step need other words. That pilot is too small to settle it.
 
 ## 8. Decisions
+
+All five agreed as picked, 26 December 2026.
 
 1. **An option on `run` that adds the text, with the conversation left to the host?** The others: only publish the text in the README, which is less work but every host fills in the rows its own way; or a command
    that calls a model, which ties Pipette to a provider and its keys. *Pick: the option.*
