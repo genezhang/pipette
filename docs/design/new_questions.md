@@ -301,3 +301,17 @@ coverage step: 158 questions, two runs, the same compiler, model and settings. S
 - **Anything between is undecided:** 158 questions show only a large difference. Then we build the coverage step, which is the one that has passed a test on closed questions, and say so.
 
 The coverage step was chosen on these same questions, which favours it a little. The closed questions are not used.
+
+**Result, 26 December 2026: the plain look is enough.** 316 answers, both runs complete; every answer had the same outcome after the checks in both versions.
+
+| | No steps | Checks and list | Checks and plain look |
+|---|---|---|---|
+| Silently wrong | 76 | 60 | 55 |
+| Right | 240 | 256 | 261 |
+| Mended / broken, against no steps | – | 17 / 1 | 21 / 0 |
+| Time and tokens an answer | – | 120 s, 3,168 | 70 s, 1,755 |
+
+- The plain look mends at least as many and breaks no more, so by the rule above it is the one to build. That it is *better* is not shown: 9 questions have fewer silent errors with it and 5 with the list (p = 0.42).
+- Without the checks' share, the list mended 14 and the plain look 18. They share 9: what each one catches is partly chance.
+- So C1's gain comes from a second look at the query with the question and the rows, not from the list.
+- The closed result (131 to 87) is the list's. The plain wording has not been tested on closed questions, and has to be before it is recommended.
