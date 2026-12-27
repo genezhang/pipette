@@ -156,6 +156,9 @@ of the set, C1 is also given without it.
 - **Wrong references.** After the run, every question with a wrong answer in any C1 arm goes to two fresh sessions. They see the question, the description and the database, and neither the reference nor the
   answers. A reference changes only if both reach the same other result, and then for all arms. **C1 is judged on the audited references,** and the result before the audit is given
   beside it. In `ask_twice.md` this rule mattered: a quarter or more of the questions it looked at changed.
+  *Fixed on 26 December 2026, before any result was seen (`eval/newq/audit.py`, `audit.sh`):* the sessions are Sonnet's, about 25 questions each, with the brief the first answers were made
+  with. They also get the definitions page, which every version in the test had. "The same" is the scorer's own comparison. If either session gives the reference's result, or the two differ,
+  or one has no answer, the reference stays. The sessions are of the same model that wrote the references, so a mistake that model always makes is not found.
 
 ## 8. Later: the wider check
 
