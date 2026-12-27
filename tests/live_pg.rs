@@ -4179,6 +4179,7 @@ fn keep_by_default(live: &Live) -> CatalogDef {
     let mut def = live.read_catalog();
     def.defaults = Some(pipette::catalog::Defaults {
         ties: Some(pipette::catalog::DefaultTies::Keep),
+        ..Default::default()
     });
     def
 }

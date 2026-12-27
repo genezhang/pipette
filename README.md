@@ -400,6 +400,21 @@ value: which columns break a tie differs by table. `describe` tells the model to
 says otherwise, and `describe --lang sql` to write `FETCH FIRST 5 ROWS WITH TIES`; SQL text is checked as before, and the
 advice names the default. A catalog has no default until someone writes one, and `catalog --merge` keeps it.
 
+`"form"` beside it holds sentences on how answers are written:
+
+```json
+"defaults": {
+  "ties": "keep",
+  "form": [
+    "Amounts have two decimals, percentages one. Rank and compare before rounding.",
+    "Write a month as 2026-05 and a quarter as 2026 Q2."
+  ]
+}
+```
+
+`describe` prints them for either language, under "How answers are written, unless the question says otherwise". They are for the model:
+nothing checks that an answer follows them. Leave ties to `ties`, and say what a word means in a definition.
+
 **A date moved by whole days, months or years is a date** (`d + 30d`, `date '2025-01-01' + 1mo - 1d`,
 `d + n * 1d` with a whole `n`), where PostgreSQL makes a timestamp of it. So it shows as `2025-03-02` and not
 `2025-03-02 00:00:00`; `(d + 30d) - d2` is a whole number of days and not a duration (compare it with `5`,

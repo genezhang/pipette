@@ -11,7 +11,8 @@ use crate::lexer::{lex, Tok, Token};
 /// their descriptions, and the definitions. `sql`: for a model writing SQL,
 /// which gets SQL declarations, the stored types, and each definition's `sql`.
 ///
-/// Without `about`, descriptions and definitions it is the schema alone.
+/// Without `about`, `time_zone`, `defaults`, descriptions and definitions it is
+/// the schema alone.
 pub fn describe(cat: &Catalog, sql: bool) -> String {
     let mut out = String::new();
     let zone = zone_line(cat, sql);
@@ -29,6 +30,7 @@ pub fn describe(cat: &Catalog, sql: bool) -> String {
         }
         out.push('\n');
     }
+    form(&mut out, &cat.form);
     for t in &cat.tables {
         if sql {
             declaration(&mut out, cat, t);
@@ -47,6 +49,29 @@ fn push_lines(out: &mut String, prefix: &str, text: &str) {
     for l in text.lines().filter(|l| !l.trim().is_empty()) {
         out.push_str(&format!("{prefix}{}\n", l.trim_end()));
     }
+}
+
+/// How an answer is written where the question does not say. Its own block, so
+/// that it is not read as a fact about the data.
+fn form(out: &mut String, form: &[String]) {
+    let said = form.iter().filter(|f| !f.trim().is_empty());
+    let mut said = said.peekable();
+    if said.peek().is_none() {
+        return;
+    }
+    out.push_str("How answers are written, unless the question says otherwise\n");
+    for f in said {
+        let mut lines = f.lines().filter(|l| !l.trim().is_empty());
+        if let Some(first) = lines.next() {
+            out.push_str(&format!("  - {}\n", first.trim()));
+        }
+        push_lines(
+            out,
+            "    ",
+            &lines.map(str::trim).collect::<Vec<_>>().join("\n"),
+        );
+    }
+    out.push('\n');
 }
 
 /// The catalog's default for ties, if it has one.
