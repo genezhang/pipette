@@ -274,3 +274,20 @@ N1 and N2 do not depend on N3 and can go first. The three gaps in Pipette found 
 - It also holds without the differences that are only a label (41 against 2), without the 75 stock questions written by a model (27 against 1), and for the ledger (20 against 1), sales (7 against 0) and stock (15 against 1). The 9 staff questions show no difference.
 - **Nearly all of it is the coverage step.** The checks alone mend 4 of the 131 silent errors in the two runs.
 - 93 questions have a wrong answer in at least one version. They are being answered again by two blind sessions each. The verdict is the result after that.
+
+**C1, verdict, 26 December 2026: it holds.** Eight blind sessions answered the 93 questions again, each question twice. On 92 both gave the reference's result, on one only one of the two did. **No reference changed,** so the
+table above stands: with the checks and the coverage step, 87 of 584 answers are silently wrong instead of 131, a third fewer, and 494 are right instead of 451.
+
+- The sessions could not see the references: every file they tried to reach was in their own folder, and no query of theirs has the text of a reference.
+- They noted that 20 of the 93 questions can be read in two ways. Without those, 37 questions have fewer silent errors and 1 has more.
+- The kinds of trap that make up more than 15% of the set are currency (61) and the version of a record (61), sorted by another blind session (`briefs/kinds.md`). Without either one: 32 against 1.
+- The 36 questions without a trap show the same direction (3 against 0), too few to say more.
+
+What this does not show:
+
+- **The rechecking sessions are of the model that wrote the references** and had the same brief and documents. A misreading that model always makes is not found. No person has checked the answers.
+- **It is not known how much is owed to the list of conditions,** and how much to a second look of any kind. A version that only asks "check your query again" was not run.
+- One model, one database, SQL, and long questions that state every condition. The step adds about two to three minutes to an answer.
+- About one answer in seven is still silently wrong.
+
+The set stays closed for C2 and C3 until the user decides on them.
