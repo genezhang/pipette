@@ -220,7 +220,8 @@ a `fork`, or `readings` that differ or did not all run. Then too the correction 
 
 Where `truncated` is true, a difference after the rows returned does not show; a higher `--max-rows` does.
 
-Never "verified": about 1 in 8 of the answers the model left alone was still wrong. (This and the 4 in 10 are counted over both sets of questions.)
+Never "verified": about 1 in 8 of the answers the model left alone was still wrong. (This and the 4 in 10 are for SQL
+with the list, over both sets of questions. For Pipette programs with the plain text it was about 1 in 6, and 1 in 4.)
 
 **Options and limits**
 

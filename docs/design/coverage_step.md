@@ -1,7 +1,7 @@
 # The coverage step: check the answer against the question
 
 Status: agreed, 26 December 2026. `--review` (§3) and the README's rules for hosts (§4) are built; tests V1 and V2 are done (§7), V3 is not. §8 has the decisions.
-Since V1, a plain "is the query right?" is known to do at least as well as the list; `--review` still sends the list.
+In V1, on the practice questions, a plain "is the query right?" left no more silent errors than the list (55 against 60); `--review` still sends the list.
 
 Pipette's checks find what is wrong with a query whatever the question was: a join that repeats amounts, a value no row has. They cannot know that the question said "resellers only" and the query does not.
 The model that wrote the query can. So after an answer has passed the checks, the model gets it back with one request: list every requirement of the question, name the part of the query that meets each one, and
@@ -109,7 +109,7 @@ Never "verified".
 
 An agent that calls Pipette as a tool cannot be given this text as it is. The text asks for a reply that ends in NO CHANGE or in a query, and an agent might show just that to the person. Pipette also cannot tell
 which of an agent's queries is the answer and which only looks something up. That mistake occurred in the test itself: the one right answer broken on the practice questions was a lookup of account names that was
-taken for the answer.
+taken for the answer. V2 broke two more in the same way (§7).
 
 So an agent needs its own text ("if something is missing, call the tool again with the corrected query; otherwise answer") and must say which query is its answer. Neither is tested. This is a later step, with its own
 test, and it is not switched on by default anywhere before that.
@@ -127,8 +127,8 @@ Two to three minutes and 3,000 to 4,000 tokens an answer on Qwen4-35B, three to 
 
 | Test | What it settles | Rule |
 |---|---|---|
-| **V1, done** | the list against a plain "is the query right?", after the same first answers, practice questions, two runs | fixed before the run in `new_questions.md`: the list stays if it leaves significantly fewer silent errors; the plain look replaces it if it mends at least as many and breaks no more right answers; otherwise undecided, and the list stays |
-| **V2, done** | Pipette programs: the saved answers with definitions (`q4t_p1_r1` and `q4t_p1_r2`, 158 practice questions each), run again with today's compiler, repaired where it refuses them, then the review with the rules of §4 and the text that wins V1. After V1 | the review alone mends at least 13 of 316 answers (4%), breaks at most 3 (1%), and more questions get better than worse (sign test per question over both runs, p < 0.05). In SQL the step alone mended 14 and broke 1: 10 questions better, 1 worse |
+| **V1, done** | the list against a plain "is the query right?", after the same first answers, practice questions, two runs | fixed before the run in `new_questions.md`, on the branch `eval/new-questions`: the list stays if it leaves significantly fewer silent errors; the plain look replaces it if it mends at least as many and breaks no more right answers; otherwise undecided, and the list stays |
+| **V2, done** | Pipette programs: the saved answers with definitions (`q4t_p1_r1` and `q4t_p1_r2`, 158 practice questions each), run again with today's compiler, repaired where it refuses them, then the review with the rules of §4 and the text that wins V1. After V1 | the review alone mends at least 13 of 316 answers (4%), breaks at most 3 (1%), and more questions get better than worse (sign test per question over both runs, p < 0.05). In SQL the step alone mended 14 and broke 1: 10 questions better, 1 worse. Settings and scorer: `eval/newq/V2.md` and `v2_test.py`, on the branch `eval/v2-review` |
 | **V3** | an agent that calls Pipette as a tool, with the text of §5 | to be written with that text |
 
 **V1: the plain look won, by the rule fixed beforehand.** 158 practice questions, SQL, two runs, the same first answers:
@@ -140,8 +140,8 @@ Two to three minutes and 3,000 to 4,000 tokens an answer on Qwen4-35B, three to 
 | Mended / broken | – | 17 / 1 | 21 / 0 |
 | Time and tokens a review | – | 120 s, 3,168 | 70 s, 1,755 |
 
-It is at least as good, not proven better: 9 questions had fewer silent errors with the plain look, 5 with the list (p = 0.42). What helps is the second look at the query beside the question and the first rows, not the
-list. The text, with the rows filled in as in §3 (for Pipette, "program" for "query" and a `pipette` block):
+It is at least as good, not proven better: 9 questions had fewer silent errors with the plain look, 5 with the list (p = 0.42). So the list is not needed for a gain of this size. Which part of
+the second look helps was not tested. The text (for Pipette, "program" for "query" and a `pipette` block):
 
 > Your query runs. Before its answer is used, check it again.
 >
@@ -150,6 +150,9 @@ list. The text, with the rows filled in as in §3 (for Pipette, "program" for "q
 > Read the question and your query once more. Is the query right?
 >
 > If it is, end with the single line NO CHANGE. Otherwise end with the corrected query in one \`\`\`sql fenced block. Change only what is wrong; a different way to write the same thing is no reason to change it.
+
+`{{COUNT}}` is "12 rows" or "1 row". `{{ROWS}}` is "The rows:" (or "The first 8:"), an empty line, the column names, then the rows, one a line, with ` | ` between the cells and NULL for an empty one. Without rows it is left
+out.
 
 **V2: passed.** The same questions, Pipette programs, with the plain text:
 
@@ -160,7 +163,7 @@ list. The text, with the rows filled in as in §3 (for Pipette, "program" for "q
 | Failed | 4 | 4 |
 
 - The review alone mended 28 answers (13 needed) and broke 2 (at most 3). 25 questions got better, 2 worse (p < 0.001). It took about 2 minutes and 2,800 tokens.
-- **Both broken answers were lookups.** The model wrote "let me verify the data", queried a list of invoices or subscriptions, and by the rules of §4 that became the answer. A rule that refuses a new answer with another number
+- **Both broken answers were lookups.** The model said it wanted to verify the data first, listed invoices or subscriptions, and by the rules of §4 that became the answer. A rule that refuses a new answer with another number
   of columns would have saved these 2 and lost 1 mended answer, too little to build it on.
 - **Against SQL with the same step,** Pipette is not ahead on these questions: 60 silent errors to 55 (22 questions with more in Pipette, 15 with more in SQL, p = 0.32), and 252 right answers to 261 (p = 0.12). Neither
   difference is significant. The SQL runs used an older version of the checks and got the definitions as a page, not from the catalog.
