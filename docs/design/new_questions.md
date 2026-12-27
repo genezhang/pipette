@@ -260,3 +260,17 @@ works on Pipette has now seen those 107 public originals, but none of the closed
 | N5 | Report, then open the set | |
 
 N1 and N2 do not depend on N3 and can go first. The three gaps in Pipette found by T2 should be closed before the freeze.
+
+**C1, first result, 26 December 2026, before the recheck of the references.** Both runs are complete, 292 questions each, and all locked files are unchanged. Qwen4-35B, thinking on, SQL; every version starts from the same first answer.
+
+| | Run 1: right | silently wrong | failed | Run 2: right | silently wrong | failed |
+|---|---|---|---|---|---|---|
+| Neither step | 223 (76.4%) | 68 (23.3%) | 1 | 228 (78.1%) | 63 (21.6%) | 1 |
+| Checks | 225 (77.1%) | 66 (22.6%) | 1 | 229 (78.4%) | 61 (20.9%) | 2 |
+| Checks and coverage step | 247 (84.6%) | 44 (15.1%) | 1 | 247 (84.6%) | 43 (14.7%) | 2 |
+
+- **The rule of §7:** over both runs, 42 questions have fewer silent errors with both steps and 2 have more (sign test, p < 0.0001), and there are 43 more right answers. C1 holds on the references as they were.
+- Of 584 answers, 45 went from silently wrong to right, 2 from right to silently wrong, 1 from silently wrong to failed.
+- It also holds without the differences that are only a label (41 against 2), without the 75 stock questions written by a model (27 against 1), and for the ledger (20 against 1), sales (7 against 0) and stock (15 against 1). The 9 staff questions show no difference.
+- **Nearly all of it is the coverage step.** The checks alone mend 4 of the 131 silent errors in the two runs.
+- 93 questions have a wrong answer in at least one version. They are being answered again by two blind sessions each. The verdict is the result after that.
