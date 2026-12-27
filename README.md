@@ -394,6 +394,12 @@ model beside the schema, all of it optional:
 - The compiler checks nothing against this text, and does not yet check that the queries run. `catalog --merge`
   keeps it.
 
+**What the business settled once** (`docs/design/default_settings.md`). `"defaults": {"ties": "keep"}` in the catalog
+file says what a `take` without `ties:` does with rows that tie at the cut (*Ties*, below). `keep` is the only
+value: which columns break a tie differs by table. `describe` tells the model to leave `ties:` out unless the question
+says otherwise, and `describe --lang sql` to write `FETCH FIRST 5 ROWS WITH TIES`; SQL text is checked as before, and the
+advice names the default. A catalog has no default until someone writes one, and `catalog --merge` keeps it.
+
 **A date moved by whole days, months or years is a date** (`d + 30d`, `date '2025-01-01' + 1mo - 1d`,
 `d + n * 1d` with a whole `n`), where PostgreSQL makes a timestamp of it. So it shows as `2025-03-02` and not
 `2025-03-02 00:00:00`; `(d + 30d) - d2` is a whole number of days and not a duration (compare it with `5`,
@@ -528,13 +534,23 @@ matters:
   into text (1.0 and 1.00).
 - **Otherwise the data decides.** Rows `n` and `n+1` tie: the answer is withheld (`take_ties`)
   with the three rules to choose from. They do not: the answer comes, with no note.
+- **The catalog can say `keep` for everyone** (`"defaults": {"ties": "keep"}`, below). Where rows
+  tie and the taken rows are themselves the answer, all the tied ones are then returned, with a
+  note: `rows tie at the cut, so 6 rows are returned instead of 5 (the catalog's default, ...)`.
+  A rule the program states wins. The default is not used, and the question is asked, where a
+  later stage would change its result with a row more (`group`, `filter`, `join`, another `take`, a
+  window or an aggregate), in a `let` or a branch, where the sort key is rounded or made of a rounded value (a
+  `cast(x as int)` and `div` round too), and where the tied rows have no
+  value in any sort key, which would return every row without one. The program's other checks
+  (a null in a comparison, say) run for the tied rows as well, before they are returned.
 - **Where no check can run, the rule must be stated**: in a sub-pipeline (`in (...)`, `has`,
   `scalar`), and for `compile --sql`, which prints SQL for someone else to run.
 
 Where the `take` is the last stage that chooses rows (only `keep`, `sort` and row-wise
 `derive` follow), `pipette run` finds the tie in the answer's own query, which reads one row
 more; no second query runs. This also serves `ties: error`, and `ties: break` on columns that
-identify a row; for `ties: keep`, more than `n` rows came. Where a stage follows that would
+identify a row. Where tied rows are kept (`ties: keep`, or the default), the query runs once more only if there is a
+tie, to fetch them all. Where a stage follows that would
 change its answer with a row more (`group`, `filter`, `join`), a separate query looks at the
 top `n+1` rows. For a `take` with no rule stated it runs under `--probe-timeout-ms`, and one
 that does not finish withholds the answer and asks for the rule. A sort key that was rounded
@@ -542,10 +558,11 @@ may have made the tie itself; the message then says so first.
 
 Floating-point sums that ought to be equal can differ in their last digits, depending on the
 order the rows were added up in. Where a sum or average of floating-point numbers is (part of)
-the sort key and no rule is stated, or `ties: error`, two values that differ only by about that
-much (one part in 10^12, for `real` one in 1,000) tie, and the message advises adding exact
+the sort key and no rule is stated, or `ties: error`, or `ties: keep` where the taken rows are the answer, two values that differ only by about that
+much (one part in 10^12, for `real` one in 1,000) tie. Rows are kept only by the narrower margin: averages of
+`real` numbers such as 4.5 and 4.498 are not returned as tied, but a stated `keep` notes that they may be, and without a stated rule the question is asked. In each case the message advises adding exact
 numbers up, `sum(cast(x as num))`. `numeric` columns do not have the problem. Not seen are
-such ties under a stated `ties: keep` or `break`, before a second sort key, and between sums
+such ties under `ties: break`, under `ties: keep` where a stage that adds up or filters follows, before a second sort key, and between sums
 that cancel out to nearly zero.
 
 These checks exist because of answers that were silently wrong in evaluation runs:
@@ -976,8 +993,13 @@ which comparison matters (and whether one that leaves rows out does at all), and
 the program is `unstable`, run `count` and warn. A `take_ties` or `tie_at_cut` probe with
 `in_answer` need not run: `in_answer.sql` is the program's query with one row more and a last
 column that is 0 on the rows of the answer and, on the row more, 2 if it ties, 3 if it ties but
-for the rounding error of floating-point sums, and 1 if not;
-without an `sql`, the program's own query returned more than `in_answer.rows` rows if rows
+for the rounding error of floating-point sums, 4 if it ties but has no value in any sort key (only with
+the catalog's default), 5 if tied rows are kept but sums of `real` numbers are only so close that they may tie, and 1 if not.
+Where there is an `in_answer.keep`, run a probe that compares whole answers (`tie_changes_answer`, or one with a `rerun`) only
+after this, and not at all if `keep.probes` has one of its kind and span. With a 2 or a 3 and an `in_answer.keep`, run `keep.probes`, which are probes like any other, and then `keep.sql`: its rows are the
+answer, and `keep.message` is reported beside it, whatever `on_hit` says; otherwise a tie does what `on_hit` says.
+If the server refuses `in_answer.sql` (the row more may divide by zero), run the probe's own `sql`, and then the program's query.
+Without an `sql`, the program's own query returned more than `in_answer.rows` rows if rows
 tie. `tie_changes_answer` matters only where the `tie_at_cut` probe of the same `span` found
 a tie. `pipette run` does all of it.
 

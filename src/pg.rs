@@ -264,6 +264,7 @@ pub fn introspect(
     Ok(CatalogDef {
         about: Vec::new(),
         time_zone,
+        defaults: None,
         tables,
         relationships: Vec::new(),
         definitions: Vec::new(),
