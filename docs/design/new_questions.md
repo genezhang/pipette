@@ -315,3 +315,16 @@ The coverage step was chosen on these same questions, which favours it a little.
 - Without the checks' share, the list mended 14 and the plain look 18. They share 9: what each one catches is partly chance.
 - So C1's gain comes from a second look at the query with the question and the rows, not from the list.
 - The closed result (131 to 87) is the list's. The plain wording has not been tested on closed questions, and has to be before it is recommended.
+
+**C1b: the plain look on the closed questions. Fixed on 27 December 2026, before the run.** The user agreed to it that day. Nobody working on Pipette has read these questions, the answers or the replies. The plain text was chosen
+on the practice set. C1's results for no steps and for the list are known, so the rule below is written against known numbers; only the plain look's are not.
+
+- **What runs:** C1's saved first answers (292 questions, two runs) go through the checks and then through `eval/prompts/recheck.md`, with C1's compiler, model, settings and runner. Locked files: `eval/newq/PLAIN_FROZEN.sha256`. The run
+  stops if one changes. No result is looked at before both runs are complete.
+- **It passes** if all three hold, over both runs (`eval/newq/plain_test.py`):
+  1. C1's own test: fewer silent errors than without steps, on more questions than more (sign test, p < 0.05), and no fewer right answers.
+  2. At most 2% of the answers more are silently wrong than with the list: at most 98 of 584 (the list left 87).
+  3. At most 2% fewer are right than with the list: at least 483 (the list gave 494).
+- **How sharp that is,** by a simulation with the practice questions' differences: if the two are equally good, condition 2 holds in 98 of 100 tests; if the plain look leaves 2% more silent errors, in 46; if 4% more, in 1.
+- **Then:** if it passes, `--review` sends the plain text for SQL too. If not, SQL keeps the list. The time an answer takes is reported, and is not part of the rule.
+- **References** are C1's, after its recheck. If the plain look gets a question wrong that every version in C1 got right, its reference has not been rechecked. The number of such questions is reported.
