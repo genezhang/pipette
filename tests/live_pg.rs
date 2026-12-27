@@ -4392,23 +4392,19 @@ fn the_programs_checks_see_the_tied_rows_that_were_kept() {
             assert!(out.rows.is_empty(), "{src}");
         }
     }
-    // A stated policy is reported once, for the rows returned.
-    let out = live.run_def(
-        "inv | take 2 by total desc | derive d = days ?? 0 | keep id, d | sort id",
-        default.clone(),
-    );
-    assert_eq!(
-        rows(&out),
-        [["1", "10"], ["2", "20"], ["3", "0"], ["4", "0"]],
-        "{out:#?}"
-    );
-    let said: Vec<_> = out
-        .observations
-        .iter()
-        .filter(|o| o.kind == "null_policy")
-        .collect();
-    assert_eq!(said.len(), 1, "{out:#?}");
-    assert_eq!((said[0].rows, said[0].of), (2, Some(4)), "{out:#?}");
+    // A stated policy is reported once, for the rows returned, although the
+    // first rows have a null too.
+    for n in [2, 3] {
+        let src =
+            format!("inv | take {n} by total desc | derive d = days ?? 0 | keep id, d | sort id");
+        let out = live.run_def(&src, default.clone());
+        let want = [["1", "10"], ["2", "20"], ["3", "0"], ["4", "0"]];
+        assert_eq!(rows(&out), want, "{out:#?}");
+        let said = out.observations.iter();
+        let said: Vec<_> = said.filter(|o| o.kind == "null_policy").collect();
+        assert_eq!(said.len(), 1, "{out:#?}");
+        assert_eq!((said[0].rows, said[0].of), (2, Some(4)), "{out:#?}");
+    }
     // Names of our own do not meet the program's.
     for name in [
         "pipette_n0",
@@ -4483,10 +4479,56 @@ fn a_key_made_of_a_rounded_value_uses_no_default() {
             "{src}: {out:#?}"
         );
     }
-    // A count of rounded values is a count.
+    // A count of rounded values is a count: the default is used.
     let out = live.run_def(
-        "rev | derive r = round(amd / 1000) | group r : c = count(r) | take 1 by c desc | keep c",
+        "rev | derive r = round(amd / 1000) | group r : c = count(r) | take 2 by c desc | keep r, c | sort r",
         default,
     );
-    assert_eq!(rows(&out), [["2"]], "{out:#?}");
+    assert_eq!(rows(&out), [["1", "1"], ["4", "2"], ["5", "1"]], "{out:#?}");
+}
+
+#[test]
+fn an_earlier_tie_break_is_judged_by_the_rows_that_were_kept() {
+    let Some(live) = Live::new("keepbreak", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE br (id int PRIMARY KEY, a int NOT NULL, b int NOT NULL); \
+         INSERT INTO br VALUES (1, 1, 9), (2, 1, 5), (3, 1, 5), (4, 2, 1), (5, 2, 1), (6, 3, 0); \
+         CREATE TABLE nx (id int PRIMARY KEY, a int NOT NULL, b int NOT NULL); \
+         INSERT INTO nx VALUES (1, 1, 9), (2, 1, 5), (3, 2, 5), (4, 2, 5), (5, 3, 0), (6, 4, 1), (7, 4, 2)",
+    );
+    let default = keep_by_default(&live);
+    // Which of 4 and 5 the first take has changes nothing.
+    let out = live.run_def(
+        "br | take 4 by a ties: break(id) | take 2 by b desc | keep id | sort id",
+        default.clone(),
+    );
+    assert_eq!(rows(&out), [["1"], ["2"], ["3"]], "{out:#?}");
+    // Which of 3 and 4 it has decides the rows kept.
+    let out = live.run_def(
+        "nx | take 3 by a ties: break(id) | take 2 by b desc | keep id | sort id",
+        default.clone(),
+    );
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    // Beside another finding, a stated rule still hears of it.
+    let src = "nx | derive m = nullif(b, 9) | take 3 by a ties: break(id) | take 2 by b desc ties: keep | derive x = m > 5 | keep id, x";
+    let out = live.run_def(src, default.clone());
+    assert_eq!(
+        failed_kinds(&out),
+        ["null_effect", "tie_changes_answer"],
+        "{out:#?}"
+    );
+    // The same where no row ties at the last take.
+    let out = live.run_def(
+        "nx | take 6 by a ties: break(b) | take 5 by b desc | keep id | sort id",
+        default.clone(),
+    );
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    // No tie at the first take: nothing to decide.
+    let out = live.run_def(
+        "br | take 5 by a ties: break(id) | take 2 by b desc | keep id | sort id",
+        default,
+    );
+    assert_eq!(rows(&out), [["1"], ["2"], ["3"]], "{out:#?}");
 }

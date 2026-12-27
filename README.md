@@ -995,7 +995,8 @@ the program is `unstable`, run `count` and warn. A `take_ties` or `tie_at_cut` p
 column that is 0 on the rows of the answer and, on the row more, 2 if it ties, 3 if it ties but
 for the rounding error of floating-point sums, 4 if it ties but has no value in any sort key (only with
 the catalog's default), 5 if tied rows are kept but sums of `real` numbers are only so close that they may tie, and 1 if not.
-With a 2 or a 3 and an `in_answer.keep`, run `keep.probes`, which are probes like any other, and then `keep.sql`: its rows are the
+Where there is an `in_answer.keep`, run a probe that compares whole answers (`tie_changes_answer`, or one with a `rerun`) only
+after this, and not at all if `keep.probes` has one of its kind and span. With a 2 or a 3 and an `in_answer.keep`, run `keep.probes`, which are probes like any other, and then `keep.sql`: its rows are the
 answer, and `keep.message` is reported beside it, whatever `on_hit` says; otherwise a tie does what `on_hit` says.
 If the server refuses `in_answer.sql` (the row more may divide by zero), run the probe's own `sql`, and then the program's query.
 Without an `sql`, the program's own query returned more than `in_answer.rows` rows if rows
