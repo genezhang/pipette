@@ -1,0 +1,78 @@
+//! The request to check an answer against its question
+//! (`docs/design/coverage_step.md`). The checks find what is wrong with a query
+//! whatever was asked; whether it does what was asked, only the model that has
+//! the question can say. This is the text to send it. Nothing here calls a model.
+
+use crate::run::RunOutput;
+
+/// Rows shown in the text, as in the test of its wording.
+pub const REVIEW_ROWS: usize = 8;
+
+const TEXT: &str = include_str!("review.txt");
+const LOOK: &str = "3. Look at the rows above: could they be the answer? Think of a sign, an empty cell, a row too many or too few, a first period without the one before it.\n";
+
+/// The longest a cell is in the text, in characters.
+const CELL: usize = 60;
+
+/// The text that asks a model to check `out` against the question it answered,
+/// with the first `rows` rows of the answer (0: only their number and the
+/// column names). `sql` says the model wrote SQL, not Pipette.
+///
+/// `None` where there is no one good answer to check: a withheld, rejected or
+/// failed one has something to mend already, and `fork` and `readings` have
+/// several answers.
+pub fn review_text(out: &RunOutput, sql: bool, rows: usize) -> Option<String> {
+    if out.status != "ok" || !out.branches.is_empty() || out.readings.is_some() {
+        return None;
+    }
+    let n = out.row_count;
+    let count = format!("{n} row{}", if n == 1 { "" } else { "s" });
+    let names: Vec<String> = out.columns.iter().map(|c| one_line(&c.name)).collect();
+    let names = names.join(" | ");
+    let shown = &out.rows[..rows.min(out.rows.len())];
+    let (table, look) = if shown.is_empty() && n > 0 {
+        (format!("Its columns: {names}"), "")
+    } else if shown.is_empty() {
+        (String::new(), if rows > 0 { LOOK } else { "" })
+    } else {
+        let head = if shown.len() == n {
+            "The rows".to_string()
+        } else {
+            format!("The first {}", shown.len())
+        };
+        let lines: Vec<String> = shown
+            .iter()
+            .map(|r| r.iter().map(cell).collect::<Vec<_>>().join(" | "))
+            .collect();
+        (format!("{head}:\n\n{names}\n{}", lines.join("\n")), LOOK)
+    };
+    let (query, fence) = if sql {
+        ("query", "sql")
+    } else {
+        ("program", "pipette")
+    };
+    // The rows go in last: a cell may hold anything, `{{QUERY}}` too.
+    let text = TEXT
+        .replace("{{QUERY}}", query)
+        .replace("{{FENCE}}", fence)
+        .replace("{{LOOK}}", look)
+        .replace("{{COUNT}}", &count);
+    let text = if table.is_empty() {
+        text.replace(" {{ROWS}}", "")
+    } else {
+        text.replace("{{ROWS}}", &table)
+    };
+    Some(text)
+}
+
+fn cell(v: &Option<String>) -> String {
+    match v {
+        None => "NULL".to_string(),
+        Some(v) => one_line(&v.chars().take(CELL).collect::<String>()),
+    }
+}
+
+/// A line break in a cell would read as another row.
+fn one_line(s: &str) -> String {
+    s.replace(['\n', '\r'], " ")
+}

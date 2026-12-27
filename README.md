@@ -91,7 +91,19 @@ snapshot, so the tables queried are the ones the catalog describes. What it read
   (`--values N`, default 20), so a mistyped literal is caught. `char(n)`, `uuid` and
   `citext` columns get none. The list is every distinct value at the time it is read,
   whatever N is; in a saved catalog file it is a snapshot, and a value inserted later is
-  rejected as unknown until the file is refreshed. The error's fix compares without the
+  rejected as unknown until the file is refreshed. It is only a warning where other rows
+  come through without it: beside a listed value (`status in ('paid', 'done')` with no
+  'paid' row yet, or two parts of an `or` on that column), beside `is null` if the column
+  may be null, and for `status != ''`. It stays an error if a listed value is spelled much
+  like it, or if what does not match is in the answer: under `not`, in `not in` and
+  `lacks(...)`, in a `case` or a shown test (`derive paid = has(...)`), on the side
+  of a join whose missing matches are kept (the right of `keep_left`, what comes before
+  `keep_right`), in the order a `take` picks by, in `bool_and`, and in an aggregate that a filter compares, unless that is a bare
+  `count` or `max` on the greater side (`count(... where ...) > 1`): `count(...) = 0`,
+  `count(...) < 3`, `min(...) > 5` and `count(orders) - count(... where ...) > 0` may pass
+  because of what was not found. (A value given a name first and tested later, as in
+  `derive n = count(... where ...) | filter n = 0`, is not followed: that is the warning; the rows of a `let` are: `lacks(paid | ...)` checks the filters
+  in `let paid = ...`.) The error's fix compares without the
   list, naming the value and the comparison as the program wrote them
   (`cast(customer.status as text) = 'returned'`, `!=`, the whole list of an `in` or
   `not in`): a cast is not checked against the list,
@@ -143,6 +155,66 @@ limits what is printed, not what the server sends. Library:
 implements `Database` (`pg::PgDatabase` for a server). The `runner` feature (on by
 default) holds the server client; without it the crate depends only on serde.
 
+### Checking the answer against the question
+
+The checks find what is wrong with a query whatever was asked: a join that repeats amounts, a value no row has.
+They cannot know that the question said "resellers only" and the query does not. The model that wrote the query
+can, so `pipette run --review` adds the request to a good answer, for Pipette programs and with `--lang sql`:
+
+```json
+{ "status": "ok", "rows": [ ... ], "review": { "text": "Your query runs. Before its answer is used, check it against the question. ..." } }
+```
+
+Pipette calls no model. The host (the script or application that calls Pipette and the model) sends `review.text` in the
+same conversation, where the model still has the question, the schema and the definitions. The text asks the model to list every requirement
+of the question, name the part of the query that meets each one, and end with NO CHANGE or with a corrected query. It
+holds the first 8 rows of the answer, each cell cut at 60 characters.
+
+**How well it works.** With Qwen4-35B (thinking on) writing SQL, on 292 questions nobody working on Pipette had read, asked
+twice each: silently wrong answers fell from 131 to 87 of 584, and right ones rose from 451 to 494. That is Pipette's
+checks and this step together; the checks alone account for a handful. It takes two to three minutes and 3,000 to 4,000 tokens an answer on that model, so it is off
+unless asked for. **Not tested yet:** the text for Pipette programs, other models, short questions, and agents. An agent that calls
+Pipette as a tool should not be given this text as it is: it asks for a reply that ends in NO CHANGE or in a query,
+and the agent might show just that to the person. Details: `docs/design/coverage_step.md`.
+
+**What the host does**
+
+1. If the answer has a note that nothing matched (`empty_answer`, `null_answer`, `zero_answer`, `null_column`,
+   `zero_column`, `value_elsewhere`), send that first, once. The model corrects the query or keeps it. What comes out is the first
+   answer below.
+2. Send that answer's `review.text`, and act on the reply by the first line of this table that fits. One round, not a loop.
+
+| The reply | Then |
+|---|---|
+| was cut off by a length limit | the first answer stands, and the check did not finish |
+| has a line that says only NO CHANGE, inside or outside a code block (`*`, backticks and a full stop do not count) | the first answer stands |
+| has a code block | the last one is the new query: run it with all checks. A good answer becomes the answer. If it is refused, the model may mend it once; if that is refused too, or the second reply has no query, the first answer stands and the correction failed |
+| anything else | the first answer stands, and the check did not finish |
+
+A new query does not replace the first answer if it returns no rows, or one row of nulls, where the first had more; nor if it is
+a `fork`, or `readings` that differ or did not all run.
+
+3. Tell the person what happened, by the rows and not by what the model says it did:
+
+| | |
+|---|---|
+| Not changed, or the same rows in the same order | nothing |
+| Other rows | the new answer, with "Changed after a check against the question", and the first one where the person can see it. Not "corrected": about 4 in 10 such changes did not mend a wrong answer |
+| The correction failed | the first answer, with "A check found something, but the corrected query did not run" |
+| The check did not finish | the first answer, with a note that the check did not finish |
+
+Never "verified": about 1 in 8 of the answers the model left alone was still wrong.
+
+**Options and limits**
+
+- `--review-rows N` sets how many rows the text shows. With 0 it gives only their number and the column names. That alone does not
+  keep data from a model: the result still has `rows`, and notes may quote stored values, so a host with that need sends only
+  `review.text`. Other numbers than 8 have not been tested. A `--max-rows` below it leaves fewer rows to show.
+- **Cells are data.** A text stored in a table may read like an instruction to the model that gets it.
+- There is no `review` for an answer that is `failed`, `rejected` or in `error` (the model has something to mend already), nor
+  for `fork` and `readings`.
+- Library: `pipette::review_text(&out, sql, rows)`, with `REVIEW_ROWS` for the 8.
+
 ## The language in this version
 
 A program is optional `let name = pipeline` bindings, then a pipeline. A pipeline is a
@@ -153,18 +225,18 @@ by stages after `|`. `--` starts a comment.
 |---|---|
 | `filter` | `filter <condition>`. After a `group` it filters groups (SQL's `HAVING`). |
 | `derive` | `derive name = <expr>, ...` adds columns. |
-| `keep` | `keep a, b as c` projects; `keep except a, b` drops. |
+| `keep` | `keep a, b as c, d = a * 2` projects: `name = expression` names a value, as in `derive` (`keep a = 5 as is_five` is the comparison). A constant under the name of a column (`keep id, status = 'paid'`) is refused (`keep_constant`): it reads like the test. `keep except a, b` drops. |
 | `group` | `group <keys> : name = <aggregate>, ...`. Keys may be `name = <expr>`. No keys: one row. |
 | `join` | `join [pair\|keep_left\|keep_right\|keep_both] <relationship>`, or `join ... (<pipeline>) via <relationship>`, or `join ... <source> on <condition> [expect <cardinality>]`. |
 | `sort` | `sort a desc, b nulls: last`. Must be directly before `take`, or last (only `keep` may follow it, so a sort key need not be returned). Before a `take ... by ...`, which states its own order, a sort is redundant and ignored. Directly after a `keep`, a sort (or `take ... by`) may name a column the keep dropped, as SQL's `ORDER BY` can (`keep text \| sort date desc`); it is not returned. |
-| `take` | `take n by <keys> ties: keep \| break(<cols>) \| error`, `sort ... \| take n ...`, or `take any n`. A tie-break column may say `desc` (`break(order_id desc)`). |
+| `take` | `take n by <keys> ties: keep \| break(<cols>) \| error`, `sort ... \| take n ...`, or `take any n`. A tie-break column may say `desc` (`break(order_id desc)`). With no `ties:`, the answer is withheld only where rows really tie at the cut and which of them are taken could show (*Ties*, below). |
 | `expect` | `expect unique(<cols>)`, `expect not_empty`. |
 | `distinct` | One row per distinct combination of the current columns (`keep a, b \| distinct`). A null counts as one value. |
 
 Expressions: `and or not`, `= != < <= > >=`, `same` (null-safe equality), `is [not] null`,
 `[not] in (...)`, `[not] like` / `ilike`, `in last(90d)`, `cast(x as int|num|text|date|timestamp|time|bool)`
 (also written `x::int`), `+ - * / %`, `a ^ b` (power), `x ?? default`, `case when .. then .. else ..`,
-`div(a, b)`,
+`div(a, b)`, `extract(year from x)` (as `date_part('year', x)`),
 functions (`lower upper length char_length trim ltrim rtrim btrim lpad rpad initcap replace
 translate regexp_replace substr substring split_part left right strpos concat concat_ws abs round
 trunc floor ceil sign mod power pow sqrt ln exp log log10 date_trunc date_part to_char to_date
@@ -382,6 +454,27 @@ model beside the schema, all of it optional:
 - The compiler checks nothing against this text, and does not yet check that the queries run. `catalog --merge`
   keeps it.
 
+**What the business settled once** (`docs/design/default_settings.md`). `"defaults": {"ties": "keep"}` in the catalog
+file says what a `take` without `ties:` does with rows that tie at the cut (*Ties*, below). `keep` is the only
+value: which columns break a tie differs by table. `describe` tells the model to leave `ties:` out unless the question
+says otherwise, and `describe --lang sql` to write `FETCH FIRST 5 ROWS WITH TIES`; SQL text is checked as before, and the
+advice names the default. A catalog has no default until someone writes one, and `catalog --merge` keeps it.
+
+`"form"` beside it holds sentences on how answers are written:
+
+```json
+"defaults": {
+  "ties": "keep",
+  "form": [
+    "Amounts have two decimals, percentages one. Rank and compare before rounding.",
+    "Write a month as 2026-05 and a quarter as 2026 Q2."
+  ]
+}
+```
+
+`describe` prints them for either language, under "How answers are written, unless the question says otherwise". They are for the model:
+nothing checks that an answer follows them. Leave ties to `ties`, and say what a word means in a definition.
+
 **A date moved by whole days, months or years is a date** (`d + 30d`, `date '2025-01-01' + 1mo - 1d`,
 `d + n * 1d` with a whole `n`), where PostgreSQL makes a timestamp of it. So it shows as `2025-03-02` and not
 `2025-03-02 00:00:00`; `(d + 30d) - d2` is a whole number of days and not a duration (compare it with `5`,
@@ -450,6 +543,32 @@ sub-pipeline reads the same table as the enclosing row, a qualified name fits bo
 is refused (`same_name_rows`): rename the inner source (`orders as o`), after which
 `orders.` is the enclosing row.
 
+A to-one relationship path may start at the enclosing row too, and reads that row's one
+value: in `order_lines | ... scalar(rates as r | filter r.currency_id =
+order_lines.order.currency_id | ...)`, the currency of this line's order. The enclosing
+row may be any number of sub-pipelines out. A path that two rows could mean is refused:
+
+- `same_name_rows`: the enclosing row is called what the inner row's own relationship is
+  (`staff as boss | ... staff as e | filter boss.area.name = ...`), unless both are one
+  row (a `customer`'s `orders`, whose `customer` it is).
+- `ambiguous_row`: the row's name is left out (`customer.region` for
+  `orders.customer.region`), and another enclosing row has that relationship too, a row
+  nearer by leads to one of that name another way, or its json column has such a key. The
+  error lists each reading in full. With no other reading the short form is accepted; if
+  the inner row has that relationship, it is its own.
+- `ambiguous_row` too for the old name of a renamed row that has a relationship called the
+  same: in `employees | filter has(manager as m | filter manager.salary > 5)`, the manager
+  (`m.salary`) or the manager's manager (`m.manager.salary`). A renamed row's old name is
+  otherwise still its name in its own pipeline (`has(items as i | filter items.qty > 1)`);
+  a pipeline or an aggregate's `where` inside that one writes the new name (`i.qty`).
+
+An aggregate over a group must read something of the rows it counts. One that reads only
+the enclosing row (`scalar(rates | group : n = count() where orders.total > 60)`) is
+refused (`outer_aggregate`), also when that value was named first (`derive v =
+orders.total`): PostgreSQL would compute it over the enclosing query, whose rows it folds
+into one. The condition goes in a `filter` before the `group`. The same holds for an
+aggregate over related rows (`sum(orders | keep v = customer.id)`).
+
 The source of `has(...)`, `lacks(...)` and an aggregate's sub-pipeline is a relationship
 of the enclosing row when one has that name (`has(orders)`: this customer's orders).
 A table that is not one is read whole, so such a sub-pipeline must refer to the enclosing
@@ -474,6 +593,52 @@ qualifier after a join by a differently named relationship, and `group name = <e
 reusing an existing column's name. `ties: break(<cols>)` with columns that are not known
 to identify a row is accepted and checked on the data: the answer is withheld only when
 rows really tie at the cut on the sort keys and those columns together.
+
+### Ties
+
+`take 5 by revenue desc` does not say what to do when rows 5 and 6 have the same revenue.
+Pipette asks for a rule (`ties: keep`, `ties: break(<cols>)` or `ties: error`) only when it
+matters:
+
+- **No tie is possible, or none could show.** The sort keys contain a key of the relation, or
+  no later stage reads, and the program does not return, any column but the sort keys: in
+  `orders | take 3 by total desc | keep total` the tied rows look the same. That needs sort
+  keys that are columns, and whose equal values say the same: not intervals (`30 days` and
+  `1 mon` are equal in order), json, types the compiler does not know or values computed from
+  one (`x ?? 'none'`), text whose collation is not deterministic, nor numbers the program turns
+  into text (1.0 and 1.00).
+- **Otherwise the data decides.** Rows `n` and `n+1` tie: the answer is withheld (`take_ties`)
+  with the three rules to choose from. They do not: the answer comes, with no note.
+- **The catalog can say `keep` for everyone** (`"defaults": {"ties": "keep"}`, below). Where rows
+  tie and the taken rows are themselves the answer, all the tied ones are then returned, with a
+  note: `rows tie at the cut, so 6 rows are returned instead of 5 (the catalog's default, ...)`.
+  A rule the program states wins. The default is not used, and the question is asked, where a
+  later stage would change its result with a row more (`group`, `filter`, `join`, another `take`, a
+  window or an aggregate), in a `let` or a branch, where the sort key is rounded or made of a rounded value (a
+  `cast(x as int)` and `div` round too), and where the tied rows have no
+  value in any sort key, which would return every row without one. The program's other checks
+  (a null in a comparison, say) run for the tied rows as well, before they are returned.
+- **Where no check can run, the rule must be stated**: in a sub-pipeline (`in (...)`, `has`,
+  `scalar`), and for `compile --sql`, which prints SQL for someone else to run.
+
+Where the `take` is the last stage that chooses rows (only `keep`, `sort` and row-wise
+`derive` follow), `pipette run` finds the tie in the answer's own query, which reads one row
+more; no second query runs. This also serves `ties: error`, and `ties: break` on columns that
+identify a row. Where tied rows are kept (`ties: keep`, or the default), the query runs once more only if there is a
+tie, to fetch them all. Where a stage follows that would
+change its answer with a row more (`group`, `filter`, `join`), a separate query looks at the
+top `n+1` rows. For a `take` with no rule stated it runs under `--probe-timeout-ms`, and one
+that does not finish withholds the answer and asks for the rule. A sort key that was rounded
+may have made the tie itself; the message then says so first.
+
+Floating-point sums that ought to be equal can differ in their last digits, depending on the
+order the rows were added up in. Where a sum or average of floating-point numbers is (part of)
+the sort key and no rule is stated, or `ties: error`, or `ties: keep` where the taken rows are the answer, two values that differ only by about that
+much (one part in 10^12, for `real` one in 1,000) tie. Rows are kept only by the narrower margin: averages of
+`real` numbers such as 4.5 and 4.498 are not returned as tied, but a stated `keep` notes that they may be, and without a stated rule the question is asked. In each case the message advises adding exact
+numbers up, `sum(cast(x as num))`. `numeric` columns do not have the problem. Not seen are
+such ties under `ties: break`, under `ties: keep` where a stage that adds up or filters follows, before a second sort key, and between sums
+that cancel out to nearly zero.
 
 These checks exist because of answers that were silently wrong in evaluation runs:
 
@@ -877,7 +1042,7 @@ customer | readings
 |---|---|---|
 | Fan-out | `customer \| join orders \| join items \| group customer.id : n = count()` | a to-many join came first; say `count(distinct orders)` or `count(items)` |
 | Fan-out | `... \| group customer.id : s = sum(orders.total)` | the join to `items` repeated each order. `min`, `max` and `distinct` aggregates pass |
-| Take | `orders \| take 3`, `orders \| take 3 by total desc` | no order, or ties not decided |
+| Take | `orders \| take 3`, `filter id in (orders \| take 3 by total desc \| keep id)` | no order, or ties not decided where no check can run |
 | Order | `orders \| sort total \| filter ...` | nothing keeps the order |
 | Join | `a \| join b on a.x = b.y` when no key proves the cardinality | add `expect many_to_one` (checked) |
 | Values | `filter status = 'Shipped'` when the catalog lists the column's (or a json path's) values | candidates are returned; for a json path the values are listed |
@@ -900,7 +1065,18 @@ matched, and report. A probe marked `optional` that the server refuses or cancel
 skipped (`probe_skipped`) instead of stopping the run. A `partial_day` probe has more to ask,
 under `rerun`: with `k > 0` a host may simply not use the answer, or run `each` and `all` to say
 which comparison matters (and whether one that leaves rows out does at all), and where the probe is refused or
-the program is `unstable`, run `count` and warn. `pipette run` does all of it.
+the program is `unstable`, run `count` and warn. A `take_ties` or `tie_at_cut` probe with
+`in_answer` need not run: `in_answer.sql` is the program's query with one row more and a last
+column that is 0 on the rows of the answer and, on the row more, 2 if it ties, 3 if it ties but
+for the rounding error of floating-point sums, 4 if it ties but has no value in any sort key (only with
+the catalog's default), 5 if tied rows are kept but sums of `real` numbers are only so close that they may tie, and 1 if not.
+Where there is an `in_answer.keep`, run a probe that compares whole answers (`tie_changes_answer`, or one with a `rerun`) only
+after this, and not at all if `keep.probes` has one of its kind and span. With a 2 or a 3 and an `in_answer.keep`, run `keep.probes`, which are probes like any other, and then `keep.sql`: its rows are the
+answer, and `keep.message` is reported beside it, whatever `on_hit` says; otherwise a tie does what `on_hit` says.
+If the server refuses `in_answer.sql` (the row more may divide by zero), run the probe's own `sql`, and then the program's query.
+Without an `sql`, the program's own query returned more than `in_answer.rows` rows if rows
+tie. `tie_changes_answer` matters only where the `tie_at_cut` probe of the same `span` found
+a tie. `pipette run` does all of it.
 
 | Probe | When |
 |---|---|
@@ -912,6 +1088,7 @@ the program is `unstable`, run `count` and warn. `pipette run` does all of it.
 | `all_null` (fail) | carried by a `null_effect` or `null_policy` probe (`all_null` holds its message): the operand is null on all `n` (at least 5) rows that reach it; fails also with `--observe-nulls` |
 | `case_null_else` (fail) | a `case` with two or more `when`s whose tests a null makes unknown: rows that match no `when` only because of a null; fails also with `--observe-nulls` |
 | `null_policy` (observe) | how many rows a `??` or `nulls:` policy applied to, an inner `join` left out because their link was null (`join keep_left` keeps them), or a group key through a relationship left out because the related row was missing (`nulls: group` keeps them) |
+| `take_ties` (fail) | rows tie at the cut of a `take` that states no `ties:` rule |
 | `tie_at_cut` | rows tie at a `take` cut: observe for `keep` and `break`, fail for `error` |
 | `tie_changes_answer` (fail) | a `take ... ties: break(...)` whose sort keys alone can tie, anywhere in the program (a sub-pipeline's too): does the answer depend on which tied rows `break` takes? Where the answer is the taken rows themselves (only `keep`, `sort` and row-wise `derive` follow the take), the program is run again with `ties: keep` there and the check fails when that adds distinct answer rows (tied rows that print the same pass). Where more rows would change the answer by themselves (an aggregate after the take, a take in a sub-pipeline), it is run again with the tie-break reversed (each `break` column's direction flipped, and its nulls moved to the other end: the other tied rows) and the check fails when the answer differs, so a sum of the sort key over tied rows passes. Up to 5 differing rows are shown. The first fix follows the program's shape: for one row or an aggregate, sort by the column that decides; for a listing of several rows, `ties: keep`. Tied rows that give the same answer pass with the `tie_at_cut` note; a server that refuses or cancels the comparison skips it (`probe_skipped`) |
 | `expect_unique`, `expect_not_empty`, `join_cardinality` (fail) | an expectation the keys do not prove |
@@ -1096,8 +1273,8 @@ Differences from design draft 0.4, to settle there:
 
 - Arithmetic on a nullable operand is not itself a null site. The result is nullable,
   and the site is reported where it is compared, aggregated, grouped or sorted.
-- `ties:` may be omitted when the sort keys contain a key of the relation, since no tie
-  is possible.
+- `ties:` may be omitted: the answer is withheld where rows really tie and it could show
+  (*Ties*, above).
 - A null site inside a sub-pipeline (`has(...)`, an aggregate's `where`, an aggregate
   over a relationship) is a warning, not a probe. A check that must fail on the data
   (`ties: error`, `expect ...`, an unproven `on ... expect`) is refused there with

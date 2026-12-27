@@ -496,12 +496,57 @@ fn sql_the_server_refuses_for_a_definitions_name_is_explained() {
 fn a_refreshed_catalog_keeps_the_text() {
     use pipette::catalog::{merge_from_server, CatalogDef};
     let live: CatalogDef = serde_json::from_value(plain()).expect("live");
-    let mut file = told();
+    let mut kept = told();
+    kept["defaults"] = json!({"ties": "keep", "form": ["Amounts have two decimals."]});
+    let mut file = kept.clone();
     merge_from_server(&mut file, &live);
-    assert_eq!(file, told());
+    assert_eq!(file, kept);
     // What a server gives has none of it, and the file it makes says nothing of it.
     let out = serde_json::to_string(&live).expect("json");
-    for k in ["about", "description", "definitions"] {
+    for k in ["about", "description", "definitions", "defaults"] {
         assert!(!out.contains(k), "{k}");
     }
+}
+
+/// How answers are written is said once in the catalog, and shown as its own block.
+#[test]
+fn the_form_of_answers_is_shown_to_the_model() {
+    let block = "How answers are written, unless the question says otherwise
+  - Amounts have two decimals.
+    Percentages have one.
+  - Write a month as 2026-05.
+
+";
+    let form = json!({"form": ["Amounts have two decimals.\n\n  Percentages have one.", " ", "Write a month as 2026-05."]});
+    for v in [told(), plain()] {
+        let mut with = v.clone();
+        with["defaults"] = form.clone();
+        for sql in [false, true] {
+            let (without, text) = (describe(&load(&v), sql), describe(&load(&with), sql));
+            // After what is said about the business, before the tables, and nothing else changes.
+            let at = text.find(block).expect("the block");
+            assert_eq!(text.replacen(block, "", 1), without);
+            assert_eq!(
+                text[..at].contains("About this database"),
+                v["about"].is_array()
+            );
+            assert!(!text[..at].contains("move"), "{text}");
+        }
+        for nothing in [json!({"form": []}), json!({"form": ["  "]}), json!({})] {
+            with["defaults"] = nothing;
+            assert_eq!(describe(&load(&with), false), describe(&load(&v), false));
+        }
+        with["defaults"] = json!({"form": "Amounts have two decimals."});
+        assert!(Catalog::from_json(&with.to_string()).is_err());
+    }
+    // The file keeps it, and a program compiles to the same SQL.
+    let mut with = told();
+    with["defaults"] = form;
+    let def: pipette::catalog::CatalogDef = serde_json::from_value(with.clone()).expect("def");
+    let back = serde_json::to_value(&def).expect("json");
+    assert_eq!(back["defaults"], with["defaults"]);
+    let program = "move | group state : v = round(sum(amount), 1)";
+    let sql = |v: &Value| compile(program, &load(v), &Options::default()).sql;
+    assert!(sql(&with).is_some());
+    assert_eq!(sql(&with), sql(&told()));
 }

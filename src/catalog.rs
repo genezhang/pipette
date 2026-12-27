@@ -274,6 +274,27 @@ pub struct RelationshipDef {
     pub on: Vec<[String; 2]>,
 }
 
+/// What a program need not say because the business settled it once
+/// (`docs/design/default_settings.md`). A program can state something else.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Defaults {
+    /// What a `take` that states no `ties:` does with rows that tie at the cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ties: Option<DefaultTies>,
+    /// How an answer is written, as sentences for the model: "Amounts have two
+    /// decimals." Shown by `describe`; the compiler does not act on them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub form: Vec<String>,
+}
+
+/// `break` is no default: which columns break a tie differs by table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultTies {
+    Keep,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CatalogDef {
     /// Short paragraphs about the business, for the model.
@@ -284,6 +305,8 @@ pub struct CatalogDef {
     /// as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<Defaults>,
     pub tables: Vec<TableDef>,
     #[serde(default)]
     pub relationships: Vec<RelationshipDef>,
@@ -652,6 +675,10 @@ pub struct Catalog {
     pub definitions: Vec<Definition>,
     /// See [`CatalogDef::time_zone`].
     pub time_zone: Option<String>,
+    /// See [`Defaults::ties`].
+    pub default_ties: Option<DefaultTies>,
+    /// See [`Defaults::form`].
+    pub form: Vec<String>,
     pub tables: Vec<Table>,
     pub relationships: Vec<Relationship>,
 }
@@ -764,6 +791,8 @@ impl Catalog {
             about: def.about.clone(),
             definitions: def.definitions.clone(),
             time_zone: def.time_zone.clone(),
+            default_ties: def.defaults.as_ref().and_then(|d| d.ties),
+            form: def.defaults.iter().flat_map(|d| d.form.clone()).collect(),
             tables,
             relationships: Vec::new(),
         };

@@ -239,7 +239,16 @@ fn count_of_an_outer_joined_entity_counts_its_key() {
 #[test]
 fn take_needs_an_order_and_a_tie_policy() {
     assert_eq!(errors("orders | take 3"), ["take_unordered"]);
-    assert_eq!(errors("orders | take 3 by total desc"), ["take_ties"]);
+    // Nothing said about ties: the data decides (`tests/ties.rs`), except where no
+    // check can run.
+    assert_eq!(
+        probe_kinds("orders | take 3 by total desc"),
+        [("take_ties".to_string(), "fail".to_string())]
+    );
+    assert_eq!(
+        errors("orders | filter id in (orders | take 3 by total desc | keep id)"),
+        ["take_ties"]
+    );
     // Tie-break columns that do not provably identify a row: the data decides.
     let out = compile(
         "orders | take 3 by total desc ties: break(status)",
@@ -2158,4 +2167,41 @@ fn a_refreshed_catalog_keeps_its_zone_and_drops_a_zone_a_moment_does_not_need() 
         "{notes:?}"
     );
     Catalog::from_json(&f.to_string()).expect("loads");
+}
+
+#[test]
+fn a_default_for_ties_is_keep_or_nothing() {
+    let load = |defaults: &str| {
+        Catalog::from_json(&format!(
+            r#"{{"defaults": {defaults}, "tables": [{{"name": "t", "primary_key": ["id"], "columns": [
+                {{"name": "id", "type": "int"}}, {{"name": "n", "type": "int", "nullable": false}}]}}]}}"#
+        ))
+    };
+    assert!(load("{}").expect("catalog").default_ties.is_none());
+    for bad in [r#"{"ties": "break"}"#, r#"{"tie": "keep"}"#] {
+        assert!(load(bad).is_err(), "{bad}");
+    }
+    let cat = load(r#"{"ties": "keep"}"#).expect("catalog");
+    let text = pipette::describe(&cat, false);
+    assert!(text.contains("Leave `ties:` out"), "{text}");
+    let text = pipette::describe(&cat, true);
+    assert!(text.contains("FETCH FIRST 5 ROWS WITH TIES"), "{text}");
+    let plain = load("{}").expect("catalog");
+    assert!(!pipette::describe(&plain, false).contains("tie"));
+    // `--merge` and any other reader of the file writes it back.
+    let def: pipette::catalog::CatalogDef =
+        serde_json::from_str(r#"{"defaults": {"ties": "keep"}, "tables": []}"#).expect("def");
+    let back = serde_json::to_string(&def).expect("json");
+    assert!(back.contains(r#""defaults":{"ties":"keep"}"#), "{back}");
+    // The SQL check names the rule the business has.
+    let out = pipette::check_sql(
+        "SELECT id FROM t ORDER BY n DESC LIMIT 2",
+        &cat,
+        &Options::default(),
+    );
+    let fixes: Vec<_> = out.probes.iter().flat_map(|p| p.fixes.clone()).collect();
+    assert!(
+        fixes.iter().any(|f| f.contains("this business's default")),
+        "{fixes:?}"
+    );
 }

@@ -1,18 +1,19 @@
 //! ```text
 //! pipette [compile] --catalog <catalog.json> [--lang pipette|sql] [--static-nulls] [--sql] [<program>]
-//! pipette run       --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [<program>]
+//! pipette run       --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [--review [--review-rows N]] [<program>]
 //! pipette catalog   --conn <conninfo> [--schema public] [--values N] [--json-rows N] [--merge <catalog.json>]
 //! pipette describe  (--catalog <catalog.json> | --conn <conninfo>) [--lang pipette|sql]
 //! ```
 //!
 //! `describe` prints the schema as text for a model's prompt: tables, columns
 //! (`?` marks one that can be null), known values, the named relationships, and
-//! the catalog's `about`, descriptions and definitions. With `--lang sql`, for a
+//! the catalog's `about`, `defaults`, descriptions and definitions. With `--lang sql`, for a
 //! model writing SQL: the tables as SQL declarations, and each definition's `sql`.
 //!
 //! `compile` checks and translates a program and prints JSON: the SQL, the
 //! output columns, the probes to run beside it, and the diagnostics (`--sql`
-//! prints only the SQL). `run` also executes the probes and the SQL and prints
+//! prints only the SQL, so it asks for a tie rule at a `take` that otherwise
+//! only the data can show to need one). `run` also executes the probes and the SQL and prints
 //! the rows with observations, or why the answer is withheld; without
 //! `--catalog` it reads the schema from the server. `catalog` prints the
 //! server's schema as a catalog file, with the key paths of each json column
@@ -27,6 +28,11 @@
 //! applies the same checks to it (`pipette::check_sql`): the output has
 //! the same shape, with the query unchanged as `sql`.
 //!
+//! `run --review` adds to a good answer the text that asks the model that wrote
+//! the query to check it against the question (`review`), with the answer's
+//! first 8 rows (`--review-rows`; 0: only their number and the column names).
+//! Nothing here calls a model: the caller sends it.
+//!
 //! Exit status: 0 on success; 1 when the program is rejected, a check fails
 //! on the data, a file cannot be read, or the database cannot be reached or
 //! refuses a statement; 2 on a usage problem.
@@ -38,7 +44,7 @@ use pipette::{check_sql, compile, describe, Catalog, Options};
 
 const USAGE: &str = "usage:
   pipette [compile] --catalog <catalog.json> [--lang pipette|sql] [--static-nulls] [--sql] [<program file>]
-  pipette run --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [<program file>]
+  pipette run --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [--review [--review-rows N]] [<program file>]
   pipette catalog --conn <conninfo> [--schema public] [--values N] [--json-rows N] [--merge <catalog.json>]
   pipette describe (--catalog <catalog.json> | --conn <conninfo>) [--lang pipette|sql]";
 
@@ -57,9 +63,14 @@ struct Args {
     static_nulls: bool,
     observe_nulls: bool,
     sql_only: bool,
-    /// `--lang sql`: the longest a probe may run (0: no limit).
+    /// `--lang sql`: the longest a probe may run (0: no limit); otherwise the
+    /// longest the check of a `take` with no tie rule may.
     probe_timeout_ms: Option<u64>,
     optional_probe_timeout_ms: Option<u64>,
+    /// `run --review`: add the request to check the answer against the question.
+    review: bool,
+    /// Rows of the answer shown in it.
+    review_rows: Option<usize>,
     /// The input is SQL (checked with `check_sql`), not Pipette.
     sql_lang: bool,
     program: Option<String>,
@@ -79,6 +90,8 @@ fn parse_args() -> Result<Args, String> {
         observe_nulls: false,
         sql_only: false,
         sql_lang: false,
+        review: false,
+        review_rows: None,
         probe_timeout_ms: None,
         optional_probe_timeout_ms: None,
         program: None,
@@ -132,6 +145,14 @@ fn parse_args() -> Result<Args, String> {
             "--static-nulls" => a.static_nulls = true,
             "--observe-nulls" => a.observe_nulls = true,
             "--sql" => a.sql_only = true,
+            "--review" => a.review = true,
+            "--review-rows" => {
+                a.review_rows = Some(
+                    value("--review-rows")?
+                        .parse()
+                        .map_err(|_| "--review-rows needs a number".to_string())?,
+                )
+            }
             "--lang" => {
                 a.sql_lang = match value("--lang")?.as_str() {
                     "sql" => true,
@@ -144,6 +165,12 @@ fn parse_args() -> Result<Args, String> {
             _ if a.program.is_some() => return Err(format!("unexpected argument {arg}")),
             _ => a.program = Some(arg),
         }
+    }
+    if a.review && a.command != "run" {
+        return Err("--review is for `run`: it needs an answer".to_string());
+    }
+    if a.review_rows.is_some() && !a.review {
+        return Err("--review-rows needs --review".to_string());
     }
     Ok(a)
 }
@@ -190,6 +217,9 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                 compile(&text, &catalog, &opts)
             };
             if a.sql_only {
+                // Only the SQL is printed, so no one would run the checks.
+                let mut out = out;
+                out.refuse_unchecked_ties();
                 for d in &out.diagnostics {
                     eprintln!("{}", serde_json::to_string(d).unwrap_or_default());
                 }
@@ -204,9 +234,9 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                     // A quoted branch name may hold anything: keep it inside the comment.
                     println!("-- branch {}\n{};", b.name.escape_debug(), b.sql);
                 }
-            } else {
-                print_json(&out);
+                return Ok(out.is_ok());
             }
+            print_json(&out);
             Ok(out.is_ok())
         }
         "describe" if a.catalog.is_some() => {
@@ -292,11 +322,16 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                 ropts.optional_probe_timeout_ms = (ms > 0).then_some(ms);
             }
             let text = read_program(&a.program)?;
-            let out = if a.sql_lang {
+            let mut out = if a.sql_lang {
                 pipette::run_sql(&mut db, &text, &catalog, &ropts)
             } else {
                 pipette::run(&mut db, &text, &catalog, &ropts)
             };
+            if a.review {
+                let rows = a.review_rows.unwrap_or(pipette::REVIEW_ROWS);
+                out.review = pipette::review_text(&out, a.sql_lang, rows)
+                    .map(|text| pipette::Review { text });
+            }
             print_json(&out);
             // Readings that differ ran correctly: the caller chooses.
             Ok(out.status == "ok" || out.status == "differ")

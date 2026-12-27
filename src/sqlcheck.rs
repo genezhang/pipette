@@ -34,7 +34,7 @@ use crate::compile::{qi, str_lit, Options, Output, Probe};
 use crate::day::{
     date_sql, either_span, iso, loose_day, next_day, reads_as_day, truncated, Day, DaySpan,
 };
-use crate::diag::{near, nearest, Diagnostic, Severity};
+use crate::diag::{nearest, spelled_like, Diagnostic, Severity};
 use crate::rerun::{self, Answer, Late, Pick};
 
 /// Check one PostgreSQL query against the catalog. The SQL is returned as it
@@ -1323,6 +1323,7 @@ impl<'a> Ck<'a> {
             cases: Vec::new(),
             detail: None,
             rerun: None,
+            in_answer: None,
         };
         if let Some(col) = defer {
             self.deferred.push((col, p));
@@ -4264,6 +4265,17 @@ impl<'a> Ck<'a> {
                 sql,
             );
         } else {
+            let mut fixes = vec![
+                "add columns that identify a row (the table's key) to the ORDER BY to break the tie"
+                    .to_string(),
+                format!("or `FETCH FIRST {n} ROWS WITH TIES` to return every row tied with the last one"),
+            ];
+            if self.cat.default_ties.is_some() {
+                fixes = vec![
+                    format!("`FETCH FIRST {n} ROWS WITH TIES` instead of the LIMIT returns every row tied with the last one, which is this business's default"),
+                    "or, if the question says how to break a tie, add those columns to the ORDER BY".to_string(),
+                ];
+            }
             self.probe(
                 "tie_at_cut",
                 "fail",
@@ -4272,10 +4284,7 @@ impl<'a> Ck<'a> {
                     "rows tie at the cut: the last row taken and the next one have the same ORDER BY values{}, so which rows are returned is arbitrary",
                     if differing.is_some() { " but different results" } else { "" }
                 ),
-                vec![
-                    "add columns that identify a row (the table's key) to the ORDER BY to break the tie".into(),
-                    format!("or `FETCH FIRST {n} ROWS WITH TIES` to return every row tied with the last one"),
-                ],
+                fixes,
                 differing.unwrap_or(sql),
             );
         }
@@ -5434,23 +5443,7 @@ impl<'a> Ck<'a> {
         if values.contains(got) {
             return;
         }
-        // A code of one to three characters is a step or two from any other: it is
-        // close if one is the start or a part of the other, or a letter is misplaced.
-        let folded = |v: &str| v.trim().to_lowercase();
-        let short = |v: &str| {
-            let (a, b) = (folded(v), folded(got));
-            let sorted = |x: &str| {
-                let mut c: Vec<char> = x.chars().collect();
-                c.sort_unstable();
-                c
-            };
-            let part = |x: &str, y: &str| x.chars().count() > 1 && y.contains(x);
-            a == b || part(&a, &b) || part(&b, &a) || sorted(&a) == sorted(&b)
-        };
-        let close = match got.trim().chars().count() {
-            0..=3 => values.iter().any(|v| short(v)),
-            _ => !near(got, values).is_empty(),
-        };
+        let close = spelled_like(got, values);
         let d = if harmless && !close && self.denied == 0 {
             Diagnostic::warning(
                 "unknown_value",
@@ -5611,6 +5604,7 @@ impl<'a> Ck<'a> {
             cases: Vec::new(),
             detail: Some(detail),
             rerun: None,
+            in_answer: None,
         };
         // Once for a condition written twice.
         if !self.probes.iter().any(|q| q.sql == p.sql) {

@@ -2,7 +2,7 @@
 //! it uses a definition's name as if it were a table, a column or a function
 //! (`docs/design/catalog_definitions.md`).
 
-use crate::catalog::{Catalog, Column, Definition, Table, Type};
+use crate::catalog::{Catalog, Column, DefaultTies, Definition, Table, Type};
 use crate::compile::qi;
 use crate::diag::{near, Diagnostic, Severity};
 use crate::lexer::{lex, Tok, Token};
@@ -11,21 +11,26 @@ use crate::lexer::{lex, Tok, Token};
 /// their descriptions, and the definitions. `sql`: for a model writing SQL,
 /// which gets SQL declarations, the stored types, and each definition's `sql`.
 ///
-/// Without `about`, descriptions and definitions it is the schema alone.
+/// Without `about`, `time_zone`, `defaults`, descriptions and definitions it is
+/// the schema alone.
 pub fn describe(cat: &Catalog, sql: bool) -> String {
     let mut out = String::new();
     let zone = zone_line(cat, sql);
+    let ties = ties_line(cat, sql);
+    let settings = [zone.as_deref(), ties];
     if cat.about.is_empty() {
-        if let Some(z) = zone {
-            out.push_str(&format!("{z}\n\n"));
+        for line in settings.into_iter().flatten() {
+            out.push_str(&format!("{line}\n\n"));
         }
     } else {
         out.push_str("About this database\n");
-        for p in cat.about.iter().map(String::as_str).chain(zone.as_deref()) {
+        let about = cat.about.iter().map(String::as_str);
+        for p in about.chain(settings.into_iter().flatten()) {
             push_lines(&mut out, "  ", p);
         }
         out.push('\n');
     }
+    form(&mut out, &cat.form);
     for t in &cat.tables {
         if sql {
             declaration(&mut out, cat, t);
@@ -43,6 +48,43 @@ pub fn describe(cat: &Catalog, sql: bool) -> String {
 fn push_lines(out: &mut String, prefix: &str, text: &str) {
     for l in text.lines().filter(|l| !l.trim().is_empty()) {
         out.push_str(&format!("{prefix}{}\n", l.trim_end()));
+    }
+}
+
+/// How an answer is written where the question does not say. Its own block, so
+/// that it is not read as a fact about the data.
+fn form(out: &mut String, form: &[String]) {
+    let said = form.iter().filter(|f| !f.trim().is_empty());
+    let mut said = said.peekable();
+    if said.peek().is_none() {
+        return;
+    }
+    out.push_str("How answers are written, unless the question says otherwise\n");
+    for f in said {
+        let mut lines = f.lines().filter(|l| !l.trim().is_empty());
+        if let Some(first) = lines.next() {
+            out.push_str(&format!("  - {}\n", first.trim()));
+        }
+        push_lines(
+            out,
+            "    ",
+            &lines.map(str::trim).collect::<Vec<_>>().join("\n"),
+        );
+    }
+    out.push('\n');
+}
+
+/// The catalog's default for ties, if it has one.
+fn ties_line(cat: &Catalog, sql: bool) -> Option<&'static str> {
+    match (cat.default_ties?, sql) {
+        (DefaultTies::Keep, false) => Some(
+            "When rows tie at the end of a top n, all the tied rows are shown. Leave `ties:` out of the `take` for that. \
+             State another rule only if the question asks for exactly n rows or says how to break a tie.",
+        ),
+        (DefaultTies::Keep, true) => Some(
+            "When rows tie at the end of a top n, all the tied rows are shown: write `ORDER BY ... FETCH FIRST 5 ROWS WITH TIES` \
+             instead of `LIMIT 5`, unless the question asks for exactly that many rows or says how to break a tie.",
+        ),
     }
 }
 
