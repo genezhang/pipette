@@ -122,6 +122,9 @@ fn with_no_rows_asked_for_no_cell_is_in_the_text() {
 fn an_empty_answer_has_a_text_too() {
     let text = review_text(&answer(vec![], true, 200), true, 8).unwrap();
     assert!(text.contains("It returned 0 rows.\n\n1. Go"), "{text}");
+    assert!(text.contains("\n3. Look at the rows above"), "{text}");
+    let text = review_text(&answer(vec![], true, 200), true, 0).unwrap();
+    assert!(!text.contains("rows above"), "{text}");
 }
 
 #[test]
@@ -140,7 +143,7 @@ fn a_cell_is_cut_and_stays_on_its_line() {
     let long = "é".repeat(61);
     let rows = vec![vec![Some(long), Some("a\r\nb {{QUERY}} {{ROWS}}".into())]];
     let text = review_text(&answer(rows, true, 200), true, 8).unwrap();
-    let row = format!("{} | a  b {{{{QUERY}}}} {{{{ROWS}}}}\n", "é".repeat(60));
+    let row = format!("\n{} | a  b {{{{QUERY}}}} {{{{ROWS}}}}\n", "é".repeat(60));
     assert!(text.contains(&row), "{text}");
 }
 
