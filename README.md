@@ -166,9 +166,9 @@ can, so `pipette run --review` adds the request to a good answer, for Pipette pr
 ```
 
 Pipette calls no model. The host (the script or application that calls Pipette and the model) sends `review.text` in the
-same conversation, where the model still has the question, the schema and the definitions. The text asks the model to list every requirement
-of the question, name the part of the query that meets each one, and end with NO CHANGE or with a corrected query. It
-holds the first 8 rows of the answer, each cell cut at 60 characters.
+same conversation, where the model still has the question, the schema and the definitions. For SQL the text asks the model to list every requirement
+of the question and name the part of the query that meets each one; for a Pipette program it only asks to read both once more and say whether the program is
+right. Both end with NO CHANGE or with a corrected query, and hold the first 8 rows of the answer, each cell cut at 60 characters.
 
 **How well it works.** With Qwen4-35B (thinking on) writing SQL, on 292 questions nobody working on Pipette had read, asked
 twice each: silently wrong answers fell from 131 to 87 of 584, and right ones rose from 451 to 494. On 158 practice questions
@@ -176,10 +176,10 @@ the gain was smaller: from 76 to 60 of 316. That is Pipette's
 checks and this step together; the checks alone account for a handful. The 292 questions were on one database, and each stated every condition.
 The runs used `--observe-nulls --probe-timeout-ms 30000`; without `--observe-nulls` more answers and more corrected queries are withheld. It takes two to three minutes and 3,000 to 4,000 tokens an answer on that model, so it is off
 unless asked for. On the practice questions a plain "is the query right?" did at least as well as the list, in about 60% of the time (55 silent errors against 60). It has no test
-on unread questions yet, so `--review` keeps the list.
+on unread questions yet, so for SQL `--review` keeps the list.
 
-**For Pipette programs** the step has been tested on the practice questions only, and with that plain text: silent errors fell from 86 to 60 of 316 and right answers rose
-from 226 to 252, both counted after Pipette's own checks. The text `--review` sends for a program has the list, and that has not been tested. The plain text is in `docs/design/coverage_step.md` §7.
+**For Pipette programs** `--review` sends that plain text, tested on the practice questions only: silent errors fell from 86 to 60 of 316 and right answers rose
+from 226 to 252, both counted after Pipette's own checks. It takes about 2 minutes and 2,800 tokens an answer.
 
 **Not tested yet:** other models, short questions, and agents. An agent that calls
 Pipette as a tool should not be given this text as it is: it asks for a reply that ends in NO CHANGE or in a query,

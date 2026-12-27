@@ -1,7 +1,8 @@
 # The coverage step: check the answer against the question
 
 Status: agreed, 26 December 2026. `--review` (§3) and the README's rules for hosts (§4) are built; tests V1 and V2 are done (§7), V3 is not. §8 has the decisions.
-In V1, on the practice questions, a plain "is the query right?" left no more silent errors than the list (55 against 60); `--review` still sends the list.
+In V1, on the practice questions, a plain "is the query right?" left no more silent errors than the list (55 against 60). `--review` sends the plain text for Pipette programs, for which it
+was tested (V2), and the list for SQL.
 
 Pipette's checks find what is wrong with a query whatever the question was: a join that repeats amounts, a value no row has. They cannot know that the question said "resellers only" and the query does not.
 The model that wrote the query can. So after an answer has passed the checks, the model gets it back with one request: list every requirement of the question, name the part of the query that meets each one, and
@@ -61,12 +62,12 @@ Pipette calls no models, and that stays so. It has the answer and the wording; t
 { "status": "ok", "rows": [ ... ], "review": { "text": "Your query runs. Before its answer is used, check it against the question. ..." } }
 ```
 
-- `text` is the tested prompt with the number of rows and the first 8 of them filled in, each cell cut at 60 characters. The version for Pipette programs, which says "program" and asks for a `pipette` block, is
-  untested: V2 tested the plain text. The version for `--review-rows 0` is untested too.
+- `text` is the tested prompt with the number of rows and the first 8 of them filled in, each cell cut at 60 characters. For Pipette programs it is the plain text of §7, as V2
+  tested it; until 27 December 2026 it was the list, which was never tested for them. The version for `--review-rows 0` is untested.
 - **No `review`** where the answer is withheld, rejected or in error (the model has something to mend already), and for `fork` and `readings`, also when the readings agree.
 - **An answer that looks as if nothing matched has one too,** but its note comes first (§4). These are the notes `empty_answer`, `null_answer`, `zero_answer`, `null_column`, `zero_column` and `value_elsewhere`.
 - The library has the same as `review_text(&RunOutput, sql, rows) -> Option<String>`.
-- A line break in a cell or a column name becomes a space, so that a row stays on its line. The test left it in.
+- A line break in a cell or a column name becomes a space, so that a row stays on its line. The SQL tests left it in; V2 did so only in column names.
 
 **`--review-rows N`** changes how many rows are in the text. With `0` it gives their number and the column names, and leaves out the request to look at them. **This alone does not keep data from a model:** the result
 still has `rows`, and notes may quote stored values, so a host with that need must send only `review.text`. Fewer rows than 8 have not been tested. Cells are data, and a text in one may read like an instruction. The
@@ -171,7 +172,7 @@ out.
 **What follows**
 
 - The closed result of §1 is that of the list. The plain text needs its own closed test before it replaces the list for SQL.
-- For Pipette programs only the plain text has been tested, and only on practice questions.
+- For Pipette programs only the plain text has been tested, and only on practice questions. `--review` sends it since 27 December 2026.
 - **Short questions and dialogs** come with `dialog.md`. The prompt goes through "the question", so conditions carried over from an earlier step need other words. That pilot is too small to settle it.
 
 ## 8. Decisions
