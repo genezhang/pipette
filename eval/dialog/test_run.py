@@ -62,5 +62,39 @@ class Ask(unittest.TestCase):
         self.assertEqual((r["outcome"], r["rows"], len(r["turns"])), ("failed", None, 4))
 
 
+class Look(unittest.TestCase):
+    first = dict(outcome="answered", query="old", columns=["x"], rows=[["1"]], turns=[dict(reply="R")])
+
+    def go(self, replies, results, first=None):
+        b, results = Fake([]), list(results)
+        b.complete = lambda s, m, meta: (b.seen.append(list(m)), {"text": replies.pop(0)})[1]
+        run.R.run_executor = lambda *a, **k: results.pop(0)
+        run.alive = lambda env: True
+        return b, run.look("s", [{"role": "user", "content": "Question: a?"}], first or self.first, "It returned {{COUNT}}. {{ROWS}}", b, {}, {"id": "x"})
+
+    def test_no_change(self):
+        b, r = self.go(["fine\nNO CHANGE"], [])
+        self.assertEqual((r["query"], r["how"], len(r["looks"])), ("old", "no change", 1))
+        self.assertEqual([m["content"] for m in b.seen[0][1:]], ["R", "It returned 1 row. The rows:\n\nx\n1"])
+
+    def test_change(self):
+        _, r = self.go(["```sql\nnew\n```"], [dict(status="ok", rows=[["2"]], columns=["y"])])
+        self.assertEqual((r["query"], r["rows"], r["how"], r["first"]["query"], r["first"]["rows"]), ("new", [["2"]], "changed", "old", [["1"]]))
+
+    def test_refused_twice_keeps_the_first(self):
+        e = dict(status="error", diagnostic="no column")
+        b, r = self.go(["```sql\nn1\n```", "```sql\nn2\n```"], [e, e])
+        self.assertEqual((r["query"], r["rows"], r["how"], len(r["looks"])), ("old", [["1"]], "change refused", 2))
+        self.assertIn("no column", b.seen[1][-1]["content"])
+
+    def test_failed_answer_is_left_alone(self):
+        _, r = self.go([], [], dict(outcome="failed", query="q", columns=None, rows=None, turns=[]))
+        self.assertEqual((r["outcome"], r["how"]), ("failed", "no answer to check"))
+
+    def test_empty_answer(self):
+        b, _ = self.go(["NO CHANGE"], [], dict(self.first, rows=[]))
+        self.assertEqual(b.seen[0][-1]["content"].strip(), "It returned 0 rows.")
+
+
 if __name__ == "__main__":
     unittest.main()

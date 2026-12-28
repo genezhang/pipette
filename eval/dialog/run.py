@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Ask dialogs step by step (docs/design/dialog.md §4).
 
-  python3 dialog/run.py --mode once|own|correct --lang sql|pipette --dialogs D.json --out FILE.jsonl --openai-base-url URL --model NAME [conn flags]
+  python3 dialog/run.py --mode once|own|correct|review --lang sql|pipette --dialogs D.json --out FILE.jsonl --openai-base-url URL --model NAME [conn flags]
 
   once      the last step's full meaning as one question, for the plain dialogs only
   own       every step after the model's own earlier queries and the first rows of their answers
   correct   every step after correct earlier queries and their answers (`ref` of each step: {"sql": .., "pipette": .., "columns": .., "rows": ..})
 
+  review    as `own`, but every answer gets a second look (prompts/dialog_review.md, SQL only), and the later steps go on from what that left. It starts
+            from a run of `own` (--saved): a step whose history is still the same takes the saved answer, so the two differ only by the second look
+
 Both languages get the same catalog, the runner's checks and up to three repairs; repairs are not part of the history. One line per answer:
 {id, step, mode, lang, outcome, query, columns, rows, turns, messages}. Resumable. Right or wrong is decided by dialog/score_dialogs.py.
 """
-import argparse, concurrent.futures as cf, json, os, subprocess, sys, threading
+import argparse, concurrent.futures as cf, json, os, re, subprocess, sys, threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(1, os.path.join(HERE, ".."))
@@ -77,13 +80,44 @@ def ask(system, messages, backend, env, meta, repairs):
     return dict(outcome="answered" if ok else "failed", query=query, columns=res.get("columns") if ok else None, rows=rows if ok else None, turns=turns)
 
 
+def look(system, messages, first, cover, backend, env, meta):
+    """The second look at an answer. A changed query must pass the checks; it may be mended once, or the first answer stands."""
+    if first["outcome"] != "answered":
+        return dict(first, how="no answer to check", looks=[])
+    shown = table(first["columns"], first["rows"])[len("It returned "):]
+    count, _, rows = shown.partition(". ") if first["rows"] else ("0 rows", "", "")
+    messages = messages + [{"role": "assistant", "content": first["turns"][-1]["reply"]},
+                           {"role": "user", "content": cover.replace("{{COUNT}}", count).replace("{{ROWS}}", rows)}]
+    looks, best, how = [], {}, "no change"
+    for left in (1, 0):
+        r = backend.complete(system, messages, dict(meta, turn=100 + len(looks)))
+        looks.append(dict(reply=r["text"], prompt_tokens=r.get("prompt_tokens"), completion_tokens=r.get("completion_tokens"), model_seconds=r.get("seconds"), stop=r.get("stop_reason")))
+        if not R._FENCE.search(r["text"]):
+            how = how if re.search("NO CHANGE", r["text"]) or how != "no change" else "no verdict"
+            break
+        query = R.extract_query(r["text"])
+        res = R.run_executor(EXEC, query, env)
+        if res.get("executor_fault"):
+            raise RuntimeError(res["diagnostic"])
+        if res["status"] != "ok" and not alive(env):
+            raise RuntimeError("no database")
+        looks[-1].update(query=query, status=res["status"], diagnostic=res.get("diagnostic"))
+        if res["status"] == "ok":
+            best, how = dict(query=query, columns=res.get("columns"), rows=res.get("rows") or []), "changed"
+            break
+        how = "change refused"
+        messages = messages + [{"role": "assistant", "content": r["text"]}, {"role": "user", "content": R.DEFAULT_REPAIR.replace("{{DIAGNOSTIC}}", res["diagnostic"])}]
+    return dict(first, **best, how=how, looks=looks, first={k: first[k] for k in ("query", "columns", "rows")})
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--mode", choices=("once", "own", "correct"), required=True)
+    ap.add_argument("--mode", choices=("once", "own", "correct", "review"), required=True)
     ap.add_argument("--lang", choices=("sql", "pipette"), required=True)
     for f in ("dialogs", "schemas", "out", "openai-base-url", "model"):
         ap.add_argument("--" + f, required=True)
     ap.add_argument("--ids", default="", help="only these dialogs")
+    ap.add_argument("--saved", help="for review: the run of `own` it starts from")
     ap.add_argument("--repairs", type=int, default=3)
     ap.add_argument("--concurrency", type=int, default=2)
     ap.add_argument("--max-tokens", type=int, default=16000)
@@ -99,6 +133,11 @@ def main():
         D = [d for d in D if d["kind"] in ("add", "parts")]
     if a.mode == "correct" and any(a.lang not in s.get("ref", {}) for d in D for s in d["steps"][:-1]):
         raise SystemExit("no reference %s for every step" % a.lang)
+    saved, cover = {}, open(os.path.join(HERE, "..", "prompts", "dialog_review.md")).read()
+    if a.mode == "review":
+        if a.lang != "sql" or not a.saved:
+            raise SystemExit("review is for SQL and needs --saved")
+        saved = {(r["id"], r["step"]): r for r in map(json.loads, open(a.saved, encoding="utf-8"))}
     env, system = {}, {}
     for d in D:
         k = d["dbname"]
@@ -116,7 +155,11 @@ def main():
     def one(d, n, msgs):
         if (d["id"], n) in done:
             return done[d["id"], n]
-        r = ask(system[d["dbname"]], msgs, backend, env[d["dbname"]], dict(id="%s/%d" % (d["id"], n), arm=a.mode), a.repairs)
+        old, meta = saved.get((d["id"], n)), dict(id="%s/%d" % (d["id"], n), arm=a.mode)
+        same = bool(old) and old["messages"] == msgs
+        r = {k: old[k] for k in ("outcome", "query", "columns", "rows", "turns")} if same else ask(system[d["dbname"]], msgs, backend, env[d["dbname"]], meta, a.repairs)
+        if a.mode == "review":
+            r = dict(look(system[d["dbname"]], msgs, r, cover, backend, env[d["dbname"]], meta), reused=same)
         r = dict(id=d["id"], step=n, mode=a.mode, lang=a.lang, **r, messages=msgs)
         with lock, open(a.out, "a", encoding="utf-8") as f:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -131,7 +174,7 @@ def main():
             for n in range(1, len(steps) + 1) if a.mode != "once" else ():
                 r = one(d, n, history(steps[:n], answers, a.lang))
                 ref = steps[n - 1].get("ref") or {}
-                answers.append((r["query"], r["columns"], r["rows"]) if a.mode == "own" else (ref[a.lang], ref["columns"], ref["rows"]))
+                answers.append((r["query"], r["columns"], r["rows"]) if a.mode in ("own", "review") else (ref[a.lang], ref["columns"], ref["rows"]))
         except Exception as e:  # noqa: BLE001  the rest goes on; the missing lines are run again on resume
             with lock:
                 faults.append("%s: %s" % (d["id"], str(e)[:200]))
