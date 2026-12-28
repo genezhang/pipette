@@ -34,3 +34,37 @@ Failed answers count as not right. The other two groups hold one affected questi
 
 **What it cannot show.** The page was written after reading these mistakes, so this tests whether the model follows such a page and whether the page does
 harm, not how much a company gains that writes one without knowing its model's mistakes.
+
+## Result (28 December 2026)
+
+**The rule is not met.** Naming holds, goods and controls do not. No query failed, and the locked files are unchanged.
+
+| Group | Answers | Right | Wrong in content | Wrong only in text or order | Rule |
+|---|---|---|---|---|---|
+| goods | 30 | 18 → 22 | 11 → 8 | 1 → 0 | at most 5 in content: **no** |
+| category names | 24 | 2 → 19 | 7 → 5 | 15 → 0 | at most 7 in text: **yes** |
+| controls | 44 | 33 → 30 | 7 → 10 | 4 → 4 | at least 31 right: **no**, by one |
+| account names | 10 | 8 → 6 | 2 → 4 | 0 | reported only |
+| transfers | 2 | 0 → 2 | 2 → 0 | 0 | reported only |
+| all 52 questions | 104 | 60 → 74 | 25 → 26 | 19 → 4 | |
+
+17 questions come out better, 9 worse (sign test p = 0.17). **Nearly all of the gain is in labels; as many answers are wrong in content as before.**
+
+**The model follows the page.** Queries on goods that do nothing about services: 16 of 30 before, 2 after (sales-18, both runs). Answers that print a category
+with its parent: 17 of 24 before, none after. Transfers were looked for in the right place both times.
+
+**Why goods still misses its limit.** One of the 8 answers left lists services (sales-18). The others are about something else: a difference taken between rounded
+prices, off by a cent (sales-15, twice); a top 10 ordered by the rounded ratio, which lets the wrong product in (sales-39, twice, as before); a sign
+(sales-11); three rows where one was asked for (sales-14); and time-09, wrong once before as well. So "goods" explained less of these errors than the plan assumed.
+
+**Side effects of the wording.** Read afterwards, so these are explanations and not measurements:
+
+- time-18, wrong twice, right twice before: asked about "Hand Warmers", the model now looks for a product of exactly that name, where it used `ilike` before. The
+  product is "Hand Warmers Pair". The line on showing `name->>'en_US'` stands under "Names to show", and was taken as a rule for searching too.
+- time-21, wrong once: "a Freight Charge" is a product; the model looked for an account of that name. The line on account names invites it.
+- That line fixed one answer of two on "Cost of Goods Sold", and the group as a whole got worse, so it does not pay for itself.
+- The other new mistakes (a sign, interest looked for under one account type only, cost lines that cancel out, deliveries of both locations counted) have no visible link to the page. Two runs with
+  another prompt differ in such places anyway.
+
+**What follows.** Keep the lines on goods, transfers and category names. Drop the one on account names. Say of names that they are for the result only, and that a
+search should also find longer names. That version is not tested.
