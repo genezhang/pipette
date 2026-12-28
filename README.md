@@ -207,6 +207,17 @@ and the agent might show just that to the person. Details: `docs/design/coverage
 | has a code block | the last one is the new query: run it with all checks. A good answer becomes the answer. If it is refused, the model may mend it once; if that is refused too, or the second reply has no query, the first answer stands and the correction failed |
 | anything else | the first answer stands, and the check did not finish |
 
+**If the new query returns another number of columns** than the first answer, ask once more before it replaces it: it may only look
+something up. The words of the test:
+
+> This program returns 6 columns (subscription_id, customer_id, status, ...). The answer it would replace returns 1 column (last_export).
+>
+> The program you send becomes the answer to the question. If this one is that answer, send it again. If it only looks something up, send
+> the whole corrected program instead, or end with the single line NO CHANGE to keep the first answer.
+
+Handle this reply by the same table; what it sends is not asked about again. (Four cases, all from Pipette programs: two right answers were kept that a
+lookup had replaced, and the one real correction stood. A lookup with as many columns as the answer, seen once in SQL, still gets through.)
+
 A new query does not replace the first answer if it returns no rows, or one row of nulls, where the first had more; nor if it is
 a `fork`, or `readings` that differ or did not all run. Then too the correction failed.
 

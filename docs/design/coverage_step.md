@@ -90,6 +90,12 @@ README says so to hosts; the prompt is left as it was tested.
 A Pipette program that comes back with `fork`, or with `readings` that differ or could not all run, does not replace the first answer either. In
 that case, and where the new query's answer is empty (below), the correction failed too.
 
+**A new query with another number of columns than the first answer** is asked about once: is it the answer, or does it only look something up? The agreed
+rule was simpler, that such a query never replaces the answer. In the practice runs V1 and V2 this occurred four times, all in V2, and that rule would keep two right answers and undo the
+one real correction (`inventory-08`, where a column nobody asked for was dropped). Asked, the model kept both right answers, sent the real correction again, and
+answered the fourth with another wrong program. It takes one more reply, in 4 of 316 answers. Four cases show that it can work, not how often; and a lookup with
+as many columns as the answer (`accounting-04`, SQL with the list) is not caught. The words are in the README; the test is `eval/newq/lookup_test.py` on the branch `eval/v2-review`.
+
 **Two differences from the test**
 
 - 59 replies had both a query and NO CHANGE, nearly all on a line of its own, and the test ran the query. None of the 59 mended anything and one broke a right answer. So here NO CHANGE wins.
