@@ -1,6 +1,7 @@
 # Dialogs: a question built from simple steps
 
-Status: approved 26 December 2026 (§6). A test plan; nothing here is built.
+Status: approved 26 December 2026 (§6), changed on 27 December with the user's agreement, after they had written three dialogs (§4, "What a person did"). A test plan; nothing
+here is built.
 
 People do not ask for a complicated result in one breath. They ask something simple, look at the answer, and add the next piece. Our
 tests so far give the model the finished question: about 90 words, with every condition at once. This note plans a test in which
@@ -28,6 +29,7 @@ Each step is easy. The mistakes are in between:
 | **"Those" means the rows just seen** | they are chosen anew | "the same five products last year" becomes last year's top five |
 | **An earlier step changes** | later steps keep the old one | step 5 changes the date in one place out of two |
 | **The grain changes** | the old grain stays inside | from products to categories by averaging the averages |
+| **Parts are put together** | rows are lost, or the wrong earlier result is used | West and East are matched, and what only one of them sold is gone |
 
 None of them has to give an error message. A dropped condition is the kind of silent error this language exists for.
 
@@ -54,14 +56,18 @@ SParC gives accuracy by turn. What we have not found is how many of the errors a
 1. Is the final answer less often silently wrong when the question comes in steps than when it comes all at once?
 2. At which steps do mistakes arise, and are they carry-over mistakes or ordinary ones?
 3. Is that different in Pipette and in SQL? A step often adds a stage at the end of a pipeline, where SQL has to be rebuilt. That is our guess, and it can be wrong.
+   It does not hold for a dialog from parts, where SQL only needs one more `WITH` query.
 
 ## 4. The pilot
 
-**40 dialogs from the practice questions.** Those 158 are open and have checked answers. We take questions with at least three conditions, at random.
+**40 dialogs from the practice questions.** Those 158 are open and have checked answers. They are drawn at random, and so is the kind each
+is to become. If one does not split naturally in that kind, or needs fewer than three steps, it is skipped with a reason and the next one is taken. The three questions the user took apart are
+left out of the draw.
 
 | Kind | Number | Counts for |
 |---|---|---|
-| Plain: the steps build up the finished question | 30 | all three questions |
+| Plain, by adding: each step adds a condition or a column to the one before | 20 | all three questions |
+| Plain, from parts: some steps work out separate results, a later step puts them together | 10 | all three questions |
 | One step ends a condition | 5 | questions 2 and 3 |
 | A late step changes an earlier one | 5 | questions 2 and 3 |
 
@@ -69,7 +75,24 @@ SParC gives accuracy by turn. What we have not found is how many of the errors a
   what the finished question states, no more and no less. It also marks which kinds of §1 each step gives a chance for. The last step also states the form of the answer (columns, rounding, ties), as the finished question
   does. A second session checks both.
 - **Every step has its own reference answer** and one correct query in each language. The answer is written twice and compared, as before. It is for the full meaning so far:
-  "resellers, 2013, by category".
+  "resellers, 2013, by category". For a step that works out a part, that is this part alone: "do the same for the East" means the East, not both.
+
+**What a person did.** The user took three practice questions apart by hand, knowing the finished question:
+
+- **Two of the three were built from parts.** In short: orders per product in the West in April and May 2025, the same for 2026, the differences, the same for the East, match West
+  and East. The third adds to the step before, as our own example in §1 does. Hence the 10 dialogs from parts. The number is a choice; three dialogs cannot give it.
+- **Conditions were left out.** One dialog does not name the sales channel, another does not say "confirmed orders only". Taken literally, the one without the channel lists 32 customers
+  instead of 8.
+- **A join can lose rows between the steps.** Three of 13 products had orders in only one of the two periods in one of the channels. The question counts them as zero, and a plain
+  join of the two periods drops them without a word.
+
+With these details filled in, all three reach the reference answer.
+
+Three sessions that had not seen these dialogs then took the same questions apart. **None of them worked from parts;** they changed one table step by step. So the instructions for the
+40 ask for the kind by name. Which way is more common among people we cannot tell from one person, who knows databases well.
+
+**The three dialogs also run as they were written,** beside the 40 and outside every count, to see what a model does with a condition nobody stated: does it say what it assumed?
+They run from their own history only, since a condition nobody stated has no agreed correct history. They are too few for a number.
 
 **Two ways to run the steps**
 
@@ -91,19 +114,20 @@ Pipette's, even if that runs later.
 **A correct history helps Pipette more.** The correct earlier queries are also examples of a language the model does not know. So question 3 is reported from both histories, with
 the first step, which has none, apart.
 
-**Cost.** At 4 steps a dialog, 350 answers per language. Two at a time that is 2 to 4 hours for SQL and 7 to 16 for Pipette, depending on what else the machine does.
+**Cost.** At 4 steps a dialog, 350 answers per language, and 15 for the user's three dialogs. Two at a time that is 2 to 4 hours for SQL and 7 to 16 for Pipette, depending on what else the machine does.
 
 **What we count**
 
 - **The final answer:** right, silently wrong or failed, own history against all at once, on the 30 plain dialogs.
 - **Each step from a correct history:** right, silently wrong or failed. Two sessions sort the wrong ones into the kinds of §1 or "ordinary mistake". They see the queries,
   so they know the language, but not our expectation or any totals. Mistakes are given per chance: a condition that must end comes up about five times in each language.
+  Rows lost when parts are put together are counted by themselves as well.
 - **An answer is right** if it has the reference's rows and columns. Steps before the last do not state their form, so there more columns, another rounding, another name for the same
   thing, empty for 0 and rows tied at a cut are not counted as wrong, but listed apart.
 
 **What this can show:** which of the common kinds of mistakes occur and roughly how often, and very large differences. With 30 pairs, all at once and in steps would have to differ on about 8 to 1 questions, and two runs of the
 same setup already differed on about 15% of the practice questions in SQL and 22% in Pipette. It cannot show whether steps or Pipette are better. If the numbers call for a larger test, it gets
-new dialogs, kept closed, and its size is worked out from these.
+new dialogs, kept closed, and its size is worked out from these. The dialogs from parts are also reported apart, but 10 pairs show nothing by themselves: even 5 to 0 could be chance (p = 0.06).
 
 ## 5. What Pipette may need
 
@@ -111,17 +135,30 @@ In this order, and only if the pilot shows the mistake it is for.
 
 1. **A change note.** Both programs are at hand, so the runner can compare them: `Since the last step: added channel = 'reseller'; no longer there:
    year = 2013`. It works for SQL as well, needs no model, and can be tried on the pilot's saved answers. **We build it if** the first four kinds of §1 make up at least a third of the
-   wrong answers from a correct history, after the first step and in either language, **and** there are at least 8 of them. It is a note and never a refusal, since dropping a condition is often what was asked.
+   wrong answers from a correct history, after the first step and in either language, **and** there are at least 8 of them. Mistakes in putting parts
+   together are left out of this count, since the note does not help there. In a dialog from parts it compares with the earlier step the program is most like, not always the last. It is a note and never a refusal, since dropping a condition is often what was asked.
 2. **Reading the program back.** One sentence saying what was computed: "Reseller sales before tax by category, 2013 against 2012, by order date." It has to be
    made from the program and not by the model, because a model describes what it meant to write. A person who sees "by order date" can object.
 3. **`save`** (`fork_and_save.md` §4) lets a step start from an earlier result. A dialog shows a gap in that design: `refresh paid` runs one saved result again,
    but not those built on it. Changing an early step needs both a new definition for a saved name and a re-run of everything after it.
 
+**Tried and not built: a warning about rows lost in a join.** A plain join of two grouped results leaves out what only one of them has, like the three products in §4. We tried such a
+warning on the saved practice answers in SQL: 158 questions, 8 runs, two models, 1,071 right and 193 silently wrong.
+
+| The warning comes up when | Right answers | Silently wrong |
+|---|---|---|
+| both sides are grouped (28 answers have such a join) | 12 | 1, wrong for another reason |
+| or a group is lost in a plain join with an ungrouped side | 15 | 3 |
+
+One of the three is wrong for exactly this reason, but through a left join, which this trial did not look at; the warning came up for other joins in that query. A wider trial by the
+reviewer that includes left joins came up for 86 right answers and 12 silently wrong ones. We found one clear case of the mistake among the 193. In a dialog the models join
+earlier results more often, so we count it again on the pilot's answers, with left joins and conditions over several tables, before deciding.
+
 **Asking back** when a step is unclear ("last year: calendar or fiscal?") is a different test, because someone has to answer. It comes after this one.
 
 ## 6. Decisions
 
-The user agreed to all four on 26 December 2026, and will write a few dialogs. They are written from three practice questions, so that they can be compared with the
+The user agreed to all four on 26 December 2026, and wrote three dialogs on 27 December. They are written from three practice questions, so that they could be compared with the
 sessions' versions of the same questions.
 
 1. **Start from the practice questions, with 40 dialogs?** Proposed: yes. No new closed questions are used up.
