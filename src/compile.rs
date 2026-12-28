@@ -8543,8 +8543,8 @@ impl<'a> Cx<'a> {
         // Not where each group is one row: `t = sum(orders.total)` per item is
         // the order's total again, for the next `group` to add up.
         let repeated: Vec<bool> = rel.ents.iter().map(Ent::repeats).collect();
-        for i in 0..rel.ents.len() {
-            if !repeated[i] || one_row {
+        for (i, repeats) in repeated.iter().enumerate() {
+            if !*repeats || one_row {
                 continue;
             }
             let pk = self
