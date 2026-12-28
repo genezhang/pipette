@@ -1816,8 +1816,13 @@ fn a_window_value_is_computed_in_a_derive_and_read_from_a_sub_query() {
         ["window_order"]
     );
     assert_eq!(
-        errors("orders | derive r = median(total) over (order id)"),
+        errors("orders | derive r = mode(total) over (order id)"),
         ["unknown_function"]
+    );
+    // An aggregate of a group, and SQL has it over no window.
+    assert_eq!(
+        errors("orders | derive r = median(total) over (order id)"),
+        ["wrong_arguments"]
     );
 }
 

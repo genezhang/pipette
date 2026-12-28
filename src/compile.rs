@@ -18,7 +18,7 @@ use crate::day::{
     DaySpan,
 };
 use crate::diag::{near, nearest, spelled_like, Diagnostic, Severity, Span};
-use crate::parser::{parse, AGGS};
+use crate::parser::{at_fraction, of_two, parse, AGGS};
 use crate::prove::{parse_time, Dec, Dom, Lit, VSet, Val};
 use crate::rerun::{self, Answer, Late, Pick};
 
@@ -581,6 +581,7 @@ fn compile_program(
         more_col: None,
         rounded_cols: HashSet::new(),
         summed_cols: HashSet::new(),
+        double_cols: HashSet::new(),
         loose_cols: HashSet::new(),
         loose_reads: 0,
         reversed_at: form.reversed_at,
@@ -1424,6 +1425,15 @@ fn ents_of(cols: &[Col], ids: &BTreeSet<u32>) -> Option<BTreeSet<usize>> {
     ids.iter().map(of).collect()
 }
 
+/// A per-row aggregate over the to-many rows of a to-one parent.
+#[derive(Clone)]
+struct ParentAgg {
+    /// The relationship to the parent.
+    up: String,
+    /// What it is, for the message.
+    what: String,
+}
+
 impl Ent {
     fn repeats(&self) -> bool {
         self.multiplied || self.spread
@@ -1914,6 +1924,9 @@ struct Cx<'a> {
     /// Columns a sum or average is part of: of floating-point numbers, their last
     /// digits depend on the order the rows were added up in.
     summed_cols: HashSet<u32>,
+    /// Columns made of a percentile or of an aggregate of two values, which the
+    /// server gives in double precision whatever it reads.
+    double_cols: HashSet<u32>,
     /// Columns made of a value whose type the compiler does not know, or whose
     /// collation calls different texts equal; and how many such values were read.
     loose_cols: HashSet<u32>,
@@ -1934,9 +1947,9 @@ struct Cx<'a> {
     real_sums: usize,
     /// Per-row aggregates over a to-one parent's to-many rows (`count(molecule.atom)`
     /// on a bond): span, and what it is.
-    parent_aggs: Vec<(Span, String)>,
+    parent_aggs: Vec<(Span, ParentAgg)>,
     /// Columns a `derive` made of one of those.
-    parent_agg_cols: HashMap<u32, String>,
+    parent_agg_cols: HashMap<u32, ParentAgg>,
     /// Columns holding an aggregate's value that can be null (`CExpr::agg_null`).
     agg_null_cols: HashSet<u32>,
     /// The left operands of `??` (and first arguments of a two-argument
@@ -3210,14 +3223,14 @@ fn sub_exprs(e: &Expr) -> Vec<&Expr> {
         ExprKind::InList { expr, list, .. } => std::iter::once(&**expr).chain(list).collect(),
         ExprKind::InLast { expr, duration } => vec![expr, duration],
         ExprKind::Call { args, .. } => args.iter().collect(),
-        ExprKind::Agg { arg, filter, .. } => {
+        ExprKind::Agg {
+            arg, with, filter, ..
+        } => {
             let mut v: Vec<&Expr> = Vec::new();
             if let Some(AggArg::Expr(x)) = arg {
                 v.push(x);
             }
-            if let Some(f) = filter {
-                v.push(f);
-            }
+            v.extend([with, filter].into_iter().flatten().map(|x| &**x));
             v
         }
         ExprKind::Window {
@@ -3343,6 +3356,77 @@ fn picks(aggregate: &str) -> bool {
     matches!(aggregate, "min" | "max" | "count" | "any")
 }
 
+/// Aggregates that calculate with numbers.
+fn of_numbers(aggregate: &str) -> bool {
+    matches!(
+        aggregate,
+        "sum"
+            | "avg"
+            | "stddev"
+            | "stddev_pop"
+            | "stddev_samp"
+            | "variance"
+            | "var_pop"
+            | "var_samp"
+    ) || at_fraction(aggregate)
+        || of_two(aggregate)
+}
+
+/// Whether an aggregate the server computes in double precision is part of `e`.
+fn in_double(e: &Expr) -> bool {
+    any_expr(e, &|x| match &x.kind {
+        ExprKind::Agg { func, .. } => func.name == "percentile" || of_two(&func.name),
+        ExprKind::Scalar(p) => p.stages.iter().any(|st| match &st.kind {
+            StageKind::Group { aggs: items, .. } | StageKind::Derive(items) => {
+                items.iter().any(|(_, e)| in_double(e))
+            }
+            _ => false,
+        }),
+        _ => false,
+    })
+}
+
+/// The type of an aggregate over values of type `arg`.
+fn aggregate_type(aggregate: &str, arg: Type) -> Type {
+    match aggregate {
+        "count" => Type::Int,
+        "bool_and" | "bool_or" => Type::Bool,
+        "sum" | "min" | "max" => arg,
+        f if of_numbers(f) => Type::Num,
+        _ => arg,
+    }
+}
+
+/// The SQL of an aggregate of `x` (and `second`: the other value of a pair, or a
+/// percentile's fraction) over the rows `filter` holds on.
+///
+/// `median` is half the lower middle value and half the upper one, which are the
+/// same for an odd count: exact for the types that are. `PERCENTILE_CONT` would
+/// give it in double precision, as it does the other percentiles.
+fn aggregate_sql(
+    f: &str,
+    distinct: bool,
+    x: &str,
+    second: Option<&str>,
+    filter: Option<&str>,
+) -> String {
+    let over = filter.map_or(String::new(), |c| format!(" FILTER (WHERE {c})"));
+    if f == "median" {
+        let middle = |dir: &str| {
+            format!("0.5 * PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY {x}{dir}){over}")
+        };
+        return format!("({} + {})", middle(""), middle(" DESC"));
+    }
+    if f == "percentile" {
+        let p = second.unwrap_or("0.5");
+        return format!("PERCENTILE_CONT({p}) WITHIN GROUP (ORDER BY {x}){over}");
+    }
+    let name = f.to_uppercase();
+    let distinct = if distinct { "DISTINCT " } else { "" };
+    let second = second.map_or(String::new(), |y| format!(", {y}"));
+    format!("{name}({distinct}{x}{second}){over}")
+}
+
 /// Does `e`, or any expression inside it (outside sub-pipelines), satisfy `f`?
 fn any_expr(e: &Expr, f: &dyn Fn(&Expr) -> bool) -> bool {
     f(e) || sub_exprs(e).into_iter().any(|x| any_expr(x, f))
@@ -3362,9 +3446,10 @@ fn value_exprs(e: &Expr) -> Vec<&Expr> {
         ) => vec![a, b],
         ExprKind::Call { args, .. } => args.iter().collect(),
         ExprKind::Agg {
+            func,
             arg: Some(AggArg::Expr(x)),
             ..
-        } => vec![x],
+        } if !of_two(&func.name) => vec![x],
         ExprKind::Window { func, .. } => vec![func],
         ExprKind::Case { arms, otherwise } => arms
             .iter()
@@ -4818,6 +4903,7 @@ impl<'a> Cx<'a> {
             for made in [
                 &mut self.rounded_cols,
                 &mut self.summed_cols,
+                &mut self.double_cols,
                 &mut self.loose_cols,
                 &mut self.real_cols,
             ] {
@@ -7853,6 +7939,23 @@ impl<'a> Cx<'a> {
         rel.sort = Some(out);
     }
 
+    /// `x`, the value of `e`, for an operation that has another meaning in double
+    /// precision, or none (`round(2.5)` is 2, `%` does not exist): as `numeric`,
+    /// with all its digits, where a percentile or a pair's aggregate is part of it.
+    fn exactly(&self, rel: &Rel, e: &Expr, mut x: CExpr) -> CExpr {
+        let mut reads = in_double(e);
+        paths_mut(&mut e.clone(), &mut |p| {
+            reads |= find(&rel.cols, p)
+                .first()
+                .is_some_and(|c| self.double_cols.contains(&c.id));
+        });
+        if reads && x.ty == Type::Num {
+            x.sql = format!("CAST(CAST({} AS text) AS numeric)", x.sql);
+            x.prec = 7;
+        }
+        x
+    }
+
     /// Whether a sum or average is part of `e`'s value, which reads the columns `read`.
     fn sums(&self, e: &Expr, read: &[u32]) -> bool {
         read.iter().any(|id| self.summed_cols.contains(id))
@@ -7932,6 +8035,9 @@ impl<'a> Cx<'a> {
         }
         if self.sums(e, self.read_since(mark.reads)) {
             self.summed_cols.insert(id);
+        }
+        if in_double(e) || self.read_one_of(mark, &self.double_cols) {
+            self.double_cols.insert(id);
         }
         if self.adds_real(mark) {
             self.real_cols.insert(id);
@@ -8926,7 +9032,7 @@ impl<'a> Cx<'a> {
         hops: &[Relationship],
         rows: &Block,
         arg: &Expr,
-        value: &str,
+        (value, second): (&str, Option<&str>),
     ) {
         if self.depth > 0 {
             return;
@@ -8952,6 +9058,11 @@ impl<'a> Cx<'a> {
             .collect();
         items.push(format!("{} AS f", link.sql));
         items.push(format!("{value} AS v"));
+        let mut other = second;
+        if let (true, Some(y)) = (of_two(f), second) {
+            items.push(format!("{y} AS v2"));
+            other = Some("v2");
+        }
         let part = g
             .iter()
             .map(String::as_str)
@@ -8963,16 +9074,22 @@ impl<'a> Cx<'a> {
         } else {
             format!(" GROUP BY {}", g.join(", "))
         };
-        let by_parent = if f == "sum" {
-            "SUM(v * w)".to_string()
+        let by_parent = match f {
+            "sum" => "SUM(v * w)".to_string(),
+            "avg" => "SUM(v * w) / NULLIF(SUM(w) FILTER (WHERE v IS NOT NULL), 0)".to_string(),
+            // One row of each parent, whose rows all hold the same values.
+            _ => aggregate_sql(f, false, "v", other, Some("one = 1")),
+        };
+        let by_row = aggregate_sql(f, false, "v", other, None);
+        let one = if matches!(f, "sum" | "avg") {
+            String::new()
         } else {
-            "SUM(v * w) / NULLIF(SUM(w) FILTER (WHERE v IS NOT NULL), 0)".to_string()
+            format!(", ROW_NUMBER() OVER (PARTITION BY {part}) AS one")
         };
         let sql = format!(
-            "SELECT COUNT(*) AS k FROM (SELECT CAST({}(v) AS double precision) AS r, CAST({by_parent} AS double precision) AS p \
-             FROM (SELECT q.*, 1.0 / COUNT(*) OVER (PARTITION BY {part}) AS w FROM ({}) q) q2{group_by} \
+            "SELECT COUNT(*) AS k FROM (SELECT CAST({by_row} AS double precision) AS r, CAST({by_parent} AS double precision) AS p \
+             FROM (SELECT q.*, 1.0 / COUNT(*) OVER (PARTITION BY {part}) AS w{one} FROM ({}) q) q2{group_by} \
              HAVING COUNT(DISTINCT f) > 1) x WHERE abs(r - p) > 1e-9 * greatest(1, abs(p))",
-            f.to_uppercase(),
             rows.render(&items.join(", "), " ")
         );
         let text = self.src.get(e.span.0..e.span.1).unwrap_or(f).to_string();
@@ -8987,9 +9104,14 @@ impl<'a> Cx<'a> {
                         .eq(first.pairs.iter().map(|(a, b)| (a, b)))
             })
             .map(|r| r.name.clone());
+        let of = match f {
+            "percentile" => "<column>, <fraction>",
+            _ if of_two(f) => "<column>, <column>",
+            _ => "<column>",
+        };
         let at_parent = match (&back, hops.len()) {
             (Some(b), 1) => format!(
-                "to count each '{parent}' row once, aggregate over {parent}: `{parent} | filter has({b} | filter ...) | group ... : {f}(<column>)`"
+                "to count each '{parent}' row once, aggregate over {parent}: `{parent} | filter has({b} | filter ...) | group ... : {f}({of})`"
             ),
             _ => format!("to count each '{parent}' row once, aggregate over {parent}, testing its '{child}' rows with `has(...)`"),
         };
@@ -10414,7 +10536,7 @@ impl<'a> Cx<'a> {
     /// average has no meaning. A column is one when it is part of its table's
     /// key or of a relationship, or is named `id` or `..._id`.
     fn aggregate_of_id(&mut self, f: &str, e: &Expr, base: Option<(String, String)>) {
-        if !matches!(f, "sum" | "avg") {
+        if !matches!(f, "sum" | "avg") && !at_fraction(f) && !of_two(f) {
             return;
         }
         let Some((table, col)) = base else { return };
@@ -10423,6 +10545,10 @@ impl<'a> Cx<'a> {
         };
         let lower = col.to_lowercase();
         let named = lower == "id" || lower.ends_with("_id");
+        // A `year` may be part of a key, and a trend over years has a meaning.
+        if !named && !matches!(f, "sum" | "avg") {
+            return;
+        }
         let in_key = t.primary_key.contains(&col);
         let in_link = self
             .cat
@@ -10437,9 +10563,15 @@ impl<'a> Cx<'a> {
                 "aggregate_of_id",
                 e.span,
                 format!(
-                    "`{text}` takes the {} of identifiers: '{col}' {} '{table}', a label with no quantity to add",
-                    if f == "sum" { "sum" } else { "average" },
-                    if in_key { "is the key of" } else { "identifies rows for" }
+                    "`{text}` takes the {} of identifiers: '{col}' {} '{table}', a label with no quantity to {}",
+                    match f {
+                        "avg" => "average",
+                        "corr" => "correlation",
+                        _ if of_two(f) => "regression",
+                        _ => f,
+                    },
+                    if in_key { "is the key of" } else { "identifies rows for" },
+                    if matches!(f, "sum" | "avg") { "add" } else { "measure" }
                 ),
             )
             .fix_strings(vec![
@@ -11517,6 +11649,11 @@ impl<'a> Cx<'a> {
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                         self.scalar_use(&a, l.span);
                         self.scalar_use(&b, r.span);
+                        let (a, b) = if *op == BinOp::Mod {
+                            (self.exactly(rel, l, a), self.exactly(rel, r, b))
+                        } else {
+                            (a, b)
+                        };
                         let additive = matches!(op, BinOp::Add | BinOp::Sub);
                         let ty = match (a.ty, b.ty) {
                             (Type::Unknown, _) | (_, Type::Unknown) => Type::Unknown,
@@ -11828,6 +11965,7 @@ impl<'a> Cx<'a> {
                 func,
                 distinct,
                 arg,
+                with,
                 filter,
                 nulls_skip,
             } => {
@@ -11838,7 +11976,7 @@ impl<'a> Cx<'a> {
                     e,
                     func,
                     *distinct,
-                    arg.as_ref(),
+                    (arg.as_ref(), with.as_deref()),
                     filter.as_deref(),
                     *nulls_skip,
                     ctx,
@@ -13052,6 +13190,9 @@ impl<'a> Cx<'a> {
             if !matches!(target, Some((_, Type::Text))) {
                 self.scalar_use(&x, args[0].span);
             }
+            if matches!(target, Some((_, Type::Int))) {
+                x = self.exactly(rel, &args[0], x);
+            }
             // A number field cast to int: a whole number (3, 3.0, 1e2) converts, and
             // a fraction fails loudly, as `cast(x ->> 'k' as int)` would; it is not
             // rounded as a numeric cast to int is.
@@ -13228,6 +13369,13 @@ impl<'a> Cx<'a> {
                 )
             };
             return CExpr::new(sql, 7, ty).with_parts(&[&a, &b]);
+        }
+        if let ("round", [x]) = (name.name.as_str(), args) {
+            let v = self.expr(rel, x, ctx);
+            if v.ty == Type::Num {
+                let v = self.exactly(rel, x, v);
+                return CExpr::new(format!("round({})", v.sql), 7, Type::Num).with_parts(&[&v]);
+            }
         }
         if let ("round" | "trunc", [x, n]) = (name.name.as_str(), args) {
             // PostgreSQL rounds to a number of places only for numeric:
@@ -13656,7 +13804,20 @@ impl<'a> Cx<'a> {
                 arg,
                 filter,
                 nulls_skip,
+                ..
             } => {
+                if of_two(&f.name) || at_fraction(&f.name) {
+                    self.err(
+                        Diagnostic::error(
+                            "wrong_arguments",
+                            func.span,
+                            format!("{} is not computed over a window", f.name),
+                        )
+                        .fixes(&["compute it in a `group`, or for each row with `scalar(<table> as t | filter <its rows> | group : v = ...)`"]),
+                    );
+                    self.window_ok = true;
+                    return CExpr::unknown();
+                }
                 if *distinct || matches!(arg, Some(AggArg::Pipeline(_))) {
                     self.err(Diagnostic::error(
                         "wrong_arguments",
@@ -13684,19 +13845,7 @@ impl<'a> Cx<'a> {
                 }
                 if let Some(a) = &a {
                     let fname = f.name.as_str();
-                    if matches!(
-                        fname,
-                        "sum"
-                            | "avg"
-                            | "stddev"
-                            | "stddev_pop"
-                            | "stddev_samp"
-                            | "variance"
-                            | "var_pop"
-                            | "var_samp"
-                    ) && !a.ty.is_numeric()
-                        && a.ty != Type::Unknown
-                    {
+                    if of_numbers(fname) && !a.ty.is_numeric() && a.ty != Type::Unknown {
                         self.err(
                             Diagnostic::error(
                                 "type_mismatch",
@@ -13748,31 +13897,14 @@ impl<'a> Cx<'a> {
                         }
                     }
                 }
-                let ty = match f.name.as_str() {
-                    "count" => Type::Int,
-                    "avg" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop"
-                    | "var_samp" => Type::Num,
-                    "bool_and" | "bool_or" => Type::Bool,
-                    _ => a.as_ref().map_or(Type::Unknown, |a| a.ty),
-                };
+                let ty = aggregate_type(&f.name, a.as_ref().map_or(Type::Unknown, |a| a.ty));
                 let head = match &a {
                     Some(a) => format!("{}({})", f.name.to_uppercase(), a.sql),
                     None => "COUNT(*)".to_string(),
                 };
                 let ranges = a.as_ref().map(|a| a.ranges.clone()).unwrap_or_default();
                 // The fan-out rule covers window aggregates too.
-                if matches!(
-                    f.name.as_str(),
-                    "count"
-                        | "sum"
-                        | "avg"
-                        | "stddev"
-                        | "stddev_pop"
-                        | "stddev_samp"
-                        | "variance"
-                        | "var_pop"
-                        | "var_samp"
-                ) {
+                if f.name == "count" || of_numbers(&f.name) {
                     let hit = if ranges.is_empty() {
                         rel.had_to_many
                     } else {
@@ -14019,25 +14151,13 @@ impl<'a> Cx<'a> {
         e: &Expr,
         func: &Ident,
         distinct: bool,
-        arg: Option<&AggArg>,
+        (arg, with): (Option<&AggArg>, Option<&Expr>),
         filter: Option<&Expr>,
         nulls_skip: bool,
         ctx: &mut Ctx,
     ) -> CExpr {
         let f = func.name.as_str();
-        let dup_sensitive = !distinct
-            && matches!(
-                f,
-                "count"
-                    | "sum"
-                    | "avg"
-                    | "stddev"
-                    | "stddev_pop"
-                    | "stddev_samp"
-                    | "variance"
-                    | "var_pop"
-                    | "var_samp"
-            );
+        let dup_sensitive = !distinct && (f == "count" || of_numbers(f));
         let in_group = ctx.group_cols.is_some() && !ctx.in_agg;
 
         // What does the argument name?
@@ -14095,12 +14215,16 @@ impl<'a> Cx<'a> {
         }
         // `avg(products.buyprice ?? 0)`: an expression whose columns all come
         // from one to-one parent reads it once per row, as a bare path does.
+        // Of a pair, both values are the parent's or neither counts as such.
+        let pair = with.filter(|_| of_two(f));
+        if pair.is_some() {
+            parent = None;
+        }
         if let (true, None, Some(x)) = (in_group, &parent, plain) {
-            if !matches!(x.kind, ExprKind::Path(_)) {
+            if pair.is_some() || !matches!(x.kind, ExprKind::Path(_)) {
                 let mut found: Vec<(usize, Vec<Relationship>)> = Vec::new();
                 let mut other = false;
-                let mut probe = x.clone();
-                paths_mut(&mut probe, &mut |p| {
+                let mut read = |p: &mut Vec<Ident>| {
                     if !matches!(self.lookup(rel, p), Found::None)
                         || !matches!(self.row_of_many(rel, p), Row::Own)
                     {
@@ -14126,7 +14250,10 @@ impl<'a> Cx<'a> {
                         }
                         _ => other = true,
                     }
-                });
+                };
+                for x in std::iter::once(x).chain(pair) {
+                    paths_mut(&mut x.clone(), &mut read);
+                }
                 if !other {
                     parent = found.into_iter().next();
                 }
@@ -14219,14 +14346,13 @@ impl<'a> Cx<'a> {
                 }
             }
         }
-        let upper = f.to_uppercase();
-        let result_ty = |arg_ty: Type| match f {
-            "count" => Type::Int,
-            "avg" | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop"
-            | "var_samp" => Type::Num,
-            "bool_and" | "bool_or" => Type::Bool,
-            _ => arg_ty,
-        };
+        let result_ty = |arg_ty: Type| aggregate_type(f, arg_ty);
+        // The fraction of a percentile.
+        let fraction = with.and_then(|x| match &x.kind {
+            ExprKind::Num(n) => Some(n.clone()),
+            ExprKind::Int(n) => Some(n.to_string()),
+            _ => None,
+        });
 
         // 1. count(<entity in scope>) inside a group: rows of that entity.
         if let Some(i) = entity {
@@ -14319,6 +14445,19 @@ impl<'a> Cx<'a> {
         }
 
         // 2. An aggregate over related rows: evaluated per row of this relation.
+        if of_two(f) && (rel_path.is_some() || pipe.is_some()) {
+            self.err(
+                Diagnostic::error(
+                    "wrong_arguments",
+                    e.span,
+                    format!("{f} reads two values of each row of a group, not of related rows"),
+                )
+                .fix_strings(vec![format!(
+                    "`join` the relationship and `group`, or `scalar(<table> | filter <its row> | group : r = {f}(x, y))`"
+                )]),
+            );
+            return CExpr::unknown();
+        }
         if rel_path.is_some() || pipe.is_some() {
             // Among a group's aggregates it is one value per group only when each
             // group is one row: the keys hold a key of the rows, and the columns
@@ -14340,10 +14479,13 @@ impl<'a> Cx<'a> {
                     let up = &hops[0].to;
                     self.parent_aggs.push((
                         e.span,
-                        format!(
-                            "a per-row aggregate over `{}` (the {down} rows of each row's {up}), which is the same on every row of one {up}, so each {up}'s {down} rows are counted once for every such row",
-                            path.join(".")
-                        ),
+                        ParentAgg {
+                            up: hops[0].name.clone(),
+                            what: format!(
+                                "a per-row aggregate over `{}` (the {down} rows of each row's {up}), which is the same on every row of one {up}, so each {up}'s {down} rows are counted once for every such row",
+                                path.join(".")
+                            ),
+                        },
                     ));
                 }
             }
@@ -14483,30 +14625,14 @@ impl<'a> Cx<'a> {
                     {
                         self.fanout(e.span, "the path repeats the rows this column comes from", vec!["aggregate over a path that ends at the column's own table".into()]);
                     }
-                    if matches!(
-                        f,
-                        "sum"
-                            | "avg"
-                            | "stddev"
-                            | "stddev_pop"
-                            | "stddev_samp"
-                            | "variance"
-                            | "var_pop"
-                            | "var_samp"
-                    ) && !c.ty.is_numeric()
-                        && c.ty != Type::Unknown
-                    {
+                    if of_numbers(f) && !c.ty.is_numeric() && c.ty != Type::Unknown {
                         self.err(Diagnostic::error(
                             "type_mismatch",
                             e.span,
                             format!("{f} needs a number, not {}", c.ty.name()),
                         ));
                     }
-                    format!(
-                        "{upper}({}{})",
-                        if distinct { "DISTINCT " } else { "" },
-                        c.sql
-                    )
+                    aggregate_sql(f, distinct, &c.sql, fraction.as_deref(), None)
                 }
                 (None, "count") if !distinct => "COUNT(*)".to_string(),
                 _ => {
@@ -14681,6 +14807,9 @@ impl<'a> Cx<'a> {
         let saved_rejects = std::mem::replace(&mut self.filter_rejects, dropped);
         let n0 = ctx.sites.len();
         let a = plain.map(|x| self.expr(rel, x, ctx));
+        // The other value of a pair is read and checked as the first one is.
+        let second = with.filter(|_| of_two(f));
+        let b = second.map(|x| self.expr(rel, x, ctx));
         let n1 = ctx.sites.len();
         ctx.ack = saved_ack;
         self.filter_rejects = saved_rejects;
@@ -14719,10 +14848,13 @@ impl<'a> Cx<'a> {
             return CExpr::unknown();
         }
         if let Some(a) = &a {
-            let base = a.base.clone().or_else(|| {
-                let (ent, name) = a.origin.as_ref()?;
-                Some((rel.ents.get(*ent)?.table.clone(), name.clone()))
-            });
+            let base_of = |a: &CExpr| {
+                a.base.clone().or_else(|| {
+                    let (ent, name) = a.origin.as_ref()?;
+                    Some((rel.ents.get(*ent)?.table.clone(), name.clone()))
+                })
+            };
+            let base = base_of(a);
             if matches!(f, "min" | "max")
                 && a.ty == Type::Text
                 && a.values.is_none()
@@ -14734,22 +14866,32 @@ impl<'a> Cx<'a> {
                 self.text_extreme(f, e, &rows, &keys, &a.sql);
             }
             self.aggregate_of_id(f, e, base);
-            if let (Some((ent, hops)), "sum" | "avg", false, Some(x)) =
-                (&parent, f, distinct, plain)
-            {
+            if let Some(b) = &b {
+                self.aggregate_of_id(f, e, base_of(b));
+            }
+            let weighs = matches!(f, "sum" | "avg") || at_fraction(f) || of_two(f);
+            if let (Some((ent, hops)), true, false, Some(x)) = (&parent, weighs, distinct, plain) {
                 let mut rows = rel.block.clone();
                 rows.wheres.extend(cond.as_ref().map(|c| paren(c, 1)));
-                self.parent_over_children(rel, e, f, *ent, hops, &rows, x, &a.sql);
+                let other = b.as_ref().map(|b| &*b.sql);
+                let second = other.or(fraction.as_deref());
+                self.parent_over_children(rel, e, f, *ent, hops, &rows, x, (&a.sql, second));
             }
             // `derive n = count(molecule.atom) | group : s = sum(n)`.
-            if let (Some(id), "sum" | "avg") = (a.col, f) {
-                if let Some(what) = self.parent_agg_cols.get(&id).cloned() {
+            let of_parent = |v: &CExpr| self.parent_agg_cols.get(&v.col?).cloned();
+            if let (true, Some(ParentAgg { up, what })) = (weighs, of_parent(a)) {
+                // Of a pair, both are values of the same parent.
+                let same = |b: &CExpr| of_parent(b).is_some_and(|b| b.up == up);
+                if b.as_ref().is_none_or(same) {
                     let text = self.src.get(e.span.0..e.span.1).unwrap_or(f).to_string();
                     self.err(
                         Diagnostic::error(
                             "parent_aggregate_summed",
                             e.span,
-                            format!("`{text}` adds up {what}"),
+                            format!(
+                                "`{text}` {} {what}",
+                                if matches!(f, "sum" | "avg") { "adds up" } else { "reads" }
+                            ),
                         )
                         .fix_strings(vec![
                             "aggregate over the parent rows themselves, each once: start from the parent table and test these rows with `has(...)`".to_string(),
@@ -14758,19 +14900,9 @@ impl<'a> Cx<'a> {
                     );
                 }
             }
-            if matches!(
-                f,
-                "sum"
-                    | "avg"
-                    | "stddev"
-                    | "stddev_pop"
-                    | "stddev_samp"
-                    | "variance"
-                    | "var_pop"
-                    | "var_samp"
-            ) && !a.ty.is_numeric()
-                && a.ty != Type::Unknown
-            {
+        }
+        for a in a.iter().chain(&b) {
+            if of_numbers(f) && !a.ty.is_numeric() && a.ty != Type::Unknown {
                 self.err(
                     Diagnostic::error(
                         "type_mismatch",
@@ -14808,10 +14940,16 @@ impl<'a> Cx<'a> {
                         sql: a.sql.clone(),
                         col: a.col,
                         effect: format!("are skipped by {f}"),
-                        fixes: vec![
-                            format!("`{f}(x) nulls: skip` says skipping is intended"),
-                            format!("`{f}(x ?? <default>)` counts them with a value"),
-                        ],
+                        fixes: if b.is_some() {
+                            vec![format!("`{f}(x, y) nulls: skip` says that rows without both values are left out as intended")]
+                        } else if let Some(p) = &fraction {
+                            vec![format!("`{f}(x, {p}) nulls: skip` says skipping is intended")]
+                        } else {
+                            vec![
+                                format!("`{f}(x) nulls: skip` says skipping is intended"),
+                                format!("`{f}(x ?? <default>)` counts them with a value"),
+                            ]
+                        },
                         observe: None,
                         case_else: None,
                         data: false,
@@ -14824,18 +14962,28 @@ impl<'a> Cx<'a> {
             }
         }
         if dup_sensitive {
-            let hit: Vec<String> = match &a {
-                Some(a) if !a.ranges.is_empty() => a
-                    .ranges
-                    .iter()
-                    .filter_map(|i| rel.ents.get(*i))
-                    .filter(|en| en.multiplied)
-                    .map(|en| en.qual.clone())
-                    .collect(),
-                _ if rel.had_to_many => vec![String::new()],
-                _ => Vec::new(),
+            let mut hit: Vec<String> = Vec::new();
+            // Each value of a pair on its own: one that is not repeated says
+            // nothing about the other.
+            for v in [Some(&a), b.as_ref().map(|_| &b)].into_iter().flatten() {
+                match v {
+                    Some(v) if !v.ranges.is_empty() => hit.extend(
+                        v.ranges
+                            .iter()
+                            .filter_map(|i| rel.ents.get(*i))
+                            .filter(|en| en.multiplied)
+                            .map(|en| en.qual.clone()),
+                    ),
+                    _ if rel.had_to_many => hit.push(String::new()),
+                    _ => {}
+                }
+            }
+            let spread = || {
+                plain
+                    .into_iter()
+                    .chain(second)
+                    .find_map(|x| self.spread_value(rel, x, &HashSet::new()))
             };
-            let spread = || plain.and_then(|x| self.spread_value(rel, x, &HashSet::new()));
             if let Some(q) = hit.first().cloned().or_else(spread) {
                 if q.is_empty() {
                     let ents: Vec<String> = rel
@@ -14860,17 +15008,17 @@ impl<'a> Cx<'a> {
                 }
             }
         }
-        let mut sql = match &a {
-            None => "COUNT(*)".to_string(),
-            Some(a) => format!(
-                "{upper}({}{})",
-                if distinct { "DISTINCT " } else { "" },
-                a.sql
+        let keeps = cond.as_ref().map(|c| c.sql.as_str());
+        let sql = match &a {
+            None => format!(
+                "COUNT(*){}",
+                keeps.map_or(String::new(), |c| format!(" FILTER (WHERE {c})"))
             ),
+            Some(a) => {
+                let other = b.as_ref().map(|b| &*b.sql).or(fraction.as_deref());
+                aggregate_sql(f, distinct, &a.sql, other, keeps)
+            }
         };
-        if let Some(c) = &cond {
-            sql.push_str(&format!(" FILTER (WHERE {})", c.sql));
-        }
         let mut out = CExpr::new(
             sql,
             7,
@@ -14878,18 +15026,22 @@ impl<'a> Cx<'a> {
         );
         out.has_agg = true;
         if let Some(a) = &a {
-            let real = self.single(rel, a);
+            let real = self.single(rel, a) || b.as_ref().is_some_and(|b| self.single(rel, b));
             self.real_agg |= real;
-            self.real_sums += usize::from(real && !picks(f));
+            // The new values are calculated in double precision, from `real` ones too.
+            let adds = !picks(f) && !at_fraction(f) && !of_two(f);
+            self.real_sums += usize::from(real && adds);
             if matches!(f, "min" | "max") {
                 out.span = a.span;
             }
         }
-        // A sample standard deviation or variance is null for a group of one row.
+        // A sample standard deviation or variance is null for a group of one row, a
+        // correlation where one of the values is the same on every row.
         if f != "count"
             && (ctx.no_keys
                 || cond.is_some()
                 || matches!(f, "stddev" | "stddev_samp" | "variance" | "var_samp")
+                || b.is_some()
                 || a.as_ref().is_some_and(|a| a.nullable))
         {
             out.nullable = true;

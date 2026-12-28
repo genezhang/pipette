@@ -207,6 +207,17 @@ and the agent might show just that to the person. Details: `docs/design/coverage
 | has a code block | the last one is the new query: run it with all checks. A good answer becomes the answer. If it is refused, the model may mend it once; if that is refused too, or the second reply has no query, the first answer stands and the correction failed |
 | anything else | the first answer stands, and the check did not finish |
 
+**If the new query returns another number of columns** than the first answer, ask once more before it replaces it: it may only look
+something up. The words of the test:
+
+> This program returns 6 columns (subscription_id, customer_id, status, ...). The answer it would replace returns 1 column (last_export).
+>
+> The program you send becomes the answer to the question. If this one is that answer, send it again. If it only looks something up, send
+> the whole corrected program instead, or end with the single line NO CHANGE to keep the first answer.
+
+Handle this reply by the same table; what it sends is not asked about again. (Four cases, all from Pipette programs: two right answers were kept that a
+lookup had replaced, and the one real correction stood. A lookup with as many columns as the answer, seen once in SQL, still gets through.)
+
 A new query does not replace the first answer if it returns no rows, or one row of nulls, where the first had more; nor if it is
 a `fork`, or `readings` that differ or did not all run. Then too the correction failed.
 
@@ -513,8 +524,15 @@ before). A to-many path is not a value (`to_many_path`): aggregate it or
 test it with `has(...)`. Among a `group`'s aggregates, `join` the relationship first.
 
 Aggregates are `count sum avg min max bool_and bool_or stddev stddev_pop stddev_samp variance
-var_pop var_samp`, with `distinct`, a condition
-(`sum(total) where status = 'shipped'`) and `nulls: skip`. In `name = <expression>`
+var_pop var_samp`, `median(x)` and `percentile(x, 0.9)` (P90, interpolated: SQL's `percentile_cont`, whose own form is
+read too), and those of two values of each row: `corr(x, y)`, `covar_pop`, `covar_samp`, and
+`regr_slope(y, x)`, `regr_intercept(y, x)`, `regr_r2(y, x)` with the value explained first, as in SQL. The
+last two groups take no `distinct` and are not computed over a window, and those of two values only range over a group's
+rows. A `median` of exact numbers is exact. The server computes `percentile` and the pairs in double precision, so a P90 of
+exactly 0.1 may come out as 0.0999999999999943: compare it with a rounded value (`round(p, 6) >= 0.1`). `take` looks for such
+near-ties itself. All take a condition
+(`sum(total) where status = 'shipped'`) and `nulls: skip` (for two values: a row without both is left out), and
+the others `distinct`. In `name = <expression>`
 (a `derive`, a group's aggregates) the condition runs to the end of its `and`/`or`
 chain, so combine two aggregates as `(count() where a and b) / count()`. In a `filter`
 it is a single condition; parenthesize a compound (`where (a and b)`), since a bare
