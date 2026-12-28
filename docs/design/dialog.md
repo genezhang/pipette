@@ -1,7 +1,7 @@
 # Dialogs: a question built from simple steps
 
-Status: approved 26 December 2026 (§6), changed on 27 December with the user's agreement, after they had written three dialogs (§4, "What a person did"). The pilot has run in SQL (result in §4), not yet in Pipette.
-Nothing here is built.
+Status: approved 26 December 2026 (§6), changed on 27 December with the user's agreement, after they had written three dialogs (§4, "What a person did"). The pilot has run in SQL, also with a second look after
+every step (results in §4), not yet in Pipette. Nothing here is built.
 
 People do not ask for a complicated result in one breath. They ask something simple, look at the answer, and add the next piece. Our
 tests so far give the model the finished question: about 90 words, with every condition at once. This note plans a test in which
@@ -169,8 +169,39 @@ the project, asked to judge from the queries and rows alone; they were not as cl
 
 - **SQL gives no reason to build the change note:** none of its mistakes is of the first four kinds, and the rule asks for at least 8. The rule counts either language, so it stays open until Pipette has run. The user's dialog is a reason to
   test with more dialogs written by people.
-- **The first step matters most.** What helps there is what helps a single question: definitions and the second look (`coverage_step.md`). Whether a second look after each step stops an early mistake from spreading is the next thing to try.
+- **The first step matters most.** What helps there is what helps a single question: definitions and the second look (`coverage_step.md`). Whether a second look after each step stops an early mistake from spreading was tried next (below).
 - **The prompt should let the model say what it assumed,** before a test asks whether it does.
+
+### A second look after every step, SQL, 28 December 2026
+
+**Question.** Does the second look of `coverage_step.md`, after every step instead of once, stop an early mistake from spreading? The rule was fixed before the run: over two runs together at least a third fewer wrong steps; at least 4
+dialogs with fewer wrong steps and at most 1 with more; at most 3 right answers turned wrong.
+
+**Setup.** The same 40 dialogs, model, compiler, catalog and database, with the model's own history. The version without a look is the run above and a second one like it. The version with a look starts from the same answers and asks for new
+ones only after it has changed a query. Every answer that the scorer did not call right went to two readers, once, shuffled and without its version. They disagreed on whether it is wrong for 6 of 129, and those count as wrong.
+These readers also judged what the scorer had called another form, so run 1 has 24 wrong steps here and 21 above.
+
+| Over both runs | Without | With a look after every step |
+|---|---|---|
+| Wrong steps, of 288 | 47 (24 and 23) | 33 (17 and 16) |
+| Wrong first steps, of 80 | 12 | 8 |
+| Wrong final answers, of 80 | 10 | 8 |
+| Dialogs with fewer / more wrong steps | | 6 / 2 |
+
+**The rule is not met.** 47 to 33 is 30% fewer, and a third was asked for; 2 dialogs got worse, and 1 was allowed. The third condition holds: the look put 10 answers right and spoiled 1. With either reader's verdicts alone it also misses, by one answer
+(47 to 32, 43 to 29). Over the 8 dialogs that changed the difference can be chance (sign test p = 0.29). So this is a hint that the look helps in a dialog as it does for a single question, and no proof.
+
+- **What it costs:** about 70 seconds a step on top of 25, and about four times the output.
+- **What it spoiled:** "nothing booked counts as zero". The query had every account in every month; the look took that for a mistake and kept only the months with bookings. The two later steps built on it.
+- **What it never notices:** 16 of the 33 mistakes left are in two dialogs about "our goods", where the model lists services too. That "goods" is a value of the product's type stands only in the table of columns. The look lists the
+  conditions of the question and does not see this word as one.
+
+  Single questions show the same. 13 of the 158 practice questions need this condition. With thinking on, Qwen4 left it out in 8 to 11 of them in each of eight saved runs, in SQL and in Pipette, and 3 to 7 of these answers were silently wrong; the others happened to be right without it.
+  Sonnet never left it out.
+- **The user's three dialogs,** read by hand: the services without a cost no longer come first. The two lost conditions stay lost, and "total invoiced" is still misread.
+
+**What follows.** The look stays where it was tested: once, on a finished question. The next idea is aimed at the word the model passes over: the catalog knows which values a column has and what they are called, so a check can say "the question speaks of goods, `type` has
+a value of that name, and the query does not use it". It would first be tried on the saved answers, to see how often it speaks up for nothing.
 
 ## 5. What Pipette may need
 
