@@ -11,7 +11,7 @@ import pg_scratch, review_run as V, run_eval as R, score  # noqa: E402
 
 TEXT = open(os.path.join(HERE, "..", "prompts", "other_columns.md")).read()
 N, P = "/mnt/cargo-sd/pipette-bird/newq/practice/", "/mnt/cargo-sd/pipette-bird/pilot/"
-load = lambda p, arm=None: {r["id"]: r for r in map(json.loads, open(p, encoding="utf-8")) if arm in (None, r["arm"])}
+load = lambda p, arm=None: {r["id"]: r for r in map(json.loads, open(p, encoding="utf-8")) if arm in (None, r.get("arm"))}
 
 
 def columns(c):
