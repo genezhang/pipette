@@ -130,7 +130,7 @@ Two to three minutes and 3,000 to 4,000 tokens an answer on Qwen4-35B, three to 
 |---|---|---|
 | **V1, done** | the list against a plain "is the query right?", after the same first answers, practice questions, two runs | fixed before the run in `new_questions.md`, on the branch `eval/new-questions`: the list stays if it leaves significantly fewer silent errors; the plain look replaces it if it mends at least as many and breaks no more right answers; otherwise undecided, and the list stays |
 | **V2, done** | Pipette programs: the saved answers with definitions (`q4t_p1_r1` and `q4t_p1_r2`, 158 practice questions each), run again with today's compiler, repaired where it refuses them, then the review with the rules of §4 and the text that wins V1. After V1 | the review alone mends at least 13 of 316 answers (4%), breaks at most 3 (1%), and more questions get better than worse (sign test per question over both runs, p < 0.05). In SQL the step alone mended 14 and broke 1: 10 questions better, 1 worse. Settings and scorer: `eval/newq/V2.md` and `v2_test.py`, on the branch `eval/v2-review` |
-| **C1b, done** | the plain text in SQL on the closed questions, after C1's saved first answers | fixed before the run in `new_questions.md`: fewer silent errors than without steps, and against the list at most 2% of the answers more silently wrong and at most 2% fewer right |
+| **C1b, done** | the plain text in SQL on the closed questions, after the saved first answers of C1 (the closed test of §1) | fixed before the run in `new_questions.md`, on the branch `eval/new-questions`: fewer silent errors than without steps (sign test, p < 0.05) and no fewer right answers; against the list at most 2% of the answers more silently wrong and at most 2% fewer right. If it passes, SQL gets the plain text |
 | **V3** | an agent that calls Pipette as a tool, with the text of §5 | to be written with that text |
 
 **V1: the plain look won, by the rule fixed beforehand.** 158 practice questions, SQL, two runs, the same first answers:
@@ -142,7 +142,8 @@ Two to three minutes and 3,000 to 4,000 tokens an answer on Qwen4-35B, three to 
 | Mended / broken | – | 17 / 1 | 21 / 0 |
 | Time and tokens a review | – | 120 s, 3,168 | 70 s, 1,755 |
 
-It is at least as good, not proven better: 9 questions had fewer silent errors with the plain look, 5 with the list (p = 0.42). So the list is not needed for a gain of this size. Which part of
+It is at least as good, not proven better: 9 questions had fewer silent errors with the plain look, 5 with the list (p = 0.42). So on these questions the list was not needed. V1 did not switch SQL,
+because the plain text had no closed test yet; C1b below is that test. Which part of
 the second look helps was not tested. The text (for Pipette, "program" for "query" and a `pipette` block):
 
 > Your query runs. Before its answer is used, check it again.
@@ -180,11 +181,14 @@ out.
 | Time and tokens a reply | – | 155 s, 4,036 | 135 s, 3,204 |
 
 - Against no step, 34 questions have fewer silent errors and 2 have more (p < 0.0001). So a second look works on closed questions in either wording.
+- **The checks were run again, with the model's repairs.** They left 124 silent errors this time and 127 in the list's run, so the plain look started 3 ahead, more than the one answer it passed by. After the checks it left 27 fewer, the
+  list 40 fewer.
 - Against the list, 6 questions have fewer silent errors and 16 have more (p = 0.053). In V1 it was the other way round. Over both sets it is 152 against 147 of 900.
+- 2 questions are wrong with the plain look and right in every version of C1. Their references were not rechecked; that could move the count by a few answers.
 
 **What follows**
 
-- **SQL keeps the list,** although the rule allowed the plain text to replace it. The user decided this on 27 December 2026: the limit was met by one answer, the list left fewer silent errors on the closed questions, and the plain text
+- **SQL keeps the list,** against the rule, which said to switch if the plain text passed. The user decided this on 27 December 2026, after seeing the result: the limit was met by one answer, the list left fewer silent errors on the closed questions, and the plain text
   saves only 20 seconds a reply there.
 - For Pipette programs only the plain text has been tested, and only on practice questions. `--review` sends it since 27 December 2026.
 - **Short questions and dialogs** come with `dialog.md`. The prompt goes through "the question", so conditions carried over from an earlier step need other words. That pilot is too small to settle it.
