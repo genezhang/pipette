@@ -55,10 +55,13 @@ with its parent: 17 of 24 before, none after. Transfers were looked for in the r
 
 **Why goods still misses its limit.** One of the 8 answers left lists services (sales-18). The others are about something else: a difference taken between rounded
 prices, off by a cent (sales-15, twice); a top 10 ordered by the rounded ratio, which lets the wrong product in (sales-39, twice, as before); a sign
-(sales-11); three rows where one was asked for (sales-14); and time-09, wrong once before as well. So "goods" explained less of these errors than the plan assumed.
+(sales-11); three rows where one was asked for (sales-14); and time-09, wrong once before for another
+reason, now a side effect of the page (below). So "goods" explained less of these errors than the plan assumed.
 
 **Side effects of the wording.** Read afterwards, so these are explanations and not measurements:
 
+- time-09, wrong once: "What did shops order after a Store Display Setup? Goods only." The setup is itself a service. The model put the condition on it too,
+  and found nothing.
 - time-18, wrong twice, right twice before: asked about "Hand Warmers", the model now looks for a product of exactly that name, where it used `ilike` before. The
   product is "Hand Warmers Pair". The line on showing `name->>'en_US'` stands under "Names to show", and was taken as a rule for searching too.
 - time-21, wrong once: "a Freight Charge" is a product; the model looked for an account of that name. The line on account names invites it.
@@ -66,5 +69,5 @@ prices, off by a cent (sales-15, twice); a top 10 ordered by the rounded ratio, 
 - The other new mistakes (a sign, interest looked for under one account type only, cost lines that cancel out, deliveries of both locations counted) have no visible link to the page. Two runs with
   another prompt differ in such places anyway.
 
-**What follows.** Keep the lines on goods, transfers and category names. Drop the one on account names. Say of names that they are for the result only, and that a
+**What follows.** Keep the lines on goods, transfers and category names; say of goods that the condition is for the products asked about. Drop the one on account names. Say of names that they are for the result only, and that a
 search should also find longer names. That version is not tested.
