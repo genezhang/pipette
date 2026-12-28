@@ -367,6 +367,30 @@ fn what_settles_a_group_key_decides_whether_rows_stay_repeated() {
 }
 
 #[test]
+fn a_repeat_nobody_stated_stays_refused_also_in_two_steps() {
+    // An order's total per item, then added up; and a carried count.
+    for src in [
+        "orders | join items | group orders.id, items.sku : t = sum(orders.total) | group : s = sum(t)",
+        "orders | join items | group orders.id, items.sku : t = sum(orders.total) | group id : s = sum(t)",
+        "orders | join items | group items.sku : s = sum(orders.total)",
+        "let c1 = customer | join orders | group customer.id : n = count(orders)
+             c1 | join orders as o on o.customer_id = c1.id expect one_to_many | group c1.id, c1.n, o.status : k = count(o) | group : s = sum(n)",
+    ] {
+        assert_eq!(errors(src), ["fanout"], "{src}");
+    }
+    for src in [
+        "let c1 = customer | join orders | group customer.id : n = count(orders)
+             items | join orders | join c1 on c1.id = orders.customer_id expect many_to_one | keep orders.id, orders.total, c1.n | distinct | group : s = sum(orders.total)",
+        "items | join orders | group orders.id, orders.total, k = lower(orders.customer.name) : q = sum(items.qty) | group k : s = sum(orders.total)",
+        "orders | join items | join customer as v on v.id >= orders.customer_id expect many_to_many | keep orders.id, orders.total, v.region | distinct | group region : s = sum(orders.total)",
+        "orders | join items | group orders.id, orders.total, items.sku, items.qty : n = count(items) | group sku : s = sum(orders.total)",
+        "items | join orders | join customer as cu on cu.id = orders.customer_id and items.qty > 0 | group orders.id, orders.total, cu.region : q = sum(items.qty) | group region : s = sum(orders.total)",
+    ] {
+        sql(src);
+    }
+}
+
+#[test]
 fn a_full_join_of_null_keys_has_no_key() {
     // An unmatched row of `a` with a null key and one of `b` look alike.
     assert_eq!(
