@@ -87,6 +87,29 @@ class Look(unittest.TestCase):
         self.assertEqual((r["query"], r["rows"], r["how"], len(r["looks"])), ("old", [["1"]], "change refused", 2))
         self.assertIn("no column", b.seen[1][-1]["content"])
 
+    def test_no_change_beats_a_query(self):
+        _, r = self.go(["```sql\nselect part\n```\n**NO CHANGE**"], [])
+        self.assertEqual((r["query"], r["how"]), ("old", "no change"))
+
+    def test_the_words_inside_a_sentence_are_no_verdict(self):
+        _, r = self.go(["I cannot say NO CHANGE here.\n```sql\nnew\n```"], [dict(status="ok", rows=[["2"]], columns=["y"])])
+        self.assertEqual((r["query"], r["how"]), ("new", "changed"))
+
+    def test_cut_off_reply(self):
+        b = Fake([])
+        b.complete = lambda s, m, meta: {"text": "```sql\nnew\n```", "stop_reason": "length"}
+        r = run.look("s", [], self.first, "{{COUNT}} {{ROWS}}", b, {}, {"id": "x"})
+        self.assertEqual((r["query"], r["how"]), ("old", "no verdict"))
+
+    def test_nothing_does_not_replace_something(self):
+        for rows in ([], [[None]]):
+            _, r = self.go(["```sql\nnew\n```"], [dict(status="ok", rows=rows, columns=["y"])])
+            self.assertEqual((r["query"], r["rows"], r["how"]), ("old", [["1"]], "came back empty"))
+
+    def test_the_last_query_counts(self):
+        _, r = self.go(["```sql\npart\n```\nso\n```sql\nnew\n```"], [dict(status="ok", rows=[["2"]], columns=["y"])])
+        self.assertEqual(r["query"], "new")
+
     def test_failed_answer_is_left_alone(self):
         _, r = self.go([], [], dict(outcome="failed", query="q", columns=None, rows=None, turns=[]))
         self.assertEqual((r["outcome"], r["how"]), ("failed", "no answer to check"))

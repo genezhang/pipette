@@ -80,8 +80,13 @@ def ask(system, messages, backend, env, meta, repairs):
     return dict(outcome="answered" if ok else "failed", query=query, columns=res.get("columns") if ok else None, rows=rows if ok else None, turns=turns)
 
 
+def bare(rows):
+    return not rows or (len(rows) == 1 and all(v is None for v in rows[0]))
+
+
 def look(system, messages, first, cover, backend, env, meta):
-    """The second look at an answer. A changed query must pass the checks; it may be mended once, or the first answer stands."""
+    """The second look at an answer, read by the rules for hosts (docs/design/coverage_step.md §4). The first answer stands if the reply was cut off, has the
+    line NO CHANGE, holds no query, if its query is refused twice, or if it returns nothing where the first answer had something."""
     if first["outcome"] != "answered":
         return dict(first, how="no answer to check", looks=[])
     shown = table(first["columns"], first["rows"])[len("It returned "):]
@@ -92,8 +97,9 @@ def look(system, messages, first, cover, backend, env, meta):
     for left in (1, 0):
         r = backend.complete(system, messages, dict(meta, turn=100 + len(looks)))
         looks.append(dict(reply=r["text"], prompt_tokens=r.get("prompt_tokens"), completion_tokens=r.get("completion_tokens"), model_seconds=r.get("seconds"), stop=r.get("stop_reason")))
-        if not R._FENCE.search(r["text"]):
-            how = how if re.search("NO CHANGE", r["text"]) or how != "no change" else "no verdict"
+        said = re.search(r"^\W*NO CHANGE\W*$", r["text"], re.M)
+        if r.get("stop_reason") in ("length", "max_tokens") or said or not R._FENCE.search(r["text"]):
+            how = how if left == 0 else "no change" if said else "no verdict"
             break
         query = R.extract_query(r["text"])
         res = R.run_executor(EXEC, query, env)
@@ -103,7 +109,11 @@ def look(system, messages, first, cover, backend, env, meta):
             raise RuntimeError("no database")
         looks[-1].update(query=query, status=res["status"], diagnostic=res.get("diagnostic"))
         if res["status"] == "ok":
-            best, how = dict(query=query, columns=res.get("columns"), rows=res.get("rows") or []), "changed"
+            rows = res.get("rows") or []
+            if bare(rows) and not bare(first["rows"]):
+                how = "came back empty"
+            else:
+                best, how = dict(query=query, columns=res.get("columns"), rows=rows), "changed"
             break
         how = "change refused"
         messages = messages + [{"role": "assistant", "content": r["text"]}, {"role": "user", "content": R.DEFAULT_REPAIR.replace("{{DIAGNOSTIC}}", res["diagnostic"])}]
@@ -145,11 +155,16 @@ def main():
             schema = os.path.join(a.schemas, d["schema"])
             env[k] = dict(base, PIPETTE_EVAL_DBNAME=k, PGDATABASE=k, PIPETTE_EVAL_SCHEMA=schema)
             system[k] = arm.system_prompt(schema) + ("" if a.mode == "once" else extra)
+    if a.mode == "review" and any((d["id"], n) not in saved for d in D for n in range(1, len(d["steps"]) + 1)):
+        raise SystemExit("--saved does not hold every step")
     done = {}
     if os.path.exists(a.out):
-        keep = [json.loads(x) for x in open(a.out, encoding="utf-8")]
+        lines = open(a.out, encoding="utf-8").read().split("\n")
+        if lines.pop():                         # a last line that was not finished
+            open(a.out, "w", encoding="utf-8").write("".join(x + "\n" for x in lines))
+        keep = [json.loads(x) for x in lines]
         done = {(r["id"], r["step"]): r for r in keep}
-    backend = R.OpenAiCompatBackend(a.model, a.openai_base_url, a.max_tokens, 0.0, json.loads(a.extra_body))
+    backend = R.OpenAiCompatBackend(a.model, a.openai_base_url, a.max_tokens, 0.0, json.loads(a.extra_body), timeout=1800)
     lock, faults = threading.Lock(), []
 
     def one(d, n, msgs):
