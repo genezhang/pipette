@@ -477,7 +477,17 @@ The rule is now stated on **grain**, the set of columns that identifies a row at
   ("aggregate before joining", "use a nest", "`count(distinct orders.id)`"). It applies to
   `group` aggregates and window aggregates alike.
 - **Exempt:** aggregates that duplicates cannot change (`min`, `max`, `count(distinct …)`,
-  `bool_and`, `bool_or`).
+  `bool_and`, `bool_or`), and a `group` whose keys, with the entity's own primary key, contain a
+  key of the rows: each row of the entity is then in a group at most once (a balance added up
+  for each Sunday it was open on). This holds only where the joins that repeated the rows said
+  `expect many_to_many`: `orders | join items | group items.sku : sum(orders.total)` also has an
+  order once per group, but credits its whole total to every item, and stays refused.
+- **A `group` does not undo a repeat.** An entity whose rows were repeated is single again only
+  if one of its rows settles all the group keys: they are its own columns, those of a row it
+  meets one of (an order's customer), equal to such a column by a join, or computed from them.
+  Until then, or until a `group` holds each of its rows once again (duplicates taken out, then
+  a total per category), a value carried from it is not added up; the groups' own values are, also as a
+  share of a window's total or multiplied by a carried one.
 - **Unknown grain** is not guessed: the diagnostic asks for an `expect unique(…)` at that stage,
   which then supplies the key.
 
