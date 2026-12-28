@@ -1355,6 +1355,9 @@ struct Ent {
     table: String,
     /// A join repeated this entity's rows.
     multiplied: bool,
+    /// A `group` left its repeated rows in several groups: the rows are the
+    /// groups now, but a value carried from the entity is in more than one.
+    spread: bool,
     /// The entities of which one of its rows meets at most one row, by the
     /// joins so far: `customer` for an `orders` that joined it.
     one: BTreeSet<usize>,
@@ -1411,6 +1414,40 @@ fn ents_of(cols: &[Col], ids: &BTreeSet<u32>) -> Option<BTreeSet<usize>> {
         c.origin.as_ref().map(|(e, _)| *e)
     };
     ids.iter().map(of).collect()
+}
+
+impl Ent {
+    fn repeats(&self) -> bool {
+        self.multiplied || self.spread
+    }
+}
+
+/// The columns a number is computed from, without those that only choose
+/// between values. False where something else has a part in it.
+fn value_cols(cols: &[Col], e: &Expr, out: &mut BTreeSet<u32>) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Num(_) | ExprKind::Null => true,
+        ExprKind::Path(p) => match find(cols, p).as_slice() {
+            [c] => {
+                out.insert(c.id);
+                true
+            }
+            _ => false,
+        },
+        ExprKind::Neg(x) => value_cols(cols, x, out),
+        ExprKind::Binary(
+            BinOp::Default | BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div,
+            a,
+            b,
+        ) => value_cols(cols, a, out) && value_cols(cols, b, out),
+        ExprKind::Call { args, .. } => args.iter().all(|x| value_cols(cols, x, out)),
+        ExprKind::Case { arms, otherwise } => arms
+            .iter()
+            .map(|(_, x)| x)
+            .chain(otherwise.as_deref())
+            .all(|x| value_cols(cols, x, out)),
+        _ => false,
+    }
 }
 
 /// A prefix for columns of our own that none of `names` starts with.
@@ -4697,6 +4734,7 @@ impl<'a> Cx<'a> {
                 qual: qual.to_string(),
                 table: t.name.clone(),
                 multiplied: false,
+                spread: false,
                 one: BTreeSet::new(),
                 null_ext: false,
                 grouped: false,
@@ -4836,6 +4874,7 @@ impl<'a> Cx<'a> {
                 qual: qual.to_string(),
                 table: String::new(),
                 multiplied: false,
+                spread: false,
                 one: BTreeSet::new(),
                 null_ext: false,
                 grouped: false,
@@ -5947,8 +5986,8 @@ impl<'a> Cx<'a> {
             right: (!same.is_empty()).then(|| BTreeSet::from([0])),
             same,
         };
-        let start_multiplied = left.ents.get(ent).is_some_and(|e| e.multiplied);
-        let right_multiplied = right.ents.first().is_some_and(|e| e.multiplied);
+        let start_multiplied = left.ents.get(ent).is_some_and(Ent::repeats);
+        let right_multiplied = right.ents.first().is_some_and(Ent::repeats);
         // Unique by the table's keys, or because the relation's own grain
         // (for example after a `group`) is the joined columns.
         let right_unique =
@@ -8503,9 +8542,9 @@ impl<'a> Cx<'a> {
         // identify a row, no two rows of a group are the same row of the entity.
         // Not where each group is one row: `t = sum(orders.total)` per item is
         // the order's total again, for the next `group` to add up.
-        let repeated: Vec<bool> = rel.ents.iter().map(|e| e.multiplied).collect();
+        let repeated: Vec<bool> = rel.ents.iter().map(Ent::repeats).collect();
         for i in 0..rel.ents.len() {
-            if !rel.ents[i].multiplied || one_row {
+            if !repeated[i] || one_row {
                 continue;
             }
             let pk = self
@@ -8525,6 +8564,7 @@ impl<'a> Cx<'a> {
             });
             if once {
                 rel.ents[i].multiplied = false;
+                rel.ents[i].spread = false;
             }
         }
         let aggs_before = self.group_row_aggs;
@@ -8655,12 +8695,26 @@ impl<'a> Cx<'a> {
                 .map(|t| t.primary_key.clone())
                 .unwrap_or_default();
             let whole = !pk.is_empty() && pk.iter().all(|n| ent_col(&rel, i, n).is_some());
-            rel.ents[i].multiplied = repeated[i] && !settled[i];
+            rel.ents[i].multiplied = false;
+            rel.ents[i].spread = repeated[i] && !settled[i];
             rel.ents[i].grouped |= !whole;
         }
         rel.had_to_many = false;
         rel.sort = None;
         rel
+    }
+
+    /// The entity an aggregated value is carried from, where a `group` left its
+    /// rows in several groups: `sum(orders.total)` over a row per item of the
+    /// order. Not a value the groups themselves have a part in.
+    fn spread_value(&self, rel: &Rel, e: &Expr) -> Option<String> {
+        let mut cols = BTreeSet::new();
+        if !value_cols(&rel.cols, e, &mut cols) || cols.is_empty() {
+            return None;
+        }
+        (0..rel.ents.len())
+            .find(|i| rel.ents[*i].spread && cols.iter().all(|id| self.settles(rel, *i, *id)))
+            .map(|i| rel.ents[i].qual.clone())
     }
 
     /// Whether a row of entity `i` has one value of the column, in whichever
@@ -13583,7 +13637,12 @@ impl<'a> Cx<'a> {
                             .filter_map(|i| rel.ents.get(*i))
                             .any(|en| en.multiplied)
                     };
-                    if hit {
+                    // Within a partition a carried value may be there once.
+                    let spread = match arg {
+                        Some(AggArg::Expr(x)) if partition.is_empty() => self.spread_value(rel, x),
+                        _ => None,
+                    };
+                    if hit || spread.is_some() {
                         self.fanout(
                             e.span,
                             "a to-many join repeated the rows this aggregates",
@@ -14065,7 +14124,7 @@ impl<'a> Cx<'a> {
                         CExpr::unknown()
                     }
                 }
-            } else if en.multiplied {
+            } else if en.repeats() {
                 self.fanout(
                     e.span,
                     &format!("a join repeated the rows of '{}'", en.qual),
@@ -14625,7 +14684,8 @@ impl<'a> Cx<'a> {
                 _ if rel.had_to_many => vec![String::new()],
                 _ => Vec::new(),
             };
-            if let Some(q) = hit.first() {
+            let spread = || plain.and_then(|x| self.spread_value(rel, x));
+            if let Some(q) = hit.first().cloned().or_else(spread) {
                 if q.is_empty() {
                     let ents: Vec<String> = rel
                         .ents

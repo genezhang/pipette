@@ -307,6 +307,32 @@ fn rows_a_join_repeated_stay_repeated_after_a_group_that_spreads_them() {
 }
 
 #[test]
+fn a_value_carried_out_of_a_spreading_group_is_not_added_up_but_the_groups_own_are() {
+    let per_item =
+        "items | join orders | group orders.id, orders.total, items.sku : n = sum(items.qty)";
+    for rest in [
+        "derive t2 = orders.total * 2 | group : s = sum(t2)",
+        "derive s = sum(orders.total) over ()",
+        "group : s = sum(case when items.sku = 'a' then orders.total else 0 end)",
+    ] {
+        assert_eq!(
+            errors(&format!("{per_item} | {rest}")),
+            ["fanout"],
+            "{rest}"
+        );
+    }
+    // The group's own values, also weighted by a carried one or chosen by it.
+    for rest in [
+        "group : s = sum(orders.total * n)",
+        "group : s = sum(case when orders.total > 5 then n else 0 end)",
+        "derive tot = sum(n) over (partition items.sku) | derive share = n * 1.0 / tot | group orders.id : a = avg(share)",
+        "derive a = avg(n) over (order orders.id rows between 2 preceding and current row) | derive b = sum(a) over ()",
+    ] {
+        sql(&format!("{per_item} | {rest}"));
+    }
+}
+
+#[test]
 fn a_full_join_of_null_keys_has_no_key() {
     // An unmatched row of `a` with a null key and one of `b` look alike.
     assert_eq!(

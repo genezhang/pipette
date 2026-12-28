@@ -483,6 +483,8 @@ The rule is now stated on **grain**, the set of columns that identifies a row at
 - **A `group` does not undo a repeat.** An entity whose rows were repeated is single again only
   if one of its rows settles all the group keys: they are its own columns, those of a row it
   meets one of (an order's customer), equal to such a column by a join, or computed from them.
+  Until then a value carried from it is not added up; the groups' own values are, also as a
+  share of a window's total or multiplied by a carried one.
 - **Unknown grain** is not guessed: the diagnostic asks for an `expect unique(…)` at that stage,
   which then supplies the key.
 
