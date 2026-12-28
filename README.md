@@ -55,6 +55,17 @@ A probe that only reports (`observe`) and that the server refuses or cancels (a
 `probe_skipped` observation saying which count is missing. A probe that can fail the
 answer still stops the run with `error`.
 
+**Rounding before the last step.** A program that sorts by a rounded ratio and takes the first ten, or
+subtracts two rounded prices, can name the wrong product or be off by a cent. Where the query (a program's
+or `--lang sql`) uses a `round(x, n)` for more than a column of the answer, `run` executes it once more in the same
+snapshot with eight more decimals, rounds that answer as the first one shows it, and compares the rows, whatever their order.
+Where they differ, an `early_round` observation says so, with an example: "with rounding only at the
+end 1 of 10 rows is different, such as (Tent, 6.00) where the answer has (Tent, 5.99)". It only reports, since a question may ask
+for rounded values in between. Not asked: where the rounded values are groups, are made distinct or are
+compared with `=` (more decimals would mean something else), `round(x)` and rounding to tens, answers with no rows
+or more than 10,000, and answers that change from run to run. It takes as long as the query itself, and at most
+`--optional-probe-timeout-ms` (for SQL, the probe limit); past that it is skipped and says so.
+
 **An answer that looks like nothing matched.** When the answer has no rows, is one row of
 nulls (`null_answer`) or of zeros and nulls (`zero_answer`, what a count or a sum over no rows
 gives), has a column null in every row (`null_column`), or has several rows and a numeric column

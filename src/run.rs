@@ -1244,7 +1244,116 @@ fn execute(
         // The answer stands whatever becomes of its explanation.
         let _ = explain(db, out, opts, result, in_txn, &mut ctx.short);
     }
+    if in_txn {
+        early_round(db, sql, &r.rows, opts, sql_lang, result)?;
+    }
     Ok(r.rows)
+}
+
+/// The most rows an answer may have to be compared with another run of its query.
+const COMPARED: usize = 10_000;
+
+/// `early_round`: where the query rounds before its last step
+/// ([`crate::rounding`]), it runs once more with more decimals, in the same
+/// snapshot and for no longer than an optional probe may. A note where that
+/// gives another answer; the answer stands, for a question may ask for it.
+fn early_round(
+    db: &mut dyn Database,
+    sql: &str,
+    rows: &[Vec<Option<String>>],
+    opts: &RunOptions,
+    sql_lang: bool,
+    result: &mut RunOutput,
+) -> Result<(), String> {
+    if rows.is_empty() || rows.len() > COMPARED {
+        return Ok(());
+    }
+    let Some(finer) = crate::rounding::finer(sql) else {
+        return Ok(());
+    };
+    let ms = if sql_lang {
+        opts.probe_timeout_ms
+    } else {
+        opts.optional_probe_timeout_ms
+    };
+    let limit = ms.filter(|&ms| ms > 0).and_then(|ms| tightening(db, ms));
+    let r = match tolerant_probe(db, &finer, true, limit)? {
+        Ok(r) => r,
+        Err(e) => {
+            let message = format!(
+                "whether rounding before the last step changes the answer was not checked: {}",
+                probe_error(&e, limit)
+            );
+            if !sql_lang {
+                result.observations.push(Observation {
+                    kind: "probe_skipped".to_string(),
+                    span: [0, 0],
+                    message: message.clone(),
+                    rows: 0,
+                    of: None,
+                });
+            }
+            result
+                .diagnostics
+                .push(Diagnostic::warning("probe_skipped", (0, 0), message));
+            return Ok(());
+        }
+    };
+    let differ = |a: &[Vec<Option<String>>], b: &[Vec<Option<String>>]| {
+        crate::rounding::compare(a, b).filter(|u| !u.answer.is_empty() || !u.finer.is_empty())
+    };
+    let Some(unlike) = differ(rows, &r.rows) else {
+        return Ok(());
+    };
+    // Is it the decimals? The query as written must give its answer again.
+    match tolerant_probe(db, sql, true, limit)? {
+        Ok(again) if differ(rows, &again.rows).is_none() => {}
+        _ => return Ok(()),
+    }
+    // The other answer as this one would show it.
+    let decimals: Vec<usize> = (0..result.columns.len())
+        .map(|i| {
+            let cells = rows.iter().filter_map(|r| r.get(i)?.as_deref());
+            cells.map(crate::rounding::decimals).max().unwrap_or(0)
+        })
+        .collect();
+    let shown = |r: &Vec<Option<String>>, round: bool| {
+        let cells: Vec<String> = r
+            .iter()
+            .zip(&decimals)
+            .map(|(c, &d)| match c {
+                None => "NULL".to_string(),
+                Some(c) => match c.parse::<f64>() {
+                    Ok(x) if round && crate::rounding::decimals(c) > d => format!("{x:.d$}"),
+                    _ => c.chars().take(40).collect(),
+                },
+            })
+            .collect();
+        format!("({})", cells.join(", "))
+    };
+    let (mine, other) = (
+        unlike.answer.first().map(|&i| shown(&rows[i], false)),
+        unlike.finer.first().map(|&i| shown(&r.rows[i], true)),
+    );
+    let example = match (mine, other) {
+        (Some(a), Some(b)) => format!("{b} where the answer has {a}"),
+        (Some(a), None) => format!("the answer's row {a} is not there"),
+        (None, Some(b)) => format!("there is also a row {b}"),
+        (None, None) => return Ok(()),
+    };
+    let k = unlike.answer.len().max(unlike.finer.len());
+    result.observations.push(Observation {
+        kind: "early_round".to_string(),
+        span: [0, 0],
+        message: format!(
+            "the query rounds before its last step, and that changes the answer: with rounding only at the end {k} of {} rows {} different, such as {example}. Unless the question asks for rounded values in between, calculate, compare and sort with the full values and round only the columns of the answer",
+            rows.len().max(r.rows.len()),
+            if k == 1 { "is" } else { "are" },
+        ),
+        rows: k as u64,
+        of: Some(rows.len().max(r.rows.len()) as u64),
+    });
+    Ok(())
 }
 
 /// An answer that looks like nothing matched: no rows, one row of nulls, one

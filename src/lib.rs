@@ -40,6 +40,7 @@ pub mod pg;
 mod prove;
 mod rerun;
 mod review;
+mod rounding;
 pub mod run;
 mod sqlcheck;
 
