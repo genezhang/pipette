@@ -1,0 +1,13 @@
+{
+  "name": "pilot_s1",
+  "description": "Pilot S1: as S0, with the database's description and a page of definitions.",
+  "system_prompt": "prompts/sql_raw.md",
+  "schema_render_command": [
+    "python3",
+    "pilot/render_told.py"
+  ],
+  "executor": [
+    "python3",
+    "executors/sql_psql.py"
+  ]
+}

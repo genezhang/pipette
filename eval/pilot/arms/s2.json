@@ -1,0 +1,16 @@
+{
+  "name": "pilot_s2",
+  "description": "Pilot S2 (T1): the text of S1 kept in a catalog file and shown by `pipette describe --lang sql`.",
+  "system_prompt": "prompts/sql_raw.md",
+  "schema_render_command": [
+    "python3",
+    "pilot/catalog_arm.py",
+    "describe",
+    "sql",
+    "text"
+  ],
+  "executor": [
+    "python3",
+    "executors/sql_psql.py"
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "name": "pilot_p1",
+  "description": "Pilot P1 (T2): as P0, with the text and the definitions in the catalog.",
+  "system_prompt": "prompts/pipette_day.md",
+  "schema_render_command": [
+    "python3",
+    "pilot/catalog_arm.py",
+    "describe",
+    "pipette",
+    "text"
+  ],
+  "executor": [
+    "python3",
+    "pilot/catalog_arm.py",
+    "run",
+    "text"
+  ],
+  "env": {
+    "PIPETTE_RUN_FLAGS": "--observe-nulls"
+  }
+}
