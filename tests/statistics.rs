@@ -274,6 +274,8 @@ fn a_parents_value_counts_once() {
             );
         }
         live.rows("sale | group kind : pct_corr = corr(amount / qty, qty)");
+        // A value of the parent beside one of the row itself.
+        live.rows("item | derive a = count(sale.item), b = sale.qty | group : r = corr(a, b)");
     });
 }
 
@@ -411,4 +413,39 @@ fn what_is_refused_says_what_to_write() {
             "{src}: {got:?}"
         );
     }
+}
+
+#[test]
+fn a_year_is_a_value_though_part_of_a_key() {
+    over(
+        "years",
+        "CREATE TABLE pop (country text NOT NULL, year int NOT NULL, people int NOT NULL, PRIMARY KEY (country, year));
+         INSERT INTO pop SELECT 'x', 2000 + g, 100 + 10 * g FROM generate_series(0, 9) g;",
+        |live| {
+            assert_eq!(one(live, "pop | group country : s = regr_slope(people, year)"), "10");
+            assert_eq!(one(live, "pop | group : r = corr(year, people)"), "1");
+            assert!(one(live, "pop | group : m = median(year)").starts_with("2004.5"));
+        },
+    );
+}
+
+#[test]
+fn a_percentile_rounds_and_divides_as_an_exact_number_does() {
+    over(
+        "halves",
+        "CREATE TABLE v (id int PRIMARY KEY, n int NOT NULL); INSERT INTO v VALUES (1, 2), (2, 3);",
+        |live| {
+            for (src, want) in [
+                ("v | group : r = round(percentile(n, 0.5))", "3"),
+                ("v | group : p = percentile(n, 0.5) | keep r = round(p)", "3"),
+                ("v | group : r = round(percentile(n, 0.5), 0)", "3"),
+                ("v | group : r = cast(percentile(n, 0.5) as int)", "3"),
+                ("v | group : r = round(median(n))", "3"),
+                ("v | group : r = percentile(n, 0.5) % 2", "0.5"),
+                ("v | derive r = round(scalar(v | group : p = percentile(n, 0.5))) | keep r | distinct", "3"),
+            ] {
+                assert_eq!(one(live, src), want, "{src}");
+            }
+        },
+    );
 }

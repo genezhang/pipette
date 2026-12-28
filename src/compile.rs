@@ -581,6 +581,7 @@ fn compile_program(
         more_col: None,
         rounded_cols: HashSet::new(),
         summed_cols: HashSet::new(),
+        double_cols: HashSet::new(),
         loose_cols: HashSet::new(),
         loose_reads: 0,
         reversed_at: form.reversed_at,
@@ -1424,6 +1425,15 @@ fn ents_of(cols: &[Col], ids: &BTreeSet<u32>) -> Option<BTreeSet<usize>> {
     ids.iter().map(of).collect()
 }
 
+/// A per-row aggregate over the to-many rows of a to-one parent.
+#[derive(Clone)]
+struct ParentAgg {
+    /// The relationship to the parent.
+    up: String,
+    /// What it is, for the message.
+    what: String,
+}
+
 impl Ent {
     fn repeats(&self) -> bool {
         self.multiplied || self.spread
@@ -1914,6 +1924,9 @@ struct Cx<'a> {
     /// Columns a sum or average is part of: of floating-point numbers, their last
     /// digits depend on the order the rows were added up in.
     summed_cols: HashSet<u32>,
+    /// Columns made of a percentile or of an aggregate of two values, which the
+    /// server gives in double precision whatever it reads.
+    double_cols: HashSet<u32>,
     /// Columns made of a value whose type the compiler does not know, or whose
     /// collation calls different texts equal; and how many such values were read.
     loose_cols: HashSet<u32>,
@@ -1934,9 +1947,9 @@ struct Cx<'a> {
     real_sums: usize,
     /// Per-row aggregates over a to-one parent's to-many rows (`count(molecule.atom)`
     /// on a bond): span, and what it is.
-    parent_aggs: Vec<(Span, String)>,
+    parent_aggs: Vec<(Span, ParentAgg)>,
     /// Columns a `derive` made of one of those.
-    parent_agg_cols: HashMap<u32, String>,
+    parent_agg_cols: HashMap<u32, ParentAgg>,
     /// Columns holding an aggregate's value that can be null (`CExpr::agg_null`).
     agg_null_cols: HashSet<u32>,
     /// The left operands of `??` (and first arguments of a two-argument
@@ -3357,6 +3370,20 @@ fn of_numbers(aggregate: &str) -> bool {
             | "var_samp"
     ) || at_fraction(aggregate)
         || of_two(aggregate)
+}
+
+/// Whether an aggregate the server computes in double precision is part of `e`.
+fn in_double(e: &Expr) -> bool {
+    any_expr(e, &|x| match &x.kind {
+        ExprKind::Agg { func, .. } => func.name == "percentile" || of_two(&func.name),
+        ExprKind::Scalar(p) => p.stages.iter().any(|st| match &st.kind {
+            StageKind::Group { aggs: items, .. } | StageKind::Derive(items) => {
+                items.iter().any(|(_, e)| in_double(e))
+            }
+            _ => false,
+        }),
+        _ => false,
+    })
 }
 
 /// The type of an aggregate over values of type `arg`.
@@ -4876,6 +4903,7 @@ impl<'a> Cx<'a> {
             for made in [
                 &mut self.rounded_cols,
                 &mut self.summed_cols,
+                &mut self.double_cols,
                 &mut self.loose_cols,
                 &mut self.real_cols,
             ] {
@@ -7911,6 +7939,23 @@ impl<'a> Cx<'a> {
         rel.sort = Some(out);
     }
 
+    /// `x`, the value of `e`, for an operation that has another meaning in double
+    /// precision, or none (`round(2.5)` is 2, `%` does not exist): as `numeric`,
+    /// with all its digits, where a percentile or a pair's aggregate is part of it.
+    fn exactly(&self, rel: &Rel, e: &Expr, mut x: CExpr) -> CExpr {
+        let mut reads = in_double(e);
+        paths_mut(&mut e.clone(), &mut |p| {
+            reads |= find(&rel.cols, p)
+                .first()
+                .is_some_and(|c| self.double_cols.contains(&c.id));
+        });
+        if reads && x.ty == Type::Num {
+            x.sql = format!("CAST(CAST({} AS text) AS numeric)", x.sql);
+            x.prec = 7;
+        }
+        x
+    }
+
     /// Whether a sum or average is part of `e`'s value, which reads the columns `read`.
     fn sums(&self, e: &Expr, read: &[u32]) -> bool {
         read.iter().any(|id| self.summed_cols.contains(id))
@@ -7990,6 +8035,9 @@ impl<'a> Cx<'a> {
         }
         if self.sums(e, self.read_since(mark.reads)) {
             self.summed_cols.insert(id);
+        }
+        if in_double(e) || self.read_one_of(mark, &self.double_cols) {
+            self.double_cols.insert(id);
         }
         if self.adds_real(mark) {
             self.real_cols.insert(id);
@@ -9056,9 +9104,14 @@ impl<'a> Cx<'a> {
                         .eq(first.pairs.iter().map(|(a, b)| (a, b)))
             })
             .map(|r| r.name.clone());
+        let of = match f {
+            "percentile" => "<column>, <fraction>",
+            _ if of_two(f) => "<column>, <column>",
+            _ => "<column>",
+        };
         let at_parent = match (&back, hops.len()) {
             (Some(b), 1) => format!(
-                "to count each '{parent}' row once, aggregate over {parent}: `{parent} | filter has({b} | filter ...) | group ... : {f}(<column>)`"
+                "to count each '{parent}' row once, aggregate over {parent}: `{parent} | filter has({b} | filter ...) | group ... : {f}({of})`"
             ),
             _ => format!("to count each '{parent}' row once, aggregate over {parent}, testing its '{child}' rows with `has(...)`"),
         };
@@ -10492,6 +10545,10 @@ impl<'a> Cx<'a> {
         };
         let lower = col.to_lowercase();
         let named = lower == "id" || lower.ends_with("_id");
+        // A `year` may be part of a key, and a trend over years has a meaning.
+        if !named && !matches!(f, "sum" | "avg") {
+            return;
+        }
         let in_key = t.primary_key.contains(&col);
         let in_link = self
             .cat
@@ -11592,6 +11649,11 @@ impl<'a> Cx<'a> {
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                         self.scalar_use(&a, l.span);
                         self.scalar_use(&b, r.span);
+                        let (a, b) = if *op == BinOp::Mod {
+                            (self.exactly(rel, l, a), self.exactly(rel, r, b))
+                        } else {
+                            (a, b)
+                        };
                         let additive = matches!(op, BinOp::Add | BinOp::Sub);
                         let ty = match (a.ty, b.ty) {
                             (Type::Unknown, _) | (_, Type::Unknown) => Type::Unknown,
@@ -13128,6 +13190,9 @@ impl<'a> Cx<'a> {
             if !matches!(target, Some((_, Type::Text))) {
                 self.scalar_use(&x, args[0].span);
             }
+            if matches!(target, Some((_, Type::Int))) {
+                x = self.exactly(rel, &args[0], x);
+            }
             // A number field cast to int: a whole number (3, 3.0, 1e2) converts, and
             // a fraction fails loudly, as `cast(x ->> 'k' as int)` would; it is not
             // rounded as a numeric cast to int is.
@@ -13304,6 +13369,13 @@ impl<'a> Cx<'a> {
                 )
             };
             return CExpr::new(sql, 7, ty).with_parts(&[&a, &b]);
+        }
+        if let ("round", [x]) = (name.name.as_str(), args) {
+            let v = self.expr(rel, x, ctx);
+            if v.ty == Type::Num {
+                let v = self.exactly(rel, x, v);
+                return CExpr::new(format!("round({})", v.sql), 7, Type::Num).with_parts(&[&v]);
+            }
         }
         if let ("round" | "trunc", [x, n]) = (name.name.as_str(), args) {
             // PostgreSQL rounds to a number of places only for numeric:
@@ -14407,10 +14479,13 @@ impl<'a> Cx<'a> {
                     let up = &hops[0].to;
                     self.parent_aggs.push((
                         e.span,
-                        format!(
-                            "a per-row aggregate over `{}` (the {down} rows of each row's {up}), which is the same on every row of one {up}, so each {up}'s {down} rows are counted once for every such row",
-                            path.join(".")
-                        ),
+                        ParentAgg {
+                            up: hops[0].name.clone(),
+                            what: format!(
+                                "a per-row aggregate over `{}` (the {down} rows of each row's {up}), which is the same on every row of one {up}, so each {up}'s {down} rows are counted once for every such row",
+                                path.join(".")
+                            ),
+                        },
                     ));
                 }
             }
@@ -14804,8 +14879,10 @@ impl<'a> Cx<'a> {
             }
             // `derive n = count(molecule.atom) | group : s = sum(n)`.
             let of_parent = |v: &CExpr| self.parent_agg_cols.get(&v.col?).cloned();
-            if weighs && b.as_ref().is_none_or(|b| of_parent(b).is_some()) {
-                if let Some(what) = of_parent(a) {
+            if let (true, Some(ParentAgg { up, what })) = (weighs, of_parent(a)) {
+                // Of a pair, both are values of the same parent.
+                let same = |b: &CExpr| of_parent(b).is_some_and(|b| b.up == up);
+                if b.as_ref().is_none_or(same) {
                     let text = self.src.get(e.span.0..e.span.1).unwrap_or(f).to_string();
                     self.err(
                         Diagnostic::error(

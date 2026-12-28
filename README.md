@@ -517,8 +517,9 @@ var_pop var_samp`, `median(x)` and `percentile(x, 0.9)` (P90, interpolated: SQL'
 read too), and those of two values of each row: `corr(x, y)`, `covar_pop`, `covar_samp`, and
 `regr_slope(y, x)`, `regr_intercept(y, x)`, `regr_r2(y, x)` with the value explained first, as in SQL. The
 last two groups take no `distinct` and are not computed over a window, and those of two values only range over a group's
-rows. A `median` of exact numbers is exact; the server computes `percentile` and the pairs in double precision, about
-15 digits. All take a condition
+rows. A `median` of exact numbers is exact. The server computes `percentile` and the pairs in double precision, so a P90 of
+exactly 0.1 may come out as 0.0999999999999943: compare it with a rounded value (`round(p, 6) >= 0.1`). `take` looks for such
+near-ties itself. All take a condition
 (`sum(total) where status = 'shipped'`) and `nulls: skip` (for two values: a row without both is left out), and
 the others `distinct`. In `name = <expression>`
 (a `derive`, a group's aggregates) the condition runs to the end of its `and`/`or`
