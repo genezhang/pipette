@@ -90,7 +90,7 @@ fn a_rank_by_a_rounded_number_is_noted_where_it_chooses_another_row() {
     assert_eq!(n.len(), 1, "{out:#?}");
     assert!(
         n[0].contains(
-            "1 of 1 rows is different, such as (Tent, 2.95) where the answer has (Lamp, 2.95)"
+            "1 of its 1 rows is different, such as (Tent, 2.95) where the answer has (Lamp, 2.95)"
         ),
         "{}",
         n[0]
@@ -111,7 +111,7 @@ fn a_difference_of_rounded_numbers_is_noted_and_the_answer_stands() {
     assert_eq!(out.rows[0][1].as_deref(), Some("5.99"));
     assert!(
         notes(&out)[0].contains(
-            "1 of 3 rows is different, such as (Tent, 6.00) where the answer has (Tent, 5.99)"
+            "1 of its 3 rows is different, such as (Tent, 6.00) where the answer has (Tent, 5.99)"
         ),
         "{out:#?}"
     );
@@ -147,6 +147,51 @@ fn a_finer_run_the_server_refuses_leaves_the_answer() {
     assert!(notes(&out).is_empty());
     assert!(
         out.diagnostics.iter().any(|d| d.kind == "probe_skipped"),
+        "{out:#?}"
+    );
+}
+
+/// What the check may never do: lose the answer it looks at.
+#[test]
+fn whatever_goes_wrong_the_answer_stands() {
+    let Some(live) = Live::new("stands") else {
+        return;
+    };
+    // The server ends the transaction, and the connection, during the check.
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    if db.query("SET transaction_timeout = 1500").is_ok() {
+        let sql =
+            "SELECT round(price, 2) - round(cost, 2) AS m FROM item, pg_sleep(1) WHERE id = 1";
+        let out = run_sql(&mut db, sql, &live.catalog, &live.options());
+        assert_eq!(out.status, "ok", "{out:#?}");
+        assert_eq!(out.rows[0][0].as_deref(), Some("5.99"));
+        assert!(out.diagnostics.iter().any(|d| d.kind == "probe_skipped"));
+
+        let mut db = PgDatabase::connect(&live.conn).expect("connect");
+        db.query("SET transaction_timeout = 1500").expect("limit");
+    }
+    // In a fork too, and in every branch of it.
+    let both = "item | derive m = round(price, 2) - round(cost, 2) \
+         | fork a = (keep id, m | sort id), b = (filter id > 1 | keep id, m | sort id)";
+    let out = live.pipette(both);
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(notes(&out.branches[0].result).len(), 1, "{out:#?}");
+    assert!(notes(&out.branches[1].result).is_empty());
+    // A number with more decimals than can be formatted.
+    let out = live.sql(
+        "SELECT '0.' || repeat('1', CASE WHEN length(round(days, 2)::text) < 5 THEN 70000 ELSE 70010 END) AS x, \
+         round(price, 2) - round(cost, 2) AS m FROM item WHERE id = 1",
+    );
+    assert_eq!(out.status, "ok");
+    // Another run with far more rows is not read to its end.
+    let out = live.sql(
+        "SELECT g FROM generate_series(1, 200000) g WHERE g = 1 OR round(0.001 + g * 0, 2) > 0",
+    );
+    assert_eq!(out.rows.len(), 1);
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.message.contains("more than 10000 rows")),
         "{out:#?}"
     );
 }

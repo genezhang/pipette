@@ -5,13 +5,14 @@
 //! more decimals and compares ([`compare`]). Works on the SQL that runs, so on
 //! both languages.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     BinaryOperator, Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    GroupByExpr, OrderByKind, Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier,
-    Statement, Value, Visit, Visitor, WindowType,
+    GroupByExpr, JoinConstraint, JoinOperator, NamedWindowExpr, OrderByKind, Query, Select,
+    SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias, TableFactor,
+    TableWithJoins, Value, Visit, Visitor, WindowSpec, WindowType,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -22,8 +23,9 @@ type Row = Vec<Option<String>>;
 const MORE: u32 = 8;
 
 /// The query with more decimals in each `round(x, n)`, where it rounds before
-/// its last step. `None`: it does not, or a difference would say nothing (the
-/// rounded values are groups; the query gives another answer each time).
+/// its last step. `None`: it does not, or a difference may say nothing: the
+/// rounded values say which rows are equal ([`Equal`]), or the query gives
+/// another answer each time.
 pub(crate) fn finer(sql: &str) -> Option<String> {
     let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
     let (Some(Statement::Query(q)), true) = (statements.pop(), statements.is_empty()) else {
@@ -34,10 +36,8 @@ pub(crate) fn finer(sql: &str) -> Option<String> {
     if found.digits.is_empty() || found.unstable {
         return None;
     }
-    let mut keys = Keys {
-        rounded: &found.names,
-    };
-    if q.visit(&mut keys).is_break() || !early(&q, &found) {
+    let rounded = Rounded::of(&q);
+    if q.visit(&mut Equal(&rounded)).is_break() || !early(&q, found.digits.len(), &rounded) {
         return None;
     }
     let mut out = sql.to_string();
@@ -85,12 +85,18 @@ fn round_digits(f: &Function) -> Option<(u64, u64, String)> {
     }
 }
 
+/// Whether `f` is the server's own function of that name.
 fn named(f: &Function, name: &str) -> bool {
-    f.name
-        .0
-        .last()
-        .and_then(|p| p.as_ident())
-        .is_some_and(|i| i.value.eq_ignore_ascii_case(name))
+    let part = |i: usize, name: &str| {
+        f.name.0[i]
+            .as_ident()
+            .is_some_and(|i| i.value.eq_ignore_ascii_case(name))
+    };
+    match f.name.0.len() {
+        1 => part(0, name),
+        2 => part(0, "pg_catalog") && part(1, name),
+        _ => false,
+    }
 }
 
 /// Functions that may answer otherwise the next time.
@@ -106,11 +112,10 @@ const UNSTABLE: [&str; 9] = [
     "setseed",
 ];
 
-/// The rounds of a query, and the names their values go by.
+/// The places of a query's decimals.
 #[derive(Default)]
 struct Found {
     digits: Vec<(u64, u64, String)>,
-    names: BTreeSet<String>,
     unstable: bool,
 }
 
@@ -124,26 +129,162 @@ impl Visitor for Found {
         }
         ControlFlow::Continue(())
     }
+}
+
+/// The names that may stand for a rounded value, or for something calculated
+/// from one, anywhere in the query. One name used for two things counts as
+/// rounded in both: too many names only means that nothing is reported.
+struct Rounded(BTreeSet<String>);
+
+impl Rounded {
+    fn of(q: &Query) -> Rounded {
+        let mut names = Rounded(BTreeSet::new());
+        loop {
+            let mut more = Names {
+                rounded: &names,
+                found: BTreeSet::new(),
+            };
+            let _ = q.visit(&mut more);
+            let before = names.0.len();
+            let found = more.found;
+            names.0.extend(found);
+            if names.0.len() == before {
+                return names;
+            }
+        }
+    }
+
+    /// Whether a rounded value is anywhere in it, subqueries included.
+    fn in_it(&self, e: &impl Visit) -> bool {
+        e.visit(&mut Uses(self)).is_break()
+    }
+
+    fn any(&self, e: &[Expr]) -> bool {
+        e.iter().any(|e| self.in_it(e))
+    }
+
+    fn in_item(&self, i: &SelectItem) -> bool {
+        match item_expr(i) {
+            Some(e) => self.in_it(e),
+            // `*`: which columns it stands for is not followed.
+            None => !self.0.is_empty(),
+        }
+    }
+}
+
+struct Uses<'a>(&'a Rounded);
+
+impl Visitor for Uses<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+        let rounded = match e {
+            Expr::Function(f) => round_digits(f).is_some(),
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                name_of(e).is_some_and(|n| self.0 .0.contains(&n))
+            }
+            _ => false,
+        };
+        if rounded {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// One more step of [`Rounded::of`]: the names given to what uses a rounded value.
+struct Names<'a> {
+    rounded: &'a Rounded,
+    found: BTreeSet<String>,
+}
+
+impl Names<'_> {
+    fn alias(&mut self, a: &TableAlias) {
+        self.found.insert(a.name.value.to_lowercase());
+        for c in &a.columns {
+            self.found.insert(c.name.value.to_lowercase());
+        }
+    }
+}
+
+impl Visitor for Names<'_> {
+    type Break = ();
 
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+        for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
+            if self.rounded.in_it(&cte.query) {
+                self.alias(&cte.alias);
+            }
+        }
         selects(&q.body, &mut |s| {
             for item in &s.projection {
-                if let SelectItem::ExprWithAlias { expr, alias } = item {
-                    if rounds(expr) > 0 {
-                        self.names.insert(alias.value.to_lowercase());
+                match item {
+                    SelectItem::ExprWithAlias { expr, alias } if self.rounded.in_it(expr) => {
+                        self.found.insert(alias.value.to_lowercase());
                     }
+                    SelectItem::UnnamedExpr(e) if self.rounded.in_it(e) => {
+                        self.found.extend(given_name(e));
+                    }
+                    _ => {}
                 }
             }
         });
         ControlFlow::Continue(())
     }
+
+    fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
+        let alias = match t {
+            TableFactor::Derived { alias, .. }
+            | TableFactor::Table { alias, .. }
+            | TableFactor::Function { alias, .. }
+            | TableFactor::TableFunction { alias, .. }
+            | TableFactor::UNNEST { alias, .. }
+            | TableFactor::NestedJoin { alias, .. } => alias,
+            _ => &None,
+        };
+        // A table's columns can be renamed too: `x AS y(a, b)`.
+        let of_rounded = match t {
+            TableFactor::Table { name, .. } => name
+                .0
+                .last()
+                .and_then(|p| p.as_ident())
+                .is_some_and(|i| self.rounded.0.contains(&i.value.to_lowercase())),
+            _ => false,
+        };
+        if let Some(a) = alias {
+            if of_rounded || self.rounded.in_it(t) {
+                self.alias(a);
+            }
+        }
+        ControlFlow::Continue(())
+    }
 }
 
-/// How many `round(x, n)` an expression has, in it and below.
-fn rounds(e: &Expr) -> usize {
-    let mut f = Found::default();
-    let _ = e.visit(&mut f);
-    f.digits.len()
+/// The name the server gives a column that has none of its own.
+fn given_name(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Function(f) => f
+            .name
+            .0
+            .last()
+            .and_then(|p| p.as_ident())
+            .map(|i| i.value.to_lowercase()),
+        Expr::Nested(e) => given_name(e),
+        Expr::Cast {
+            expr, data_type, ..
+        } => given_name(expr).or_else(|| Some(data_type.to_string().to_lowercase())),
+        Expr::Case { .. } => Some("case".to_string()),
+        _ => name_of(e),
+    }
+}
+
+/// The column an expression names, without its table.
+fn name_of(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Identifier(i) => Some(i.value.to_lowercase()),
+        Expr::CompoundIdentifier(p) => p.last().map(|i| i.value.to_lowercase()),
+        _ => None,
+    }
 }
 
 fn selects<'a>(body: &'a SetExpr, each: &mut dyn FnMut(&'a Select)) {
@@ -157,42 +298,6 @@ fn selects<'a>(body: &'a SetExpr, each: &mut dyn FnMut(&'a Select)) {
     }
 }
 
-/// Stops where rounded values say which rows belong together: more decimals
-/// would make other groups, and that is not a mistake of the query.
-struct Keys<'a> {
-    rounded: &'a BTreeSet<String>,
-}
-
-impl Keys<'_> {
-    fn is_rounded(&self, e: &Expr) -> bool {
-        rounds(e) > 0 || name_of(e).is_some_and(|n| self.rounded.contains(&n))
-    }
-}
-
-/// The column an expression names, without its table.
-fn name_of(e: &Expr) -> Option<String> {
-    match e {
-        Expr::Identifier(i) => Some(i.value.to_lowercase()),
-        Expr::CompoundIdentifier(p) => p.last().map(|i| i.value.to_lowercase()),
-        Expr::Nested(e) | Expr::Cast { expr: e, .. } => name_of(e),
-        _ => None,
-    }
-}
-
-/// The item a bare number stands for in `GROUP BY 1` and `ORDER BY 1`.
-fn item_of<'a>(e: &Expr, s: &'a Select) -> Option<&'a Expr> {
-    let Expr::Value(v) = e else {
-        return None;
-    };
-    let Value::Number(n, _) = &v.value else {
-        return None;
-    };
-    match s.projection.get(n.parse::<usize>().ok()?.checked_sub(1)?)? {
-        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
-        _ => None,
-    }
-}
-
 fn item_expr(i: &SelectItem) -> Option<&Expr> {
     match i {
         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
@@ -200,63 +305,152 @@ fn item_expr(i: &SelectItem) -> Option<&Expr> {
     }
 }
 
-impl Visitor for Keys<'_> {
+/// The item a bare number stands for in `GROUP BY 1` and `ORDER BY 1`.
+fn item_of<'a>(e: &Expr, s: &'a Select) -> Option<&'a SelectItem> {
+    let Expr::Value(v) = e else {
+        return None;
+    };
+    let Value::Number(n, _) = &v.value else {
+        return None;
+    };
+    s.projection.get(n.parse::<usize>().ok()?.checked_sub(1)?)
+}
+
+/// Stops where rounded values say which rows are equal: groups, joins, `=`,
+/// distinct rows, ties of a rank. With more decimals others would be, and that
+/// is no mistake of the query.
+struct Equal<'a>(&'a Rounded);
+
+impl Equal<'_> {
+    fn join(&self, t: &TableWithJoins) -> bool {
+        t.joins.iter().any(|j| {
+            use JoinOperator as J;
+            match &j.join_operator {
+                J::Join(c)
+                | J::Inner(c)
+                | J::Left(c)
+                | J::LeftOuter(c)
+                | J::Right(c)
+                | J::RightOuter(c)
+                | J::FullOuter(c)
+                | J::CrossJoin(c) => match c {
+                    JoinConstraint::Using(names) => names.iter().any(|n| {
+                        n.0.last()
+                            .and_then(|p| p.as_ident())
+                            .is_some_and(|i| self.0 .0.contains(&i.value.to_lowercase()))
+                    }),
+                    JoinConstraint::Natural => !self.0 .0.is_empty(),
+                    JoinConstraint::On(_) | JoinConstraint::None => false,
+                },
+                _ => true,
+            }
+        })
+    }
+
+    /// `peers`: the function gives rows that are equal in the order one value.
+    fn window(&self, w: &WindowSpec, peers: bool) -> bool {
+        self.0.any(&w.partition_by) || peers && w.order_by.iter().any(|o| self.0.in_it(&o.expr))
+    }
+}
+
+impl Visitor for Equal<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
-        let mut key = false;
+        let rounded = self.0;
+        let mut stop = false;
         selects(&q.body, &mut |s| {
-            if let GroupByExpr::Expressions(by, _) = &s.group_by {
-                key |= by.iter().any(|e| {
-                    self.is_rounded(e) || item_of(e, s).is_some_and(|e| self.is_rounded(e))
-                });
-            }
-            key |= match &s.distinct {
-                Some(Distinct::Distinct) => s
-                    .projection
+            stop |= match &s.group_by {
+                GroupByExpr::Expressions(by, _) => by
                     .iter()
-                    .filter_map(item_expr)
-                    .any(|e| self.is_rounded(e)),
-                Some(Distinct::On(by)) => by.iter().any(|e| self.is_rounded(e)),
+                    .any(|e| rounded.in_it(e) || item_of(e, s).is_some_and(|i| rounded.in_item(i))),
+                GroupByExpr::All(_) => true,
+            };
+            stop |= match &s.distinct {
+                Some(Distinct::Distinct) => s.projection.iter().any(|i| rounded.in_item(i)),
+                Some(Distinct::On(by)) => by
+                    .iter()
+                    .any(|e| rounded.in_it(e) || item_of(e, s).is_some_and(|i| rounded.in_item(i))),
                 _ => false,
             };
+            stop |= s.from.iter().any(|t| self.join(t));
+            stop |= s.named_window.iter().any(|w| match &w.1 {
+                NamedWindowExpr::WindowSpec(w) => self.window(w, true),
+                NamedWindowExpr::NamedWindow(_) => false,
+            });
         });
         // UNION, INTERSECT and EXCEPT compare whole rows; UNION ALL does not.
-        key |= compares_rows(&q.body) && !self.rounded.is_empty();
-        if key {
+        if stop || compares_rows(&q.body) && rounded.in_it(&q.body) {
             return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
+        match t {
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } if self.join(table_with_joins) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
     fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
-        // `round(a, 2) = round(b, 2)` asks for values that are equal when rounded.
-        if let Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq | BinaryOperator::NotEq,
-            right,
-        }
-        | Expr::IsDistinctFrom(left, right)
-        | Expr::IsNotDistinctFrom(left, right) = e
-        {
-            let found_there = |e: &Expr| matches!(e, Expr::Subquery(_));
-            if (self.is_rounded(left) || self.is_rounded(right))
-                && !found_there(left)
-                && !found_there(right)
-            {
-                return ControlFlow::Break(());
+        let stop = match e {
+            Expr::BinaryOp {
+                op:
+                    BinaryOperator::Plus
+                    | BinaryOperator::Minus
+                    | BinaryOperator::Multiply
+                    | BinaryOperator::Divide
+                    | BinaryOperator::Modulo
+                    | BinaryOperator::StringConcat
+                    | BinaryOperator::And
+                    | BinaryOperator::Or
+                    | BinaryOperator::Lt
+                    | BinaryOperator::LtEq
+                    | BinaryOperator::Gt
+                    | BinaryOperator::GtEq,
+                ..
+            } => false,
+            Expr::BinaryOp { .. }
+            | Expr::IsDistinctFrom(..)
+            | Expr::IsNotDistinctFrom(..)
+            | Expr::InList { .. }
+            | Expr::InSubquery { .. }
+            | Expr::InUnnest { .. }
+            | Expr::Between { .. }
+            | Expr::AnyOp { .. }
+            | Expr::AllOp { .. }
+            | Expr::Like { .. }
+            | Expr::ILike { .. }
+            | Expr::SimilarTo { .. } => self.0.in_it(e),
+            Expr::Case {
+                operand: Some(o),
+                conditions,
+                ..
+            } => self.0.in_it(o.as_ref()) || conditions.iter().any(|w| self.0.in_it(&w.condition)),
+            Expr::Function(f) => {
+                let distinct = matches!(&f.args, FunctionArguments::List(l)
+                    if l.duplicate_treatment.is_some() && self.0.in_it(&l.args));
+                let equal = (named(f, "nullif") && self.0.in_it(&f.args))
+                    || (named(f, "mode") && self.0.in_it(&f.within_group));
+                let in_order = [
+                    "row_number",
+                    "lag",
+                    "lead",
+                    "first_value",
+                    "last_value",
+                    "nth_value",
+                ];
+                let window = matches!(&f.over, Some(WindowType::WindowSpec(w))
+                    if self.window(w, !in_order.iter().any(|n| named(f, n))));
+                distinct || equal || window
             }
-        }
-        if let Expr::Function(f) = e {
-            let distinct = matches!(&f.args, FunctionArguments::List(l)
-                if l.duplicate_treatment.is_some()
-                    && l.args.iter().any(|a| matches!(a,
-                        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) if self.is_rounded(e))));
-            let parts = matches!(&f.over, Some(WindowType::WindowSpec(w))
-                if w.partition_by.iter().any(|e| self.is_rounded(e)));
-            if distinct || parts {
-                return ControlFlow::Break(());
-            }
+            _ => false,
+        };
+        if stop {
+            return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
     }
@@ -282,7 +476,7 @@ fn compares_rows(body: &SetExpr) -> bool {
 
 /// Whether a rounded value is used before the end: anywhere but as a column of
 /// the answer, or to choose the first rows of it.
-fn early(q: &Query, found: &Found) -> bool {
+fn early(q: &Query, digits: usize, rounded: &Rounded) -> bool {
     let SetExpr::Select(s) = q.body.as_ref() else {
         return true;
     };
@@ -292,14 +486,13 @@ fn early(q: &Query, found: &Found) -> bool {
         .filter_map(item_expr)
         .filter(|e| is_round(e))
         .count();
-    if found.digits.len() > last {
+    if digits > last {
         return true;
     }
     let cut = q.limit_clause.is_some() || q.fetch.is_some();
     let order = q.order_by.as_ref().map(|o| &o.kind);
     cut && matches!(order, Some(OrderByKind::Expressions(by)) if by.iter().any(|o| {
-        name_of(&o.expr).is_some_and(|n| found.names.contains(&n))
-            || item_of(&o.expr, s).is_some_and(|e| rounds(e) > 0)
+        rounded.in_it(&o.expr) || item_of(&o.expr, s).is_some_and(|i| rounded.in_item(i))
     }))
 }
 
@@ -320,43 +513,113 @@ pub(crate) struct Unlike {
     pub(crate) finer: Vec<usize>,
 }
 
-/// Rows without a counterpart in the same place are compared with each other,
-/// up to this many of them.
-const SEARCHED: usize = 2_000;
+/// Numbers compared, at most, to find the rows that stand elsewhere.
+const LOOKED_AT: usize = 20_000_000;
+
+/// The text two answers may have together to be compared, in bytes.
+const TEXT: usize = 16_000_000;
 
 /// The rows of `answer` that are not in `finer` once its numbers are rounded as
-/// the answer shows them. Another order of the same rows is no difference.
-/// `None`: too many to compare.
-pub(crate) fn compare(answer: &[Row], finer: &[Row]) -> Option<Unlike> {
-    let same = |a: &Row, b: &Row| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| cell(a, b));
-    let n = answer.len().min(finer.len());
-    let left: Vec<usize> = (0..answer.len())
-        .filter(|&i| i >= n || !same(&answer[i], &finer[i]))
-        .collect();
-    let mut right: Vec<usize> = (0..finer.len())
-        .filter(|&i| i >= n || !same(&answer[i], &finer[i]))
-        .collect();
-    if left.len().max(right.len()) > SEARCHED {
+/// the answer shows them ([`shown_decimals`]). Another order of the same rows is
+/// no difference. `None`: too many to compare.
+pub(crate) fn compare(answer: &[Row], finer: &[Row], decimals: &[usize]) -> Option<Unlike> {
+    let bytes = |r: &[Row]| -> usize { r.iter().flatten().flatten().map(String::len).sum() };
+    if bytes(answer) + bytes(finer) > TEXT {
         return None;
     }
-    let mut alone = Vec::new();
+    let n = answer.len().min(finer.len());
+    let same = |i: usize| {
+        let (a, b) = (&answer[i], &finer[i]);
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .enumerate()
+                .all(|(c, (a, b))| cell(a, b, decimals.get(c).copied().unwrap_or(0)))
+    };
+    let unlike: Vec<bool> = (0..n).map(|i| !same(i)).collect();
+    let left = (0..answer.len()).filter(|&i| unlike.get(i).copied().unwrap_or(true));
+    // The rows left over, by what is not a number in them.
+    let mut right: HashMap<Vec<Option<String>>, Vec<(usize, Vec<f64>)>> = HashMap::new();
+    for i in (0..finer.len()).filter(|&i| unlike.get(i).copied().unwrap_or(true)) {
+        let (text, numbers) = split_row(&finer[i]);
+        right.entry(text).or_default().push((i, numbers));
+    }
+    let (mut alone, mut looked) = (Vec::new(), 0);
     for i in left {
-        match right.iter().position(|&j| same(&answer[i], &finer[j])) {
-            Some(k) => {
-                right.remove(k);
-            }
-            None => alone.push(i),
+        let (text, numbers) = split_row(&answer[i]);
+        let units: Vec<f64> = answer[i]
+            .iter()
+            .enumerate()
+            .flat_map(|(c, v)| {
+                let d = decimals.get(c).copied().unwrap_or(0);
+                let n = v.as_ref().map_or(0, |v| pieces(v).1.len());
+                std::iter::repeat_n(unit(d), n)
+            })
+            .collect();
+        let found = right.get_mut(&text).and_then(|rows| {
+            let k = rows.iter().position(|(_, b)| {
+                looked += 1 + numbers.len();
+                looked > LOOKED_AT
+                    || numbers
+                        .iter()
+                        .zip(b)
+                        .zip(&units)
+                        .all(|((a, b), u)| near(*a, *b, *u))
+            })?;
+            Some(rows.swap_remove(k))
+        });
+        if looked > LOOKED_AT {
+            return None;
+        }
+        if found.is_none() {
+            alone.push(i);
         }
     }
+    let mut more: Vec<usize> = right.into_values().flatten().map(|(i, _)| i).collect();
+    more.sort_unstable();
     Some(Unlike {
         answer: alone,
-        finer: right,
+        finer: more,
     })
+}
+
+/// How many decimals each column of an answer shows. Zeros at the end of every
+/// one do not count: `round(x, 4) * 100` is a percentage of two decimals, shown
+/// as 40.0400.
+pub(crate) fn shown_decimals(rows: &[Row]) -> Vec<usize> {
+    let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut out = vec![0; width];
+    for r in rows {
+        for (c, v) in r.iter().enumerate() {
+            for n in v.as_ref().map(|v| pieces(v).1).unwrap_or_default() {
+                let d = n
+                    .split_once('.')
+                    .map_or(0, |(_, d)| d.trim_end_matches('0').len());
+                out[c] = out[c].max(d);
+            }
+        }
+    }
+    out
+}
+
+fn split_row(r: &Row) -> (Vec<Option<String>>, Vec<f64>) {
+    let mut numbers = Vec::new();
+    let text = r
+        .iter()
+        .map(|v| {
+            v.as_ref().map(|v| {
+                let (text, n) = pieces(v);
+                numbers.extend(n.iter().map(|n| n.parse().unwrap_or(f64::NAN)));
+                text
+            })
+        })
+        .collect();
+    (text, numbers)
 }
 
 /// Whether `finer` is `answer` once rounded as that one shows it. Numbers
 /// inside a text (`12.3 %`) are compared as numbers too.
-fn cell(answer: &Option<String>, finer: &Option<String>) -> bool {
+fn cell(answer: &Option<String>, finer: &Option<String>, decimals: usize) -> bool {
     let (Some(a), Some(b)) = (answer, finer) else {
         return answer == finer;
     };
@@ -364,7 +627,11 @@ fn cell(answer: &Option<String>, finer: &Option<String>) -> bool {
         return true;
     }
     let ((ta, na), (tb, nb)) = (pieces(a), pieces(b));
-    ta == tb && na.len() == nb.len() && na.iter().zip(&nb).all(|(a, b)| number(a, b))
+    ta == tb
+        && na.len() == nb.len()
+        && na.iter().zip(&nb).all(|(a, b)| {
+            a == b || matches!((a.parse(), b.parse()), (Ok(a), Ok(b)) if near(a, b, unit(decimals)))
+        })
 }
 
 /// The text around the numbers of `s` (a mark for each), and the numbers.
@@ -379,7 +646,7 @@ fn pieces(s: &str) -> (String, Vec<&str>) {
         let before = rest[..digit].strip_suffix('-');
         let signed = before.is_some_and(|b| match b.chars().next_back() {
             Some(c) => !c.is_alphanumeric(),
-            None => numbers.is_empty() || b.len() + 1 < digit,
+            None => numbers.is_empty(),
         });
         let at = if signed { digit - 1 } else { digit };
         text.push_str(&rest[..at]);
@@ -391,16 +658,13 @@ fn pieces(s: &str) -> (String, Vec<&str>) {
     (text, numbers)
 }
 
-fn number(a: &str, b: &str) -> bool {
-    let (Ok(x), Ok(y)) = (a.parse::<f64>(), b.parse::<f64>()) else {
-        return a == b;
-    };
-    let unit = 10f64.powi(-i32::try_from(decimals(a)).unwrap_or(i32::MAX));
-    (x - y).abs() <= unit * 0.5001 + x.abs() * 1e-9
+fn unit(decimals: usize) -> f64 {
+    10f64.powi(-i32::try_from(decimals).unwrap_or(i32::MAX))
 }
 
-pub(crate) fn decimals(n: &str) -> usize {
-    n.split_once('.').map_or(0, |(_, d)| d.len())
+/// Half a unit apart at most. The rest is for what a floating-point sum loses.
+fn near(a: f64, b: f64, unit: f64) -> bool {
+    a == b || (a - b).abs() <= unit * 0.500_001 + a.abs() * 1e-12
 }
 
 #[cfg(test)]
@@ -469,9 +733,56 @@ mod tests {
         ] {
             assert!(!is_early(sql), "{sql}");
         }
-        assert!(is_early(
-            "WITH x AS (SELECT round(a, 1) AS r FROM t) SELECT r FROM x WHERE r = (SELECT max(r) FROM x)"
-        ));
+    }
+
+    #[test]
+    fn the_same_holds_for_a_rounded_value_under_another_name() {
+        let x = "WITH x AS (SELECT id, grp, round(a, 1) AS r FROM t) ";
+        for sql in [
+            "SELECT id FROM t o WHERE o.total <> (SELECT round(sum(q * p), 2) FROM l WHERE l.o = o.id)",
+            "SELECT a FROM t WHERE round(a, 2) IN (9.99, 30)",
+            "SELECT a FROM t WHERE 9.99 IN (SELECT round(b, 2) FROM u)",
+            "SELECT a FROM t WHERE round(a, 2) = ANY (ARRAY[2.95])",
+            "SELECT a FROM t WHERE (round(a, 2), id) IN ((2.95, 1))",
+            "SELECT a FROM t WHERE round(a, 2) BETWEEN 9.99 AND 9.99",
+            "SELECT CASE round(a, 2) WHEN 9.99 THEN 'sale' ELSE 'no' END FROM t",
+            "SELECT b / nullif(round(a, 2), 0) FROM t",
+            "SELECT round(a, 1) FROM t UNION SELECT round(b, 1) FROM t",
+            "WITH x(id, r) AS (SELECT id, round(a, 1) FROM t) SELECT r, count(*) FROM x GROUP BY r",
+            "WITH x AS (SELECT round(a, 1) FROM t) SELECT round, count(*) FROM x GROUP BY round",
+            "SELECT s, count(*) FROM t, LATERAL (VALUES (round(a, 1))) AS v(s) GROUP BY s",
+            "SELECT count(*) OVER w FROM t WINDOW w AS (PARTITION BY round(a, 1))",
+            "SELECT mode() WITHIN GROUP (ORDER BY round(a, 0)) FROM t",
+            "SELECT rank() OVER (ORDER BY round(a, 2)) FROM t",
+        ] {
+            assert!(!is_early(sql), "{sql}");
+        }
+        for rest in [
+            "SELECT DISTINCT * FROM x",
+            "SELECT r::text || ' EUR' AS label, count(*) FROM x GROUP BY 1",
+            "SELECT grp, r, count(*) FROM x GROUP BY ROLLUP (grp, r)",
+            "SELECT id FROM x JOIN u USING (r)",
+            "SELECT id FROM x NATURAL JOIN u",
+            "SELECT id FROM x WHERE coalesce(r, 0) = 2.95",
+            ", y AS (SELECT r AS bucket FROM x) SELECT bucket, count(*) FROM y GROUP BY bucket",
+            "SELECT b, count(*) FROM (SELECT r + 1 AS b FROM x) z GROUP BY b",
+            "SELECT b, count(*) FROM x AS z(i, g, b) GROUP BY b",
+        ] {
+            assert!(!is_early(&format!("{x}{rest}")), "{rest}");
+        }
+        // A join and a group by other columns do not hide it.
+        assert!(is_early(&format!(
+            "{x}SELECT grp, sum(r) FROM x JOIN u USING (id) GROUP BY grp"
+        )));
+        assert!(is_early(&format!(
+            "{x}SELECT id, row_number() OVER (PARTITION BY grp ORDER BY r) FROM x"
+        )));
+    }
+
+    #[test]
+    fn a_function_of_the_users_own_is_left_alone() {
+        assert!(!is_early("SELECT mine.round(a, 2) || '.' FROM t"));
+        assert!(is_early("SELECT pg_catalog.round(a, 2) || '.' FROM t"));
     }
 
     fn rows(r: &[&[&str]]) -> Vec<Row> {
@@ -485,7 +796,8 @@ mod tests {
     }
 
     fn unlike(a: &[&[&str]], b: &[&[&str]]) -> (Vec<usize>, Vec<usize>) {
-        let u = compare(&rows(a), &rows(b)).unwrap();
+        let a = rows(a);
+        let u = compare(&a, &rows(b), &shown_decimals(&a)).unwrap();
         (u.answer, u.finer)
     }
 
@@ -503,6 +815,27 @@ mod tests {
             same
         );
         assert_eq!(unlike(&[&["0.00"]], &[&["-0.0000012"]]), same);
+        // `round(x, 4) * 100` shows two decimals too many; a cent in 20 million counts.
+        assert_eq!(
+            unlike(
+                &[&["40.0400"], &["41.1200"]],
+                &[&["40.0439824"], &["41.1212"]]
+            ),
+            same
+        );
+        assert_eq!(
+            unlike(&[&["20000005.99"]], &[&["20000005.998"]]),
+            (vec![0], vec![0])
+        );
+        // Numbers past what a float holds.
+        let big = "9".repeat(400);
+        assert_eq!(
+            unlike(
+                &[&[&format!("1{big}.0")]],
+                &[&[&format!("1{big}.00000000")]]
+            ),
+            same
+        );
         assert_eq!(
             unlike(&[&["12.3 % (2025-05-01)"]], &[&["12.3456 % (2025-05-01)"]]),
             same
@@ -522,5 +855,22 @@ mod tests {
             unlike(&[&["a"], &["b"], &["c"]], &[&["b"], &["c"], &["d"]]),
             (vec![0], vec![2])
         );
+    }
+
+    #[test]
+    fn many_rows_in_another_order_are_compared_in_bounded_time() {
+        let turned = |text: &str, n: usize| {
+            let a: Vec<Row> = (0..n)
+                .map(|i| vec![Some(format!("{text}{i}")), Some(format!("{i}.25"))])
+                .collect();
+            let mut b = a.clone();
+            b.rotate_left(1);
+            compare(&a, &b, &shown_decimals(&a))
+        };
+        let start = std::time::Instant::now();
+        assert!(turned("row ", 3000).is_some_and(|u| u.answer.is_empty() && u.finer.is_empty()));
+        assert_eq!(turned(&"1 ".repeat(300), 3000), None);
+        assert_eq!(turned(&"1 ".repeat(5000), 2000), None);
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
     }
 }

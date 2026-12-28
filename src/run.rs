@@ -350,6 +350,8 @@ fn run_fork(
         return result;
     };
     let mut full: Vec<Vec<Vec<Option<String>>>> = Vec::new();
+    // The answers to look at again once every branch has its own.
+    let mut rounds: Vec<(usize, Vec<Vec<Option<String>>>)> = Vec::new();
     let mut branches: Vec<BranchResult> = Vec::new();
     let outcome = in_snapshot(db, opts, zone, &mut |db, in_txn| {
         for b in &fork.branches {
@@ -368,6 +370,9 @@ fn run_fork(
                 Ok(rows) => {
                     if in_txn {
                         db.query("RELEASE SAVEPOINT pipette_branch")?;
+                    }
+                    if in_txn && rows.len() <= COMPARED {
+                        rounds.push((branches.len(), rows.clone()));
                     }
                     // Only readings compare whole answers; a fork's branches keep `max_rows`.
                     full.push(if fork.kind == "readings" {
@@ -392,6 +397,9 @@ fn run_fork(
                 name: b.name.clone(),
                 result: r,
             });
+        }
+        for (i, rows) in std::mem::take(&mut rounds) {
+            early_round(db, &rows, opts, false, &mut branches[i].result);
         }
         Ok(())
     });
@@ -679,7 +687,11 @@ fn run_output(
                 );
             }
         }
-        execute(db, sql, &out, opts, &mut result, sql_lang, in_txn).map(|_| ())
+        let rows = execute(db, sql, &out, opts, &mut result, sql_lang, in_txn)?;
+        if in_txn {
+            early_round(db, &rows, opts, sql_lang, &mut result);
+        }
+        Ok(())
     });
     if let Err(e) = outcome {
         result.status = "error".to_string();
@@ -1244,32 +1256,36 @@ fn execute(
         // The answer stands whatever becomes of its explanation.
         let _ = explain(db, out, opts, result, in_txn, &mut ctx.short);
     }
-    if in_txn {
-        early_round(db, sql, &r.rows, opts, sql_lang, result)?;
-    }
     Ok(r.rows)
 }
 
 /// The most rows an answer may have to be compared with another run of its query.
 const COMPARED: usize = 10_000;
 
+/// Decimals a number has in a message, at most.
+const SHOWN: usize = 12;
+
 /// `early_round`: where the query rounds before its last step
-/// ([`crate::rounding`]), it runs once more with more decimals, in the same
-/// snapshot and for no longer than an optional probe may. A note where that
-/// gives another answer; the answer stands, for a question may ask for it.
+/// ([`crate::rounding`]), it runs again with more decimals, in the same
+/// snapshot. A note where that gives another answer; the answer stands, for a
+/// question may ask for it. Called when the answer is safe: nothing that goes
+/// wrong here is an error of the run.
 fn early_round(
     db: &mut dyn Database,
-    sql: &str,
     rows: &[Vec<Option<String>>],
     opts: &RunOptions,
     sql_lang: bool,
     result: &mut RunOutput,
-) -> Result<(), String> {
-    if rows.is_empty() || rows.len() > COMPARED {
-        return Ok(());
+) {
+    if result.status != "ok" || rows.is_empty() || rows.len() > COMPARED {
+        return;
     }
-    let Some(finer) = crate::rounding::finer(sql) else {
-        return Ok(());
+    // The query that gave these rows, which may be the one that keeps ties.
+    let Some(sql) = result.sql.clone() else {
+        return;
+    };
+    let Some(finer) = crate::rounding::finer(&sql) else {
+        return;
     };
     let ms = if sql_lang {
         opts.probe_timeout_ms
@@ -1277,12 +1293,44 @@ fn early_round(
         opts.optional_probe_timeout_ms
     };
     let limit = ms.filter(|&ms| ms > 0).and_then(|ms| tightening(db, ms));
-    let r = match tolerant_probe(db, &finer, true, limit)? {
-        Ok(r) => r,
+    // One row more than is compared says that there are too many.
+    let again = |db: &mut dyn Database, sql: &str| {
+        let sql = sql.trim_end().trim_end_matches(';');
+        let sql = format!(
+            "SELECT * FROM (\n{sql}\n) AS pipette_again LIMIT {}",
+            COMPARED + 1
+        );
+        match tolerant_probe(db, &sql, true, limit) {
+            Ok(r) => r
+                .map_err(|e| probe_error(&e, limit))
+                .and_then(|r| match r.rows.len() {
+                    n if n > COMPARED => Err(format!("it gives more than {COMPARED} rows")),
+                    _ => Ok(r.rows),
+                }),
+            Err(e) => Err(e),
+        }
+    };
+    let decimals = crate::rounding::shown_decimals(rows);
+    let compared = |other: &[Vec<Option<String>>]| {
+        crate::rounding::compare(rows, other, &decimals)
+            .ok_or_else(|| "too many rows are different to compare them".to_string())
+    };
+    let differs = |u: &crate::rounding::Unlike| !u.answer.is_empty() || !u.finer.is_empty();
+    let found = again(db, &finer).and_then(|other| {
+        let unlike = compared(&other)?;
+        if !differs(&unlike) {
+            return Ok(None);
+        }
+        // Is it the decimals? The query as written must give its answer again.
+        let repeats = !differs(&compared(&again(db, &sql)?)?);
+        Ok(repeats.then_some((unlike, other)))
+    });
+    let (unlike, other) = match found {
+        Ok(Some(found)) => found,
+        Ok(None) => return,
         Err(e) => {
             let message = format!(
-                "whether rounding before the last step changes the answer was not checked: {}",
-                probe_error(&e, limit)
+                "whether rounding before the last step changes the answer was not checked: {e}"
             );
             if !sql_lang {
                 result.observations.push(Observation {
@@ -1296,64 +1344,69 @@ fn early_round(
             result
                 .diagnostics
                 .push(Diagnostic::warning("probe_skipped", (0, 0), message));
-            return Ok(());
+            return;
         }
     };
-    let differ = |a: &[Vec<Option<String>>], b: &[Vec<Option<String>>]| {
-        crate::rounding::compare(a, b).filter(|u| !u.answer.is_empty() || !u.finer.is_empty())
-    };
-    let Some(unlike) = differ(rows, &r.rows) else {
-        return Ok(());
-    };
-    // Is it the decimals? The query as written must give its answer again.
-    match tolerant_probe(db, sql, true, limit)? {
-        Ok(again) if differ(rows, &again.rows).is_none() => {}
-        _ => return Ok(()),
-    }
     // The other answer as this one would show it.
-    let decimals: Vec<usize> = (0..result.columns.len())
+    let places: Vec<usize> = (0..result.columns.len())
         .map(|i| {
             let cells = rows.iter().filter_map(|r| r.get(i)?.as_deref());
-            cells.map(crate::rounding::decimals).max().unwrap_or(0)
+            cells
+                .filter_map(|c| Some(c.split_once('.')?.1.len()))
+                .max()
+                .unwrap_or(0)
+                .min(SHOWN)
         })
         .collect();
-    let shown = |r: &Vec<Option<String>>, round: bool| {
+    let shown = |r: &[Option<String>], round: bool| {
         let cells: Vec<String> = r
             .iter()
-            .zip(&decimals)
+            .zip(&places)
             .map(|(c, &d)| match c {
                 None => "NULL".to_string(),
                 Some(c) => match c.parse::<f64>() {
-                    Ok(x) if round && crate::rounding::decimals(c) > d => format!("{x:.d$}"),
+                    Ok(x) if round && c.split_once('.').is_some_and(|(_, f)| f.len() > d) => {
+                        format!("{x:.d$}")
+                    }
                     _ => c.chars().take(40).collect(),
                 },
             })
             .collect();
         format!("({})", cells.join(", "))
     };
-    let (mine, other) = (
-        unlike.answer.first().map(|&i| shown(&rows[i], false)),
-        unlike.finer.first().map(|&i| shown(&r.rows[i], true)),
-    );
-    let example = match (mine, other) {
-        (Some(a), Some(b)) => format!("{b} where the answer has {a}"),
-        (Some(a), None) => format!("the answer's row {a} is not there"),
-        (None, Some(b)) => format!("there is also a row {b}"),
-        (None, None) => return Ok(()),
+    let is = |k: usize| if k == 1 { "is" } else { "are" };
+    let (k, more) = (unlike.answer.len(), unlike.finer.len());
+    let what = match (unlike.answer.first(), unlike.finer.first()) {
+        (Some(&a), Some(&b)) => format!(
+            "{k} of its {} rows {} different, such as {} where the answer has {}",
+            rows.len(),
+            is(k),
+            shown(&other[b], true),
+            shown(&rows[a], false)
+        ),
+        (Some(&a), None) => format!(
+            "{k} of its {} rows {} not in it, such as {}",
+            rows.len(),
+            is(k),
+            shown(&rows[a], false)
+        ),
+        (None, Some(&b)) => format!(
+            "{more} more row{} {} in it, such as {}",
+            if more == 1 { "" } else { "s" },
+            is(more),
+            shown(&other[b], true)
+        ),
+        (None, None) => return,
     };
-    let k = unlike.answer.len().max(unlike.finer.len());
     result.observations.push(Observation {
         kind: "early_round".to_string(),
         span: [0, 0],
         message: format!(
-            "the query rounds before its last step, and that changes the answer: with rounding only at the end {k} of {} rows {} different, such as {example}. Unless the question asks for rounded values in between, calculate, compare and sort with the full values and round only the columns of the answer",
-            rows.len().max(r.rows.len()),
-            if k == 1 { "is" } else { "are" },
+            "the query rounds before its last step, and that changes the answer: with rounding only at the end {what}. Unless the question asks for rounded values in between, calculate, compare and sort with the full values and round only the columns of the answer"
         ),
-        rows: k as u64,
-        of: Some(rows.len().max(r.rows.len()) as u64),
+        rows: k.max(more) as u64,
+        of: Some(rows.len() as u64),
     });
-    Ok(())
 }
 
 /// An answer that looks like nothing matched: no rows, one row of nulls, one
