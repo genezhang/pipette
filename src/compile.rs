@@ -8825,8 +8825,8 @@ impl<'a> Cx<'a> {
     }
 
     /// Whether equal values of two columns are one value. Two numerics may be
-    /// equal to the same double, and two clock times to one moment, so these
-    /// must be declared alike.
+    /// equal to the same double, two clock times to one moment, and texts that
+    /// differ in trailing blanks to one `char(n)`: these must be declared alike.
     fn same_type(&self, (pe, p): (&[Ent], &Col), (qe, q): (&[Ent], &Col)) -> bool {
         let declared = |ents: &[Ent], c: &Col| {
             let (e, name) = c.origin.as_ref()?;
@@ -8834,11 +8834,17 @@ impl<'a> Cx<'a> {
             let ty = &table.columns.iter().find(|x| x.name == *name)?.declared;
             Some(ty.split('(').next()?.trim().to_ascii_lowercase())
         };
+        let (a, b) = (declared(pe, p), declared(qe, q));
+        let padded = |d: &Option<String>| {
+            d.as_deref()
+                .is_some_and(|d| matches!(d, "character" | "char" | "bpchar"))
+        };
         p.ty == q.ty
-            && (!matches!(p.ty, Type::Num | Type::Timestamp) || {
-                let ty = declared(pe, p);
-                ty.is_some() && ty == declared(qe, q)
-            })
+            && match p.ty {
+                Type::Num | Type::Timestamp => a.is_some() && a == b,
+                Type::Text => a == b || !padded(&a) && !padded(&b),
+                _ => true,
+            }
     }
 
     /// These columns and those they determine: a column a join equates with one

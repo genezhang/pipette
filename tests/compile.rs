@@ -420,6 +420,37 @@ fn a_null_key_left_by_an_outer_join_determines_nothing() {
 }
 
 #[test]
+fn equal_values_of_different_types_do_not_make_a_key() {
+    // Two numerics may equal one double, and 'a' and 'a ' one `char(3)`.
+    for (a, b, proven) in [
+        ("numeric", "double precision", false),
+        ("character varying(5)", "character(3)", false),
+        ("numeric(10,2)", "numeric", true),
+        ("character varying(5)", "text", true),
+    ] {
+        let table = |name: &str, ty: &str, unique: &str| {
+            format!(
+                r#"{{"name": "{name}", "primary_key": ["id"], "unique": [{unique}], "columns": [
+                    {{"name": "id", "type": "integer", "nullable": false}},
+                    {{"name": "x", "type": "{ty}", "nullable": false}}]}}"#
+            )
+        };
+        let (l, r) = (table("l", a, ""), table("r", b, r#"["x"]"#));
+        let cat = Catalog::from_json(&format!(r#"{{"tables": [{l}, {r}], "relationships": []}}"#))
+            .expect("catalog");
+        let out = compile(
+            "l | join r on l.x = r.x expect many_to_one | group r.id, l.x : n = count(l) \
+             | expect unique(r.id) | keep r.id, n",
+            &cat,
+            &Options::default(),
+        );
+        assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+        let checked = checks(&out).iter().any(|p| p.kind == "expect_unique");
+        assert_eq!(checked, !proven, "{a} = {b}");
+    }
+}
+
+#[test]
 fn a_full_join_of_null_keys_has_no_key() {
     // An unmatched row of `a` with a null key and one of `b` look alike.
     assert_eq!(
