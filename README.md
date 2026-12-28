@@ -513,8 +513,13 @@ before). A to-many path is not a value (`to_many_path`): aggregate it or
 test it with `has(...)`. Among a `group`'s aggregates, `join` the relationship first.
 
 Aggregates are `count sum avg min max bool_and bool_or stddev stddev_pop stddev_samp variance
-var_pop var_samp`, with `distinct`, a condition
-(`sum(total) where status = 'shipped'`) and `nulls: skip`. In `name = <expression>`
+var_pop var_samp`, `median(x)` and `percentile(x, 0.9)` (P90, interpolated: SQL's `percentile_cont`, whose own form is
+read too), and those of two values of each row: `corr(x, y)`, `covar_pop`, `covar_samp`, and
+`regr_slope(y, x)`, `regr_intercept(y, x)`, `regr_r2(y, x)` with the value explained first, as in SQL. The
+last two groups give a `numeric`, so `round(corr(x, y), 2)` works; they take no `distinct` and are not computed
+over a window, and those of two values only range over a group's rows. All take a condition
+(`sum(total) where status = 'shipped'`) and `nulls: skip` (for two values: a row without both is left out), and
+the others `distinct`. In `name = <expression>`
 (a `derive`, a group's aggregates) the condition runs to the end of its `and`/`or`
 chain, so combine two aggregates as `(count() where a and b) / count()`. In a `filter`
 it is a single condition; parenthesize a compound (`where (a and b)`), since a bare
