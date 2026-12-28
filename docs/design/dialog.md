@@ -1,6 +1,7 @@
 # Dialogs: a question built from simple steps
 
-Status: approved 26 December 2026 (§6). A test plan; nothing here is built.
+Status: approved 26 December 2026 (§6), changed on 27 December after a person had written three dialogs (§4, "What a person did"). A test plan; nothing
+here is built.
 
 People do not ask for a complicated result in one breath. They ask something simple, look at the answer, and add the next piece. Our
 tests so far give the model the finished question: about 90 words, with every condition at once. This note plans a test in which
@@ -61,7 +62,8 @@ SParC gives accuracy by turn. What we have not found is how many of the errors a
 
 | Kind | Number | Counts for |
 |---|---|---|
-| Plain: the steps build up the finished question | 30 | all three questions |
+| Plain, by adding: each step adds a condition or a column to the one before | 20 | all three questions |
+| Plain, from parts: some steps work out separate results, a later step puts them together | 10 | all three questions |
 | One step ends a condition | 5 | questions 2 and 3 |
 | A late step changes an earlier one | 5 | questions 2 and 3 |
 
@@ -70,6 +72,21 @@ SParC gives accuracy by turn. What we have not found is how many of the errors a
   does. A second session checks both.
 - **Every step has its own reference answer** and one correct query in each language. The answer is written twice and compared, as before. It is for the full meaning so far:
   "resellers, 2013, by category".
+
+**What a person did.** The user took three practice questions apart by hand, knowing the finished question:
+
+- **All three were built from parts.** "Orders per product in the West in April and May 2025", "the same for 2026", "the differences", "do the same for the East", "match West
+  and East". Our own example in §1 only ever adds to the step before. Hence the 10 dialogs from parts. The two plain kinds are also reported apart.
+- **Conditions were left out.** One dialog does not name the sales channel, another does not say "confirmed orders only". Taken literally, the first lists 32 customers instead of 8.
+- **A join can lose rows between the steps.** Three of 13 products were ordered in only one of the two years. The question counts them as zero, and a plain join of the two
+  years drops them without a word.
+
+With these details filled in, all three reach the reference answer.
+
+A session that has not seen these dialogs first takes the same three questions apart, and we compare. Its instructions for the 40 then ask for both kinds in the numbers above.
+
+**The three dialogs also run as they were written,** beside the 40 and outside every count, to see what a model does with a condition nobody stated: does it say what it assumed?
+They are too few for a number.
 
 **Two ways to run the steps**
 
@@ -116,6 +133,11 @@ In this order, and only if the pilot shows the mistake it is for.
    made from the program and not by the model, because a model describes what it meant to write. A person who sees "by order date" can object.
 3. **`save`** (`fork_and_save.md` §4) lets a step start from an earlier result. A dialog shows a gap in that design: `refresh paid` runs one saved result again,
    but not those built on it. Changing an early step needs both a new definition for a saved name and a re-run of everything after it.
+
+**Tried and not built: a warning about rows lost in a join.** A plain join of two grouped results leaves out what only one of them has, like the three products in §4. On the
+1,264 saved practice answers in SQL (1,071 right, 193 silently wrong) such a warning would have come up for 12 right answers and 1 silently wrong one, and
+that one was wrong for another reason. If it also covers a grouped result joined to an ungrouped one, it is 15 right and 3 wrong, and it may explain one of the three. So with finished questions
+the models hardly make this mistake. In a dialog they join earlier results more often, so we count it again on the pilot's answers before deciding.
 
 **Asking back** when a step is unclear ("last year: calendar or fiscal?") is a different test, because someone has to answer. It comes after this one.
 
