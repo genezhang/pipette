@@ -1355,6 +1355,9 @@ struct Ent {
     table: String,
     /// A join repeated this entity's rows.
     multiplied: bool,
+    /// The entities of which one of its rows meets at most one row, by the
+    /// joins so far: `customer` for an `orders` that joined it.
+    one: BTreeSet<usize>,
     /// On the null-extended side of an outer join.
     null_ext: bool,
     /// A `group` folded this entity's rows: a row no longer stands for one of them.
@@ -1390,6 +1393,26 @@ struct Mark {
     real: usize,
 }
 
+/// What a join compares: the entities each side's columns come from (`None`
+/// where that is not known), and the columns it equates.
+struct Links {
+    left: Option<BTreeSet<usize>>,
+    right: Option<BTreeSet<usize>>,
+    same: Vec<(u32, u32)>,
+}
+
+/// The entities these columns are carried from, if all are.
+fn ents_of(cols: &[Col], ids: &BTreeSet<u32>) -> Option<BTreeSet<usize>> {
+    if ids.is_empty() {
+        return None;
+    }
+    let of = |id: &u32| {
+        let c = cols.iter().find(|c| c.id == *id)?;
+        c.origin.as_ref().map(|(e, _)| *e)
+    };
+    ids.iter().map(of).collect()
+}
+
 /// A prefix for columns of our own that none of `names` starts with.
 fn own_prefix(names: &[String]) -> String {
     let mut own = "pipette".to_string();
@@ -1409,6 +1432,8 @@ struct Rel {
     ents: Vec<Ent>,
     keys: Vec<BTreeSet<u32>>,
     had_to_many: bool,
+    /// Columns an inner join equates, by id.
+    same: Vec<(u32, u32)>,
     sort: Option<Vec<SortC>>,
     /// Columns the `keep` just before dropped, still valid in this block, and the
     /// keys from before it: a `sort` or `take ... by` directly after the keep may
@@ -4630,6 +4655,7 @@ impl<'a> Cx<'a> {
                 ents: vec![],
                 keys: vec![],
                 had_to_many: false,
+                same: Vec::new(),
                 sort: None,
                 hidden: vec![],
                 hidden_keys: vec![],
@@ -4671,6 +4697,7 @@ impl<'a> Cx<'a> {
                 qual: qual.to_string(),
                 table: t.name.clone(),
                 multiplied: false,
+                one: BTreeSet::new(),
                 null_ext: false,
                 grouped: false,
                 of: None,
@@ -4678,6 +4705,7 @@ impl<'a> Cx<'a> {
             }],
             keys,
             had_to_many: false,
+            same: Vec::new(),
             sort: None,
             hidden: vec![],
             hidden_keys: vec![],
@@ -4745,6 +4773,7 @@ impl<'a> Cx<'a> {
             ents: vec![],
             keys: vec![],
             had_to_many: false,
+            same: Vec::new(),
             sort: None,
             hidden: vec![],
             hidden_keys: vec![],
@@ -4807,6 +4836,7 @@ impl<'a> Cx<'a> {
                 qual: qual.to_string(),
                 table: String::new(),
                 multiplied: false,
+                one: BTreeSet::new(),
                 null_ext: false,
                 grouped: false,
                 of: None,
@@ -4814,6 +4844,7 @@ impl<'a> Cx<'a> {
             }],
             keys,
             had_to_many: false,
+            same: Vec::new(),
             sort: None,
             hidden: vec![],
             hidden_keys: vec![],
@@ -5750,7 +5781,7 @@ impl<'a> Cx<'a> {
         mut left: Rel,
         right: Rel,
         how: How,
-        cond: String,
+        (cond, on): (String, Links),
         right_unique: bool,
         left_unique: bool,
     ) -> Rel {
@@ -5765,6 +5796,22 @@ impl<'a> Cx<'a> {
             .push(format!("{kw} {} ON {cond}", right.block.from));
         let left_null = matches!(how, How::KeepRight | How::KeepBoth);
         let right_null = matches!(how, How::KeepLeft | How::KeepBoth);
+        // Where both sides keep their rows, a left row whose key is null and a
+        // right one whose key is null look alike: only a key with a column that
+        // is never null tells an unmatched row by its side.
+        let sure =
+            |cols: &[Col], k: &BTreeSet<u32>| cols.iter().any(|c| k.contains(&c.id) && !c.nullable);
+        let told = |lk: &BTreeSet<u32>, rk: &BTreeSet<u32>, l: &[Col], r: &[Col]| {
+            how != How::KeepBoth || sure(l, lk) || sure(r, rk)
+        };
+        let mut pairs: Vec<BTreeSet<u32>> = Vec::new();
+        for lk in &left.keys {
+            for rk in &right.keys {
+                if told(lk, rk, &left.cols, &right.cols) {
+                    pairs.push(lk.union(rk).copied().collect());
+                }
+            }
+        }
         if !right_unique {
             for e in &mut left.ents {
                 e.multiplied = true;
@@ -5786,14 +5833,32 @@ impl<'a> Cx<'a> {
         if left_unique && matches!(how, How::Pair | How::KeepRight) {
             keys.extend(right.keys.iter().cloned());
         }
-        for lk in &left.keys {
-            for rk in &right.keys {
-                keys.push(lk.union(rk).copied().collect());
-            }
-        }
+        keys.extend(pairs);
         keys.dedup();
         let off = left.ents.len();
-        for mut e in right.ents {
+        // A row of an entity settles the rows of the other side it meets where
+        // it settles the columns the join compares, and those match one row.
+        let settles = |i: usize, one: &BTreeSet<usize>, by: &Option<BTreeSet<usize>>| {
+            by.as_ref()
+                .is_some_and(|by| by.iter().all(|e| *e == i || one.contains(e)))
+        };
+        if right_unique {
+            for (i, e) in left.ents.iter_mut().enumerate() {
+                if settles(i, &e.one, &on.left) {
+                    e.one.extend(off..off + right.ents.len());
+                }
+            }
+        }
+        if how == How::Pair {
+            left.same.extend(on.same);
+        }
+        left.same.extend(right.same);
+        for (i, mut e) in right.ents.into_iter().enumerate() {
+            let settled = left_unique && settles(i, &e.one, &on.right);
+            e.one = e.one.iter().map(|x| x + off).collect();
+            if settled {
+                e.one.extend(0..off);
+            }
             e.multiplied |= !left_unique;
             e.null_ext |= right_null;
             left.ents.push(e);
@@ -5824,6 +5889,7 @@ impl<'a> Cx<'a> {
         let mut conds = Vec::new();
         let mut lids = BTreeSet::new();
         let mut rids = BTreeSet::new();
+        let mut same = Vec::new();
         for (fc, tc) in &r.pairs {
             let Some(lc) = ent_col(&left, ent, fc).cloned() else {
                 self.no_entity(&left, ent, fc, span);
@@ -5871,10 +5937,16 @@ impl<'a> Cx<'a> {
             // out is what the relationship means, so it is not a null site.
             lids.insert(lc.id);
             rids.insert(rc.id);
+            same.push((lc.id, rc.id));
         }
         if conds.is_empty() {
             conds.push("TRUE".to_string());
         }
+        let links = Links {
+            left: (!same.is_empty()).then(|| BTreeSet::from([ent])),
+            right: (!same.is_empty()).then(|| BTreeSet::from([0])),
+            same,
+        };
         let start_multiplied = left.ents.get(ent).is_some_and(|e| e.multiplied);
         let right_multiplied = right.ents.first().is_some_and(|e| e.multiplied);
         // Unique by the table's keys, or because the relation's own grain
@@ -5887,7 +5959,7 @@ impl<'a> Cx<'a> {
             left,
             right,
             how,
-            conds.join(" AND "),
+            (conds.join(" AND "), links),
             right_unique,
             left_unique,
         )
@@ -6102,6 +6174,7 @@ impl<'a> Cx<'a> {
         eq_pairs(on, &mut eq);
         let mut lset = BTreeSet::new();
         let mut rset = BTreeSet::new();
+        let mut same = Vec::new();
         for (a, b) in eq {
             let ca = find(&both.cols, a);
             let cb = find(&both.cols, b);
@@ -6112,6 +6185,9 @@ impl<'a> Cx<'a> {
                     |c: &Col, other: &Col| c.ty == Type::Timestamp && other.ty == Type::Date;
                 for (p, q) in [(x, y), (y, x)] {
                     if left_ids.contains(&p.id) && !left_ids.contains(&q.id) {
+                        if p.ty == q.ty {
+                            same.push((p.id, q.id));
+                        }
                         if !of_day(p, q) {
                             lset.insert(p.id);
                         }
@@ -6206,11 +6282,18 @@ impl<'a> Cx<'a> {
                 sql,
             );
         }
+        // Only what the keys prove: an expected cardinality does not say which
+        // columns settle it.
+        let links = Links {
+            left: ents_of(&left.cols, &lset).filter(|_| proven_r),
+            right: ents_of(&right.cols, &rset).filter(|_| proven_l),
+            same,
+        };
         self.merge_join(
             left,
             right,
             j.how,
-            paren(&c, 1),
+            (paren(&c, 1), links),
             want_r || proven_r,
             want_l || proven_l,
         )
@@ -8177,12 +8260,24 @@ impl<'a> Cx<'a> {
         // Keys that divide two ints: (span, operands).
         let mut fractional: Vec<(Span, String, String)> = Vec::new();
         let mut keys_agg = false;
+        let mut key_reads: Option<(BTreeSet<u32>, BTreeSet<usize>)> = Some(Default::default());
         for k in keys {
             let mut ctx = Ctx::row("make the comparison unknown");
             let errs_before = self.diags.len();
             let atoms_mark = self.atoms.len();
             let made = self.mark();
             let c = self.hosting(&rel, |cx| cx.expr(&rel, &k.expr, &mut ctx));
+            // What the key is made of: columns, or one value a path leads to.
+            let read = self.reads.get(made.reads..).unwrap_or_default();
+            let path = matches!(k.expr.kind, ExprKind::Path(_)) && read.is_empty();
+            let plain = self.atoms.len() == atoms_mark && !read.is_empty();
+            key_reads = key_reads.filter(|_| plain || path && !c.ranges.is_empty());
+            if let Some((ids, ents)) = &mut key_reads {
+                ids.extend(read.iter().copied());
+                if path {
+                    ents.extend(c.ranges.iter().copied());
+                }
+            }
             keys_agg |= self.atoms[atoms_mark..].contains(&Atom::Agg);
             self.take_joins(&mut rel.block);
             let key_failed = self.diags[errs_before..]
@@ -8406,8 +8501,11 @@ impl<'a> Cx<'a> {
         // A join repeats a balance for every day after it, but `group day` holds
         // each one once: where the keys and the entity's own key together
         // identify a row, no two rows of a group are the same row of the entity.
+        // Not where each group is one row: `t = sum(orders.total)` per item is
+        // the order's total again, for the next `group` to add up.
+        let repeated: Vec<bool> = rel.ents.iter().map(|e| e.multiplied).collect();
         for i in 0..rel.ents.len() {
-            if !rel.ents[i].multiplied {
+            if !rel.ents[i].multiplied || one_row {
                 continue;
             }
             let pk = self
@@ -8537,6 +8635,17 @@ impl<'a> Cx<'a> {
         rel.block.phase = Phase::Grouped;
         self.groups_info[gid].block = Some(rel.block.clone());
         self.groups_info[gid].after = (self.answer && self.depth == 0).then_some(self.row_changes);
+        // A row that was repeated is still, once for each group it is in, unless
+        // it settles the keys: `group customer.id, orders.status` keeps a customer
+        // once per status, `group orders.id, customer.region` an order once.
+        let settled: Vec<bool> = (0..rel.ents.len())
+            .map(|i| {
+                key_reads.as_ref().is_some_and(|(ids, ents)| {
+                    ids.iter().all(|id| self.settles(&rel, i, *id))
+                        && ents.iter().all(|e| *e == i || rel.ents[i].one.contains(e))
+                })
+            })
+            .collect();
         rel.cols = new_cols;
         rel.keys = vec![key_ids];
         for i in 0..rel.ents.len() {
@@ -8546,12 +8655,43 @@ impl<'a> Cx<'a> {
                 .map(|t| t.primary_key.clone())
                 .unwrap_or_default();
             let whole = !pk.is_empty() && pk.iter().all(|n| ent_col(&rel, i, n).is_some());
-            rel.ents[i].multiplied = false;
+            rel.ents[i].multiplied = repeated[i] && !settled[i];
             rel.ents[i].grouped |= !whole;
         }
         rel.had_to_many = false;
         rel.sort = None;
         rel
+    }
+
+    /// Whether a row of entity `i` has one value of the column, in whichever
+    /// rows of the relation it is: a column of its own, of a row it meets one
+    /// of, equal to such a column, or computed from such columns.
+    fn settles(&self, rel: &Rel, i: usize, id: u32) -> bool {
+        let of = |id: u32| {
+            let c = rel.cols.iter().find(|c| c.id == id);
+            c.and_then(|c| c.origin.as_ref())
+                .is_some_and(|(e, _)| *e == i || rel.ents[i].one.contains(e))
+        };
+        let mut seen = HashSet::from([id]);
+        let mut open = vec![id];
+        while let Some(id) = open.pop() {
+            let mut same = rel.same.iter();
+            if of(id) || same.any(|(a, b)| *a == id && of(*b) || *b == id && of(*a)) {
+                continue;
+            }
+            // Not a window's or a lookup's value, which other rows decide.
+            let read = self.deps.iter().find(|(d, _)| *d == id);
+            match read {
+                Some((_, read))
+                    if !read.is_empty()
+                        && self.col_atoms.get(&id).is_some_and(|a| a.is_empty()) =>
+                {
+                    open.extend(read.iter().copied().filter(|r| seen.insert(*r)));
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// A column that holds a quantity, not an identifier: no part of a key or

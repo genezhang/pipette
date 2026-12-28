@@ -264,6 +264,64 @@ fn a_group_that_holds_each_repeated_row_once_may_add_it_up() {
 }
 
 #[test]
+fn rows_a_join_repeated_stay_repeated_after_a_group_that_spreads_them() {
+    let per_status =
+        "customer | join orders | group customer.id, orders.status : n = count(orders)";
+    for src in [
+        // A customer is in a group for each status, so joining them repeats
+        // the orders; so does the way back.
+        format!("let st = {per_status}
+            orders | join st via customer | group orders.customer_id : s = sum(orders.total)"),
+        format!("{per_status} | join orders as o via orders | group : s = sum(o.total)"),
+        format!("let st = {per_status}
+            series d = date '2026-05-10' to date '2026-05-17' step 7d
+            | join orders on orders.placed_at < d expect many_to_many
+            | join st via orders.customer | group d : s = sum(orders.total)"),
+        // An order is in a group for each of its items.
+        "orders | join items | group orders.id, orders.total, items.sku : q = sum(items.qty) | group orders.id : s = sum(orders.total)".to_string(),
+        "orders | join items | group orders.id, orders.total, m = items.qty + 1 : q = count(items) | group : s = sum(orders.total)".to_string(),
+        "orders | join items | keep orders.id, orders.total, items.sku | distinct | group : s = sum(orders.total)".to_string(),
+        // Each group is one item, so `t` is the order's total once per item.
+        "items | join orders | group items.order_id, items.sku : t = sum(orders.total) | group : s = sum(t)".to_string(),
+    ] {
+        assert!(errors(&src).iter().all(|k| k == "fanout"), "{src}");
+        assert!(!errors(&src).is_empty(), "{src}");
+    }
+    // A group an order is in once: its keys are the order's, or of the one
+    // customer it has.
+    for keys in [
+        "orders.id, orders.total",
+        "items.order_id, orders.total",
+        "orders.id, orders.total, customer.region",
+        "orders.id, orders.total, m = date_trunc('month', orders.placed_at)",
+    ] {
+        sql(&format!(
+            "items | join orders | join customer | group {keys} : q = sum(items.qty) | group : s = sum(orders.total)"
+        ));
+    }
+    sql("items | join orders | group orders.id, orders.total, orders.customer.region : q = sum(items.qty) | group region : s = sum(orders.total)");
+    sql(
+        "items | join orders | derive m = date_trunc('month', orders.placed_at)
+        | group orders.id, orders.total, m : q = sum(items.qty) | group m : s = sum(orders.total)",
+    );
+}
+
+#[test]
+fn a_full_join_of_null_keys_has_no_key() {
+    // An unmatched row of `a` with a null key and one of `b` look alike.
+    assert_eq!(
+        errors(
+            "let a = customer | group referrer_id nulls: group : n = count()
+             let b = orders | group discount nulls: group : m = count()
+             a | join keep_both b on a.referrer_id = b.discount expect one_to_one
+             | join orders on orders.total > 0 expect many_to_many
+             | group a.referrer_id nulls: group, b.discount nulls: group : s = sum(orders.total)"
+        ),
+        ["fanout"]
+    );
+}
+
+#[test]
 fn a_to_one_join_does_not_repeat_the_left_side() {
     sql("orders | join customer | group customer.region : s = sum(total), n = count()");
 }
