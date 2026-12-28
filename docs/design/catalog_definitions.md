@@ -25,6 +25,13 @@ Silently wrong answers on the 59 main questions, first and second run:
 - **One missing fact did most of the damage.** Without the text, about 39 of Sonnet's 49 answers with wrong numbers came from not knowing that
   times are stored in UTC.
 
+- **What such a page easily leaves out** (test of 28 December 2026, `eval/pilot/WORDS.md` on the same branch). 14 lines on words and names were added for
+  Qwen4 with thinking on: "goods" are products that are not services, a category is shown by its short name, stock moves between the two locations by way of a transit
+  location. They were written after reading its mistakes. On 52 questions, twice each, right answers went from 60 to 74 of 104, but the test missed its rule: nearly all of the gain is in labels, and answers wrong in
+  content stayed at 25 and 26.
+  - The model follows such lines. Queries on goods that ignored services went from 16 to 2 of 30, categories printed with their parent from 17 to 0 of 24.
+  - It also follows them too far. A line on which name to *show* made it search for exactly that name and miss "Hand Warmers Pair". So say whether a line is about the result, about searching, or about the things asked for.
+
 **The threshold for the larger set of rules was reached.** `column_facts.md` §5 says to go on when some model, told the definitions, is still
 silently wrong on 15% of the questions. Qwen4 was, on 64% with thinking off and 26% with it on. We still propose to wait, because few of those errors
 are ones the rules aim at (currency, units, time zones, fiscal dates): 7 and 6 of the 59 with thinking off, and none with it on. The pilot's plan had

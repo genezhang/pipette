@@ -169,7 +169,20 @@ out.
 - **Both broken answers were lookups.** The model said it wanted to verify the data first, listed invoices or subscriptions, and by the rules of §4 that became the answer. A rule that refuses a new answer with another number
   of columns would have saved these 2 and lost 1 mended answer, too little to build it on.
 - **Against SQL with the same step,** Pipette is not ahead on these questions: 60 silent errors to 55 (22 questions with more in Pipette, 15 with more in SQL, p = 0.32), and 252 right answers to 261 (p = 0.12). Neither
-  difference is significant. The SQL runs used an older version of the checks and got the definitions as a page, not from the catalog.
+  difference is significant, but in content alone Pipette is behind (below). The SQL runs used an older version of the checks and got the definitions as a page, not from the catalog.
+
+**How many of these errors are only labels** (counted on 28 December 2026, after all results were known). On the practice questions about half of the silent errors left have every number and the number of rows
+as in the reference, and differ only in text or in the order of rows: `Goods / Hydration` for "Hydration", `not_paid` for "Not paid". On the closed questions, whose references allow for this, it is at most 2 of 584 in any
+version. Practice questions, two runs, silent errors in content + in labels or order:
+
+| | No step | Checks | Checks and list | Checks and plain look |
+|---|---|---|---|---|
+| SQL | 45 + 31 | 42 + 31 | 27 + 33 | 25 + 30 |
+| Pipette | – | 67 + 19 | – | 39 + 21 |
+
+- **The second look mends content, not labels.** The model does not know which name the company uses.
+- **In content Pipette is behind SQL:** 39 against 25 with the plain look (16 questions with more in Pipette, 5 with more in SQL, p = 0.03). The totals above hid that. The comparison was made after the fact, and the SQL runs differ
+  in the ways named under V2.
 
 **C1b: passed, by one answer.** The 292 closed questions, SQL, two runs, the same first answers as C1:
 
