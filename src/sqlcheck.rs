@@ -348,6 +348,8 @@ struct OCol {
     ty: Type,
     /// Can hold a null the data put there (not one the query made itself).
     nullable: bool,
+    /// See [`Ex::agg_null`].
+    agg_null: bool,
     /// The catalog table and column the value is read from.
     base: Option<(String, String)>,
     /// Given a collation other than its column's.
@@ -545,6 +547,10 @@ struct Ex {
     /// beside any the data holds: a probe could not tell them apart, so it is
     /// not a null site.
     deliberate: bool,
+    /// Null where an aggregate found no value: `SUM(x)` of a group whose `x`
+    /// are all null. It is no null site, but it is out of place at the top of
+    /// a descending order.
+    agg_null: bool,
     /// Entities of this select whose columns it reads.
     ents: BTreeSet<(usize, usize)>,
     span: DaySpan,
@@ -568,6 +574,7 @@ impl Ex {
             has_agg: false,
             ext_only: false,
             deliberate: false,
+            agg_null: false,
             ents: BTreeSet::new(),
             span: DaySpan::None,
         }
@@ -581,6 +588,7 @@ impl Ex {
             x.nullable |= p.nullable;
             x.ncols.extend(p.ncols.iter().cloned());
             x.opaque |= p.opaque;
+            x.agg_null |= p.agg_null;
         }
         x
     }
@@ -591,6 +599,26 @@ impl Ex {
         self.deliberate |= p.deliberate;
         self.ents.extend(p.ents.iter().copied());
     }
+}
+
+/// Whether `COALESCE` or `GREATEST` of these may be null because an aggregate is.
+fn all_may_be_null(xs: &[Ex]) -> bool {
+    xs.iter().any(|x| x.agg_null) && xs.iter().all(|x| x.agg_null || x.nullable)
+}
+
+/// Whether one of these keys, ahead of `key`, already says where its nulls go:
+/// `ORDER BY x IS NULL, x DESC`.
+fn places_nulls(before: &[Expr], key: &Expr) -> bool {
+    let key = unparen(key).to_string();
+    let mut found = false;
+    for b in before {
+        walk(b, |x| {
+            if let Expr::IsNull(a) | Expr::IsNotNull(a) = x {
+                found |= unparen(a).to_string() == key;
+            }
+        });
+    }
+    found
 }
 
 /// How an expression is being analyzed.
@@ -1103,6 +1131,7 @@ fn table_shape(t: &Table) -> Shape {
                     name: c.name.clone(),
                     ty: c.ty,
                     nullable: c.nullable,
+                    agg_null: false,
                     base: Some((t.name.clone(), c.name.clone())),
                     collated: false,
                     values: c.values.clone(),
@@ -1577,6 +1606,7 @@ impl<'a> Ck<'a> {
                     (SetOperator::Union, Some(mut lc), Some(rc)) if lc.len() == rc.len() => {
                         for (a, b) in lc.iter_mut().zip(&rc) {
                             a.nullable |= b.nullable;
+                            a.agg_null |= b.agg_null;
                             if a.ty != b.ty {
                                 a.ty = Type::Unknown;
                             }
@@ -2191,6 +2221,7 @@ impl<'a> Ck<'a> {
                 (c.nullable || e.null_ext) && !self.scopes[level].not_null.contains(&key);
             let mut x = Ex::of(c.ty);
             x.nullable = nullable;
+            x.agg_null = c.agg_null && !self.scopes[level].not_null.contains(&key);
             x.col = Some(key);
             x.base = c.base.clone();
             x.collated = c.collated;
@@ -2300,6 +2331,7 @@ impl<'a> Ck<'a> {
                 name: n.clone(),
                 ty: x.ty,
                 nullable: x.nullable,
+                agg_null: x.agg_null,
                 base: if x.col.is_some() {
                     x.base.clone()
                 } else {
@@ -2784,6 +2816,7 @@ impl<'a> Ck<'a> {
         x.nullable = nullable;
         x.ext_only = nullable && !col.nullable && !outer;
         x.opaque = nullable && outer;
+        x.agg_null = col.agg_null && !outer && !self.scopes[level].not_null.contains(&key);
         if !outer {
             if nullable {
                 x.ncols.insert(key.clone());
@@ -3092,7 +3125,14 @@ impl<'a> Ck<'a> {
                     .as_ref()
                     .and_then(|c| c.first().map(|c| c.ty))
                     .unwrap_or(Type::Unknown);
-                Ex::of(ty)
+                let mut x = Ex::of(ty);
+                // `(SELECT SUM(o.total) ...)` of a customer with no orders.
+                x.agg_null = shape
+                    .cols
+                    .as_ref()
+                    .and_then(|c| c.first())
+                    .is_some_and(|c| c.agg_null);
+                x
             }
             Expr::Tuple(xs) => {
                 let parts: Vec<Ex> = xs.iter().map(|x| self.sub_ex(x, cx, false)).collect();
@@ -3324,6 +3364,7 @@ impl<'a> Ck<'a> {
             out.absorb(r);
             out.nullable |= r.nullable;
             out.opaque |= r.opaque;
+            out.agg_null |= r.agg_null;
             out.ncols.extend(r.ncols.iter().cloned());
         }
         out.deliberate |= no_else;
@@ -3407,6 +3448,7 @@ impl<'a> Ck<'a> {
                     }
                 }
                 r.span = span_of_any(&xs);
+                r.agg_null = all_may_be_null(&xs);
                 if xs.iter().all(|x| x.nullable) {
                     r.nullable = true;
                     for x in &xs {
@@ -3440,6 +3482,7 @@ impl<'a> Ck<'a> {
                 if xs.iter().all(|x| x.nullable) {
                     r = Ex::strict(type_of_any(&xs), &refs);
                 }
+                r.agg_null = all_may_be_null(&xs);
                 r.span = span_of_any(&xs);
                 r
             }
@@ -3624,6 +3667,20 @@ impl<'a> Ck<'a> {
             _ => Type::Unknown,
         });
         r.has_agg = true;
+        // A group has rows, so only a filter or null values leave nothing to
+        // add up; without a GROUP BY there may be no rows, and the sample
+        // statistics need two.
+        let sample = matches!(
+            name,
+            "stddev" | "stddev_samp" | "variance" | "var_samp" | "covar_samp" | "corr"
+        ) || name.starts_with("regr_");
+        r.agg_null = !matches!(name, "count" | "regr_count")
+            && (filter.is_some()
+                || sample
+                || !self.sel_ref().has_group
+                || xs
+                    .iter()
+                    .any(|x| x.nullable || x.opaque || x.deliberate || x.agg_null));
         self.real_agg |= xs.iter().any(|x| x.single);
         if matches!(name, "min" | "max") {
             r.span = xs.first().map_or(DaySpan::None, |x| x.span);
@@ -3962,26 +4019,33 @@ impl<'a> Ck<'a> {
             }
             items.push((p.to_string(), item_of(p, &x)));
         }
-        for o in &spec.order_by {
+        let frame = spec.window_frame.as_ref();
+        let whole = frame.is_some_and(|fr| {
+            matches!(fr.start_bound, WindowFrameBound::Preceding(None))
+                && matches!(fr.end_bound, Some(WindowFrameBound::Following(None)))
+        });
+        let mut before: Vec<Expr> = spec.partition_by.clone();
+        for (i, o) in spec.order_by.iter().enumerate() {
             let x = self.ex(&o.expr, &mut wcx);
-            let desc = o.options.asc == Some(false);
-            if x.nullable && desc && o.options.nulls_first.is_none() && !x.opaque {
-                self.nulls_first(&o.expr, true);
+            // An aggregate with no GROUP BY: one row.
+            let single = x.has_agg && !self.sel_ref().has_group;
+            if o.options.asc == Some(false)
+                && o.options.nulls_first.is_none()
+                && (x.agg_null && i == 0 && !whole && !single || x.nullable && !x.opaque)
+                && !places_nulls(&before, &o.expr)
+            {
+                self.nulls_first(&o.expr, true, x.has_agg);
             }
+            before.push(o.expr.clone());
             items.push((o.expr.to_string(), item_of(&o.expr, &x)));
         }
         let texts: Vec<&String> = items.iter().map(|(t, _)| t).collect();
         let arg_is_key = args
             .first()
             .is_some_and(|a| texts.contains(&&a.to_string()));
-        let frame = spec.window_frame.as_ref();
         let current_only = frame.is_some_and(|fr| {
             matches!(fr.start_bound, WindowFrameBound::CurrentRow)
                 && matches!(fr.end_bound, Some(WindowFrameBound::CurrentRow))
-        });
-        let whole = frame.is_some_and(|fr| {
-            matches!(fr.start_bound, WindowFrameBound::Preceding(None))
-                && matches!(fr.end_bound, Some(WindowFrameBound::Following(None)))
         });
         let order_matters = match name {
             "rank" | "dense_rank" | "percent_rank" | "cume_dist" => false,
@@ -4104,14 +4168,17 @@ impl<'a> Ck<'a> {
             .collect();
         let base = self.rows(&base_items(&aliased), true);
         if limit.is_some() {
-            for (x, k, ex) in &resolved {
-                if ex.nullable
-                    && !ex.opaque
+            let mut before: Vec<Expr> = Vec::new();
+            for (i, (x, k, ex)) in resolved.iter().enumerate() {
+                // Behind another key, a missing sum is first only among ties.
+                if (ex.agg_null && i == 0 || ex.nullable && !ex.opaque)
+                    && !places_nulls(&before, x)
                     && k.options.asc == Some(false)
                     && k.options.nulls_first.is_none()
                 {
-                    self.nulls_first(x, false);
+                    self.nulls_first(x, false, ex.has_agg);
                 }
+                before.push(x.clone());
             }
         }
         // Text that holds numbers or times does not sort as they do.
@@ -4646,18 +4713,19 @@ impl<'a> Ck<'a> {
     }
 
     /// A descending order on a nullable value: PostgreSQL puts the nulls first.
-    fn nulls_first(&mut self, key: &Expr, window: bool) {
+    fn nulls_first(&mut self, key: &Expr, window: bool, has_agg: bool) {
         let Some(base) = self.rows(&format!("{key} AS pipette_p"), true) else {
             return;
         };
         let sql = format!("SELECT COUNT(*) - COUNT(pipette_p) AS k, COUNT(*) AS n FROM ({base}) q");
         let k = short(&key.to_string());
+        let clause = if has_agg { "HAVING" } else { "WHERE" };
         let (message, fixes) = if window {
             (
                 "k of n rows are null here, and PostgreSQL puts nulls first when ordering descending, so they come first in this window".to_string(),
                 vec![
                     format!("add `NULLS LAST` to the window's ORDER BY key (`{k} DESC NULLS LAST`), or `NULLS FIRST` if that is intended"),
-                    format!("or leave those rows out with `WHERE {k} IS NOT NULL`"),
+                    format!("or leave those rows out with `{clause} {k} IS NOT NULL`"),
                 ],
             )
         } else {
@@ -4665,7 +4733,7 @@ impl<'a> Ck<'a> {
                 "k of n rows are null in this ORDER BY key, and PostgreSQL puts nulls first when ordering descending, so the rows taken start with rows that have no value".to_string(),
                 vec![
                     format!("add `NULLS LAST` to the key (`ORDER BY {k} DESC NULLS LAST`), or `NULLS FIRST` if that is intended"),
-                    format!("or leave those rows out with `WHERE {k} IS NOT NULL`"),
+                    format!("or leave those rows out with `{clause} {k} IS NOT NULL`"),
                 ],
             )
         };
