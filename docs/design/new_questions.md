@@ -328,3 +328,20 @@ on the practice set. C1's results for no steps and for the list are known, so th
 - **How sharp that is,** by a simulation with the practice questions' differences: if the two are equally good, condition 2 holds in 98 of 100 tests; if the plain look leaves 2% more silent errors, in 46; if 4% more, in 1.
 - **Then:** if it passes, `--review` sends the plain text for SQL too. If not, SQL keeps the list. The time an answer takes is reported, and is not part of the rule.
 - **References** are C1's, after its recheck. If the plain look gets a question wrong that every version in C1 got right, its reference has not been rechecked. The number of such questions is reported.
+
+**C1b, result on 27 December 2026: it passes, narrowly.** Both runs complete, 292 answers each, no faults, no locked file changed.
+
+| of 584 | right | silently wrong | failed | mean time and tokens of the second look and its repairs |
+|---|---|---|---|---|
+| no steps | 451 | 131 | 2 | |
+| checks | 458 | 124 | 2 | |
+| checks + list (C1) | 494 | 87 | 3 | 155 s, 4,036 |
+| checks + plain | 485 | 97 | 2 | 135 s, 3,204 |
+
+- **Condition 1 holds clearly:** 34 questions with fewer silent errors, 2 with more (p < 0.0001). It mended 36 answers and broke 2; the list mended 45 and broke 2.
+- **Conditions 2 and 3 hold by one and two answers:** 97 against a limit of 98, 485 against 483. Against the list it left fewer silent errors on 6 questions and more on 16 (p = 0.053).
+- **The practice set had it the other way round,** 55 silent errors for the plain look and 60 for the list. Over both sets together it is 152 for the plain look and 147 for the list, of 900. So the two
+  are close, and on the closed questions the list was, if anything, better.
+- **References:** 2 questions are wrong with the plain look and right in every C1 version, so theirs were never rechecked. That could move it by a few answers, not change the picture.
+- **What it settles:** a second look at the query with the question and the rows works on closed questions in either wording. It does not show that the plain wording is as good as the list in SQL.
+- **The rule above says to switch SQL to the plain text.** Whether to do so is put to the user again, because the limit was met by one answer and the list left fewer silent errors.
