@@ -1759,6 +1759,11 @@ impl Parser {
 
     /// The `y` of `corr(x, y)`, or the fraction of `percentile(x, 0.9)`.
     fn second_argument(&mut self, func: &Ident) -> PResult<Expr> {
+        if self.is_word("where") {
+            return Err(self.unexpected(
+                "the second argument: the `where` goes after both, `percentile(x, 0.9) where ...`",
+            ));
+        }
         if !self.eat_sym(",") {
             return Err(second_missing(
                 func,

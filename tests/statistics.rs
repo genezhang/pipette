@@ -139,8 +139,142 @@ fn each_gives_what_the_server_gives() {
     ] {
         let want = live.sql(sql);
         assert!(!want.is_empty() && want[0].iter().any(Option::is_some), "{sql}");
-        assert_eq!(live.rows(pipette), want, "{pipette}");
+        let got = live.rows(pipette);
+        assert!(same(&got, &want), "{pipette}: {got:?}, the server {want:?}");
     }
+}
+
+/// The same rows, numbers up to the last digits of a double.
+fn same(a: &[Vec<Option<String>>], b: &[Vec<Option<String>>]) -> bool {
+    let number = |v: &Option<String>| v.as_ref().and_then(|v| v.parse::<f64>().ok());
+    let cell = |x: &Option<String>, y: &Option<String>| match (number(x), number(y)) {
+        (Some(x), Some(y)) => (x - y).abs() <= 1e-12 * x.abs().max(y.abs()).max(1.0),
+        _ => x == y,
+    };
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| cell(x, y)))
+}
+
+/// Run against tables of its own.
+fn over(name: &str, tables: &str, check: impl Fn(&Live)) {
+    if let Some(mut live) = Live::new(name) {
+        let mut db = PgDatabase::connect(&live.conn).expect("connect");
+        db.query(&format!(
+            "BEGIN READ WRITE; SET LOCAL search_path TO {}; {tables} COMMIT",
+            live.schema
+        ))
+        .expect("create the tables");
+        live.catalog = Catalog::from_def(introspect(&mut db, &live.schema, 0).expect("introspect"))
+            .expect("catalog");
+        check(&live);
+    }
+}
+
+fn one(live: &Live, src: &str) -> String {
+    live.rows(src)[0]
+        .last()
+        .cloned()
+        .flatten()
+        .unwrap_or_else(|| "null".into())
+}
+
+#[test]
+fn a_median_keeps_every_digit() {
+    over(
+        "digits",
+        "CREATE TABLE big (id int PRIMARY KEY, g text NOT NULL, cents bigint NOT NULL, exact numeric NOT NULL, d double precision NOT NULL, r real NOT NULL, i int NOT NULL);
+         INSERT INTO big VALUES (1, 'a', 1234567890123456, 12345678901234567890.55, 0.30000000000000004, 0.3, 2147483647), \
+           (2, 'b', 1234567890123457, 12345678901234567890.56, 0.3, 0.3, 2147483647), (3, 'b', 1234567890123457, 12345678901234567890.57, 0.30000000000000004, 0.3, 2147483645);",
+        |live| {
+            let rows = live.rows("big | group g : m = median(cents) | sort g");
+            let whole = |v: &Option<String>| v.as_ref().unwrap().split('.').next().unwrap().to_string();
+            assert_eq!(whole(&rows[0][1]), "1234567890123456");
+            assert_eq!(whole(&rows[1][1]), "1234567890123457");
+            assert!(one(live, "big | group : m = median(exact)").starts_with("12345678901234567890.56"));
+            assert!(one(live, "big | filter g = 'b' | group : m = median(exact)").starts_with("12345678901234567890.565"));
+            assert!(one(live, "big | filter g = 'b' | group : m = median(i)").starts_with("2147483646"));
+            // A double and a real equal their own median and percentile.
+            for (col, f) in [("d", "median(d)"), ("d", "percentile(d, 1)"), ("r", "median(r)")] {
+                let n = one(live, &format!("big | filter {col} <= scalar(big | group : p = {f}) | group : n = count()"));
+                assert_eq!(n, "3", "{f}");
+            }
+        },
+    );
+}
+
+#[test]
+fn a_tie_up_to_the_rounding_error_is_seen() {
+    over(
+        "ties",
+        "CREATE TABLE pr (id int PRIMARY KEY, g text NOT NULL, v numeric NOT NULL);
+         INSERT INTO pr VALUES (1, 'a', -89.9), (2, 'a', 10.1), (3, 'b', 0.1);
+         CREATE TABLE n (id int PRIMARY KEY, g text NOT NULL, x int NOT NULL, y int NOT NULL);
+         INSERT INTO n SELECT h * 100 + k, 'g' || h, k, k * 100 + (k * k * h) % 23 * h FROM generate_series(1, 2) h, generate_series(1, 30) k;",
+        |live| {
+            // Both P90s are 0.1, one of them off in the 13th digit.
+            let out = live.run("pr | group g : p = percentile(v, 0.9) | sort p desc | take 1");
+            assert_ne!(out.status, "ok", "{out:#?}");
+            // Two correlations that differ in the fourth digit are no tie.
+            let r = live.rows("n | group g : r = corr(x, y) | sort r desc");
+            assert!(r[0][1] != r[1][1]);
+            assert_eq!(live.rows("n | group g : r = corr(x, y) | sort r desc nulls: last | take 1"), r[..1]);
+        },
+    );
+}
+
+#[test]
+fn a_parents_value_counts_once() {
+    // `shop.size` is read once per sale: a shop with more sales weighs more.
+    let tables = "
+        INSERT INTO shop VALUES (4, 'West', 30); INSERT INTO sale VALUES (100, 4, 5, 2, 1, 'web'), (101, 1, 5, 2, 1, 'web');";
+    over("parents", tables, |live| {
+        for src in [
+            "sale | group : m = median(shop.size)",
+            "sale | group : m = percentile(shop.size, 0.4)",
+            "item | group : r = corr(sale.amount, sale.qty)",
+        ] {
+            let out = live.run(src);
+            assert!(
+                out.failures
+                    .iter()
+                    .any(|f| f.kind == "parent_over_children"),
+                "{src}: {out:#?}"
+            );
+        }
+        // One value of the row itself: each row counts.
+        live.rows("sale | group : r = corr(amount, shop.size)");
+        for src in [
+            "sale | derive n = count(shop.sale) | group : m = median(n)",
+            "sale | derive n = count(shop.sale) | group : r = corr(n, n)",
+        ] {
+            assert!(
+                live.errors(src)[0].starts_with("parent_aggregate_summed"),
+                "{src}"
+            );
+        }
+        live.rows("sale | derive n = count(shop.sale) | group : r = corr(amount, n)");
+        for src in [
+            "sale | group : m = median(shop_id)",
+            "sale | group : r = corr(amount, shop_id)",
+        ] {
+            assert!(live.errors(src)[0].starts_with("aggregate_of_id"), "{src}");
+        }
+        // A value of an earlier group, repeated by the join, beside one that is not.
+        for pair in ["item.price, t.total", "t.total, item.price"] {
+            let src = format!(
+                "let t = sale | group shop_id : total = sum(amount) \
+                 sale | join t on t.shop_id = sale.shop_id expect many_to_one | join sale.item | group : r = corr({pair})"
+            );
+            assert!(
+                live.errors(&src)[0].starts_with("fanout"),
+                "{:?}",
+                live.errors(&src)
+            );
+        }
+        live.rows("sale | group kind : pct_corr = corr(amount / qty, qty)");
+    });
 }
 
 #[test]
@@ -264,6 +398,11 @@ fn what_is_refused_says_what_to_write() {
             "sale | group : m = percentile_cont(0.9)",
             "syntax",
             "percentile(x, 0.9)",
+        ),
+        (
+            "sale | group : m = percentile(amount where kind = 'web', 0.9)",
+            "syntax",
+            "after both",
         ),
     ] {
         let got = live.errors(src);

@@ -3338,10 +3338,9 @@ fn first_path(e: &Expr) -> Option<&Expr> {
     sub_exprs(e).into_iter().find_map(first_path)
 }
 
-/// An aggregate whose result is one of the values it reads (or lies between two
-/// of them), or a count of them: the order it reads them in changes nothing.
+/// An aggregate whose result is one of the values it reads, or a count of them.
 fn picks(aggregate: &str) -> bool {
-    matches!(aggregate, "min" | "max" | "count" | "any") || at_fraction(aggregate)
+    matches!(aggregate, "min" | "max" | "count" | "any")
 }
 
 /// Aggregates that calculate with numbers.
@@ -3371,20 +3370,34 @@ fn aggregate_type(aggregate: &str, arg: Type) -> Type {
     }
 }
 
-/// An aggregate's SQL, in two parts: its `FILTER` goes between them. The server
-/// gives some as floating point, which `round(x, 2)` and exact sums do not take.
-fn aggregate_sql(f: &str, distinct: bool, x: &str, second: Option<&str>) -> (String, &'static str) {
-    if at_fraction(f) {
+/// The SQL of an aggregate of `x` (and `second`: the other value of a pair, or a
+/// percentile's fraction) over the rows `filter` holds on.
+///
+/// `median` is half the lower middle value and half the upper one, which are the
+/// same for an odd count: exact for the types that are. `PERCENTILE_CONT` would
+/// give it in double precision, as it does the other percentiles.
+fn aggregate_sql(
+    f: &str,
+    distinct: bool,
+    x: &str,
+    second: Option<&str>,
+    filter: Option<&str>,
+) -> String {
+    let over = filter.map_or(String::new(), |c| format!(" FILTER (WHERE {c})"));
+    if f == "median" {
+        let middle = |dir: &str| {
+            format!("0.5 * PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY {x}{dir}){over}")
+        };
+        return format!("({} + {})", middle(""), middle(" DESC"));
+    }
+    if f == "percentile" {
         let p = second.unwrap_or("0.5");
-        let head = format!("CAST(PERCENTILE_CONT({p}) WITHIN GROUP (ORDER BY {x})");
-        return (head, " AS numeric)");
+        return format!("PERCENTILE_CONT({p}) WITHIN GROUP (ORDER BY {x}){over}");
     }
     let name = f.to_uppercase();
-    if let Some(y) = second {
-        return (format!("CAST({name}({x}, {y})"), " AS numeric)");
-    }
     let distinct = if distinct { "DISTINCT " } else { "" };
-    (format!("{name}({distinct}{x})"), "")
+    let second = second.map_or(String::new(), |y| format!(", {y}"));
+    format!("{name}({distinct}{x}{second}){over}")
 }
 
 /// Does `e`, or any expression inside it (outside sub-pipelines), satisfy `f`?
@@ -3406,10 +3419,10 @@ fn value_exprs(e: &Expr) -> Vec<&Expr> {
         ) => vec![a, b],
         ExprKind::Call { args, .. } => args.iter().collect(),
         ExprKind::Agg {
+            func,
             arg: Some(AggArg::Expr(x)),
-            with,
             ..
-        } => std::iter::once(&**x).chain(with.as_deref()).collect(),
+        } if !of_two(&func.name) => vec![x],
         ExprKind::Window { func, .. } => vec![func],
         ExprKind::Case { arms, otherwise } => arms
             .iter()
@@ -8971,7 +8984,7 @@ impl<'a> Cx<'a> {
         hops: &[Relationship],
         rows: &Block,
         arg: &Expr,
-        value: &str,
+        (value, second): (&str, Option<&str>),
     ) {
         if self.depth > 0 {
             return;
@@ -8997,6 +9010,11 @@ impl<'a> Cx<'a> {
             .collect();
         items.push(format!("{} AS f", link.sql));
         items.push(format!("{value} AS v"));
+        let mut other = second;
+        if let (true, Some(y)) = (of_two(f), second) {
+            items.push(format!("{y} AS v2"));
+            other = Some("v2");
+        }
         let part = g
             .iter()
             .map(String::as_str)
@@ -9008,16 +9026,22 @@ impl<'a> Cx<'a> {
         } else {
             format!(" GROUP BY {}", g.join(", "))
         };
-        let by_parent = if f == "sum" {
-            "SUM(v * w)".to_string()
+        let by_parent = match f {
+            "sum" => "SUM(v * w)".to_string(),
+            "avg" => "SUM(v * w) / NULLIF(SUM(w) FILTER (WHERE v IS NOT NULL), 0)".to_string(),
+            // One row of each parent, whose rows all hold the same values.
+            _ => aggregate_sql(f, false, "v", other, Some("one = 1")),
+        };
+        let by_row = aggregate_sql(f, false, "v", other, None);
+        let one = if matches!(f, "sum" | "avg") {
+            String::new()
         } else {
-            "SUM(v * w) / NULLIF(SUM(w) FILTER (WHERE v IS NOT NULL), 0)".to_string()
+            format!(", ROW_NUMBER() OVER (PARTITION BY {part}) AS one")
         };
         let sql = format!(
-            "SELECT COUNT(*) AS k FROM (SELECT CAST({}(v) AS double precision) AS r, CAST({by_parent} AS double precision) AS p \
-             FROM (SELECT q.*, 1.0 / COUNT(*) OVER (PARTITION BY {part}) AS w FROM ({}) q) q2{group_by} \
+            "SELECT COUNT(*) AS k FROM (SELECT CAST({by_row} AS double precision) AS r, CAST({by_parent} AS double precision) AS p \
+             FROM (SELECT q.*, 1.0 / COUNT(*) OVER (PARTITION BY {part}) AS w{one} FROM ({}) q) q2{group_by} \
              HAVING COUNT(DISTINCT f) > 1) x WHERE abs(r - p) > 1e-9 * greatest(1, abs(p))",
-            f.to_uppercase(),
             rows.render(&items.join(", "), " ")
         );
         let text = self.src.get(e.span.0..e.span.1).unwrap_or(f).to_string();
@@ -10459,7 +10483,7 @@ impl<'a> Cx<'a> {
     /// average has no meaning. A column is one when it is part of its table's
     /// key or of a relationship, or is named `id` or `..._id`.
     fn aggregate_of_id(&mut self, f: &str, e: &Expr, base: Option<(String, String)>) {
-        if !matches!(f, "sum" | "avg") {
+        if !matches!(f, "sum" | "avg") && !at_fraction(f) && !of_two(f) {
             return;
         }
         let Some((table, col)) = base else { return };
@@ -10482,9 +10506,15 @@ impl<'a> Cx<'a> {
                 "aggregate_of_id",
                 e.span,
                 format!(
-                    "`{text}` takes the {} of identifiers: '{col}' {} '{table}', a label with no quantity to add",
-                    if f == "sum" { "sum" } else { "average" },
-                    if in_key { "is the key of" } else { "identifies rows for" }
+                    "`{text}` takes the {} of identifiers: '{col}' {} '{table}', a label with no quantity to {}",
+                    match f {
+                        "avg" => "average",
+                        "corr" => "correlation",
+                        _ if of_two(f) => "regression",
+                        _ => f,
+                    },
+                    if in_key { "is the key of" } else { "identifies rows for" },
+                    if matches!(f, "sum" | "avg") { "add" } else { "measure" }
                 ),
             )
             .fix_strings(vec![
@@ -14113,12 +14143,16 @@ impl<'a> Cx<'a> {
         }
         // `avg(products.buyprice ?? 0)`: an expression whose columns all come
         // from one to-one parent reads it once per row, as a bare path does.
+        // Of a pair, both values are the parent's or neither counts as such.
+        let pair = with.filter(|_| of_two(f));
+        if pair.is_some() {
+            parent = None;
+        }
         if let (true, None, Some(x)) = (in_group, &parent, plain) {
-            if !matches!(x.kind, ExprKind::Path(_)) {
+            if pair.is_some() || !matches!(x.kind, ExprKind::Path(_)) {
                 let mut found: Vec<(usize, Vec<Relationship>)> = Vec::new();
                 let mut other = false;
-                let mut probe = x.clone();
-                paths_mut(&mut probe, &mut |p| {
+                let mut read = |p: &mut Vec<Ident>| {
                     if !matches!(self.lookup(rel, p), Found::None)
                         || !matches!(self.row_of_many(rel, p), Row::Own)
                     {
@@ -14144,7 +14178,10 @@ impl<'a> Cx<'a> {
                         }
                         _ => other = true,
                     }
-                });
+                };
+                for x in std::iter::once(x).chain(pair) {
+                    paths_mut(&mut x.clone(), &mut read);
+                }
                 if !other {
                     parent = found.into_iter().next();
                 }
@@ -14520,8 +14557,7 @@ impl<'a> Cx<'a> {
                             format!("{f} needs a number, not {}", c.ty.name()),
                         ));
                     }
-                    let (head, tail) = aggregate_sql(f, distinct, &c.sql, fraction.as_deref());
-                    format!("{head}{tail}")
+                    aggregate_sql(f, distinct, &c.sql, fraction.as_deref(), None)
                 }
                 (None, "count") if !distinct => "COUNT(*)".to_string(),
                 _ => {
@@ -14737,10 +14773,13 @@ impl<'a> Cx<'a> {
             return CExpr::unknown();
         }
         if let Some(a) = &a {
-            let base = a.base.clone().or_else(|| {
-                let (ent, name) = a.origin.as_ref()?;
-                Some((rel.ents.get(*ent)?.table.clone(), name.clone()))
-            });
+            let base_of = |a: &CExpr| {
+                a.base.clone().or_else(|| {
+                    let (ent, name) = a.origin.as_ref()?;
+                    Some((rel.ents.get(*ent)?.table.clone(), name.clone()))
+                })
+            };
+            let base = base_of(a);
             if matches!(f, "min" | "max")
                 && a.ty == Type::Text
                 && a.values.is_none()
@@ -14752,22 +14791,30 @@ impl<'a> Cx<'a> {
                 self.text_extreme(f, e, &rows, &keys, &a.sql);
             }
             self.aggregate_of_id(f, e, base);
-            if let (Some((ent, hops)), "sum" | "avg", false, Some(x)) =
-                (&parent, f, distinct, plain)
-            {
+            if let Some(b) = &b {
+                self.aggregate_of_id(f, e, base_of(b));
+            }
+            let weighs = matches!(f, "sum" | "avg") || at_fraction(f) || of_two(f);
+            if let (Some((ent, hops)), true, false, Some(x)) = (&parent, weighs, distinct, plain) {
                 let mut rows = rel.block.clone();
                 rows.wheres.extend(cond.as_ref().map(|c| paren(c, 1)));
-                self.parent_over_children(rel, e, f, *ent, hops, &rows, x, &a.sql);
+                let other = b.as_ref().map(|b| &*b.sql);
+                let second = other.or(fraction.as_deref());
+                self.parent_over_children(rel, e, f, *ent, hops, &rows, x, (&a.sql, second));
             }
             // `derive n = count(molecule.atom) | group : s = sum(n)`.
-            if let (Some(id), "sum" | "avg") = (a.col, f) {
-                if let Some(what) = self.parent_agg_cols.get(&id).cloned() {
+            let of_parent = |v: &CExpr| self.parent_agg_cols.get(&v.col?).cloned();
+            if weighs && b.as_ref().is_none_or(|b| of_parent(b).is_some()) {
+                if let Some(what) = of_parent(a) {
                     let text = self.src.get(e.span.0..e.span.1).unwrap_or(f).to_string();
                     self.err(
                         Diagnostic::error(
                             "parent_aggregate_summed",
                             e.span,
-                            format!("`{text}` adds up {what}"),
+                            format!(
+                                "`{text}` {} {what}",
+                                if matches!(f, "sum" | "avg") { "adds up" } else { "reads" }
+                            ),
                         )
                         .fix_strings(vec![
                             "aggregate over the parent rows themselves, each once: start from the parent table and test these rows with `has(...)`".to_string(),
@@ -14838,18 +14885,22 @@ impl<'a> Cx<'a> {
             }
         }
         if dup_sensitive {
-            let ranges: BTreeSet<usize> =
-                a.iter().chain(&b).flat_map(|v| v.ranges.clone()).collect();
-            let hit: Vec<String> = match &a {
-                Some(_) if !ranges.is_empty() => ranges
-                    .iter()
-                    .filter_map(|i| rel.ents.get(*i))
-                    .filter(|en| en.multiplied)
-                    .map(|en| en.qual.clone())
-                    .collect(),
-                _ if rel.had_to_many => vec![String::new()],
-                _ => Vec::new(),
-            };
+            let mut hit: Vec<String> = Vec::new();
+            // Each value of a pair on its own: one that is not repeated says
+            // nothing about the other.
+            for v in [Some(&a), b.as_ref().map(|_| &b)].into_iter().flatten() {
+                match v {
+                    Some(v) if !v.ranges.is_empty() => hit.extend(
+                        v.ranges
+                            .iter()
+                            .filter_map(|i| rel.ents.get(*i))
+                            .filter(|en| en.multiplied)
+                            .map(|en| en.qual.clone()),
+                    ),
+                    _ if rel.had_to_many => hit.push(String::new()),
+                    _ => {}
+                }
+            }
             let spread = || {
                 plain
                     .into_iter()
@@ -14880,17 +14931,17 @@ impl<'a> Cx<'a> {
                 }
             }
         }
-        let (mut sql, tail) = match &a {
-            None => ("COUNT(*)".to_string(), ""),
+        let keeps = cond.as_ref().map(|c| c.sql.as_str());
+        let sql = match &a {
+            None => format!(
+                "COUNT(*){}",
+                keeps.map_or(String::new(), |c| format!(" FILTER (WHERE {c})"))
+            ),
             Some(a) => {
                 let other = b.as_ref().map(|b| &*b.sql).or(fraction.as_deref());
-                aggregate_sql(f, distinct, &a.sql, other)
+                aggregate_sql(f, distinct, &a.sql, other, keeps)
             }
         };
-        if let Some(c) = &cond {
-            sql.push_str(&format!(" FILTER (WHERE {})", c.sql));
-        }
-        sql.push_str(tail);
         let mut out = CExpr::new(
             sql,
             7,
@@ -14898,10 +14949,11 @@ impl<'a> Cx<'a> {
         );
         out.has_agg = true;
         if let Some(a) = &a {
-            // Of two values the server adds up floating-point numbers whatever they are.
-            let real = self.single(rel, a) || b.is_some();
+            let real = self.single(rel, a) || b.as_ref().is_some_and(|b| self.single(rel, b));
             self.real_agg |= real;
-            self.real_sums += usize::from(real && !picks(f));
+            // The new values are calculated in double precision, from `real` ones too.
+            let adds = !picks(f) && !at_fraction(f) && !of_two(f);
+            self.real_sums += usize::from(real && adds);
             if matches!(f, "min" | "max") {
                 out.span = a.span;
             }
