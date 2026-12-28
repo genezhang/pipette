@@ -1175,7 +1175,7 @@ dropped (it cannot run alone), and a null site inside any expression subquery is
 | `value_spelling` (fail) | `col = 'lit'`, `<>`, `IN`, `NOT IN` on a text column, in a condition that must hold for a row to stay (not under `OR`, `NOT`, `CASE`): no row has the literal but a case- or space-variant exists. The probe is the compiler's |
 | `null_effect` (fail) / `null_policy` (observe) | a nullable column reaches a comparison, `LIKE`, `IN`, `BETWEEN` (in `WHERE`, `ON`, `HAVING`, a select item, a `CASE` condition, or an aggregate's argument, as in a Pipette `derive` or aggregate: "make the comparison unknown"), a `GROUP BY` key, the operand of `SUM`/`AVG`/`COUNT`/`MIN`/`MAX`, or a window's `PARTITION BY` (observe) and `ORDER BY` keys. Fails when rows that the rest of the clause keeps are null there. `COUNT(o.col)` of a column that is null only because `LEFT JOIN o` found no match is not a site: it counts the matched rows, as Pipette's `count(o)` over a kept join does; other aggregates of such columns are, as in Pipette |
 | `null_policy` (observe) | `COALESCE(x, d)` (how many rows it filled); an inner join over a nullable link (rows left out) |
-| `nulls_first` (fail) | `ORDER BY x DESC` on a nullable `x` with `LIMIT`/`FETCH`, or in a window, with no `NULLS FIRST`/`LAST`: PostgreSQL puts the nulls first. Fails when `x` has nulls, also those of an aggregate that had no value to work on (`SUM(price) - SUM(cost)` of a group with no cost) |
+| `nulls_first` (fail) | `ORDER BY x DESC` on a nullable `x` with `LIMIT`/`FETCH`, or in a window, with no `NULLS FIRST`/`LAST`: PostgreSQL puts the nulls first. Fails when `x` has nulls, also those of an aggregate that had no value to work on (`SUM(price) - SUM(cost)` of a group with no cost, `(SELECT SUM(o.total) ...)` of a customer with no orders, `STDDEV` of one row), if it is the first key. An earlier key or `PARTITION BY` that tests `x IS NULL` has said where they go |
 | `not_in_null` (fail) | `x NOT IN (SELECT y ...)` with a nullable `y` and an uncorrelated subquery: one null makes it select nothing |
 | `tie_at_cut` (fail; observe with `WITH TIES`) | `ORDER BY ... LIMIT k` / `FETCH FIRST k` whose keys contain no key of the rows (a table key, the `GROUP BY` keys, `DISTINCT` items): a group of rows tied on them crosses the cut (or the start of the page with `OFFSET`) and the tied rows differ in the select list. Tied rows with the same output do not change the answer, so they pass; Pipette, which decides ties statically, has no such case |
 | `take_unordered` (fail) | `LIMIT k` (k > 0) with no `ORDER BY` when more than `k` different rows qualify |
@@ -1234,7 +1234,8 @@ makes `x` not null for the rest of the query, since those rows are gone. Nulls t
 query makes itself (`CASE` with no `ELSE`, `NULLIF`, an aggregate, a scalar subquery,
 `LAG`) are its own policy, and an expression holding them is not a null site, since a
 probe could not tell them from the data's. Only `nulls_first` looks at an aggregate's:
-whatever they mean, they are out of place at the top of a descending order. A derived table's or CTE's null group key
+whatever they mean, they are out of place at the top of a descending order (it counts all
+the nulls of such a key, those of a `NULLIF` in it too). A derived table's or CTE's null group key
 is probed only if its null group can reach the answer: an inner join, the equality of an outer join
 that fills that table with nulls, or a `WHERE` comparison on that column outside removes it (through `AS t(a, b)` renames too). `observe_nulls` and `static_nulls` apply as for Pipette.
 
