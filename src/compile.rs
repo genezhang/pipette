@@ -1337,6 +1337,9 @@ struct Col {
     /// A derived or grouped value read from a json path of objects and plain
     /// values (see [`CExpr::json_mixed`]).
     json_mixed: Option<Box<JsonMixed>>,
+    /// For a computed column or a group key: the entities one row of which has
+    /// one value of it ([`Cx::settled_by`]). A table's column has its `origin`.
+    by: BTreeSet<usize>,
 }
 
 /// The row a path starts at (see [`Cx::which_row`]).
@@ -1436,7 +1439,7 @@ fn value_cols(cols: &[Col], e: &Expr, out: &mut BTreeSet<u32>) -> bool {
         },
         ExprKind::Neg(x) => value_cols(cols, x, out),
         ExprKind::Binary(
-            BinOp::Default | BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div,
+            BinOp::Default | BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod,
             a,
             b,
         ) => value_cols(cols, a, out) && value_cols(cols, b, out),
@@ -4716,6 +4719,7 @@ impl<'a> Cx<'a> {
                 values: c.values.clone(),
                 json_composite: None,
                 json_mixed: None,
+                by: BTreeSet::new(),
             });
         }
         let keys = t
@@ -4860,6 +4864,7 @@ impl<'a> Cx<'a> {
                 values: None,
                 json_composite: None,
                 json_mixed: None,
+                by: BTreeSet::new(),
             });
         }
         let keys = if key {
@@ -5906,6 +5911,7 @@ impl<'a> Cx<'a> {
             c.nullable |= right_null;
             c.origin = c.origin.map(|(e, n)| (e + off, n));
             c.ranges = c.ranges.iter().map(|e| e + off).collect();
+            c.by = c.by.iter().map(|e| e + off).collect();
             left.cols.push(c);
         }
         left.keys = keys;
@@ -6169,10 +6175,13 @@ impl<'a> Cx<'a> {
             let mut c = c.clone();
             c.origin = c.origin.map(|(e, n)| (e + off, n));
             c.ranges = c.ranges.iter().map(|e| e + off).collect();
+            c.by = c.by.iter().map(|e| e + off).collect();
             both.cols.push(c);
         }
         let mut ctx = Ctx::row("do not match any row");
+        let mark = self.reads.len();
         let c = self.expr(&both, on, &mut ctx);
+        let read = self.reads.get(mark..).unwrap_or_default().to_vec();
         if c.ty != Type::Bool && c.ty != Type::Unknown {
             self.err(Diagnostic::error(
                 "type_mismatch",
@@ -6322,10 +6331,19 @@ impl<'a> Cx<'a> {
             );
         }
         // Only what the keys prove: an expected cardinality does not say which
-        // columns settle it.
+        // columns settle it. A condition beside the keys has a part in it too:
+        // `... and d > 1` leaves an order without its customer on some days.
+        let side = |cols: &[Col], ents: std::ops::Range<usize>| {
+            let ids = read.iter().copied();
+            let ids = ids.filter(|id| left_ids.contains(id) == (ents.start == 0));
+            let mut of = ents_of(cols, &ids.collect())?;
+            let paths = c.ranges.iter().filter(|e| ents.contains(e));
+            of.extend(paths.map(|e| e - ents.start));
+            Some(of)
+        };
         let links = Links {
-            left: ents_of(&left.cols, &lset).filter(|_| proven_r),
-            right: ents_of(&right.cols, &rset).filter(|_| proven_l),
+            left: side(&left.cols, 0..off).filter(|_| proven_r),
+            right: side(&right.cols, off..both.ents.len()).filter(|_| proven_l),
             same,
         };
         self.merge_join(
@@ -7272,6 +7290,7 @@ impl<'a> Cx<'a> {
                         self.int_div_cols.insert(id, ops);
                     }
                     let read = self.reads.split_off(mark.min(self.reads.len()));
+                    let by = self.settled_by(&rel, e, &c, &read, atoms_mark);
                     self.deps.push((id, read));
                     let atoms = dedup_atoms(&self.atoms[atoms_mark.min(self.atoms.len())..]);
                     #[cfg(test)]
@@ -7318,6 +7337,7 @@ impl<'a> Cx<'a> {
                         values: None,
                         json_composite: c.json_composite.clone().map(Box::new),
                         json_mixed: c.json_mixed.clone().map(Box::new),
+                        by,
                     });
                     if std::mem::take(&mut self.saw_window) {
                         fresh.push(name.name.clone());
@@ -8259,6 +8279,7 @@ impl<'a> Cx<'a> {
             values: None,
             json_composite: None,
             json_mixed: None,
+            by: BTreeSet::new(),
         });
         rel
     }
@@ -8299,24 +8320,17 @@ impl<'a> Cx<'a> {
         // Keys that divide two ints: (span, operands).
         let mut fractional: Vec<(Span, String, String)> = Vec::new();
         let mut keys_agg = false;
-        let mut key_reads: Option<(BTreeSet<u32>, BTreeSet<usize>)> = Some(Default::default());
+        // The entities one row of which settles every key.
+        let mut settled: BTreeSet<usize> = (0..rel.ents.len()).collect();
         for k in keys {
             let mut ctx = Ctx::row("make the comparison unknown");
             let errs_before = self.diags.len();
             let atoms_mark = self.atoms.len();
             let made = self.mark();
             let c = self.hosting(&rel, |cx| cx.expr(&rel, &k.expr, &mut ctx));
-            // What the key is made of: columns, or one value a path leads to.
             let read = self.reads.get(made.reads..).unwrap_or_default();
-            let path = matches!(k.expr.kind, ExprKind::Path(_)) && read.is_empty();
-            let plain = self.atoms.len() == atoms_mark && !read.is_empty();
-            key_reads = key_reads.filter(|_| plain || path && !c.ranges.is_empty());
-            if let Some((ids, ents)) = &mut key_reads {
-                ids.extend(read.iter().copied());
-                if path {
-                    ents.extend(c.ranges.iter().copied());
-                }
-            }
+            let by = self.settled_by(&rel, &k.expr, &c, read, atoms_mark);
+            settled.retain(|i| by.contains(i));
             keys_agg |= self.atoms[atoms_mark..].contains(&Atom::Agg);
             self.take_joins(&mut rel.block);
             let key_failed = self.diags[errs_before..]
@@ -8473,6 +8487,7 @@ impl<'a> Cx<'a> {
                 values: c.values.clone(),
                 json_composite: c.json_composite.clone().map(Box::new),
                 json_mixed: c.json_mixed.clone().map(Box::new),
+                by,
             });
         }
         // `group h = qty / 2`: `/` keeps the fraction, so this makes a group per
@@ -8547,21 +8562,7 @@ impl<'a> Cx<'a> {
             if !*repeats || one_row {
                 continue;
             }
-            let pk = self
-                .cat
-                .table(&rel.ents[i].table)
-                .map(|t| t.primary_key.clone())
-                .unwrap_or_default();
-            let own: Option<HashSet<u32>> = pk
-                .iter()
-                .map(|n| ent_col(&rel, i, n).map(|c| c.id))
-                .collect();
-            let once = own.filter(|o| !o.is_empty()).is_some_and(|own| {
-                rel.keys.iter().any(|k| {
-                    k.iter()
-                        .all(|id| group_ids.contains(id) || own.contains(id))
-                })
-            });
+            let once = self.once_per(&rel, i, &group_ids);
             if once {
                 rel.ents[i].multiplied = false;
                 rel.ents[i].spread = false;
@@ -8618,6 +8619,7 @@ impl<'a> Cx<'a> {
                 values: None,
                 json_composite: None,
                 json_mixed: None,
+                by: BTreeSet::new(),
             });
         }
         // A null of an aggregate (`sum(x) ?? 0`) is one per group: counted over
@@ -8678,17 +8680,9 @@ impl<'a> Cx<'a> {
         // A row that was repeated is still, once for each group it is in, unless
         // it settles the keys: `group customer.id, orders.status` keeps a customer
         // once per status, `group orders.id, customer.region` an order once.
-        let settled: Vec<bool> = (0..rel.ents.len())
-            .map(|i| {
-                key_reads.as_ref().is_some_and(|(ids, ents)| {
-                    ids.iter().all(|id| self.settles(&rel, i, *id))
-                        && ents.iter().all(|e| *e == i || rel.ents[i].one.contains(e))
-                })
-            })
-            .collect();
         rel.cols = new_cols;
         rel.keys = vec![key_ids];
-        for i in 0..rel.ents.len() {
+        for (i, repeats) in repeated.into_iter().enumerate() {
             let pk = self
                 .cat
                 .table(&rel.ents[i].table)
@@ -8696,7 +8690,7 @@ impl<'a> Cx<'a> {
                 .unwrap_or_default();
             let whole = !pk.is_empty() && pk.iter().all(|n| ent_col(&rel, i, n).is_some());
             rel.ents[i].multiplied = false;
-            rel.ents[i].spread = repeated[i] && !settled[i];
+            rel.ents[i].spread = repeats && !settled.contains(&i);
             rel.ents[i].grouped |= !whole;
         }
         rel.had_to_many = false;
@@ -8707,45 +8701,88 @@ impl<'a> Cx<'a> {
     /// The entity an aggregated value is carried from, where a `group` left its
     /// rows in several groups: `sum(orders.total)` over a row per item of the
     /// order. Not a value the groups themselves have a part in.
-    fn spread_value(&self, rel: &Rel, e: &Expr) -> Option<String> {
+    /// `within`: the columns of a window's partition.
+    fn spread_value(&self, rel: &Rel, e: &Expr, within: &HashSet<u32>) -> Option<String> {
         let mut cols = BTreeSet::new();
         if !value_cols(&rel.cols, e, &mut cols) || cols.is_empty() {
             return None;
         }
         (0..rel.ents.len())
-            .find(|i| rel.ents[*i].spread && cols.iter().all(|id| self.settles(rel, *i, *id)))
+            .find(|i| {
+                rel.ents[*i].spread
+                    && cols.iter().all(|id| self.settles(rel, *i, *id))
+                    && !self.once_per(rel, *i, within)
+            })
             .map(|i| rel.ents[i].qual.clone())
     }
 
     /// Whether a row of entity `i` has one value of the column, in whichever
     /// rows of the relation it is: a column of its own, of a row it meets one
-    /// of, equal to such a column, or computed from such columns.
+    /// of, computed from such columns, or equal to one of these.
     fn settles(&self, rel: &Rel, i: usize, id: u32) -> bool {
+        let one = &rel.ents[i].one;
         let of = |id: u32| {
-            let c = rel.cols.iter().find(|c| c.id == id);
-            c.and_then(|c| c.origin.as_ref())
-                .is_some_and(|(e, _)| *e == i || rel.ents[i].one.contains(e))
+            rel.cols.iter().find(|c| c.id == id).is_some_and(|c| {
+                let origin = c.origin.as_ref().map(|(e, _)| e);
+                origin
+                    .into_iter()
+                    .chain(&c.by)
+                    .any(|e| *e == i || one.contains(e))
+            })
         };
-        let mut seen = HashSet::from([id]);
-        let mut open = vec![id];
-        while let Some(id) = open.pop() {
-            let mut same = rel.same.iter();
-            if of(id) || same.any(|(a, b)| *a == id && of(*b) || *b == id && of(*a)) {
-                continue;
-            }
-            // Not a window's or a lookup's value, which other rows decide.
-            let read = self.deps.iter().find(|(d, _)| *d == id);
-            match read {
-                Some((_, read))
-                    if !read.is_empty()
-                        && self.col_atoms.get(&id).is_some_and(|a| a.is_empty()) =>
-                {
-                    open.extend(read.iter().copied().filter(|r| seen.insert(*r)));
-                }
-                _ => return false,
-            }
+        let mut same = rel.same.iter();
+        of(id) || same.any(|(a, b)| *a == id && of(*b) || *b == id && of(*a))
+    }
+
+    /// The entities one row of which has one value of an expression: they
+    /// settle the columns it read, and it follows no path from another row.
+    /// `atoms` is how many there were before it: a window's value or a
+    /// sub-query's is settled by none.
+    fn settled_by(
+        &self,
+        rel: &Rel,
+        e: &Expr,
+        c: &CExpr,
+        read: &[u32],
+        atoms: usize,
+    ) -> BTreeSet<usize> {
+        let all = 0..rel.ents.len();
+        if is_const(e) {
+            return all.collect();
         }
-        true
+        let path = matches!(e.kind, ExprKind::Path(_));
+        if let (true, Some(id)) = (path, c.col) {
+            return all.filter(|i| self.settles(rel, *i, id)).collect();
+        }
+        let known = if path && read.is_empty() {
+            !c.ranges.is_empty()
+        } else {
+            !read.is_empty() && self.atoms.len() == atoms
+        };
+        all.filter(|i| {
+            known
+                && read.iter().all(|id| self.settles(rel, *i, *id))
+                && c.ranges
+                    .iter()
+                    .all(|e| e == i || rel.ents[*i].one.contains(e))
+        })
+        .collect()
+    }
+
+    /// Whether rows that agree on the columns `ids` hold each row of entity `i`
+    /// at most once: these, and what the entity's row settles, make a key.
+    fn once_per(&self, rel: &Rel, i: usize, ids: &HashSet<u32>) -> bool {
+        let pk = self
+            .cat
+            .table(&rel.ents[i].table)
+            .map(|t| t.primary_key.as_slice())
+            .unwrap_or_default();
+        let there = !pk.is_empty() && pk.iter().all(|n| ent_col(rel, i, n).is_some());
+        there
+            && rel.keys.iter().any(|k| {
+                k.iter()
+                    .all(|id| ids.contains(id) || self.settles(rel, i, *id))
+            })
     }
 
     /// A column that holds a quantity, not an identifier: no part of a key or
@@ -13637,9 +13674,15 @@ impl<'a> Cx<'a> {
                             .filter_map(|i| rel.ents.get(*i))
                             .any(|en| en.multiplied)
                     };
-                    // Within a partition a carried value may be there once.
+                    let within: HashSet<u32> = partition
+                        .iter()
+                        .filter_map(|p| match &p.kind {
+                            ExprKind::Path(p) => find(&rel.cols, p).first().map(|c| c.id),
+                            _ => None,
+                        })
+                        .collect();
                     let spread = match arg {
-                        Some(AggArg::Expr(x)) if partition.is_empty() => self.spread_value(rel, x),
+                        Some(AggArg::Expr(x)) => self.spread_value(rel, x, &within),
                         _ => None,
                     };
                     if hit || spread.is_some() {
@@ -14278,6 +14321,7 @@ impl<'a> Cx<'a> {
                         values: None,
                         json_composite: None,
                         json_mixed: None,
+                        by: BTreeSet::new(),
                     })
                 }
             };
@@ -14684,7 +14728,7 @@ impl<'a> Cx<'a> {
                 _ if rel.had_to_many => vec![String::new()],
                 _ => Vec::new(),
             };
-            let spread = || plain.and_then(|x| self.spread_value(rel, x));
+            let spread = || plain.and_then(|x| self.spread_value(rel, x, &HashSet::new()));
             if let Some(q) = hit.first().cloned().or_else(spread) {
                 if q.is_empty() {
                     let ents: Vec<String> = rel

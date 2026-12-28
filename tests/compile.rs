@@ -333,6 +333,40 @@ fn a_value_carried_out_of_a_spreading_group_is_not_added_up_but_the_groups_own_a
 }
 
 #[test]
+fn what_settles_a_group_key_decides_whether_rows_stay_repeated() {
+    // A path in an expression, a condition beside the join's keys, a computed
+    // key or column (also through a `let`), a partition that holds them twice.
+    for src in [
+        "let st = orders | join items | group orders.id, m = orders.status || items.product.category : n = count(items)
+             items | join st via orders | join customer on items.qty > 0 expect many_to_many | group customer.id : s = sum(items.qty)",
+        "orders | join items | group orders.id, m = case when items.product.name = 'P' then orders.total else 0 end, orders.total : n = count(items) | group : s = sum(orders.total)",
+        "series d = 1 to 2 | join orders on orders.total > d expect many_to_many | join keep_left customer on customer.id = orders.customer_id and d > 1 expect many_to_one | keep orders.id, orders.total, customer.region | distinct | group : s = sum(orders.total)",
+        "items | join orders | derive net = orders.total - (orders.discount ?? 0) | group orders.id, net, items.sku : q = sum(items.qty) | group : s = sum(net)",
+        "items | join orders | group orders.id, amount = orders.total * 2, items.sku : q = sum(items.qty) | group : s = sum(amount)",
+        "let a = items | join orders | group orders.id, orders.total, items.sku : q = sum(items.qty) | derive t2 = orders.total * 2
+             a | group : s = sum(t2)",
+        "items | join orders | group orders.id, orders.total, items.sku : q = sum(items.qty) | group : s = sum(orders.total % 1000)",
+        "items | join orders | group orders.id, orders.total, orders.status, items.sku : q = sum(items.qty) | derive s = sum(orders.total) over (partition orders.status)",
+    ] {
+        assert_eq!(errors(src), ["fanout"], "{src}");
+    }
+    // Duplicates taken out, then added up: once per category, status, day, month.
+    for src in [
+        "orders | join items | join product | keep orders.id, orders.total, product.category | distinct | group category : s = sum(orders.total)",
+        "orders | join items | join product | group orders.id, orders.total, product.category : q = sum(items.qty) | group category : s = sum(orders.total)",
+        "customer | join orders | keep customer.id, customer.name, orders.status | distinct | group status : n = count(customer)",
+        "customer | join orders | group customer.id, customer.region, orders.status : n = count(orders) | group status : c = count(customer), s = sum(n)",
+        "series d = 1 to 2 | join orders on orders.total > d expect many_to_many | group d, orders.id, orders.total | group d : s = sum(orders.total)",
+        "items | join orders | keep orders.id, orders.total, date_trunc('month', orders.placed_at) as m | distinct | group m : s = sum(orders.total)",
+        "items | join orders | group orders.id, orders.total, items.sku : q = sum(items.qty) | derive s = sum(orders.total) over (partition items.sku)",
+        "items | join orders | derive k = 1 | group orders.id, orders.total, k : q = sum(items.qty) | group : s = sum(orders.total)",
+        "items | join keep_left orders | group orders.id nulls: group, orders.total nulls: group : q = sum(items.qty) | group : s = sum(orders.total) nulls: skip",
+    ] {
+        sql(src);
+    }
+}
+
+#[test]
 fn a_full_join_of_null_keys_has_no_key() {
     // An unmatched row of `a` with a null key and one of `b` look alike.
     assert_eq!(
