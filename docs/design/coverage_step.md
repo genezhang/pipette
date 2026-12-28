@@ -186,6 +186,19 @@ version. Practice questions, two runs, silent errors in content + in labels or o
 - **In content Pipette is behind SQL:** 39 against 25 with the plain look (16 questions with more in Pipette, 5 with more in SQL, p = 0.03), and 42 against 25 after that reading. The totals above hid that. The comparison was made after the fact, and the SQL runs differ
   in the ways named under V2.
 
+**Why Pipette is behind SQL in content** (read on 28 December 2026). In the 16 questions where it has more such errors, 21 answers are wrong. The language could express every one of them:
+
+| What went wrong | Answers |
+|---|---|
+| A condition of the question was left out: the location, the start of a running total, goods without services | 10 |
+| The calculation or the meaning: the wrong month, the wrong account, prices rounded before they are subtracted | 7 |
+| A query that only looks something up became the answer. In 3 of these the second look itself sent it, in 2 of them over a right answer | 4 |
+
+- **Lookups as answers happen only in Pipette:** none in any SQL run. The new query has more columns than the question asks for.
+- **The four that failed are another matter:** all are about statistics (a rolling standard deviation, one over a year, twice, and a correlation), and in all of them the model thought until its limit of 16,000 tokens. The instructions
+  list only `count`, `sum`, `avg`, `min` and `max`, though the language has `stddev`, and it has no percentile and no correlation. On the 7 practice questions that need one of these Pipette's first answers are right in 6 of 14, SQL's
+  in 9 of 14, and an answer takes 15,100 tokens against 2,400.
+
 **C1b: passed, by one answer.** The 292 closed questions, SQL, two runs, the same first answers as C1:
 
 | | No step | Checks and list | Checks and plain look |

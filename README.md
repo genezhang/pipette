@@ -1358,6 +1358,11 @@ The SQL check was also run on 30,000 generated queries (joins, subqueries, aggre
 beside them: none was withheld whose answer the whole day does not change, and every one that passed though it
 changes differs only through a condition that lets later rows in (`>`), which is not asked about by itself.
 
+`early_round` was run on stored answers too (2026-12-28). On the practice questions it was built from, it notes
+none of 1,479 right answers and 12 of 256 that are wrong in content (three questions; each is right once it rounds at the end; an answer counts in every run
+that ends with it). On LiveSQLBench's development half, of the queries that use `round`, it notes none of 255 right ones and one wrong one. So it is rarely of
+use and has not been seen to mislead. Whether a model mends its query when it gets the note has not been tested.
+
 To-one navigation and expressions in per-row aggregates were added because a model
 given only the language reference wrote them unprompted in the first evaluation run.
 That run (122 questions, a model writing Pipette from the reference alone) also found
