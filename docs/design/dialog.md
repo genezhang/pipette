@@ -1,7 +1,7 @@
 # Dialogs: a question built from simple steps
 
-Status: approved 26 December 2026 (§6), changed on 27 December with the user's agreement, after they had written three dialogs (§4, "What a person did"). A test plan; nothing
-here is built.
+Status: approved 26 December 2026 (§6), changed on 27 December with the user's agreement, after they had written three dialogs (§4, "What a person did"). The pilot has run in SQL (result in §4), not yet in Pipette.
+Nothing here is built.
 
 People do not ask for a complicated result in one breath. They ask something simple, look at the answer, and add the next piece. Our
 tests so far give the model the finished question: about 90 words, with every condition at once. This note plans a test in which
@@ -129,11 +129,42 @@ the first step, which has none, apart.
 same setup already differed on about 15% of the practice questions in SQL and 22% in Pipette. It cannot show whether steps or Pipette are better. If the numbers call for a larger test, it gets
 new dialogs, kept closed, and its size is worked out from these. The dialogs from parts are also reported apart, but 10 pairs show nothing by themselves: even 5 to 0 could be chance (p = 0.06).
 
+### Result in SQL, 27 December 2026
+
+Qwen4-35B with thinking on, 333 answers, one run, no faults. The scorer called 50 answers silently wrong. Two readers sorted each by its cause, separately, and agreed on 49. **17 of the 50 are right in
+content** and differ only in form (an extra column, another name, buckets as rows), and in 3 the step's words allow the answer. These 20 count as right here, in every version alike.
+
+| Wrong in content | First step | Later steps |
+|---|---|---|
+| From a correct history | 5 of 40 | **0 of 104** |
+| From its own history | 5 of 40 | 16 of 104 |
+
+- **No mistake was of the kinds of §1.** Not one condition was dropped, kept too long or taken from the wrong step. All are ordinary mistakes: services counted as goods, a unit looked up under the wrong name, a sum instead of a
+  count. The only possible case of parts put together wrongly is in a question asked all at once, and the readers disagree on it.
+- **An early mistake stays.** The 21 wrong answers from its own history lie in 7 dialogs. In 13 of them the mistake was already in the query before. Five of the seven dialogs ended with a wrong answer.
+- **In steps or all at once: no difference shown.** On the 30 plain dialogs the final answer was wrong 2 times in steps and 4 times all at once. A step took 26 seconds and an all-at-once question 41, but a dialog has three to five steps.
+- **Lost rows, counted again** with left joins and conditions over several tables: the warning would come up for 16 right answers and 4 that the scorer called silently wrong, none of them for this reason. It stays unbuilt.
+
+**The user's three dialogs show more than the 40 do.** They were read by hand and are in no count. None reached the intended answer, and the model never said what it had assumed:
+
+- **A dropped condition, after all.** Steps 3 and 4 kept only products declining in the West and growing in the East. The step "match Wholesale West and East" then listed all 36 products instead of 13. This is the first kind of §1, in one of
+  the three dialogs a person wrote and in none of the 40.
+- **The channel nobody named:** the model took all channels. It also subtracted the credit notes from "total invoiced", so the percentages came out too high.
+- **Products without a cost came first,** because PostgreSQL sorts NULL first in descending order. Pipette sorts NULL last.
+
+**How far this goes.** One model, one run, practice questions, and dialogs whose steps state every condition. A correct history also shows the model correct queries on the same tables, so 0 of 104 is a best case. The readers were helper sessions of
+the project, told to use nothing but the queries and rows; they were not as closed off as the sessions that wrote the dialogs.
+
+**What follows**
+
+- **The change note is not built.** It needed at least 8 mistakes of the first four kinds; there are none. The user's dialog is a reason to test with more dialogs written by people, not to build it now.
+- **The first step matters most.** What helps there is what helps a single question: definitions and the second look (`coverage_step.md`). Whether a second look after each step stops an early mistake from spreading is the next thing to try.
+
 ## 5. What Pipette may need
 
 In this order, and only if the pilot shows the mistake it is for.
 
-1. **A change note.** Both programs are at hand, so the runner can compare them: `Since the last step: added channel = 'reseller'; no longer there:
+1. **A change note** (not built after the SQL pilot: none of its mistakes was of this kind). Both programs are at hand, so the runner can compare them: `Since the last step: added channel = 'reseller'; no longer there:
    year = 2013`. It works for SQL as well, needs no model, and can be tried on the pilot's saved answers. **We build it if** the first four kinds of §1 make up at least a third of the
    wrong answers from a correct history, after the first step and in either language, **and** there are at least 8 of them. Mistakes in putting parts
    together are left out of this count, since the note does not help there. In a dialog from parts it compares with the earlier step the program is most like, not always the last. It is a note and never a refusal, since dropping a condition is often what was asked.
@@ -152,7 +183,7 @@ warning on the saved practice answers in SQL: 158 questions, 8 runs, two models,
 
 One of the three is wrong for exactly this reason, but through a left join, which this trial did not look at; the warning came up for other joins in that query. A wider trial by the
 reviewer that includes left joins came up for 86 right answers and 12 silently wrong ones. We found one clear case of the mistake among the 193. In a dialog the models join
-earlier results more often, so we count it again on the pilot's answers, with left joins and conditions over several tables, before deciding.
+earlier results more often, so we counted again on the pilot's answers in SQL, with left joins and conditions over several tables (§4): no case of this mistake, 16 right answers flagged.
 
 **Asking back** when a step is unclear ("last year: calendar or fiscal?") is a different test, because someone has to answer. It comes after this one.
 
