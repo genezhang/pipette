@@ -1,10 +1,11 @@
 """Put the 40 dialogs, the user's three and the reference answers into the runner's form."""
 import json,re,sys
 D='/mnt/cargo-sd/pipette-bird/dialogs/'; sys.path[:0]=[D+'bin','/mnt/cargo-sd/pipette-dlg-wt/eval/dialog']
-from score_dialogs import loose,rows_match,covers,verdict
-from compare import A
+from score_ask import ASK,DROP
+from score_dialogs import loose,rows_match,covers,verdict,same_rows
+from compare import A,X
 q={x['id']:x for x in map(json.loads,open('/mnt/cargo-sd/pipette-bird/newq/practice/questions.jsonl'))}
-C=json.load(open(D+'split/compared.json')); X=json.load(open(D+'split/dialogs_40.json')); S={'pilot_odoo':'schema_odoo.json','pilot_subs':'schema_subscriptions.json'}
+C=json.load(open(D+'split/compared.json')); S={'pilot_odoo':'schema_odoo.json','pilot_subs':'schema_subscriptions.json'}
 nul=lambda R:[[None if v=='\\N' else v for v in r] for r in R]
 def core(a,b):
     a,b=nul(a),nul(b)
@@ -17,9 +18,12 @@ for d in X:
     k=q[d['id']]; d.update(dbname=k['dbname'],schema=S[k['dbname']]); plain=d['kind'] in('add','parts')
     for n,s in enumerate(d['steps'],1):
         key='%s/%d'%(d['id'],n); c=C[key]; r1,r2=nul(c['r1'][1]),nul(c['r2'][1])
-        s['ref']=dict(sql=A[1][key]['sql'],columns=c['r1'][0],rows=r1,need=[core(r1,r2)]+([] if len(r1)==len(r2) else [core(r2,r1)]))
+        s['ref']=dict(sql=A[1][key]['sql'],columns=c['r1'][0],rows=r1,need=[])
+        use=r1 if not DROP.get(key) else [[v for v,h in zip(r,c['r1'][0]) if h not in DROP[key]] for r in r1]
+        s['ref']['need']=[core(use,r2)]+([] if len(r1)==len(r2) else [core(r2,use)])
+        s['ref']['ask']=[[[r[c['r1'][0].index(h)] for h in ASK[key]] for r in r1]] if key in ASK else []
         if n==len(d['steps']):
-            s['ref'].update(final=k['gold_rows'] if plain else core(r1,r2),ordered=bool(plain and k['ordered']))
+            s['ref'].update(final=k['gold_rows'] if plain else core(r1,r2),ordered=bool(k['ordered']) if plain else bool(re.search(r'first|sorted|rank',s['say'])) and same_rows(core(r1,r2),core(r2,r1),True))
             if plain: s['meaning']=k['question']
     for w in('r1','r2'):
         for n in range(1,len(d['steps'])+1):

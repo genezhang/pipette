@@ -34,9 +34,12 @@ class History(unittest.TestCase):
 
 
 class Ask(unittest.TestCase):
+    up = True
+
     def go(self, replies, results, repairs=3):
         b, results = Fake(replies), list(results)
         run.R.run_executor = lambda *a, **k: results.pop(0)
+        run.alive = lambda env: self.up
         return b, run.ask("s", [{"role": "user", "content": "Question: a?"}], b, {}, {"id": "x"}, repairs)
 
     def test_repair_then_answer(self):
@@ -48,6 +51,11 @@ class Ask(unittest.TestCase):
         e = dict(status="ok", rows=[], columns=["x"])
         _, r = self.go(["q1", "q2"], [e, e])
         self.assertEqual((r["outcome"], r["rows"], len(r["turns"])), ("answered", [], 2))
+
+    def test_no_database_is_not_the_models_mistake(self):
+        self.up = False
+        with self.assertRaises(RuntimeError):
+            self.go(["q"], [dict(status="error", diagnostic="connect")])
 
     def test_gives_up(self):
         _, r = self.go(["q"] * 4, [dict(status="error", diagnostic="d")] * 4)

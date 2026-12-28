@@ -7,6 +7,11 @@ X=json.load(open(D+'split/dialogs_40.json')); A={1:{},2:{}}
 for l in open(D+'split/ans_jobs.txt'):
     n=l.split()[0]
     for x in json.load(open('/mnt/cargo-sd/wh/%s/answers.json'%n)): A[int(n[-1])][x['key']]=x
+# The correction from 500 to 400 changed no row, so it could not show a mistake: it is 800 now.
+for d in X:
+    if d['id']=='subscriptions-25':
+        for f in ('say','meaning'): d['steps'][-1][f]=d['steps'][-1][f].replace('400 credits','800 credits')
+for w in A: A[w]['subscriptions-25/5']['sql']=A[w]['subscriptions-25/5']['sql'].replace('> 400','> 800')
 def run(db,sql):
     e=dict(os.environ,PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=60s')
     p=subprocess.run(['psql','-X','-q','--csv','-P','null=\\N','-h','/mnt/cargo-sd/wh/pdb','-p','54337','-U','mover','-d',db,'-v','ON_ERROR_STOP=1','-c',sql.strip().rstrip(';')],capture_output=True,text=True,env=e)

@@ -10,7 +10,7 @@
 Both languages get the same catalog, the runner's checks and up to three repairs; repairs are not part of the history. One line per answer:
 {id, step, mode, lang, outcome, query, columns, rows, turns, messages}. Resumable. Right or wrong is decided by dialog/score_dialogs.py.
 """
-import argparse, concurrent.futures as cf, json, os, sys, threading
+import argparse, concurrent.futures as cf, json, os, subprocess, sys, threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(1, os.path.join(HERE, ".."))
@@ -47,6 +47,11 @@ def history(steps, answers, lang):
     return msgs
 
 
+def alive(env):
+    """Is the database there? An error while it is away is not the model's."""
+    return subprocess.run(["psql", "-X", "-Atc", "select 1"], env=env, capture_output=True, timeout=60).returncode == 0
+
+
 def ask(system, messages, backend, env, meta, repairs):
     """One question with the checks, one note on an answer that looks empty, and repairs."""
     messages, turns, nudged = list(messages), [], False
@@ -56,6 +61,8 @@ def ask(system, messages, backend, env, meta, repairs):
         res = R.run_executor(EXEC, query, env)
         if res.get("executor_fault"):
             raise RuntimeError(res["diagnostic"])
+        if res["status"] != "ok" and not alive(env):
+            raise RuntimeError("no database")
         rows = res.get("rows") or []
         turns.append(dict(reply=r["text"], query=query, status=res["status"], diagnostic=res.get("diagnostic"), notes=res.get("notes"),
                           prompt_tokens=r.get("prompt_tokens"), completion_tokens=r.get("completion_tokens"), model_seconds=r.get("seconds"), stop=r.get("stop_reason")))
@@ -90,6 +97,8 @@ def main():
         D = [d for d in D if d["id"] in a.ids.split(",")]
     if a.mode == "once":
         D = [d for d in D if d["kind"] in ("add", "parts")]
+    if a.mode == "correct" and any(a.lang not in s.get("ref", {}) for d in D for s in d["steps"][:-1]):
+        raise SystemExit("no reference %s for every step" % a.lang)
     env, system = {}, {}
     for d in D:
         k = d["dbname"]
