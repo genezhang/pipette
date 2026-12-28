@@ -391,6 +391,35 @@ fn a_repeat_nobody_stated_stays_refused_also_in_two_steps() {
 }
 
 #[test]
+fn a_null_key_left_by_an_outer_join_determines_nothing() {
+    // The customers without an order are not one row.
+    let st = "customer | join keep_left orders | join items on items.qty > 0 expect many_to_many";
+    assert_eq!(
+        errors(&format!(
+            "{st} | group orders.id nulls: group : s = sum(items.qty)"
+        )),
+        ["fanout"]
+    );
+    sql(&format!(
+        "{st} | group customer.id, orders.id nulls: group : s = sum(items.qty)"
+    ));
+    let got = probe_kinds(
+        "customer | join keep_left orders \
+         | group customer.id, orders.id nulls: group : n = count(orders) \
+         | keep customer.id as cid, orders.id as oid | take 4 by oid nulls: last",
+    );
+    assert!(got.iter().any(|(k, _)| k == "take_ties"), "{got:?}");
+    // Of two keys that say the same, the first one written stays.
+    for _ in 0..8 {
+        let got = probe_kinds(
+            "items | join orders | group orders.id, items.order_id : q = sum(items.qty) \
+             | keep orders.id, q | take 1 by id",
+        );
+        assert!(got.iter().all(|(k, _)| k != "take_ties"), "{got:?}");
+    }
+}
+
+#[test]
 fn a_full_join_of_null_keys_has_no_key() {
     // An unmatched row of `a` with a null key and one of `b` look alike.
     assert_eq!(

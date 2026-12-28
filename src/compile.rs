@@ -6015,7 +6015,9 @@ impl<'a> Cx<'a> {
             // out is what the relationship means, so it is not a null site.
             lids.insert(lc.id);
             rids.insert(rc.id);
-            same.push((lc.id, rc.id));
+            if self.same_type((&left.ents, &lc), (&right.ents, &rc)) {
+                same.push((lc.id, rc.id));
+            }
         }
         if conds.is_empty() {
             conds.push("TRUE".to_string());
@@ -6268,7 +6270,7 @@ impl<'a> Cx<'a> {
                     |c: &Col, other: &Col| c.ty == Type::Timestamp && other.ty == Type::Date;
                 for (p, q) in [(x, y), (y, x)] {
                     if left_ids.contains(&p.id) && !left_ids.contains(&q.id) {
-                        if p.ty == q.ty {
+                        if self.same_type((&both.ents, p), (&both.ents, q)) {
                             same.push((p.id, q.id));
                         }
                         equated.extend([p.id, q.id]);
@@ -8607,8 +8609,9 @@ impl<'a> Cx<'a> {
             .iter()
             .any(|k| k.iter().all(|id| known.contains(id)));
         // `group orders.id, orders.total, items.sku`: the total adds nothing.
+        // The later of two that determine each other goes.
         let mut least = group_ids.clone();
-        for id in &group_ids {
+        for (id, _) in bare_ids.iter().rev() {
             least.remove(id);
             if !self.closure(&rel, least.clone()).contains(id) {
                 least.insert(*id);
@@ -8821,8 +8824,27 @@ impl<'a> Cx<'a> {
         .collect()
     }
 
+    /// Whether equal values of two columns are one value. Two numerics may be
+    /// equal to the same double, and two clock times to one moment, so these
+    /// must be declared alike.
+    fn same_type(&self, (pe, p): (&[Ent], &Col), (qe, q): (&[Ent], &Col)) -> bool {
+        let declared = |ents: &[Ent], c: &Col| {
+            let (e, name) = c.origin.as_ref()?;
+            let table = self.cat.table(&ents.get(*e)?.table)?;
+            let ty = &table.columns.iter().find(|x| x.name == *name)?.declared;
+            Some(ty.split('(').next()?.trim().to_ascii_lowercase())
+        };
+        p.ty == q.ty
+            && (!matches!(p.ty, Type::Num | Type::Timestamp) || {
+                let ty = declared(pe, p);
+                ty.is_some() && ty == declared(qe, q)
+            })
+    }
+
     /// These columns and those they determine: a column a join equates with one
-    /// of them, and all that a row settles whose primary key is among them.
+    /// of them, and all that a row settles whose primary key is among them. Not
+    /// where an outer join may have left that key null: the customers without
+    /// an order are not one row.
     fn closure(&self, rel: &Rel, mut ids: HashSet<u32>) -> HashSet<u32> {
         loop {
             let before = ids.len();
@@ -8834,7 +8856,9 @@ impl<'a> Cx<'a> {
             for i in 0..rel.ents.len() {
                 let table = self.cat.table(&rel.ents[i].table);
                 let pk = table.map(|t| t.primary_key.as_slice()).unwrap_or_default();
-                let has = |n: &String| ent_col(rel, i, n).is_some_and(|c| ids.contains(&c.id));
+                let has = |n: &String| {
+                    ent_col(rel, i, n).is_some_and(|c| !c.nullable && ids.contains(&c.id))
+                };
                 if !pk.is_empty() && pk.iter().all(has) {
                     let all = rel.cols.iter().map(|c| c.id);
                     ids.extend(all.filter(|id| self.settles(rel, i, *id)));
