@@ -344,4 +344,4 @@ on the practice set. C1's results for no steps and for the list are known, so th
   are close, and on the closed questions the list was, if anything, better.
 - **References:** 2 questions are wrong with the plain look and right in every C1 version, so theirs were never rechecked. That could move it by a few answers, not change the picture.
 - **What it settles:** a second look at the query with the question and the rows works on closed questions in either wording. It does not show that the plain wording is as good as the list in SQL.
-- **The rule above says to switch SQL to the plain text.** Whether to do so is put to the user again, because the limit was met by one answer and the list left fewer silent errors.
+- **SQL keeps the list,** decided by the user on 27 December 2026. The rule allowed the switch, but the limit was met by one answer, the list left fewer silent errors here, and the plain text saves only 20 seconds a reply.
