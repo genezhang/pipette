@@ -477,7 +477,9 @@ The rule is now stated on **grain**, the set of columns that identifies a row at
   ("aggregate before joining", "use a nest", "`count(distinct orders.id)`"). It applies to
   `group` aggregates and window aggregates alike.
 - **Exempt:** aggregates that duplicates cannot change (`min`, `max`, `count(distinct …)`,
-  `bool_and`, `bool_or`).
+  `bool_and`, `bool_or`), and a `group` whose keys, with the entity's own primary key, contain a
+  key of the rows: each row of the entity is then in a group at most once (a balance added up
+  for each Sunday it was open on).
 - **Unknown grain** is not guessed: the diagnostic asks for an `expect unique(…)` at that stage,
   which then supplies the key.
 

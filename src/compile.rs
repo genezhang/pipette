@@ -8403,6 +8403,32 @@ impl<'a> Cx<'a> {
                     .find(|(s, _)| s == k)
                     .map(|(_, t)| t.clone())
             });
+        // A join repeats a balance for every day after it, but `group day` holds
+        // each one once: where the keys and the entity's own key together
+        // identify a row, no two rows of a group are the same row of the entity.
+        for i in 0..rel.ents.len() {
+            if !rel.ents[i].multiplied {
+                continue;
+            }
+            let pk = self
+                .cat
+                .table(&rel.ents[i].table)
+                .map(|t| t.primary_key.clone())
+                .unwrap_or_default();
+            let own: Option<HashSet<u32>> = pk
+                .iter()
+                .map(|n| ent_col(&rel, i, n).map(|c| c.id))
+                .collect();
+            let once = own.filter(|o| !o.is_empty()).is_some_and(|own| {
+                rel.keys.iter().any(|k| {
+                    k.iter()
+                        .all(|id| group_ids.contains(id) || own.contains(id))
+                })
+            });
+            if once {
+                rel.ents[i].multiplied = false;
+            }
+        }
         let aggs_before = self.group_row_aggs;
         let saved_scope = std::mem::replace(&mut self.group, scope);
         let mut ctx = Ctx::row("make the comparison unknown");

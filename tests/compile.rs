@@ -224,6 +224,46 @@ fn duplicate_insensitive_aggregates_pass_after_fan_out() {
 }
 
 #[test]
+fn a_group_that_holds_each_repeated_row_once_may_add_it_up() {
+    let days = "series d = date '2026-05-03' to date '2026-05-31' step 7d
+        | join orders on orders.placed_at < series.d expect many_to_many";
+    // Every order so far, for each Sunday: an order repeats across the
+    // groups, never within one.
+    let got = sql(&format!(
+        "{days} | group d : n = count(orders), s = sum(orders.total)"
+    ));
+    assert!(
+        got.contains("COUNT(*) AS n, SUM(orders.total) AS s"),
+        "{got}"
+    );
+    // By the other side's primary key, and with a filter on a window between.
+    sql(
+        "customer | join orders on orders.total > customer.id expect many_to_many
+        | group customer.id : n = count(orders)",
+    );
+    sql(&format!(
+        "{days} | derive rn = row_number() over (partition series.d, orders.customer_id order orders.placed_at desc, orders.id)
+         | filter rn = 1 | group d : s = sum(orders.total)"
+    ));
+    // Not where a group spans several Sundays, or none is named.
+    for g in [
+        "group m = date_trunc('month', d) : s = sum(orders.total)",
+        "group orders.customer_id : s = sum(orders.total)",
+        "group : s = sum(orders.total)",
+        "group d : n = count()",
+    ] {
+        assert_eq!(errors(&format!("{days} | {g}")), ["fanout"], "{g}");
+    }
+    // Nor where another join repeats the orders within a Sunday.
+    assert_eq!(
+        errors(&format!(
+            "{days} | join items | group d : s = sum(orders.total)"
+        )),
+        ["fanout"]
+    );
+}
+
+#[test]
 fn a_to_one_join_does_not_repeat_the_left_side() {
     sql("orders | join customer | group customer.region : s = sum(total), n = count()");
 }
@@ -490,7 +530,7 @@ fn an_on_join_must_have_a_known_cardinality() {
         [("join_cardinality".to_string(), "fail".to_string())]
     );
     assert_eq!(
-        errors("orders | join product on orders.status = product.category expect many_to_many | group product.sku : s = sum(orders.total)"),
+        errors("orders | join product on orders.status = product.category expect many_to_many | group product.category : s = sum(orders.total)"),
         ["fanout"]
     );
 }

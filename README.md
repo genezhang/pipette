@@ -1059,7 +1059,7 @@ customer | readings
 | Rule | Example that is rejected | Why |
 |---|---|---|
 | Fan-out | `customer \| join orders \| join items \| group customer.id : n = count()` | a to-many join came first; say `count(distinct orders)` or `count(items)` |
-| Fan-out | `... \| group customer.id : s = sum(orders.total)` | the join to `items` repeated each order. `min`, `max` and `distinct` aggregates pass |
+| Fan-out | `... \| group customer.id : s = sum(orders.total)` | the join to `items` repeated each order. `min`, `max` and `distinct` aggregates pass, and so does a group that holds each repeated row once: `series d = ... \| join orders on placed_at < d expect many_to_many \| group d : s = sum(orders.total)` adds up the orders so far for each `d` |
 | Take | `orders \| take 3`, `filter id in (orders \| take 3 by total desc \| keep id)` | no order, or ties not decided where no check can run |
 | Order | `orders \| sort total \| filter ...` | nothing keeps the order |
 | Join | `a \| join b on a.x = b.y` when no key proves the cardinality | add `expect many_to_one` (checked) |
