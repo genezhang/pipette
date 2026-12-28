@@ -1,0 +1,13 @@
+{
+  "name": "pilot_s1w",
+  "description": "Pilot S1 with the page of words and names (WORDS.md).",
+  "system_prompt": "prompts/sql_raw.md",
+  "schema_render_command": [
+    "python3",
+    "pilot/render_words.py"
+  ],
+  "executor": [
+    "python3",
+    "executors/sql_psql.py"
+  ]
+}
