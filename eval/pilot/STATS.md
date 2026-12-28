@@ -17,3 +17,20 @@ this shows that the model finds and uses them, not how often they are needed.
 `accounting-10` in run 1, `inventory-08` in run 2. The model is told so and asked once which program is the answer (`prompts/other_columns.md`). Adopt the question if
 both right first answers stand and the one mended answer (`inventory-08`) stays mended. Otherwise the agreed rule, the first answer stands, is
 judged on the same four: it keeps two right answers and loses one mended.
+
+## Result (28 December 2026)
+
+**1. First answers: the rule is missed on both counts, so the instructions are not changed.**
+
+| | Before | New | Needed | SQL |
+|---|---|---|---|---|
+| Statistics, right of 14 | 6 | 8 | 9 | 9 |
+| Control, right of 40 | 30 | 25 | 27 | 27 |
+| Rounding, right of 8 | 2 | 6 | – | 4 |
+
+- Control pairs: 1 better, 6 worse (sign test p = 0.13). Wrong in content: 9 before, 11 new; labels or order only: 1 before, 4 new.
+- The runs used the compiler from before the review's fixes. All 89 programs they sent give the same status and rows with the reviewed one.
+- Mean tokens for a statistics answer: 15,143 before, 12,561 new, SQL 2,415.
+- The two changes to the instructions were tested together, so this does not say which one matters.
+
+**2. Lookups: adopted.** Both right first answers stand and the mended one stays mended; the fourth stays wrong. Four cases only.
