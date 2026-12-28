@@ -186,6 +186,27 @@ version. Practice questions, two runs, silent errors in content + in labels or o
 - **In content Pipette is behind SQL:** 39 against 25 with the plain look (16 questions with more in Pipette, 5 with more in SQL, p = 0.03), and 42 against 25 after that reading. The totals above hid that. The comparison was made after the fact, and the SQL runs differ
   in the ways named under V2.
 
+**Why Pipette is behind SQL in content** (read on 28 December 2026). In the 16 questions where it has more such errors, 21 answers are wrong. The language could express every one of them:
+
+| What went wrong | Answers |
+|---|---|
+| A condition of the question was left out: the location, the start of a running total, services listed with the goods | 10 |
+| The calculation or the meaning: the wrong month, the wrong account, prices rounded before they are subtracted | 7 |
+| A query that only looks something up became the answer. In 3 of these the second look itself sent it, in 2 of them over a right answer | 4 |
+
+- **Most of the conditions left out are a location** (6 of the 10). The answer about products without stock lists services too, which the question does not rule out in words.
+- **Lookups as answers are mostly Pipette's:** 4 with the plain look, against none in SQL with the same text and one in SQL with the list. The 4 have more columns than the question asks for; the one in SQL has as many.
+- **In 5 of the 21 the second look came to nothing:** 4 replies did not finish and one corrected query was refused.
+- **The four that failed all ask for statistics:** a rolling standard deviation, one over a year, percentiles and a correlation. Two ended at the limit of 16,000 tokens with no program. The other two had a complete one that was refused: the correlation, written by hand,
+  for a `take` after a many-to-many join, and the percentiles for a JSON name cast to text, which has nothing to do with statistics.
+- **The instructions list only `count`, `sum`, `avg`, `min` and `max`,** though the language has `stddev`; it has no percentile and no correlation. On the 7 practice questions that need one of these, two runs, 9 of Pipette's 14 answers are right after
+  the plain look and 13 of SQL's (first answers: 6 and 9). A first answer takes 15,100 tokens on average with all its attempts, against 2,400 in SQL (medians 6,000 and 1,800).
+
+**A check for rounding too early was tried and is not built** (28 December 2026). A query that ranks by a rounded ratio or subtracts rounded prices can name the wrong product or be off by a cent. The check ran such a query again
+with eight more decimals and noted a different answer. On the practice questions' stored answers (six arms with two runs each, one of them Sonnet's), it noted none of the 801 right ones that use `round` and 11 that are wrong in content (6 queries, three questions); on LiveSQLBench's development
+half none of 255 right queries that use `round` and two wrong ones. But two reviews with queries written for the purpose kept finding right ones that get the note: a list whose rows have different decimals, an average added as a last row, a decimal comma, a rounded value
+compared with 0. That is much code and some false notes for few questions. The code is on the branch `feat/early-rounding`. Telling the model to round only at the end costs one line and has not been tested.
+
 **C1b: passed, by one answer.** The 292 closed questions, SQL, two runs, the same first answers as C1:
 
 | | No step | Checks and list | Checks and plain look |
