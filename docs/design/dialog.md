@@ -131,7 +131,7 @@ new dialogs, kept closed, and its size is worked out from these. The dialogs fro
 
 ### Result in SQL, 27 December 2026
 
-Qwen4-35B with thinking on, 333 answers, one run, no faults. The user's 15 have no reference and were read by hand. Of the other 318, 245 match the reference, 23 the scorer accepted as another form of it, and 50 it called silently wrong.
+Qwen4-35B with thinking on, 333 answers, one run, no faults. The steps of the user's 15 have no reference answers, so they were read by hand. Of the other 318, 245 match the reference, 23 the scorer accepted as another form of it, and 50 it called silently wrong.
 Two readers sorted those 50 by cause, separately, and agreed on 49.
 
 **What counts as wrong here.** The readers found 17 of the 50 right in content: an extra column, another name, buckets as rows, a cent of rounding. In 3 the step's words allow the answer. We count these as right, also in last steps, which is
@@ -160,7 +160,7 @@ milder than the rule above. A review then found two all-at-once answers that had
 - **Two conditions got lost.** Steps 3 and 4 kept only products declining in the West and growing in the East. The step that matches West and East started again from the unfiltered orders and listed 36 products instead of 13. This can be
   read as a dropped condition or as parts put together from the wrong result.
 - **The channel nobody named:** the model took all channels. It also misread "total invoiced". Whether it would say what it assumed was not tested after all: the prompt asks for a query only and says that anything else is ignored.
-- **Services without a cost came first,** because PostgreSQL sorts NULL first in descending order; Pipette sorts it last. Our check for this did not fire: the sort is on a value computed in an earlier `WITH` query.
+- **Services without a cost came first,** because PostgreSQL sorts NULL first in descending order; Pipette sorts it last. Our check for this did not fire: it does not look at NULLs that come out of a sum.
 
 **How far this goes.** One model, one run, practice questions, and dialogs whose steps state every condition. A correct history also shows the model correct queries on the same tables, so 0 of 104 is a best case. The readers were helper sessions of
 the project, asked to judge from the queries and rows alone; they were not as closed off as the sessions that wrote the dialogs.
