@@ -175,8 +175,8 @@ twice each: silently wrong answers fell from 131 to 87 of 584, and right ones ro
 the gain was smaller: from 76 to 60 of 316. That is Pipette's
 checks and this step together; the checks alone account for a handful. The 292 questions were on one database, and each stated every condition.
 The runs used `--observe-nulls --probe-timeout-ms 30000`; without `--observe-nulls` more answers and more corrected queries are withheld. It takes two to three minutes and 3,000 to 4,000 tokens an answer on that model, so it is off
-unless asked for. On the practice questions a plain "is the query right?" did at least as well as the list, in about 60% of the time (55 silent errors against 60). It has no test
-on unread questions yet, so for SQL `--review` keeps the list.
+unless asked for. A plain "is the query right?" is close to the list: it left 55 silent errors against 60 on the practice questions, and 97
+against 87 on the 292 unread ones, where it took 135 seconds a reply instead of 155. So for SQL `--review` keeps the list.
 
 **For Pipette programs** `--review` sends that plain text, tested on the practice questions only: silent errors fell from 86 to 60 of 316 and right answers rose
 from 226 to 252, both counted after Pipette's own checks. It takes about 2 minutes and 2,800 tokens an answer.
