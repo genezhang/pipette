@@ -37,7 +37,7 @@ harm, not how much a company gains that writes one without knowing its model's m
 
 ## Result (28 December 2026)
 
-**The rule is not met.** Naming holds, goods and controls do not. No query failed, and the locked files are unchanged.
+**The rule is not met.** Naming holds, goods and controls do not. No query failed. The page, the prompts and the questions were not changed between this rule and the end of the runs.
 
 | Group | Answers | Right | Wrong in content | Wrong only in text or order | Rule |
 |---|---|---|---|---|---|
@@ -48,7 +48,8 @@ harm, not how much a company gains that writes one without knowing its model's m
 | transfers | 2 | 0 → 2 | 2 → 0 | 0 | reported only |
 | all 52 questions | 104 | 60 → 74 | 25 → 26 | 19 → 4 | |
 
-17 questions come out better, 9 worse (sign test p = 0.17). **Nearly all of the gain is in labels; as many answers are wrong in content as before.**
+17 questions come out better, 9 worse (sign test p = 0.17). **Nearly all of the gain is in labels; about as many answers are wrong in content as before:** paired by run,
+14 went from wrong in content to right and 13 from right to wrong in content. Read by hand, one "label" before and one after has a wrong month (inventory-20).
 
 **The model follows the page.** Queries on goods that do nothing about services: 16 of 30 before, 2 after (sales-18, both runs). Answers that print a category
 with its parent: 17 of 24 before, none after. Transfers were looked for in the right place both times.
@@ -65,9 +66,12 @@ reason, now a side effect of the page (below). So "goods" explained less of thes
 - time-18, wrong twice, right twice before: asked about "Hand Warmers", the model now looks for a product of exactly that name, where it used `ilike` before. The
   product is "Hand Warmers Pair". The line on showing `name->>'en_US'` stands under "Names to show", and was taken as a rule for searching too.
 - time-21, wrong once: "a Freight Charge" is a product; the model looked for an account of that name. The line on account names invites it.
-- That line fixed one answer of two on "Cost of Goods Sold", and the group as a whole got worse, so it does not pay for itself.
-- The other new mistakes (a sign, interest looked for under one account type only, cost lines that cancel out, deliveries of both locations counted) have no visible link to the page. Two runs with
-  another prompt differ in such places anyway.
+- That line fixed one answer of two on "Cost of Goods Sold" and cost the one in time-21. That is too little to keep it.
+- sales-36, one of two wrong before and after: the wrong answer now selects growing shops (`commercial_partner_id`) where the question says states. The line on companies may
+  have invited that.
+- The other new mistakes have no visible link to the page: a sign (accounting-25 twice, sales-31), a cent lost in converting currency (sales-31), interest looked for under
+  one account type only (accounting-10), cost lines that cancel out (sales-30), deliveries of both locations counted (inventory-25). Two runs with another prompt differ in
+  such places anyway.
 
 **What follows.** Keep the lines on goods, transfers and category names; say of goods that the condition is for the products asked about. Drop the one on account names. Say of names that they are for the result only, and that a
 search should also find longer names. That version is not tested.
