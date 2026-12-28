@@ -274,6 +274,38 @@ fn nulls_sort_first_in_a_descending_order_with_a_limit() {
 }
 
 #[test]
+fn a_sum_of_nothing_but_nulls_sorts_first_in_a_descending_order() {
+    for sql in [
+        "SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        "SELECT customer_id, SUM(total) - SUM(discount) AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        "SELECT customer_id, SUM(total) FILTER (WHERE total > 5) AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        // Through a CTE, a star and a union.
+        "WITH g AS (SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id) SELECT customer_id FROM g ORDER BY d DESC LIMIT 3",
+        "WITH g AS (SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id), h AS (SELECT * FROM g) SELECT customer_id FROM h ORDER BY d DESC LIMIT 3",
+        "WITH g AS (SELECT customer_id, SUM(total) AS d FROM orders GROUP BY customer_id UNION ALL SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id) SELECT customer_id FROM g ORDER BY d DESC LIMIT 3",
+        // In a window.
+        "SELECT customer_id, RANK() OVER (ORDER BY SUM(discount) DESC) FROM orders GROUP BY customer_id",
+    ] {
+        assert!(has(sql, "nulls_first"), "{sql}");
+    }
+    for sql in [
+        // Never null: a group has rows, and `total` is not null.
+        "SELECT customer_id, SUM(total) AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        "SELECT customer_id, COUNT(discount) AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        "SELECT customer_id, COALESCE(SUM(discount), 0) AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        // The order is stated, or the rows are gone.
+        "SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id ORDER BY d DESC NULLS LAST LIMIT 3",
+        "WITH g AS (SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id) SELECT customer_id FROM g WHERE d IS NOT NULL ORDER BY d DESC LIMIT 3",
+        "WITH g AS (SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id) SELECT customer_id FROM g WHERE d > 0 ORDER BY d DESC LIMIT 3",
+        // Not a cut, or not at the top.
+        "SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id ORDER BY d DESC",
+        "SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id ORDER BY d LIMIT 3",
+    ] {
+        assert!(!has(sql, "nulls_first"), "{sql}");
+    }
+}
+
+#[test]
 fn not_in_over_a_nullable_subquery_column_is_probed() {
     let out = check("SELECT id FROM customer WHERE id NOT IN (SELECT referrer_id FROM customer)");
     let p = out

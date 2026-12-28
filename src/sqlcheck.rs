@@ -348,6 +348,8 @@ struct OCol {
     ty: Type,
     /// Can hold a null the data put there (not one the query made itself).
     nullable: bool,
+    /// See [`Ex::agg_null`].
+    agg_null: bool,
     /// The catalog table and column the value is read from.
     base: Option<(String, String)>,
     /// Given a collation other than its column's.
@@ -545,6 +547,10 @@ struct Ex {
     /// beside any the data holds: a probe could not tell them apart, so it is
     /// not a null site.
     deliberate: bool,
+    /// Null where an aggregate found no value: `SUM(x)` of a group whose `x`
+    /// are all null. It is no null site, but it is out of place at the top of
+    /// a descending order.
+    agg_null: bool,
     /// Entities of this select whose columns it reads.
     ents: BTreeSet<(usize, usize)>,
     span: DaySpan,
@@ -568,6 +574,7 @@ impl Ex {
             has_agg: false,
             ext_only: false,
             deliberate: false,
+            agg_null: false,
             ents: BTreeSet::new(),
             span: DaySpan::None,
         }
@@ -581,6 +588,7 @@ impl Ex {
             x.nullable |= p.nullable;
             x.ncols.extend(p.ncols.iter().cloned());
             x.opaque |= p.opaque;
+            x.agg_null |= p.agg_null;
         }
         x
     }
@@ -591,6 +599,11 @@ impl Ex {
         self.deliberate |= p.deliberate;
         self.ents.extend(p.ents.iter().copied());
     }
+}
+
+/// Whether `COALESCE` or `GREATEST` of these may be null because an aggregate is.
+fn all_may_be_null(xs: &[Ex]) -> bool {
+    xs.iter().any(|x| x.agg_null) && xs.iter().all(|x| x.agg_null || x.nullable)
 }
 
 /// How an expression is being analyzed.
@@ -1103,6 +1116,7 @@ fn table_shape(t: &Table) -> Shape {
                     name: c.name.clone(),
                     ty: c.ty,
                     nullable: c.nullable,
+                    agg_null: false,
                     base: Some((t.name.clone(), c.name.clone())),
                     collated: false,
                     values: c.values.clone(),
@@ -1577,6 +1591,7 @@ impl<'a> Ck<'a> {
                     (SetOperator::Union, Some(mut lc), Some(rc)) if lc.len() == rc.len() => {
                         for (a, b) in lc.iter_mut().zip(&rc) {
                             a.nullable |= b.nullable;
+                            a.agg_null |= b.agg_null;
                             if a.ty != b.ty {
                                 a.ty = Type::Unknown;
                             }
@@ -2191,6 +2206,7 @@ impl<'a> Ck<'a> {
                 (c.nullable || e.null_ext) && !self.scopes[level].not_null.contains(&key);
             let mut x = Ex::of(c.ty);
             x.nullable = nullable;
+            x.agg_null = c.agg_null && !self.scopes[level].not_null.contains(&key);
             x.col = Some(key);
             x.base = c.base.clone();
             x.collated = c.collated;
@@ -2300,6 +2316,7 @@ impl<'a> Ck<'a> {
                 name: n.clone(),
                 ty: x.ty,
                 nullable: x.nullable,
+                agg_null: x.agg_null,
                 base: if x.col.is_some() {
                     x.base.clone()
                 } else {
@@ -2784,6 +2801,7 @@ impl<'a> Ck<'a> {
         x.nullable = nullable;
         x.ext_only = nullable && !col.nullable && !outer;
         x.opaque = nullable && outer;
+        x.agg_null = col.agg_null && !outer && !self.scopes[level].not_null.contains(&key);
         if !outer {
             if nullable {
                 x.ncols.insert(key.clone());
@@ -3324,6 +3342,7 @@ impl<'a> Ck<'a> {
             out.absorb(r);
             out.nullable |= r.nullable;
             out.opaque |= r.opaque;
+            out.agg_null |= r.agg_null;
             out.ncols.extend(r.ncols.iter().cloned());
         }
         out.deliberate |= no_else;
@@ -3407,6 +3426,7 @@ impl<'a> Ck<'a> {
                     }
                 }
                 r.span = span_of_any(&xs);
+                r.agg_null = all_may_be_null(&xs);
                 if xs.iter().all(|x| x.nullable) {
                     r.nullable = true;
                     for x in &xs {
@@ -3440,6 +3460,7 @@ impl<'a> Ck<'a> {
                 if xs.iter().all(|x| x.nullable) {
                     r = Ex::strict(type_of_any(&xs), &refs);
                 }
+                r.agg_null = all_may_be_null(&xs);
                 r.span = span_of_any(&xs);
                 r
             }
@@ -3624,6 +3645,12 @@ impl<'a> Ck<'a> {
             _ => Type::Unknown,
         });
         r.has_agg = true;
+        // A group has rows, so only a filter or null values leave nothing to add up.
+        r.agg_null = !matches!(name, "count" | "regr_count")
+            && (filter.is_some()
+                || xs
+                    .iter()
+                    .any(|x| x.nullable || x.opaque || x.deliberate || x.agg_null));
         self.real_agg |= xs.iter().any(|x| x.single);
         if matches!(name, "min" | "max") {
             r.span = xs.first().map_or(DaySpan::None, |x| x.span);
@@ -3965,7 +3992,7 @@ impl<'a> Ck<'a> {
         for o in &spec.order_by {
             let x = self.ex(&o.expr, &mut wcx);
             let desc = o.options.asc == Some(false);
-            if x.nullable && desc && o.options.nulls_first.is_none() && !x.opaque {
+            if desc && o.options.nulls_first.is_none() && (x.agg_null || x.nullable && !x.opaque) {
                 self.nulls_first(&o.expr, true);
             }
             items.push((o.expr.to_string(), item_of(&o.expr, &x)));
@@ -4105,8 +4132,7 @@ impl<'a> Ck<'a> {
         let base = self.rows(&base_items(&aliased), true);
         if limit.is_some() {
             for (x, k, ex) in &resolved {
-                if ex.nullable
-                    && !ex.opaque
+                if (ex.agg_null || ex.nullable && !ex.opaque)
                     && k.options.asc == Some(false)
                     && k.options.nulls_first.is_none()
                 {
