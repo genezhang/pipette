@@ -340,8 +340,10 @@ on the practice set. C1's results for no steps and for the list are known, so th
 
 - **Condition 1 holds clearly:** 34 questions with fewer silent errors, 2 with more (p < 0.0001). It mended 36 answers and broke 2; the list mended 45 and broke 2.
 - **Conditions 2 and 3 hold by one and two answers:** 97 against a limit of 98, 485 against 483. Against the list it left fewer silent errors on 6 questions and more on 16 (p = 0.053).
+- **The checks were run again, with the model's repairs.** They left 124 silent errors this time and 127 in the list's run, so the plain look started 3 ahead, more than the one answer it passed by. After the checks it left 27 fewer, the
+  list 40 fewer.
 - **The practice set had it the other way round,** 55 silent errors for the plain look and 60 for the list. Over both sets together it is 152 for the plain look and 147 for the list, of 900. So the two
   are close, and on the closed questions the list was, if anything, better.
 - **References:** 2 questions are wrong with the plain look and right in every C1 version, so theirs were never rechecked. That could move it by a few answers, not change the picture.
 - **What it settles:** a second look at the query with the question and the rows works on closed questions in either wording. It does not show that the plain wording is as good as the list in SQL.
-- **SQL keeps the list,** decided by the user on 27 December 2026. The rule allowed the switch, but the limit was met by one answer, the list left fewer silent errors here, and the plain text saves only 20 seconds a reply.
+- **SQL keeps the list,** decided by the user on 27 December 2026. This departs from the rule, which said to switch: the limit was met by one answer, the list left fewer silent errors here, and the plain text saves only 20 seconds a reply.
