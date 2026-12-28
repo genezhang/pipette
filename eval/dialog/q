@@ -1,0 +1,5 @@
+#!/bin/bash
+# ./q file.sql  or  ./q "select ...": run read-only SQL on the company's database, first 200 lines of output
+f="$1"; if [ -f "$f" ]; then s=$(cat "$f"); else s="$f"; fi
+case "$s" in *\\*) echo "no backslash commands"; exit 2;; esac
+printf '%s\n' "$s" | PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=60s' psql -X -h /mnt/cargo-sd/wh/pdb -p 54337 -U mover -d "$(cat "$(dirname "$0")/dbname")" -v ON_ERROR_STOP=1 -P pager=off 2>&1 | head -200

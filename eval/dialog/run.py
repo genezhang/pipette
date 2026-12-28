@@ -8,7 +8,7 @@
   correct   every step after correct earlier queries and their answers (`ref` of each step: {"sql": .., "pipette": .., "columns": .., "rows": ..})
 
 Both languages get the same catalog, the runner's checks and up to three repairs; repairs are not part of the history. One line per answer:
-{id, step, mode, lang, outcome, query, columns, rows, turns, messages}. Resumable. Right or wrong is decided by dialog/score.py.
+{id, step, mode, lang, outcome, query, columns, rows, turns, messages}. Resumable. Right or wrong is decided by dialog/score_dialogs.py.
 """
 import argparse, concurrent.futures as cf, json, os, sys, threading
 
