@@ -211,7 +211,7 @@ version. Practice questions, two runs, silent errors in content + in labels or o
 **A check for rounding too early was tried and is not built** (28 December 2026). A query that ranks by a rounded ratio or subtracts rounded prices can name the wrong product or be off by a cent. The check ran such a query again
 with eight more decimals and noted a different answer. On the practice questions' stored answers (six arms with two runs each, one of them Sonnet's), it noted none of the 801 right ones that use `round` and 11 that are wrong in content (6 queries, three questions); on LiveSQLBench's development
 half none of 255 right queries that use `round` and two wrong ones. But two reviews with queries written for the purpose kept finding right ones that get the note: a list whose rows have different decimals, an average added as a last row, a decimal comma, a rounded value
-compared with 0. That is much code and some false notes for few questions. The code is on the branch `feat/early-rounding`. Telling the model to round only at the end costs one line; it was tested together with the list of statistics functions, below.
+compared with 0. That is much code and some false notes for few questions. The code is on the branch `feat/early-rounding`. Telling the model to round only at the end costs one line; it was tested with the list of statistics functions and then alone, both below.
 
 **Naming the statistics functions and "round last" in the instructions: missed its rule** (28 December 2026). The language got `median`, `percentile`, `corr`, covariance and regression, and the instructions two changes: the list of
 these functions, and one line saying to round only in the last stage. First answers of Qwen4-35B, two runs, against the same questions before:
@@ -222,11 +222,22 @@ these functions, and one line saying to round only in the last stage. First answ
 | 20 others drawn at random, of 40 | 30 | 25 | 27 | 27 |
 | 4 on rounding, of 8 | 2 | 6 | no rule, too few | 4 |
 
-- **So the instructions stay as they were.** The functions stay in the language: they change nothing for a program that does not use them (382 saved programs give the same results).
+- **So neither change went into the instructions** on this test. The functions stay in the language: they change nothing for a program that does not use them (382 saved programs give the same results).
 - **The model does use the functions:** 7 of the 14 statistics programs do. Three still failed, on a pair of months joined to itself and on a daily balance per account, not for want of a function.
 - **The losses among the others are not about statistics or rounding:** of 6 answers that were right before, two left out "top 5", two gave the right rows in the wrong order, and two have other values. One went the other way. That can be chance (p = 0.13),
   and one test of both changes cannot say which of them, if either, did it.
 - **Two of the 6 took the top 15 `by` a value and gave no `sort` after it,** so the rows came out in no order. The language now returns such rows in the order they were taken.
+
+**"Round only in the last stage", alone: passed, and now in the instructions** (28 December 2026). Qwen4-35B, first answers, the instructions with and without this one line, both run anew. The rule was set before the runs:
+
+| Practice questions | Right without | Right with | Needed |
+|---|---|---|---|
+| The 4 on rounding, six runs, of 24 | 8 | 16 | 14 |
+| 40 not used in the test above, one run, of 40 | 21 | 24 | 18 |
+
+- **The gain is in three questions,** right 8 times of 18 without the line and 16 with it: a rate divided by a rounded rate, a ranking by a rounded ratio. The fourth stays wrong for other reasons.
+- **It shows that the model follows the line, not how often it matters.** These questions were picked because early rounding was known to break them. It is known to do so in 3 of the 158 practice questions.
+- **The 3 more among the 40 are not a gain:** 8 answers became right and 5 stopped being right, which is noise. That part only shows that the line does no visible harm.
 
 **C1b: passed, by one answer.** The 292 closed questions, SQL, two runs, the same first answers as C1:
 

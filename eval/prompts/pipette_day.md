@@ -27,6 +27,7 @@ What differs from SQL:
 - `take N by keys` takes `ties: keep` (include ties) or `ties: break(<key columns>)`. Without one, the answer is withheld if rows really tie; inside `in (...)`, `has` or `scalar` one is required unless the keys identify a row. No `sort` before it.
 - Aggregates: `count() count(x) count(distinct x) sum avg min max`, each with an optional `where <condition>` (`and`/`or` allowed); put the aggregate and its `where` in parentheses when more follows: `(count() where a = 1 and b > 2) / count()`.
 - A `group` returns only groups that have rows. When every value must appear (0 where none), start from the list of values and count per row with `scalar(...)`: the list is `orders | keep status | distinct` (the values the table holds), `values status = 'a', 'b'`, or `series n = 1 to 12` / a date series as above (both ends included).
+- Round only in the last stage: comparing, adding or ranking values that are already rounded gives other results.
 - Window functions (`row_number rank dense_rank lag lead first_value last_value sum avg count ...`) go in a `derive`; filter or sort on the new column in a later stage. An ordered `sum(...) over (...)` is a running total; its order must identify a row (add the id) or tied rows are rejected.
 - Inside a sub-pipeline a bare column is the inner row; qualify the enclosing row's column with its table (`orders.placed_at`).
 - A name that is not a plain lower-case word takes double quotes; strings take single quotes. After a join, qualify a column that exists on both sides.
