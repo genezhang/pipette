@@ -48,10 +48,11 @@ Both runs complete, 158 questions each, inputs unchanged, 28 December 19:30 to 2
 | The location is left out ("in the distribution center") | 10 | inventory-10, -12, -18, -19, -23, -26 |
 | Services are listed with the goods | 7 | sales-06, -11, -14, inventory-02 |
 | Returns are counted with the deliveries | 2 | inventory-14 |
-| A bank account's balance is taken from the entries of its journal, not from the account | 4 | accounting-03, -08, -09 |
-| Other, one or two answers each | 15 | accounting-14, -19, -23, -30, sales-05, -34, inventory-13, -20, subscriptions-16, -23, time-19 |
+| The wrong accounts are added up: by journal (3), or by type or code instead of name (3) | 6 | accounting-03, -08, -09 (run 1), -19, -23 |
+| Other, one or two answers each | 13 | accounting-09 (run 2), -14, -30, sales-05, -34, inventory-13, -20, subscriptions-16, -23, time-19 |
 
 - **The location is where Pipette differs from SQL.** On the 12 questions that name one, Pipette's final answers leave it out in 14 of 24, SQL's in 6. The goods are missed in SQL too, on 3 of the 4 questions.
-- **The second look does not see it.** Where the location is missing, its replies go through what the program does and do not mention the location.
+- **The second look rarely sees it:** it added the location in 2 of the 12 answers to these six questions and missed it in 10.
+- **The band is decided by a hair:** sales-34 (2 answers) counts as content and is off by a cent, sales-27 (2) counts as a label and names a contact person. Moving only the second gives 40.
 
-*Limits:* the causes were read by one reader who knows the reference queries. Adding a condition shows that it is enough, not why the model left it out.
+*Limits:* the causes were read by one reader who knows the reference queries, then checked by a second, who corrected the bank accounts and the second look. Adding a condition shows that it is enough, not why the model left it out.
