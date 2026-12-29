@@ -1493,6 +1493,12 @@ fn value_cols(cols: &[Col], e: &Expr, out: &mut BTreeSet<u32>) -> bool {
     }
 }
 
+/// `t.col`: a column read by its name, which is null in a row an outer join made.
+fn is_ref(sql: &str) -> bool {
+    let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '"');
+    sql.contains('.') && !sql.starts_with(|c: char| c.is_ascii_digit()) && sql.chars().all(name)
+}
+
 /// A prefix for columns of our own that none of `names` starts with.
 fn own_prefix(names: &[String]) -> String {
     let mut own = "pipette".to_string();
@@ -5954,8 +5960,12 @@ impl<'a> Cx<'a> {
             // rows: a column that only it has null puts it last, whatever the keys.
             left.carry.insert(0, ("1".to_string(), String::new()));
             self.wrap(left, None)
-        } else if left.block.phase != Phase::Rows || (outer_right && !left.block.wheres.is_empty())
+        } else if left.block.phase != Phase::Rows
+            || (outer_right
+                && (!left.block.wheres.is_empty() || left.cols.iter().any(|c| !is_ref(&c.sql))))
         {
+            // (A value computed before the join, `x ?? 0` or a constant, is no
+            // value of a right row without a match: it is read from a sub-query.)
             self.wrap(left, None)
         } else {
             left

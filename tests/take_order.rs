@@ -1,6 +1,6 @@
 //! The rows of the last `take ... by` come back in its order, whatever
 //! columns or partners they get after it. Needs a PostgreSQL server for the
-//! answers: `PIPETTE_TEST_PG`.
+//! answers: `PIPETTE_TEST_PG`. Also what an outer join leaves in a computed column.
 #![cfg(feature = "runner")]
 
 use pipette::pg::{introspect, PgDatabase};
@@ -14,7 +14,7 @@ CREATE TABLE purchase (id int PRIMARY KEY, customer_id int NOT NULL REFERENCES c
   total numeric NOT NULL, tip numeric);
 CREATE TABLE line (id int PRIMARY KEY, purchase_id int NOT NULL REFERENCES purchase, sku text NOT NULL);
 INSERT INTO customer SELECT g, 'c' || lpad(g::text, 4, '0') FROM generate_series(1, 500) g ORDER BY g * 37 % 501;
-INSERT INTO purchase SELECT g, 1 + g * 7 % 500, g * 389 % 1009, CASE WHEN g % 4 = 0 THEN NULL ELSE g * 11 % 13 END
+INSERT INTO purchase SELECT g, 1 + g * 7 % 450, g * 389 % 1009, CASE WHEN g % 4 = 0 THEN NULL ELSE g * 11 % 13 END
   FROM generate_series(1, 1000) g ORDER BY g * 53 % 1001;
 INSERT INTO line SELECT g, 1 + g * 3 % 1000, 's' || g % 5 FROM generate_series(1, 3000) g;
 CREATE TABLE visit (id int PRIMARY KEY, customer_id int NOT NULL REFERENCES customer, at timestamp NOT NULL, amount numeric NOT NULL);
@@ -216,4 +216,23 @@ fn the_order_is_no_part_of_the_check_of_a_last_day() {
     assert_eq!(out.status, "ok", "{out:#?}");
     let names: Vec<_> = out.rows.iter().map(|r| r[0].as_deref().unwrap()).collect();
     assert_eq!(names, ["c0001", "c0002", "c0003"]);
+}
+
+#[test]
+fn a_value_made_before_a_join_is_null_where_nothing_matches() {
+    let Some(db) = Live::new("made") else { return };
+    for v in ["1", "tip ?? 0", "'x'", "count(line)", "true"] {
+        for how in ["keep_right", "keep_both"] {
+            let src = format!("purchase | derive v = {v} | join {how} customer | filter customer.id > 440 | keep purchase.id, v, customer.name");
+            let out = db.run(&src);
+            assert_eq!(out.status, "ok", "{out:#?}");
+            let wrong = out
+                .rows
+                .iter()
+                .filter(|r| r[0].is_none() != r[1].is_none())
+                .count();
+            assert_eq!(wrong, 0, "{src}");
+            assert!(out.rows.iter().any(|r| r[0].is_none()), "{src}");
+        }
+    }
 }
