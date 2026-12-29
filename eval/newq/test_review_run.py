@@ -35,4 +35,16 @@ for replies, want, calls in [([block("good")], ("good", "other rows"), 1), ([blo
     s = Script(*replies)
     q, res, how = V.review(s, answers["first"], "first", {}, "text")
     assert (q, how) == want and len(s.asked) == calls and res is answers[q], (replies, q, how)
+
+# The question about another number of columns.
+one, two = dict(status="ok", rows=[["1"]], columns=["a"]), dict(status="ok", rows=[["1", "x"]], columns=["a", "b"])
+answers.update(one=one, two=two, right=dict(status="ok", rows=[["3"]], columns=["a"]), none=dict(status="ok", rows=[], columns=["a"]))
+T = "new {{NEW}} first {{FIRST}}"
+for replies, want, how, calls in [([block("two")], "two", "sent again", 1), (["NO CHANGE"], "one", "no change", 1), ([block("right")], "right", "another program", 1),
+                                  (["hm"], "one", "unfinished", 1), ([block("none")], "one", "came back empty", 1), ([block("bad"), block("right")], "right", "another program", 2),
+                                  ([block("bad"), block("two")], "two", "sent again", 2), ([block("bad"), block("bad")], "one", "correction failed", 2), ([block("bad"), "NO CHANGE"], "one", "no change", 2)]:
+    s = Script(*replies)
+    (q, res), got = V.which(s, ("one", one), ("two", two), {}, T)
+    assert (q, got) == (want, "asked: " + how) and res is answers[q] and len(s.asked) == calls, (replies, q, got)
+    assert s.asked[0] == "new 2 columns (a, b) first 1 column (a)"
 print("ok")

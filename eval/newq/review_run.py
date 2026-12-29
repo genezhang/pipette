@@ -8,6 +8,9 @@
            looks as if nothing matched.
   both     the model gets the tool's own `review.text`, or --text FILE filled in the same way, and the reply is handled by the rules of §4.
 
+With --ask-columns FILE, a corrected program that returns another number of columns than the first answer is asked about once more (README, "another
+number of columns"): is it the answer, or does it only look something up?
+
 Writes DIR/checks.jsonl and DIR/both.jsonl, in the form of records.jsonl; `how` says what the review did. Resumable.
 """
 import argparse, concurrent.futures as cf, json, os, random, re, sys, threading
@@ -100,7 +103,28 @@ def review(talk, res, query, env, text):
     return query, res, "correction failed"
 
 
-def work(q, rec, system, env, backend, a, template):
+def columns(c):
+    return "%d column%s (%s)" % (len(c), "" if len(c) == 1 else "s", ", ".join(c))
+
+
+def which(talk, first, new, env, text):
+    """Asked once when the numbers of columns differ. `first` and `new` are (program, answer); returns the pair that stands and what happened."""
+    kind, prog = verdict(*talk.ask(text.replace("{{NEW}}", columns(new[1]["columns"])).replace("{{FIRST}}", columns(first[1]["columns"]))))
+    for left in (1, 0):
+        if kind != "program":
+            return first, "asked: " + kind
+        if prog.strip() == new[0].strip():
+            return new, "asked: sent again"
+        got = run(prog, env)
+        if got["status"] == "ok":
+            how = judge(first[1], got)
+            return ((prog, got), "asked: another program") if how in ("same rows", "other rows") else (first, "asked: " + how)
+        if left:
+            kind, prog = verdict(*talk.ask(R.DEFAULT_REPAIR.replace("{{DIAGNOSTIC}}", got["diagnostic"])))
+    return first, "asked: correction failed"
+
+
+def work(q, rec, system, env, backend, a, template, ask=None):
     start = rec["turns"][-1]
     talk = Talk(system, rec["messages"] + [{"role": "assistant", "content": start["reply"]}], backend, dict(id=q["id"], turn=0, arm="checks"))
     query, nudged = start["query"], False
@@ -119,6 +143,8 @@ def work(q, rec, system, env, backend, a, template):
         return [checks, dict(checks, arm="both", steps=[], how="not asked")]
     talk2 = Talk(system, talk.messages, backend, dict(id=q["id"], turn=0, arm="both"))
     query2, res2, how = review(talk2, res, query, env, filled(template, res) if template else res["review"])
+    if ask and how in ("same rows", "other rows") and len(res2["columns"]) != len(res["columns"]):
+        (query2, res2), how = which(talk2, (query, res), (query2, res2), env, ask)
     return [checks, finish(rec, "both", talk2, query2, res2, how=how)]
 
 
@@ -130,6 +156,7 @@ def main():
     ap.add_argument("--system", type=pair, nargs="+", required=True, help="the system prompt each database's saved run had")
     ap.add_argument("--catalog", type=pair, nargs="+", required=True)
     ap.add_argument("--text", help="another review text, with {{COUNT}} and {{ROWS}}")
+    ap.add_argument("--ask-columns", help="the question for a corrected program with another number of columns, with {{NEW}} and {{FIRST}}")
     ap.add_argument("--ids", default="")
     ap.add_argument("--repairs", type=int, default=3)
     ap.add_argument("--concurrency", type=int, default=2)
@@ -138,6 +165,7 @@ def main():
     pg_scratch.add_conn_args(ap)
     a = ap.parse_args()
     template = open(a.text).read() if a.text else None
+    ask = open(a.ask_columns).read() if a.ask_columns else None
     system, catalog = {k: open(v).read() for k, v in a.system}, dict(a.catalog)
     env = dict(pg_scratch.conn_env(a), PIPETTE_EVAL_STATEMENT_TIMEOUT_MS="30000", PIPETTE_RUN_FLAGS="--observe-nulls --review")
     Q = {q["id"]: q for q in map(json.loads, open(a.questions, encoding="utf-8"))}
@@ -158,7 +186,7 @@ def main():
     def one(i):
         db = Q[i]["dbname"]
         try:
-            out = work(Q[i], S[i], system[db], dict(R.question_env(env, Q[i]), PIPETTE_CATALOG_FILE=catalog[db]), backend, a, template)
+            out = work(Q[i], S[i], system[db], dict(R.question_env(env, Q[i]), PIPETTE_CATALOG_FILE=catalog[db]), backend, a, template, ask)
         except (R.BackendError, RuntimeError) as e:
             with lock:
                 faults.append(i)
