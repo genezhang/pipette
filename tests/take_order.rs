@@ -60,6 +60,12 @@ impl Live {
         run(&mut db, src, &self.catalog, &opts)
     }
 
+    fn rows(&self, src: &str) -> Vec<Vec<Option<String>>> {
+        let out = self.run(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        out.rows
+    }
+
     /// The column `at` of the answer, as numbers.
     fn numbers(&self, src: &str, at: usize) -> Vec<f64> {
         let out = self.run(src);
@@ -234,5 +240,40 @@ fn a_value_made_before_a_join_is_null_where_nothing_matches() {
             assert_eq!(wrong, 0, "{src}");
             assert!(out.rows.iter().any(|r| r[0].is_none()), "{src}");
         }
+    }
+    // The other side of a join, in the forms that read it.
+    for v in ["1", "tip ?? 0", "count(line)"] {
+        for how in ["keep_left", "keep_both"] {
+            let join = format!("customer | join {how} (purchase | derive v = {v}) via purchase");
+            let got = db.rows(&format!(
+                "{join} | filter customer.id > 440 | keep purchase.id, v"
+            ));
+            assert!(got.iter().any(|r| r[0].is_none()), "{join}");
+            assert!(
+                got.iter().all(|r| r[0].is_none() == r[1].is_none()),
+                "{join}"
+            );
+            let none = db.rows("customer | filter lacks(purchase) | group : n = count()");
+            let got = db.rows(&format!(
+                "{join} | filter v is null | group : n = count(distinct customer.id)"
+            ));
+            assert_eq!(got, none, "{join}");
+        }
+    }
+}
+
+#[test]
+fn what_follows_such_a_join_still_runs() {
+    let Some(db) = Live::new("after") else { return };
+    for src in [
+        // An aggregate that is itself joined in, read by the next one.
+        "purchase | derive v = 1 | join keep_right (customer | derive w = count(purchase)) via customer | derive y = count(customer.purchase) | keep purchase.id, y",
+        "purchase | filter total > 3 | join keep_right (customer | derive w = count(purchase)) via customer | derive y = count(customer.purchase) | keep purchase.id, y",
+        // A bare null has the type of what it meets.
+        "purchase | derive v = null | join keep_right customer | derive w = v ?? 5 | keep purchase.id, w",
+        "customer | join keep_left (purchase | derive v = null) via purchase | derive w = v ?? 5 | keep customer.id, w",
+    ] {
+        let out = db.run(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
     }
 }

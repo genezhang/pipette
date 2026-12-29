@@ -1493,10 +1493,16 @@ fn value_cols(cols: &[Col], e: &Expr, out: &mut BTreeSet<u32>) -> bool {
     }
 }
 
-/// `t.col`: a column read by its name, which is null in a row an outer join made.
-fn is_ref(sql: &str) -> bool {
+/// Is one of `cols` more than a column read by its name (`t.col`)? A value
+/// computed before an outer join (`x ?? 0`, a constant) is none of the rows the
+/// join adds without a match, so it is read from a sub-query, where it is null
+/// in them. A bare `NULL` is null there anyway, and has no type to lose.
+fn computed(cols: &[Col]) -> bool {
     let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '"');
-    sql.contains('.') && !sql.starts_with(|c: char| c.is_ascii_digit()) && sql.chars().all(name)
+    let plain = |x: &str| {
+        x.contains('.') && !x.starts_with(|c: char| c.is_ascii_digit()) && x.chars().all(name)
+    };
+    cols.iter().any(|c| c.sql != "NULL" && !plain(&c.sql))
 }
 
 /// A prefix for columns of our own that none of `names` starts with.
@@ -5711,6 +5717,13 @@ impl<'a> Cx<'a> {
             .filter(|w| !reads_agg(w))
             .cloned()
             .collect();
+        // A key of a row whose join was left out cannot be read here.
+        let left = b.aliases();
+        let gone = host.aliases().into_iter().filter(|a| !left.contains(a));
+        let gone: Vec<String> = gone.map(|a| format!("{}.", qi(&a))).collect();
+        if ties.iter().any(|(_, o)| gone.iter().any(|a| o.contains(a))) {
+            return None;
+        }
         let restricts = !b.wheres.is_empty()
             || b.from.starts_with('(')
             || b.joins.iter().any(|j| j.starts_with("JOIN "));
@@ -5961,19 +5974,17 @@ impl<'a> Cx<'a> {
             left.carry.insert(0, ("1".to_string(), String::new()));
             self.wrap(left, None)
         } else if left.block.phase != Phase::Rows
-            || (outer_right
-                && (!left.block.wheres.is_empty() || left.cols.iter().any(|c| !is_ref(&c.sql))))
+            || (outer_right && (!left.block.wheres.is_empty() || computed(&left.cols)))
         {
-            // (A value computed before the join, `x ?? 0` or a constant, is no
-            // value of a right row without a match: it is read from a sub-query.)
             self.wrap(left, None)
         } else {
             left
         }
     }
 
-    fn prep_right(&mut self, right: Rel) -> Rel {
-        if right.block.is_bare() {
+    fn prep_right(&mut self, right: Rel, how: How) -> Rel {
+        let outer_left = matches!(how, How::KeepLeft | How::KeepBoth);
+        if right.block.is_bare() && !(outer_left && computed(&right.cols)) {
             right
         } else {
             let hint = right.ents.first().map(|e| e.qual.clone());
@@ -6093,7 +6104,7 @@ impl<'a> Cx<'a> {
         span: Span,
     ) -> Rel {
         let left = self.prep_left(left, how);
-        let right = self.prep_right(right);
+        let right = self.prep_right(right, how);
         let mut conds = Vec::new();
         let mut lids = BTreeSet::new();
         let mut rids = BTreeSet::new();
@@ -6320,7 +6331,7 @@ impl<'a> Cx<'a> {
     fn join_on(&mut self, rel: Rel, j: &Join, on: &Expr, span: Span) -> Rel {
         let left = self.prep_left(rel, j.how);
         let right = self.joined_source(j);
-        let right = self.prep_right(right);
+        let right = self.prep_right(right, j.how);
         // The old name of a renamed row on the left, unless the joined rows go by it.
         let mut named = on.clone();
         paths_mut(&mut named, &mut |p| {
