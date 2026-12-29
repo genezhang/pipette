@@ -1,0 +1,21 @@
+{
+  "name": "rnd_without",
+  "description": "ROUNDING.md: without the line on rounding last.",
+  "system_prompt": "prompts/pipette_now.md",
+  "schema_render_command": [
+    "python3",
+    "pilot/catalog_arm.py",
+    "describe",
+    "pipette",
+    "text"
+  ],
+  "executor": [
+    "python3",
+    "pilot/catalog_arm.py",
+    "run",
+    "text"
+  ],
+  "env": {
+    "PIPETTE_RUN_FLAGS": "--observe-nulls"
+  }
+}
