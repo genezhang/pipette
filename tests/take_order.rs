@@ -57,12 +57,6 @@ impl Live {
         run(&mut db, src, &self.catalog, &opts)
     }
 
-    fn rows(&self, src: &str) -> Vec<Vec<Option<String>>> {
-        let out = self.run(src);
-        assert_eq!(out.status, "ok", "{src}: {out:#?}");
-        out.rows
-    }
-
     /// The column `at` of the answer, as numbers.
     fn numbers(&self, src: &str, at: usize) -> Vec<f64> {
         let out = self.run(src);
