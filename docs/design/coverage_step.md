@@ -235,9 +235,14 @@ these functions, and one line saying to round only in the last stage. First answ
 | The 4 on rounding, six runs, of 24 | 8 | 16 | 14 |
 | 40 not used in the test above, one run, of 40 | 21 | 24 | 18 |
 
-- **The gain is in three questions,** right 8 times of 18 without the line and 16 with it: a rate divided by a rounded rate, a ranking by a rounded ratio. The fourth stays wrong for other reasons.
-- **It shows that the model follows the line, not how often it matters.** These questions were picked because early rounding was known to break them. It is known to do so in 3 of the 158 practice questions.
-- **The 3 more among the 40 are not a gain:** 8 answers became right and 5 stopped being right, which is noise. That part only shows that the line does no visible harm.
+- **The gain is in three questions,** right 8 times of 18 without the line and 16 with it. Without it, programs subtracted rounded prices, divided rounded rates or ranked by a rounded ratio.
+- **In the fourth the line removes a wrong order, but the answers stay wrong for other reasons.** All six programs without it ranked by a rounded percentage, and in five of them two shops changed places; with it none did.
+- **It shows what the line does where early rounding matters, not how often that is.** These questions were picked because it was known to break three of them, of the 158 practice questions; these runs add the fourth.
+- **The 3 more among the 40 are not a gain:** 8 answers became right and 5 stopped being right. Two answers failed with the line and none without it, neither over rounding. One run shows no harm large enough to see; it cannot rule out a small one.
+  Half of the 40 were drawn from questions where an earlier answer had rounded early.
+- "Right" allows a number that was not rounded as asked. Taken strictly it is 7 and 16 of 24, and 15 and 17 of 40. The runs used the compiler from before `take` kept its order.
+- **Exceptions the line does not name:** a floating-point `percentile` is compared with a threshold after rounding (see the README), a question can ask for rounded groups or ranks, and money booked per line is already rounded, so its total is the sum of the booked amounts.
+  No answer in these runs was seen to go wrong over the first two. The line is kept as tested.
 
 **C1b: passed, by one answer.** The 292 closed questions, SQL, two runs, the same first answers as C1:
 
