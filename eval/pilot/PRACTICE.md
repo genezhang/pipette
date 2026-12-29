@@ -22,3 +22,36 @@ Written on 28 December 2026, before the run.
 Reported besides: each question's change against V2 and against SQL (sign tests), labels apart, and first answers before the second look.
 
 **Limit:** several of the changes were made after reading errors on these same questions, so this set flatters Pipette. A closed gap here is a reason to run the closed test, not a result of its own.
+
+## Result (29 December 2026)
+
+Both runs complete, 158 questions each, inputs unchanged, 28 December 19:30 to 29 December 06:21.
+
+| Of 316 | Right | Wrong in content | Labels or order only | Failed | Content + failed |
+|---|---|---|---|---|---|
+| First answers | 219 | 67 | 23 | 7 | 74 |
+| After the checks | 230 | 62 | 23 | 1 | 63 |
+| **After the second look** | **257** | **37** | **21** | **1** | **38** |
+| *Stored:* Pipette, V2 | 252 | 39 | 21 | 4 | 43 |
+| *Stored:* SQL, list | 256 | 27 | 33 | 0 | 27 |
+
+**By the rule: better, not closed** (31 to 38), at the last number of that band. The closed questions stay closed.
+
+- **Against V2** 13 questions are better and 10 worse (sign test p = 0.68), so the step from 43 to 38 may be chance.
+- **Against SQL** 17 are worse and 7 better (p = 0.06).
+- The second look mended 25 answers in content and broke none. The question about the number of columns was asked once.
+
+**What the 38 are.** For the first three rows the missing condition alone was added to the program, and all 19 answers were then right in content (14 right, 5 with other labels or number format).
+
+| Cause | Answers | Questions |
+|---|---|---|
+| The location is left out ("in the distribution center") | 10 | inventory-10, -12, -18, -19, -23, -26 |
+| Services are listed with the goods | 7 | sales-06, -11, -14, inventory-02 |
+| Returns are counted with the deliveries | 2 | inventory-14 |
+| A bank account's balance is taken from the entries of its journal, not from the account | 4 | accounting-03, -08, -09 |
+| Other, one or two answers each | 15 | accounting-14, -19, -23, -30, sales-05, -34, inventory-13, -20, subscriptions-16, -23, time-19 |
+
+- **The location is where Pipette differs from SQL.** On the 12 questions that name one, Pipette's final answers leave it out in 14 of 24, SQL's in 6. The goods are missed in SQL too, on 3 of the 4 questions.
+- **The second look does not see it.** Where the location is missing, its replies go through what the program does and do not mention the location.
+
+*Limits:* the causes were read by one reader who knows the reference queries. Adding a condition shows that it is enough, not why the model left it out.
