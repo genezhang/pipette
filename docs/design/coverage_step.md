@@ -226,7 +226,7 @@ these functions, and one line saying to round only in the last stage. First answ
 - **The model does use the functions:** 7 of the 14 statistics programs do. Three still failed, on a pair of months joined to itself and on a daily balance per account, not for want of a function.
 - **The losses among the others are not about statistics or rounding:** of 6 answers that were right before, two left out "top 5", two gave the right rows in the wrong order, and two have other values. One went the other way. That can be chance (p = 0.13),
   and one test of both changes cannot say which of them, if either, did it.
-- **Two of the 6 took the top 15 `by` a value and gave no `sort` after it,** so the rows came out in no order. The language does not promise one there; that is worth a look.
+- **Two of the 6 took the top 15 `by` a value and gave no `sort` after it,** so the rows came out in no order. The language now returns such rows in the order they were taken.
 
 **C1b: passed, by one answer.** The 292 closed questions, SQL, two runs, the same first answers as C1:
 
