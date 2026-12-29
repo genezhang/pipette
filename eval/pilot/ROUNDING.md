@@ -19,8 +19,10 @@ Written on 28 December 2026, before the runs. In STATS.md this line was tested t
 | – wrong in content / labels only / failed | 14 / 5 / 0 | 10 / 4 / 2 | |
 
 - By question, right of 6: `sales-15` 2 → 4, `sales-28` 4 → 6, `sales-39` 2 → 6, `sales-34` 0 → 0.
-- `sales-34` stays wrong for other reasons: totals a cent off, because the order lines are booked rounded and the programs compute them again, or a contact's name in place of the shop's.
+- `sales-34`: all six programs without the line rank by the rounded percentage and five have two shops in the wrong places; with it none. The answers stay wrong for other reasons: totals a cent off, because the order lines are booked rounded and the programs compute them again, or a contact's name in place of the shop's.
 - Unused questions: 14 changed, 8 of them to right and 5 from right. That is noise in both directions; the 3 more are not a gain the test can claim. Of the 20 where an earlier answer rounded early, 8 → 12 are right; of the other 20, 13 → 12.
 - The two failures with the line are not about rounding: a refused program for returns per product, and two replies with no program followed by a refused one.
 - The 24 answers are six runs of four questions that were known to have this error, so this shows that the model follows the line, not how often it matters.
 - Locked files unchanged after the run; 128 of 128 answers; the compiler was main before the top-N order (`2a23659`).
+- "Right" is the lenient comparison (a number not rounded as asked is allowed). By the runner's strict outcome: 7 and 16 of 24, 15 and 17 of 40. The rule passes either way.
+- An independent reviewer recomputed all counts from the records and confirmed them.
