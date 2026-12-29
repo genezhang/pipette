@@ -10,7 +10,7 @@ use crate::lexer::{lex, Tok, Token};
 const STAGES: [&str; 10] = [
     "filter", "derive", "keep", "group", "join", "sort", "take", "expect", "distinct", "window",
 ];
-pub(crate) const AGGS: [&str; 13] = [
+pub(crate) const AGGS: [&str; 21] = [
     "count",
     "sum",
     "avg",
@@ -24,7 +24,28 @@ pub(crate) const AGGS: [&str; 13] = [
     "variance",
     "var_pop",
     "var_samp",
+    "median",
+    "percentile",
+    "corr",
+    "covar_pop",
+    "covar_samp",
+    "regr_slope",
+    "regr_intercept",
+    "regr_r2",
 ];
+
+/// Aggregates of two values of each row.
+pub(crate) fn of_two(aggregate: &str) -> bool {
+    matches!(
+        aggregate,
+        "corr" | "covar_pop" | "covar_samp" | "regr_slope" | "regr_intercept" | "regr_r2"
+    )
+}
+
+/// Aggregates that sort the values and read off the one at a fraction.
+pub(crate) fn at_fraction(aggregate: &str) -> bool {
+    matches!(aggregate, "median" | "percentile")
+}
 
 pub fn parse(src: &str) -> Result<Program, Diagnostic> {
     let toks = lex(src)?;
@@ -455,6 +476,17 @@ impl Parser {
                 let mut items = Vec::new();
                 loop {
                     let start = self.peek().span.0;
+                    let from = self.pos;
+                    // `keep id, total = round(total, 2)` names a value, as `derive`
+                    // and `group` do; `total = 5 as five` is the comparison.
+                    let named = !except && self.is_name_at(0) && self.is_sym_at(1, "=");
+                    if named && !self.item_has_alias() {
+                        items.push(self.named_item()?);
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                        continue;
+                    }
                     let (path, expr) = if except {
                         (self.path("a column")?, None)
                     } else {
@@ -475,12 +507,19 @@ impl Parser {
                     } else {
                         None
                     };
-                    items.push(KeepItem {
-                        expr,
-                        path,
-                        alias,
-                        span: (start, self.prev_end()),
-                    });
+                    if named && alias.is_none() {
+                        // The `as` seen ahead was the next statement's.
+                        self.pos = from;
+                        items.push(self.named_item()?);
+                    } else {
+                        items.push(KeepItem {
+                            expr,
+                            path,
+                            alias,
+                            named: false,
+                            span: (start, self.prev_end()),
+                        });
+                    }
                     if !self.eat_sym(",") {
                         break;
                     }
@@ -551,6 +590,61 @@ impl Parser {
         Ok(Stage {
             kind,
             span: (head.span.0, self.prev_end()),
+        })
+    }
+
+    /// Whether the `keep` item that starts here ends in `as name`.
+    fn item_has_alias(&self) -> bool {
+        let mut open = 0usize;
+        for k in 0..self.toks.len() - self.pos {
+            match &self.peek_at(k).tok {
+                Tok::Sym("(" | "[" | "{") => open += 1,
+                Tok::Sym(")" | "]" | "}") if open == 0 => return false,
+                Tok::Sym(")" | "]" | "}") => open -= 1,
+                Tok::Sym("," | "|") if open == 0 => return false,
+                Tok::Word(w) if open == 0 && w == "as" && self.is_name_at(k + 1) => {
+                    // `share = round(x, 1) as share` says the same name twice.
+                    let name = |k: usize| match &self.peek_at(k).tok {
+                        Tok::Word(w) | Tok::Quoted(w) => Some(w.clone()),
+                        _ => None,
+                    };
+                    return name(k + 1) != name(0);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// `name = expression` in a `keep`.
+    fn named_item(&mut self) -> PResult<KeepItem> {
+        let start = self.peek().span.0;
+        let name = self.ident("a column name")?;
+        self.next();
+        let wide = std::mem::replace(&mut self.wide_where, true);
+        let e = self.expr();
+        self.wide_where = wide;
+        let (path, expr) = match e? {
+            Expr {
+                kind: ExprKind::Path(p),
+                ..
+            } => (p, None),
+            e => (Vec::new(), Some(e)),
+        };
+        let again = match &self.peek_at(1).tok {
+            Tok::Word(w) | Tok::Quoted(w) => *w == name.name,
+            _ => false,
+        };
+        if self.is_word("as") && again {
+            self.next();
+            self.next();
+        }
+        Ok(KeepItem {
+            expr,
+            path,
+            alias: Some(name),
+            named: true,
+            span: (start, self.prev_end()),
         })
     }
 
@@ -1469,6 +1563,42 @@ impl Parser {
                             span: (t.span.0, close.span.1),
                         })
                     }
+                    // SQL's `extract(year from x)` is `date_part('year', x)`.
+                    w if call && w.eq_ignore_ascii_case("extract") => {
+                        self.next();
+                        self.next();
+                        let unit = self.peek().clone();
+                        let name = match &unit.tok {
+                            Tok::Word(u) => u.to_lowercase(),
+                            Tok::Str(u) => u.to_lowercase(),
+                            _ => return Err(self.unexpected("a unit (write extract(year from x))")),
+                        };
+                        self.next();
+                        let from = matches!(&self.peek().tok, Tok::Word(w) if w.eq_ignore_ascii_case("from"));
+                        if from {
+                            self.next();
+                        } else {
+                            return Err(self.unexpected("`from` (write extract(year from x))"));
+                        }
+                        let x = self.expr()?;
+                        let close = self.expect_sym(")")?;
+                        Ok(Expr {
+                            kind: ExprKind::Call {
+                                name: Ident {
+                                    name: "date_part".into(),
+                                    span: t.span,
+                                },
+                                args: vec![
+                                    Expr {
+                                        kind: ExprKind::Str(name),
+                                        span: unit.span,
+                                    },
+                                    x,
+                                ],
+                            },
+                            span: (t.span.0, close.span.1),
+                        })
+                    }
                     // SQL's niladic forms, written without parentheses.
                     "current_date" | "current_timestamp" if !call && !self.is_sym_at(1, ".") => {
                         self.next();
@@ -1500,6 +1630,7 @@ impl Parser {
                         })
                     }
                     name if call && AGGS.contains(&name) => self.aggregate(),
+                    "percentile_cont" if call => self.percentile_cont(),
                     _ if call => {
                         let name = self.ident("a function")?;
                         self.next();
@@ -1561,6 +1692,7 @@ impl Parser {
         self.next();
         let mut distinct = false;
         let mut arg = None;
+        let mut with = None;
         // SQL's `count(*)` is `count()`: the rows.
         if func.name == "count" && self.is_sym("*") && self.is_sym_at(1, ")") {
             self.next();
@@ -1604,6 +1736,17 @@ impl Parser {
             } else {
                 arg = Some(AggArg::Expr(Box::new(e)));
             }
+            if of_two(&func.name) || func.name == "percentile" {
+                with = Some(Box::new(self.second_argument(&func)?));
+            }
+            if distinct && (of_two(&func.name) || at_fraction(&func.name)) {
+                return Err(Diagnostic::error(
+                    "wrong_arguments",
+                    func.span,
+                    format!("{} takes no `distinct`", func.name),
+                )
+                .fixes(&["`distinct` the rows in a stage before the `group`"]));
+            }
         }
         // `count(orders where status = 'open')`: the condition inside the parentheses.
         let mut filter = None;
@@ -1611,6 +1754,79 @@ impl Parser {
             filter = Some(Box::new(self.expr()?));
         }
         self.expect_sym(")")?;
+        self.aggregate_end(func, distinct, arg, with, filter)
+    }
+
+    /// The `y` of `corr(x, y)`, or the fraction of `percentile(x, 0.9)`.
+    fn second_argument(&mut self, func: &Ident) -> PResult<Expr> {
+        if self.is_word("where") {
+            return Err(self.unexpected(
+                "the second argument: the `where` goes after both, `percentile(x, 0.9) where ...`",
+            ));
+        }
+        if !self.eat_sym(",") {
+            return Err(second_missing(
+                func,
+                func.span,
+                format!("{} needs a second argument", func.name),
+            ));
+        }
+        if of_two(&func.name) {
+            self.expr()
+        } else {
+            self.fraction(func)
+        }
+    }
+
+    fn fraction(&mut self, func: &Ident) -> PResult<Expr> {
+        let e = self.expr()?;
+        let fraction = match &e.kind {
+            ExprKind::Num(n) => n.parse::<f64>().ok(),
+            ExprKind::Int(n @ 0..=1) => Some(*n as f64),
+            _ => None,
+        };
+        if fraction.is_some_and(|p| (0.0..=1.0).contains(&p)) {
+            return Ok(e);
+        }
+        Err(second_missing(
+            func,
+            e.span,
+            format!("{} needs a number from 0 to 1 here", func.name),
+        ))
+    }
+
+    /// SQL's `percentile_cont(0.9) within group (order by x)`: `percentile(x, 0.9)`.
+    fn percentile_cont(&mut self) -> PResult<Expr> {
+        let mut func = self.ident("an aggregate")?;
+        func.name = "percentile".to_string();
+        self.next();
+        let with = Some(Box::new(self.fraction(&func)?));
+        self.expect_sym(")")?;
+        let words = ["within", "group"].iter().all(|w| self.eat_word(w));
+        if !words || !self.eat_sym("(") || !self.eat_word("order") {
+            return Err(
+                self.unexpected("`within group (order by x)`: or write `percentile(x, 0.9)`")
+            );
+        }
+        self.eat_word("by");
+        let x = self.expr()?;
+        if self.is_word("desc") {
+            return Err(self.unexpected("')': a percentile counts from the smallest value"));
+        }
+        self.eat_word("asc");
+        self.expect_sym(")")?;
+        self.aggregate_end(func, false, Some(AggArg::Expr(Box::new(x))), with, None)
+    }
+
+    /// What may follow an aggregate's parentheses: its `where` and `nulls: skip`.
+    fn aggregate_end(
+        &mut self,
+        func: Ident,
+        distinct: bool,
+        arg: Option<AggArg>,
+        with: Option<Box<Expr>>,
+        mut filter: Option<Box<Expr>>,
+    ) -> PResult<Expr> {
         let mut nulls_skip = false;
         loop {
             if filter.is_none() && self.eat_word("where") {
@@ -1639,12 +1855,22 @@ impl Parser {
                 func: func.clone(),
                 distinct,
                 arg,
+                with,
                 filter,
                 nulls_skip,
             },
             span: (func.span.0, self.prev_end()),
         })
     }
+}
+
+fn second_missing(func: &Ident, span: Span, what: String) -> Diagnostic {
+    let fix = if of_two(&func.name) {
+        "it takes two values of each row: `corr(price, qty)`; in `regr_slope(y, x)` the value explained comes first, as in SQL"
+    } else {
+        "`percentile(x, 0.9)` is P90; `median(x)` is `percentile(x, 0.5)`"
+    };
+    Diagnostic::error("wrong_arguments", span, what).fixes(&[fix])
 }
 
 fn bin(op: BinOp, l: Expr, r: Expr) -> Expr {

@@ -170,6 +170,8 @@ pub(crate) fn probe(
         optional,
         all_null: None,
         cases: Vec::new(),
+        detail: None,
+        in_answer: None,
         rerun: Some(Rerun {
             each,
             all,

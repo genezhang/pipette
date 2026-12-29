@@ -112,6 +112,8 @@ pub struct KeepItem {
     pub expr: Option<Expr>,
     pub path: Vec<Ident>,
     pub alias: Option<Ident>,
+    /// Written `name = value`, not `value as name`.
+    pub named: bool,
     pub span: Span,
 }
 
@@ -257,6 +259,9 @@ pub enum ExprKind {
         func: Ident,
         distinct: bool,
         arg: Option<AggArg>,
+        /// The other argument: the `0.9` of `percentile(x, 0.9)`, the `y` of
+        /// `corr(x, y)`.
+        with: Option<Box<Expr>>,
         filter: Option<Box<Expr>>,
         nulls_skip: bool,
     },
@@ -352,13 +357,15 @@ fn walk_expr_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Stage)) {
             walk_expr_mut(duration, f);
         }
         ExprKind::Call { args, .. } => args.iter_mut().for_each(|x| walk_expr_mut(x, f)),
-        ExprKind::Agg { arg, filter, .. } => {
+        ExprKind::Agg {
+            arg, with, filter, ..
+        } => {
             match arg {
                 Some(AggArg::Expr(x)) => walk_expr_mut(x, f),
                 Some(AggArg::Pipeline(p)) => walk_stages_mut(p, f),
                 None => {}
             }
-            if let Some(x) = filter {
+            for x in [with, filter].into_iter().flatten() {
                 walk_expr_mut(x, f);
             }
         }

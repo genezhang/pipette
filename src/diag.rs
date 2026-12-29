@@ -121,3 +121,24 @@ pub fn near(got: &str, options: &[String]) -> Vec<String> {
     }
     near
 }
+
+/// Whether `got` is spelled much like one of `values`, so that one was probably
+/// meant. A code of one to three characters is a step or two from any other: it
+/// is close if one is the start or a part of the other, or a letter is misplaced.
+pub fn spelled_like(got: &str, values: &[String]) -> bool {
+    let folded = |v: &str| v.trim().to_lowercase();
+    let short = |v: &str| {
+        let (a, b) = (folded(v), folded(got));
+        let sorted = |x: &str| {
+            let mut c: Vec<char> = x.chars().collect();
+            c.sort_unstable();
+            c
+        };
+        let part = |x: &str, y: &str| x.chars().count() > 1 && y.contains(x);
+        a == b || part(&a, &b) || part(&b, &a) || sorted(&a) == sorted(&b)
+    };
+    match got.trim().chars().count() {
+        0..=3 => values.iter().any(|v| short(v)),
+        _ => !near(got, values).is_empty(),
+    }
+}

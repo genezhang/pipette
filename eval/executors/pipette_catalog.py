@@ -7,7 +7,7 @@
 
 The schema file is $PIPETTE_EVAL_SCHEMA (the harness sets it to the schema of the
 question being run), else fixture/schema.json. A column's `json` (the key paths that
-`pipette catalog --conn ... --merge <schema file>` adds to json columns) is passed on. `--describe` reads the schema on
+`pipette catalog --conn ... --merge <schema file>` adds to json columns) is passed on, and so is the schema's `defaults`. `--describe` reads the schema on
 stdin instead when stdin is not a terminal and not empty (the harness's
 schema_render_command contract). The text is
 `pipette describe` plus the column descriptions and the schema notes that every
@@ -75,7 +75,10 @@ def catalog(schema):
                                    ("inverse", f.get("inverse"))) if v is not None}
                 for f, name in zip(t.get("foreign_keys", []), relationship_names(t))],
         })
-    return {"tables": tables}
+    out = {"tables": tables}
+    if schema.get("defaults"):
+        out["defaults"] = schema["defaults"]
+    return out
 
 
 def catalog_file(schema):

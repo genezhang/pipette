@@ -115,6 +115,8 @@ const TIE_VARIANT: &str = "EXCEPT SELECT CAST(ROW(pipette_ans.*) AS text) FROM p
 /// The probe that compares the answer with the tie-break reversed (where more
 /// rows would change it by themselves: an aggregate, a sub-pipeline).
 const TIE_REVERSED: &str = "EXCEPT ALL SELECT CAST(ROW(pipette_ans.*) AS text)";
+/// The answer's own query with one row more, which says whether rows tie.
+const ROW_MORE: &str = "AS pipette_same";
 
 fn tie_probe(out: &Output) -> &pipette::Probe {
     out.probes
@@ -206,8 +208,13 @@ fn tied_rows_that_change_the_answer_withhold_it() {
                 TIE_VARIANT,
                 Ok(vec![vec![Some("2"), None, Some("(Lyon); (Turin)")]]),
             ),
-            ("AS k", Ok(vec![vec![Some("1")]])),
-            ("SELECT store.city", Ok(vec![vec![Some("Bonn")]])),
+            (
+                ROW_MORE,
+                Ok(vec![
+                    vec![Some("Bonn"), Some("0")],
+                    vec![Some("Lyon"), Some("2")],
+                ]),
+            ),
         ],
     );
     assert_eq!(out.status, "failed", "{out:#?}");
@@ -228,8 +235,13 @@ fn tied_rows_that_give_the_same_answer_only_note_the_tie() {
         "store | take 1 by size desc ties: break(id) | keep city",
         vec![
             (TIE_VARIANT, Ok(vec![vec![Some("0"), None, None]])),
-            ("AS k", Ok(vec![vec![Some("1")]])),
-            ("SELECT store.city", Ok(vec![vec![Some("Bonn")]])),
+            (
+                ROW_MORE,
+                Ok(vec![
+                    vec![Some("Bonn"), Some("0")],
+                    vec![Some("Lyon"), Some("2")],
+                ]),
+            ),
         ],
     );
     assert_eq!(out.status, "ok", "{out:#?}");
@@ -245,8 +257,13 @@ fn a_tie_comparison_the_server_refuses_is_skipped_not_an_error() {
                 TIE_VARIANT,
                 Err("canceling statement due to statement timeout (SQLSTATE 57014)"),
             ),
-            ("AS k", Ok(vec![vec![Some("0")]])),
-            ("SELECT store.city", Ok(vec![vec![Some("Bonn")]])),
+            (
+                ROW_MORE,
+                Ok(vec![
+                    vec![Some("Bonn"), Some("0")],
+                    vec![Some("Lyon"), Some("2")],
+                ]),
+            ),
         ],
     );
     assert_eq!(out.status, "ok", "{out:#?}");
@@ -261,19 +278,19 @@ fn a_tie_comparison_the_server_refuses_is_skipped_not_an_error() {
 #[test]
 fn optional_probes_run_under_a_short_limit_that_the_program_does_not_inherit() {
     let (out, log) = go(
-        "store | take 1 by size desc ties: break(id) | keep city",
+        "store | take 1 by size desc ties: break(id) | group : m = max(id)",
         vec![
             ("SHOW statement_timeout", Ok(vec![vec![Some("0")]])),
             (
-                TIE_VARIANT,
+                TIE_REVERSED,
                 Err("canceling statement due to statement timeout (SQLSTATE 57014)"),
             ),
-            ("AS k", Ok(vec![vec![Some("0")]])),
-            ("SELECT store.city", Ok(vec![vec![Some("Bonn")]])),
+            ("AS k", Ok(vec![vec![Some("1")]])),
+            ("SELECT MAX(", Ok(vec![vec![Some("Bonn")]])),
         ],
     );
     assert_eq!(out.status, "ok", "{out:#?}");
-    let at = log.iter().position(|s| s.contains(TIE_VARIANT)).unwrap();
+    let at = log.iter().position(|s| s.contains(TIE_REVERSED)).unwrap();
     assert_eq!(log[at - 2], "SAVEPOINT pipette_probe", "{log:#?}");
     assert_eq!(
         log[at - 1],
@@ -285,7 +302,7 @@ fn optional_probes_run_under_a_short_limit_that_the_program_does_not_inherit() {
         "ROLLBACK TO SAVEPOINT pipette_probe",
         "{log:#?}"
     );
-    assert!(log[at + 2].starts_with("SELECT store.city"), "{log:#?}");
+    assert!(log[at + 2].starts_with("SELECT MAX("), "{log:#?}");
     let o = out
         .observations
         .iter()
@@ -294,11 +311,11 @@ fn optional_probes_run_under_a_short_limit_that_the_program_does_not_inherit() {
     assert!(o.message.contains("its limit of 2000 ms"), "{}", o.message);
     // A session limit already tighter is left alone.
     let (_, log) = go(
-        "store | take 1 by size desc ties: break(id) | keep city",
+        "store | take 1 by size desc ties: break(id) | group : m = max(id)",
         vec![
             ("SHOW statement_timeout", Ok(vec![vec![Some("500ms")]])),
-            (TIE_VARIANT, Ok(vec![vec![Some("0"), None, None]])),
-            ("AS k", Ok(vec![vec![Some("0")]])),
+            (TIE_REVERSED, Ok(vec![vec![Some("0"), None, None]])),
+            ("AS k", Ok(vec![vec![Some("1")]])),
         ],
     );
     assert!(!log.iter().any(|s| s.starts_with("SET LOCAL")), "{log:#?}");
@@ -511,6 +528,48 @@ fn a_column_null_in_every_row_is_reported() {
     let o = &out.observations[0];
     assert_eq!(o.kind, "null_column");
     assert_eq!(o.message, "'manager' is null in every one of the 2 rows");
+}
+
+#[test]
+fn a_column_of_zeros_over_several_rows_is_reported() {
+    let answer = |rows: Vec<Vec<Option<&'static str>>>| {
+        let (out, _) = go(
+            "store | keep city, manager",
+            vec![("SELECT store.city", Ok(rows))],
+        );
+        out.observations
+            .iter()
+            .map(|o| format!("{}: {}", o.kind, o.message))
+            .collect::<Vec<_>>()
+    };
+    // Text is not counted, whatever it holds.
+    assert!(answer(vec![
+        vec![Some("Lyon"), Some("0")],
+        vec![Some("Turin"), Some("0")]
+    ])
+    .is_empty());
+    let counts = |rows: Vec<Vec<Option<&'static str>>>| {
+        let (out, _) = go(
+            "sale | group store_id : n = count() | keep store_id, n",
+            vec![("COUNT(*) AS n", Ok(rows))],
+        );
+        out.observations
+            .iter()
+            .map(|o| format!("{}: {}", o.kind, o.message))
+            .collect::<Vec<_>>()
+    };
+    let said = "zero_column: 'n' is 0 or null in every one of the 2 rows, which counts or sums that find no row give";
+    assert_eq!(
+        counts(vec![vec![Some("1"), Some("0")], vec![Some("2"), Some("0")]]),
+        [said]
+    );
+    assert_eq!(
+        counts(vec![vec![Some("1"), Some("0.00")], vec![Some("2"), None]]),
+        [said]
+    );
+    // One row with a 0 beside other values, or one value that is not 0.
+    assert!(counts(vec![vec![Some("1"), Some("0")]]).is_empty());
+    assert!(counts(vec![vec![Some("1"), Some("0")], vec![Some("2"), Some("3")]]).is_empty());
 }
 
 #[test]

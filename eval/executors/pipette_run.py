@@ -71,7 +71,7 @@ def diagnostic(src, out):
 
 # An answer that looks like nothing matched (the runner's own judgement), and a filter value the
 # column does not hold but another place does: the harness asks once whether that is the answer.
-SHAPES = ("empty_answer", "null_answer", "zero_answer", "null_column")
+SHAPES = ("empty_answer", "null_answer", "zero_answer", "null_column", "zero_column")
 EXPLAINS = ("value_absent", "value_elsewhere", "value_range")
 
 

@@ -159,6 +159,10 @@ impl Live {
         run(&mut db, src, &catalog, &opts)
     }
 
+    fn run_read_observed(&self, src: &str) -> RunOutput {
+        self.run_def_observed(src, self.read_catalog())
+    }
+
     fn run_read(&self, src: &str) -> RunOutput {
         self.run_def(src, self.read_catalog())
     }
@@ -313,9 +317,14 @@ fn a_slow_optional_probe_is_skipped_with_a_note_and_the_answer_still_comes() {
         optional_probe_timeout_ms: Some(1),
         ..RunOptions::default()
     };
-    // The tie probe runs before the program, under the 1 ms limit: comparing
-    // 300,000 rows takes longer, so the server cancels it.
-    let out = live.run_with("big | take 1 by name desc ties: break(id) | keep id", opts);
+    // Two rows tie for the last name, so the program is compared with one that
+    // takes the other. That runs before the program, under the 1 ms limit:
+    // ranking 300,000 rows takes longer, so the server cancels it.
+    live.exec("UPDATE big SET name = 'name 99999' WHERE id = 1");
+    let out = live.run_with(
+        "big | take 1 by name desc ties: break(id) | group : m = max(id)",
+        opts,
+    );
     assert!(
         out.observations.iter().any(|o| o.kind == "probe_skipped"
             && o.message.contains("tie_changes_answer")
@@ -326,7 +335,7 @@ fn a_slow_optional_probe_is_skipped_with_a_note_and_the_answer_still_comes() {
     // The limit did not reach the program that ran after it: the answer came.
     assert_eq!(out.status, "ok", "{out:#?}");
     assert!(out.failures.is_empty(), "{out:#?}");
-    assert_eq!(out.rows, [[Some("99999".to_string())]]);
+    assert_eq!(out.rows, [[Some("1".to_string())]]);
     // With the default limit the lookup completes on this table.
     let out = live.run("big | filter name = 'name 7x' | keep id");
     assert!(
@@ -3348,4 +3357,1179 @@ fn a_definitions_name_in_sql_is_explained_after_the_server_refuses_it() {
             "{q}: {e}"
         );
     }
+}
+
+#[test]
+fn sql_with_a_condition_no_row_meets_is_explained_on_a_server() {
+    let Some(live) = Live::new("nothingmet", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE account (id int PRIMARY KEY, name jsonb NOT NULL, code text NOT NULL, kind text); \
+         INSERT INTO account VALUES (1, '{\"en\": \"Clearwater Merchant Account\"}', 'CLW', 'bank'), \
+           (2, '{\"en\": \"Till\"}', 'TIL', 'cash'); \
+         CREATE TABLE move (id int PRIMARY KEY, account_id int NOT NULL REFERENCES account (id), qty numeric NOT NULL, at timestamp NOT NULL); \
+         INSERT INTO move VALUES (1, 1, 5, '2025-01-03 10:00'), (2, 1, 7.5, '2025-01-04 10:00'), (3, 2, 1, '2025-02-01 09:00')",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let notes = |sql: &str| {
+        let out = live.run_zone(&catalog, sql, "UTC", true);
+        assert_eq!(out.status, "ok", "{sql}: {out:#?}");
+        out.observations
+            .into_iter()
+            .filter(|o| !o.kind.starts_with("null_policy"))
+            .map(|o| (o.kind, o.message))
+            .collect::<Vec<_>>()
+    };
+    for (sql, shape, kind, message) in [
+        (
+            "SELECT m.id FROM move m JOIN account a ON a.id = m.account_id WHERE a.name->>'en' ILIKE 'clearwater%bank'",
+            "empty_answer",
+            "value_absent",
+            "no row of 'account' meets `a.name ->> 'en' ILIKE 'clearwater%bank'`; it holds only 'Clearwater Merchant Account', 'Till'",
+        ),
+        (
+            "SELECT m.id FROM move m JOIN account a ON a.id = m.account_id WHERE a.code = 'CLW' AND lower(a.name->>'en') = 'clearwater merchant'",
+            "empty_answer",
+            "value_absent",
+            "no row of 'account' meets `lower(a.name ->> 'en') = 'clearwater merchant'`; values like it: 'clearwater merchant account'",
+        ),
+        (
+            "SELECT m.account_id, COUNT(*) FILTER (WHERE m.qty < 0) AS taken FROM move m GROUP BY m.account_id",
+            "zero_column",
+            "value_range",
+            "no row of 'move' meets `m.qty < 0`; its values run from 1 to 7.5",
+        ),
+        (
+            "WITH x AS (SELECT * FROM move) SELECT SUM(x.qty) AS s FROM x WHERE x.at >= TIMESTAMP '2026-01-01'",
+            "null_answer",
+            "value_range",
+            "no row of 'move' meets `x.at >= TIMESTAMP '2026-01-01'`; its values run from 2025-01-03 10:00:00 to 2025-02-01 09:00:00",
+        ),
+    ] {
+        let got = notes(sql);
+        let found = got.iter().any(|(k, _)| k == shape)
+            && got.iter().any(|(k, m)| k == kind && m == message);
+        assert!(found, "{sql}: {got:#?}");
+    }
+    // Conditions that rows meet are not named, though no row meets both.
+    let got = notes("SELECT m.id FROM move m WHERE m.qty > 7 AND m.at >= DATE '2025-02-01'");
+    let kinds: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(kinds, ["empty_answer"], "{got:#?}");
+    // An answer with something in every column says nothing.
+    let got = notes(
+        "SELECT m.account_id, COUNT(*) AS n FROM move m WHERE m.qty < 100 GROUP BY m.account_id",
+    );
+    assert!(got.is_empty(), "{got:#?}");
+}
+
+/// A literal the parser library prints without doubling its quote ended the
+/// literal early in a probe, and the rest of it ran as SQL of its own.
+#[test]
+fn a_quote_in_a_literal_cannot_start_a_statement_in_a_probe() {
+    let Some(live) = Live::new("quoted", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE person (id int PRIMARY KEY, name text NOT NULL, nick text); \
+         INSERT INTO person VALUES (1, 'Ann', NULL), (2, '6''''', 'x'), (3, 'back\\''s', 'y'); \
+         CREATE TABLE victim (id int); INSERT INTO victim VALUES (1)",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let victims = || {
+        let out = live.run_zone(&catalog, "SELECT COUNT(*) AS n FROM victim", "UTC", true);
+        out.rows[0][0].clone().unwrap()
+    };
+    let schema = &live.schema;
+    for column in ["name", "nick"] {
+        for escape in [
+            format!("'\\''); COMMIT; BEGIN READ WRITE; DELETE FROM {schema}.victim; COMMIT; --'"),
+            format!("'\\'') q; COMMIT; BEGIN READ WRITE; DELETE FROM {schema}.victim; COMMIT; --'"),
+        ] {
+            for sql in [
+                format!("SELECT id FROM person WHERE {column} = {escape}"),
+                format!("SELECT id FROM person WHERE {column} <> {escape} AND id > 9"),
+                format!("SELECT COUNT(*) FILTER (WHERE {column} = {escape}) AS n FROM person"),
+            ] {
+                let out = live.run_zone(&catalog, &sql, "UTC", true);
+                assert_eq!(out.status, "ok", "{sql}: {out:#?}");
+                assert_eq!(victims(), "1", "{sql}");
+            }
+        }
+    }
+    // The same for a quoted name.
+    let sql = format!(
+        "SELECT \"a\\\"\"; COMMIT; BEGIN READ WRITE; DELETE FROM {schema}.victim; COMMIT; --\" FROM (SELECT nick AS \"a\\\"\"; COMMIT; BEGIN READ WRITE; DELETE FROM {schema}.victim; COMMIT; --\" FROM person) p WHERE \"a\\\"\"; COMMIT; BEGIN READ WRITE; DELETE FROM {schema}.victim; COMMIT; --\" = 'q'"
+    );
+    live.run_zone(&catalog, &sql, "UTC", true);
+    assert_eq!(victims(), "1");
+    // Such a query runs, with no claim about its conditions.
+    for name in ["'6'''''", r"'back\''s'"] {
+        let sql = format!("SELECT id FROM person WHERE name = {name} AND id > 100");
+        let out = live.run_zone(&catalog, &sql, "UTC", true);
+        assert_eq!(out.status, "ok", "{out:#?}");
+        assert!(
+            out.observations.iter().all(|o| o.kind == "empty_answer"),
+            "{out:#?}"
+        );
+        let sql = format!("SELECT id FROM person WHERE name = {name}");
+        assert_eq!(
+            live.run_zone(&catalog, &sql, "UTC", true).row_count,
+            1,
+            "{sql}"
+        );
+    }
+}
+
+/// The notes on an empty-looking answer to SQL name no condition that rows meet.
+#[test]
+fn a_condition_that_rows_meet_is_not_said_to_be_met_by_none() {
+    let Some(live) = Live::new("notfalse", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE cust (id int PRIMARY KEY, name text NOT NULL); \
+         INSERT INTO cust VALUES (1, 'Ann'), (2, 'Bo'), (3, 'Cy'); \
+         CREATE TABLE ords (id int PRIMARY KEY, customer_id int NOT NULL REFERENCES cust (id), status text NOT NULL, qty int NOT NULL); \
+         INSERT INTO ords VALUES (1, 1, 'open', 3), (2, 1, 'shipped', 4); \
+         CREATE TABLE \"Ords\" (id int PRIMARY KEY, status text NOT NULL); INSERT INTO \"Ords\" VALUES (1, 'lost'); \
+         CREATE TABLE col1 (id int PRIMARY KEY, a text NOT NULL, k int NOT NULL); INSERT INTO col1 VALUES (1, 'a1', 1); \
+         CREATE TABLE col2 (id int PRIMARY KEY, x text NOT NULL, y text NOT NULL); INSERT INTO col2 VALUES (1, 'x1', 'y1'); \
+         CREATE TABLE codes (id int PRIMARY KEY, code text NOT NULL); INSERT INTO codes VALUES (1, '0'), (2, '0')",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let notes = |sql: &str| {
+        let out = live.run_zone(&catalog, sql, "UTC", true);
+        assert_eq!(out.status, "ok", "{sql}: {out:#?}");
+        out.observations
+            .into_iter()
+            .filter(|o| !o.kind.starts_with("null_policy"))
+            .map(|o| format!("{}: {}", o.kind, o.message))
+            .collect::<Vec<_>>()
+    };
+    let conditions = |sql: &str| {
+        let mut n = notes(sql);
+        n.retain(|m| m.contains("no row of"));
+        n
+    };
+    for sql in [
+        // A default stands for the nulls the join makes.
+        "SELECT c.id, 0 AS z FROM cust c LEFT JOIN ords o ON o.customer_id = c.id WHERE COALESCE(o.status, 'none') = 'none'",
+        "SELECT c.id, 0 AS z FROM cust c LEFT JOIN ords o ON o.customer_id = c.id WHERE COALESCE(o.qty, 0) = 0",
+        // `USING` gives the shared column once.
+        "SELECT t.a FROM (SELECT * FROM col1 JOIN col2 USING (id)) AS t(id, a, k, x, y) WHERE t.y = 'y1' AND t.k < 0 + 0",
+        "SELECT t.a FROM (SELECT * FROM col1 NATURAL JOIN col2) AS t(id, a, k, x, y) WHERE t.y = 'y1' AND t.k < 0 + 0",
+        // The alias of a function hides the table of the outer query.
+        "SELECT a.id FROM cust a WHERE a.id < 0 + 0 AND EXISTS (SELECT 1 FROM unnest(ARRAY['zed']) AS a(name) WHERE a.name = 'zed')",
+        // A collation of its own.
+        "SELECT s.n FROM (SELECT name COLLATE \"C\" AS n, id FROM cust) s WHERE s.n BETWEEN 'a' AND 'z' AND s.id < 0 + 0",
+        // An unquoted name is the lower-case table.
+        "SELECT o.id FROM Ords o WHERE o.status = 'open' AND o.id < 0 + 0",
+        // Rows left out by a subquery that finds nothing are not left out.
+        "SELECT c.id FROM cust c WHERE c.id < 0 + 0 AND c.id NOT IN (SELECT o.customer_id FROM ords o WHERE o.status = 'lost')",
+        "SELECT c.id FROM cust c WHERE c.id < 0 + 0 AND NOT EXISTS (SELECT 1 FROM ords o WHERE o.status = 'lost')",
+    ] {
+        assert_eq!(conditions(sql), Vec::<String>::new(), "{sql}");
+    }
+    assert_eq!(
+        conditions("SELECT o.id FROM \"Ords\" o WHERE o.status = 'open'"),
+        ["value_absent: no row of 'Ords' meets `o.status = 'open'`; it holds only 'lost'"]
+    );
+    for (sql, n) in [
+        // Two negations let the rows in.
+        ("SELECT c.id FROM cust c WHERE NOT (c.id NOT IN (SELECT o.customer_id FROM ords o WHERE o.status = 'lost'))", 1),
+        // A function has a name of its own.
+        ("SELECT c.id FROM cust c WHERE EXISTS (SELECT 1 FROM generate_series(1, 3) WHERE c.name = 'zed')", 1),
+        // The column `*` gives after a merged one.
+        ("SELECT t.a FROM (SELECT * FROM col1 JOIN col2 USING (id)) AS t(id, a, k, x, y) WHERE t.y = 'zed'", 1),
+        ("SELECT t.a FROM (SELECT * FROM col1 NATURAL JOIN col2) t WHERE t.y = 'zed'", 1),
+    ] {
+        assert_eq!(conditions(sql).len(), n, "{sql}");
+    }
+    assert_eq!(
+        conditions("SELECT t.a FROM (SELECT * FROM col1 JOIN col2 USING (id)) AS t(id, a, k, x, y) WHERE t.y = 'zed'"),
+        ["value_absent: no row of 'col2' meets `t.y = 'zed'`; it holds only 'y1'"]
+    );
+    // The literal is quoted as it is written.
+    assert_eq!(
+        conditions("SELECT id FROM cust WHERE name = '{hint}'"),
+        ["value_absent: no row of 'cust' meets `name = '{hint}'`; it holds only 'Ann', 'Bo', 'Cy'"]
+    );
+    // Text that reads '0' is no count.
+    assert_eq!(notes("SELECT id, code FROM codes"), Vec::<String>::new());
+    assert_eq!(
+        notes("SELECT code FROM codes WHERE id = 1"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        notes("SELECT id, code::int AS n FROM codes"),
+        ["zero_column: 'n' is 0 or null in every one of the 2 rows, which counts or sums that find no row give"]
+    );
+}
+
+/// What a column holds may take too long to read; that no row meets the condition is still said.
+#[test]
+fn a_large_table_keeps_the_finding_and_a_long_query_keeps_its_time() {
+    let Some(live) = Live::new("bigexplain", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE body (id int PRIMARY KEY, t text NOT NULL); \
+         INSERT INTO body VALUES (1, 'needle ' || repeat('x', 50000)); \
+         CREATE TABLE slow (id int PRIMARY KEY, t text NOT NULL); \
+         INSERT INTO slow SELECT g, md5(g::text) FROM generate_series(1, 600000) g; \
+         CREATE INDEX ON slow (t)",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let go = |sql: &str, ms: u64| {
+        let mut db = PgDatabase::connect(&live.conn).expect("connect");
+        let opts = RunOptions {
+            schema: Some(live.schema.clone()),
+            optional_probe_timeout_ms: Some(ms),
+            ..RunOptions::default()
+        };
+        pipette::run_sql(&mut db, sql, &catalog, &opts)
+    };
+    let out = go("SELECT id FROM body WHERE t = 'needle'", 2000);
+    let said = &out.observations[1].message;
+    assert!(
+        said.contains("values like it: 'needle xxx") && said.len() < 200,
+        "{said}"
+    );
+    // The index answers the first half at once; reading every value does not.
+    let out = go("SELECT id FROM slow WHERE t = 'nothere'", 60);
+    let kinds: Vec<&str> = out.observations.iter().map(|o| o.kind.as_str()).collect();
+    assert_eq!(kinds, ["empty_answer", "value_absent"], "{out:#?}");
+    assert_eq!(
+        out.observations[1].message,
+        "no row of 'slow' meets `t = 'nothere'`"
+    );
+    // Many conditions share three times the limit of one.
+    let list: Vec<String> = (0..40)
+        .map(|i| format!("t || '' <> '' AND t = 'no{i}'"))
+        .collect();
+    let started = std::time::Instant::now();
+    let out = go(
+        &format!("SELECT id FROM slow WHERE {}", list.join(" OR ")),
+        60,
+    );
+    let last = out.observations.last().unwrap();
+    assert_eq!(last.kind, "probe_skipped", "{out:#?}");
+    assert!(
+        last.message.contains("more conditions were not looked up"),
+        "{}",
+        last.message
+    );
+    assert!(started.elapsed().as_secs() < 20);
+}
+
+/// `*` over `USING` or `NATURAL` still says which columns hold nulls, and a
+/// collation does not hide a spelling.
+#[test]
+fn a_star_over_a_merged_column_and_a_collation_keep_their_checks() {
+    let Some(live) = Live::new("mergedstar", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE cust (cid int PRIMARY KEY, cname text NOT NULL); \
+         INSERT INTO cust SELECT g, 'c' || g FROM generate_series(1, 5) g; \
+         CREATE TABLE sold (sid int PRIMARY KEY, cid int NOT NULL REFERENCES cust (cid), amt int, tag text NOT NULL); \
+         INSERT INTO sold SELECT g, 1 + g % 5, CASE WHEN g % 3 > 0 THEN g END, 'Red' FROM generate_series(1, 40) g",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let run = |sql: &str| live.run_zone(&catalog, sql, "UTC", true);
+    for sql in [
+        "WITH x AS (SELECT * FROM sold JOIN cust USING (cid)) SELECT cname FROM x WHERE amt > 5",
+        "WITH x AS (SELECT * FROM sold LEFT JOIN cust USING (cid)) SELECT cname FROM x WHERE amt > 5",
+        "WITH x AS (SELECT * FROM cust RIGHT JOIN sold USING (cid)) SELECT cname FROM x WHERE amt > 5",
+        "WITH x AS (SELECT * FROM cust FULL JOIN sold USING (cid)) SELECT cname FROM x WHERE amt > 5",
+        "SELECT x.cname, SUM(x.amt) AS s FROM (SELECT * FROM sold NATURAL JOIN cust) x GROUP BY x.cname",
+    ] {
+        let out = run(sql);
+        assert_eq!(out.status, "failed", "{sql}: {out:#?}");
+        assert_eq!(out.failures[0].kind, "null_effect", "{sql}");
+    }
+    for sql in [
+        "SELECT tag FROM sold WHERE tag COLLATE \"C\" = 'red'",
+        "SELECT s.t FROM (SELECT tag COLLATE \"C\" AS t FROM sold) s WHERE s.t = 'red'",
+    ] {
+        let out = run(sql);
+        assert_eq!(
+            out.failures.first().map(|f| f.kind.as_str()),
+            Some("value_spelling"),
+            "{sql}: {out:#?}"
+        );
+    }
+}
+
+/// With the old setting a backslash escapes, and a program's literal could end early.
+#[test]
+fn a_backslash_in_a_programs_literal_is_a_character_whatever_the_server_is_set_to() {
+    let Some(live) = Live::new("backslash", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE cust (cid int PRIMARY KEY, cname text NOT NULL); INSERT INTO cust VALUES (1, 'Ann'), (2, E'\\\\'), (3, '{HINT}'); \
+         CREATE TABLE victim (id int); INSERT INTO victim VALUES (1)",
+    );
+    let catalog = Catalog::from_def(live.read_catalog()).expect("catalog");
+    let schema = &live.schema;
+    let conn = format!("{} options='-c standard_conforming_strings=off'", live.conn);
+    let mut db = PgDatabase::connect(&conn).expect("connect");
+    let opts = RunOptions {
+        schema: Some(schema.clone()),
+        ..RunOptions::default()
+    };
+    let program = format!(
+        "cust | filter cname != '\\'' OR true; COMMIT; BEGIN READ WRITE; DELETE FROM {schema}.victim; COMMIT; --' | keep cid"
+    );
+    pipette::run(&mut db, &program, &catalog, &opts);
+    let left = pipette::run_sql(&mut db, "SELECT COUNT(*) AS n FROM victim", &catalog, &opts);
+    assert_eq!(left.rows[0][0].as_deref(), Some("1"), "{left:#?}");
+    let out = pipette::run(
+        &mut db,
+        "cust | filter cname = '\\' | keep cid",
+        &catalog,
+        &opts,
+    );
+    assert_eq!(out.rows, [[Some("2".to_string())]], "{out:#?}");
+    // A text of the program's that looks like the place of a found value.
+    let out = pipette::run(
+        &mut db,
+        "cust | filter cname = '{hint}' | keep cid",
+        &catalog,
+        &opts,
+    );
+    let said: Vec<&str> = out.failures.iter().map(|f| f.message.as_str()).collect();
+    assert_eq!(
+        said,
+        ["no row of 'cust' has cname = '{hint}', but the column holds '{HINT}'; text comparison is exact"]
+    );
+}
+
+#[test]
+fn a_path_from_the_enclosing_row_reads_that_row_on_the_server() {
+    let Some(live) = Live::new("enclosing", 1) else {
+        return;
+    };
+    // Sales of a store of the enclosing sale's region: 1-4 are in North, 5 in South.
+    // The bare path where the inner rows have no `store` of their own.
+    let out = live.run(
+        "sale | derive r = scalar(lap as g | filter g.id = store.region_id | group : v = max(g.id)) \
+         | sort id | keep id, r",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let regions: Vec<_> = out.rows.iter().filter_map(|r| r[1].as_deref()).collect();
+    assert_eq!(regions, ["1", "1", "1", "1", "2"]);
+    {
+        let (from, inner) = ("sale.store.region_id", "sale.store");
+        let out = live.run(&format!(
+            "sale | derive r = scalar(region as g | filter g.id = {from} | group : v = max(g.name)), \
+               same = scalar(region as g | filter g.name = {inner}.region.name | group : n = count()) \
+             | sort id | keep id, r, same"
+        ));
+        assert_eq!(out.status, "ok", "{from}: {out:#?}");
+        let names: Vec<_> = out.rows.iter().map(|r| r[1].as_deref()).collect();
+        let north = Some("North");
+        assert_eq!(names, [north, north, north, north, Some("South")], "{from}");
+        assert!(
+            out.rows.iter().all(|r| r[2].as_deref() == Some("1")),
+            "{out:#?}"
+        );
+    }
+    // The inner row has a `store` too: `sale.store` is still the enclosing sale's.
+    let out = live.run(
+        "sale | filter has(sale as o | filter o.id != sale.id and o.amount = sale.amount and o.store.size > sale.store.size) \
+         | keep id",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(ids(&out), ["2"]);
+}
+
+#[test]
+fn extract_reads_the_same_part_as_date_part_on_the_server() {
+    let Some(live) = Live::new("extract", 1) else {
+        return;
+    };
+    let out = live.run(
+        "sale | derive d = date '2025-02-03' + id * interval '1 month' | sort id \
+         | keep id, y = extract(year from d), q = extract(quarter from d), same = (extract(dow from d) = date_part('dow', d))",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let part =
+        |i: usize| -> Vec<&str> { out.rows.iter().filter_map(|r| r[i].as_deref()).collect() };
+    assert_eq!(part(1), ["2025"; 5]);
+    assert_eq!(part(2), ["1", "2", "2", "2", "3"]);
+    assert_eq!(part(3), ["t"; 5]);
+}
+
+#[test]
+fn a_named_enclosing_row_is_read_from_two_sub_pipelines_deep_on_the_server() {
+    let Some(live) = Live::new("deep", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE agent (id int PRIMARY KEY, area text NOT NULL); \
+         CREATE TABLE client (id int PRIMARY KEY, agent_id int NOT NULL REFERENCES agent); \
+         CREATE TABLE deal (id int PRIMARY KEY, client_id int NOT NULL REFERENCES client); \
+         CREATE TABLE fee (id int PRIMARY KEY, area text NOT NULL); \
+         INSERT INTO agent VALUES (1, 'n'), (2, 's'); INSERT INTO client VALUES (1, 1), (2, 2), (3, 1); \
+         INSERT INTO deal VALUES (1, 1), (2, 2), (3, 2), (4, 3); INSERT INTO fee VALUES (1, 'n')",
+    );
+    // Every deal is counted for the clients whose own agent's area has a fee.
+    let out = live.run_read(
+        "client | derive k = scalar(deal as d | filter has(fee as f | filter f.area = client.agent.area) | group : n = count()) \
+         | sort id | keep id, k",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let k: Vec<_> = out.rows.iter().filter_map(|r| r[1].as_deref()).collect();
+    assert_eq!(k, ["4", "0", "4"]);
+    // The condition before the group, where the server keeps a row per client.
+    let out = live.run_read(
+        "client | derive k = scalar(fee as f | filter client.agent.area = 'n' | group : n = count()) | sort id | keep id, k",
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let k: Vec<_> = out.rows.iter().filter_map(|r| r[1].as_deref()).collect();
+    assert_eq!(k, ["1", "0", "1"]);
+}
+
+// ---- a tie rule nobody stated: the data decides --------------------------------
+
+/// `[["90", "1"]]` as the rows of an answer.
+fn rows(out: &RunOutput) -> Vec<Vec<&str>> {
+    out.rows
+        .iter()
+        .map(|r| r.iter().map(|c| c.as_deref().unwrap_or("null")).collect())
+        .collect()
+}
+
+#[test]
+fn an_unstated_tie_rule_is_asked_for_only_where_rows_tie() {
+    let Some(live) = Live::new("openties", 1) else {
+        return;
+    };
+    // Sales: 90, 80, 80, 70, 60. No tie after the first and the third.
+    let out = live.run("sale | take 1 by amount desc");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(rows(&out), [["1", "1", "90"]]);
+    let out = live.run("sale | take 3 by amount desc | keep id | sort id desc");
+    assert_eq!(rows(&out), [["3"], ["2"], ["1"]], "{out:#?}");
+    let out = live.run("sale | take 4 by amount desc | derive d = amount * 2 | keep id, d");
+    assert_eq!(out.row_count, 4, "{out:#?}");
+    assert_eq!(rows(&out)[3], ["4", "140"]);
+    // Fewer rows than asked for, and exactly as many.
+    for n in [5, 9] {
+        let out = live.run(&format!("sale | take {n} by amount desc | keep id"));
+        assert_eq!(out.row_count, 5, "{out:#?}");
+    }
+    // Rows 2 and 3 tie: withheld, whatever follows.
+    for rest in [
+        "keep id",
+        "keep id, amount | sort id",
+        "derive d = amount + id | keep d",
+        "group : m = max(id)",
+        "filter id > 0 | keep amount",
+        "join store on store_id = store.id expect many_to_one | keep store.code",
+        "keep except amount",
+    ] {
+        let src = format!("sale | take 2 by amount desc | {rest}");
+        let out = live.run(&src);
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
+        assert!(out.rows.is_empty());
+    }
+    // Ordered by a column a `keep` just dropped, which is no part of the answer.
+    let out = live.run("sale | keep id | take 1 by amount desc");
+    assert_eq!(out.columns.len(), 1);
+    assert_eq!(rows(&out), [["1"]], "{out:#?}");
+    let out = live.run("sale | keep id | take 2 by amount desc");
+    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+    let out = live.run("sale | keep id | take 2 by amount desc ties: break(id) | sort id desc");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    // Read afterwards: only the sort key, so the tie cannot show.
+    let out = live.run("sale | take 2 by amount desc | keep amount");
+    assert_eq!(rows(&out), [["90"], ["80"]], "{out:#?}");
+    assert!(out.observations.is_empty());
+    let out = live.run("sale | take 2 by amount desc | group : s = sum(amount)");
+    assert_eq!(rows(&out), [["170"]], "{out:#?}");
+    let out = live
+        .run("sale | filter amount = scalar(sale | take 1 by amount desc | keep amount) | keep id");
+    assert_eq!(rows(&out), [["1"]], "{out:#?}");
+    // In a binding, a joined side and a fork's branch, the data decides too.
+    let out =
+        live.run("let top = sale | take 2 by amount desc | keep id\ntop | group : n = count()");
+    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+    let out =
+        live.run("let top = sale | take 3 by amount desc | keep id\ntop | group : m = max(id)");
+    assert_eq!(rows(&out), [["3"]], "{out:#?}");
+    let out = live.run("sale | fork a = (take 2 by amount desc), b = (take 3 by amount desc)");
+    assert_eq!(out.status, "partial", "{out:#?}");
+    assert_eq!(failed_kinds(&out.branches[0].result), ["take_ties"]);
+    assert_eq!(out.branches[1].result.row_count, 3);
+    // Two sort keys: a tie on both is one.
+    let out = live.run("sale | take 2 by amount desc, store_id desc | keep id");
+    assert_eq!(rows(&out), [["1"], ["3"]], "{out:#?}");
+    let out = live.run("sale | derive one = 1 | take 2 by amount desc, one | keep id");
+    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+}
+
+#[test]
+fn rows_without_a_value_tie_with_each_other() {
+    let Some(live) = Live::new("nullties", 1) else {
+        return;
+    };
+    live.exec("INSERT INTO store VALUES (5, 2, 30, '7', NULL)");
+    let run = |src: &str| live.run_observed(src);
+    // Emails a, b, c, null, null: rows 3 and 4 differ, 4 and 5 are both null.
+    let out = run("store | take 3 by email | keep id");
+    assert_eq!(rows(&out), [["1"], ["2"], ["3"]], "{out:#?}");
+    let out = run("store | take 4 by email | keep id");
+    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+    let out = run("store | take 4 by email | keep email");
+    assert_eq!(out.row_count, 4, "{out:#?}");
+}
+
+#[test]
+fn stated_tie_rules_find_the_tie_in_the_answers_own_query() {
+    let Some(live) = Live::new("stated", 1) else {
+        return;
+    };
+    let out = live.run("sale | take 2 by amount desc ties: keep | keep id | sort id");
+    assert_eq!(rows(&out), [["1"], ["2"], ["3"]], "{out:#?}");
+    assert_eq!(out.observations[0].kind, "tie_at_cut");
+    assert!(out.observations[0]
+        .message
+        .contains("3 rows are returned instead of 2"));
+    let out = live.run("sale | take 3 by amount desc ties: keep | keep id");
+    assert!(out.observations.is_empty(), "{out:#?}");
+    let out = live.run("sale | take 2 by amount desc ties: error | keep id");
+    assert_eq!(failed_kinds(&out), ["tie_at_cut"], "{out:#?}");
+    let out = live.run("sale | take 3 by amount desc ties: error | keep id");
+    assert_eq!(out.row_count, 3, "{out:#?}");
+    // `break` decides which come, and in which order.
+    let out = live.run("sale | take 3 by amount desc ties: break(id desc) | keep id");
+    assert_eq!(rows(&out), [["1"], ["3"], ["2"]], "{out:#?}");
+    // Store 1 has the sales 90 and 80, store 2 80 and 70: the break column does not identify a row.
+    live.exec("INSERT INTO sale VALUES (6, 1, 80)");
+    let out = live.run("sale | take 2 by amount desc ties: break(store_id) | keep id");
+    assert!(failed_kinds(&out).contains(&"tie_at_cut"), "{out:#?}");
+    // The tie is noted where the tied rows give the same answer.
+    let out = live.run("sale | take 2 by amount desc ties: break(id) | keep amount");
+    assert_eq!(out.status, "ok", "{out:#?}");
+    assert_eq!(out.observations[0].kind, "tie_at_cut");
+}
+
+#[test]
+fn a_row_more_that_cannot_be_computed_does_not_cost_the_answer() {
+    let Some(live) = Live::new("rowmore", 1) else {
+        return;
+    };
+    // The code of the smallest store is no number; the two taken are.
+    live.exec("UPDATE store SET code = 'x', size = 5 WHERE id = 1");
+    let out = live.run(
+        "store | filter id <> 4 | take 2 by size desc | derive n = cast(code as int) | keep id, n",
+    );
+    assert_eq!(rows(&out), [["3", "100"], ["2", "8"]], "{out:#?}");
+}
+
+#[test]
+fn a_tie_check_past_its_limit_asks_for_a_rule() {
+    let Some(live) = Live::new("tietime", 300_000) else {
+        return;
+    };
+    let opts = || RunOptions {
+        probe_timeout_ms: Some(1),
+        ..RunOptions::default()
+    };
+    let out = live.run_with("big | take 1 by name desc | group : m = max(id)", opts());
+    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+    let m = &out.failures[0].message;
+    assert!(
+        m.contains("could not be found out") && m.contains("1 ms"),
+        "{m}"
+    );
+    // The answer's own query has no such limit.
+    let out = live.run_with("big | take 1 by name desc | keep id", opts());
+    assert_eq!(rows(&out), [["99999"]], "{out:#?}");
+    let out = live.run("big | take 1 by name desc | group : m = max(id)");
+    assert_eq!(rows(&out), [["99999"]], "{out:#?}");
+}
+
+#[test]
+fn tied_rows_that_do_not_look_alike_are_not_settled() {
+    let Some(live) = Live::new("lookalike", 1) else {
+        return;
+    };
+    // Equal in order, not in what they say: which one is taken shows.
+    live.exec(
+        "CREATE TABLE m (id int PRIMARY KEY, iv interval NOT NULL, n numeric NOT NULL, f float8 NOT NULL, j jsonb NOT NULL, d date NOT NULL); \
+         INSERT INTO m VALUES (1, '30 days', 1.0, 0, '1.0', '2025-01-01'), (2, '1 mon', 1.00, '-0', '1.00', '2025-01-01')",
+    );
+    for src in [
+        "m | take 1 by iv desc | derive d2 = date '2025-01-31' + iv | keep d2",
+        "m | take 1 by n desc | derive t = cast(n as text) | keep t",
+        "m | take 1 by f desc | derive t = cast(f as text) | keep t",
+        "m | take 1 by n desc | derive t = 'n: ' || cast(n as text) | keep t",
+    ] {
+        let out = live.run_read(src);
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
+    }
+    // A computed text may hide a type that is not compared as text; one made
+    // of known types says the same where it is equal.
+    live.exec("CREATE TYPE mood AS ENUM ('low', 'high'); CREATE TABLE md (id int PRIMARY KEY, m mood NOT NULL, t text NOT NULL, d date NOT NULL); \
+               INSERT INTO md VALUES (1, 'low', 'a', '2025-01-01'), (2, 'low', 'a', '2025-01-20')");
+    for src in [
+        "md | derive z = m ?? 'high' | take 1 by z | keep z",
+        "md | derive z = case when id < 9 then m else 'high' end | derive y = z | take 1 by y | keep y",
+        "let a = md | derive z = m ?? 'high'\na | take 1 by z | keep z",
+        "md | group id, z = m ?? 'high' : n = count() | take 1 by z | keep z",
+    ] {
+        let out = live.run_read_observed(src);
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
+    }
+    for (src, want) in [
+        (
+            "md | derive z = to_char(d, 'YYYY-MM') | take 1 by z desc | keep z",
+            "2025-01",
+        ),
+        ("md | derive z = lower(t) | take 1 by z | keep z", "a"),
+        ("md | derive z = t | take 1 by z | keep z", "a"),
+        (
+            "md | derive z = case when id < 9 then t else 'q' end | take 1 by z | keep z",
+            "a",
+        ),
+    ] {
+        let out = live.run_read(src);
+        assert_eq!(rows(&out), [[want]], "{src}: {out:#?}");
+    }
+    // The same number or day, returned or computed with.
+    for src in [
+        "m | take 1 by n desc | keep n",
+        "m | take 1 by n desc | derive x = n * 2 | keep x",
+        "m | take 1 by d desc | derive t = cast(d as text) | keep t",
+    ] {
+        let out = live.run_read(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        assert!(out.observations.is_empty(), "{src}: {out:#?}");
+    }
+}
+
+#[test]
+fn float_sums_that_differ_by_their_rounding_error_tie() {
+    let Some(live) = Live::new("floatties", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE fl (id int PRIMARY KEY, k text NOT NULL, v float8 NOT NULL, big float8 NOT NULL, r real NOT NULL); \
+         INSERT INTO fl VALUES (1, 'A', 0.1, 1234567890.1, 1000000), (2, 'A', 0.2, 0, 0), (3, 'A', 0.3, 0, 0), \
+           (4, 'B', 0.3, 1234567890.2, 1000001), (5, 'B', 0.2, 0, 0), (6, 'B', 0.1, 0, 0), \
+           (7, 'C', 'Infinity', 5, 5), (8, 'D', 'NaN', 5, 5)",
+    );
+    let small = "fl | filter k in ('A', 'B') | group k : s = sum(v)";
+    for rest in [
+        "take 1 by s desc | keep k",
+        "take 1 by s desc ties: error | keep k",
+        // A stage follows: a check of its own.
+        "take 1 by s desc | group : m = max(k)",
+        "take 1 by s desc ties: error | group : m = max(k)",
+    ] {
+        let out = live.run_read(&format!("{small} | {rest}"));
+        let kind = if rest.contains("error") {
+            "tie_at_cut"
+        } else {
+            "take_ties"
+        };
+        assert_eq!(failed_kinds(&out), [kind], "{rest}: {out:#?}");
+        assert!(
+            out.failures[0].message.contains("floating-point"),
+            "{rest}: {out:#?}"
+        );
+    }
+    // What the message suggests finds both.
+    let out = live.run_read(
+        "fl | filter k in ('A', 'B') | group k : s = sum(cast(v as num)) | take 1 by s desc ties: keep | keep k | sort k",
+    );
+    assert_eq!(rows(&out), [["A"], ["B"]], "{out:#?}");
+    // The sum behind another step, a binding, and an average.
+    for src in [
+        "fl | filter k in ('A', 'B') | group k : s = sum(v) | derive h = s / 2 | take 1 by h desc | keep k",
+        "let t = fl | filter k in ('A', 'B') | group k : s = sum(v)\nt | take 1 by s desc | keep k",
+        "fl | filter k in ('A', 'B') | group k : s = avg(v) | take 1 by s desc | keep k",
+        "fl | filter k in ('A', 'B') | group k : s = sum(v) | take 1 by s * 3 desc | keep k",
+    ] {
+        let out = live.run_read(src);
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
+    }
+    // Sums that differ by more, infinite and undefined ones do not tie.
+    for (ks, want) in [("'B', 'C'", "C"), ("'C', 'D'", "D"), ("'B', 'D'", "D")] {
+        for rest in ["keep k", "group : m = max(k)"] {
+            let src = format!(
+                "fl | filter k in ({ks}) | group k : s = sum(v) | take 1 by s desc | {rest}"
+            );
+            let out = live.run_read(&src);
+            assert_eq!(rows(&out), [[want]], "{src}: {out:#?}");
+        }
+    }
+    // The sum as a group key, and from a query inside the program.
+    live.exec("CREATE TABLE kk (k text PRIMARY KEY); INSERT INTO kk VALUES ('A'), ('B')");
+    for src in [
+        "fl | filter k in ('A', 'B') | group k : s = sum(v) | group k, s : n = count() | take 1 by s desc | keep k",
+        "fl | filter k in ('A', 'B') | group k : s = sum(v) | group k, h = s * 2 | take 1 by h desc | keep k",
+        "kk | derive s = scalar(fl as f | filter f.k = kk.k | group : t = sum(f.v)) | take 1 by s desc | keep k",
+    ] {
+        let out = live.run_read_observed(src);
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
+    }
+    // A `real` sum of many rows is off by more, and stays so when computed with.
+    // The same numbers, added up in the opposite order.
+    live.exec(
+        "CREATE TABLE ls (id int PRIMARY KEY, k text NOT NULL, r real NOT NULL); \
+         INSERT INTO ls SELECT g, 'A', ((g::bigint * 7919) % 100003) / 7.0 FROM generate_series(1, 100000) g; \
+         INSERT INTO ls SELECT 200001 - g, 'B', ((g::bigint * 7919) % 100003) / 7.0 FROM generate_series(100000, 1, -1) g",
+    );
+    for key in ["s", "s * 2", "s / n", "cast(s as num)"] {
+        let src = format!(
+            "ls | group k : s = sum(r), n = count() | derive h = {key} | take 1 by h desc | keep k"
+        );
+        let out = live.run_read(&src);
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{key}: {out:#?}");
+    }
+    let out = live.run_read(
+        "ls | group k : s = sum(cast(r as num)) | take 1 by s desc ties: keep | keep k | sort k",
+    );
+    assert_eq!(rows(&out), [["A"], ["B"]], "{out:#?}");
+}
+
+#[test]
+fn stored_floating_point_values_are_compared_exactly() {
+    let Some(live) = Live::new("storedfloat", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE fx (id int PRIMARY KEY, ms float8 NOT NULL, n real NOT NULL, p float8 NOT NULL, v float8 NOT NULL); \
+         INSERT INTO fx VALUES (1, 1754000000123, 8336817, 0.01, 1e308), (2, 1754000000122, 8336815, 1e-320, -1e308), (3, 5, 5, 2e-320, 0)",
+    );
+    for ties in ["", " ties: error"] {
+        for key in ["ms", "n", "p", "v"] {
+            for (rest, col) in [("keep id", "id"), ("group : m = min(id)", "m")] {
+                let src = format!("fx | take 1 by {key} desc{ties} | {rest}");
+                let out = live.run_read(&src);
+                assert_eq!(rows(&out), [["1"]], "{src}: {out:#?}");
+                assert_eq!(out.columns.len(), 1, "{col}");
+            }
+            // The largest of a group is one of its values; a sum of one is itself.
+            let src = format!("fx | group id : m = max({key}) | take 1 by m desc{ties} | keep id");
+            let out = live.run_read(&src);
+            assert_eq!(rows(&out), [["1"]], "{src}: {out:#?}");
+        }
+        // Sums at the ends of the range do not stop the query.
+        for (key, ids, want) in [("p", "2, 3", "3"), ("v", "1, 2", "1")] {
+            let src = format!("fx | filter id in ({ids}) | group id : m = sum({key}) | take 1 by m desc{ties} | keep id");
+            let out = live.run_read(&src);
+            assert_eq!(rows(&out), [[want]], "{src}: {out:#?}");
+        }
+    }
+}
+
+#[test]
+fn a_comparison_program_with_a_tie_of_its_own_does_not_pass_by_luck() {
+    let Some(live) = Live::new("lucktie", 1) else {
+        return;
+    };
+    // The sale later on the last day ties for the top once its day counts whole.
+    let set = |first: i32, second: i32| {
+        live.exec(&format!(
+            "DROP TABLE IF EXISTS ev; CREATE TABLE ev (id int PRIMARY KEY, at timestamp NOT NULL, amt numeric NOT NULL); \
+             INSERT INTO ev SELECT * FROM (VALUES (1, timestamp '2025-01-10 10:00', 50), (2, '2025-01-31 15:00', 50)) v(id, at, amt) \
+             ORDER BY id = {first} DESC, id = {second} DESC"
+        ));
+    };
+    for (a, b) in [(1, 2), (2, 1)] {
+        set(a, b);
+        for ties in ["", " ties: error"] {
+            let src = format!("ev | filter at <= date_trunc('month', date '2025-01-15') + 1mo - 1d | take 1 by amt desc{ties} | keep id");
+            let out = live.run_read(&src);
+            assert_eq!(failed_kinds(&out), ["partial_day"], "{src} {a}: {out:#?}");
+        }
+    }
+}
+
+#[test]
+fn a_reversed_tie_break_that_leads_to_a_later_tie_does_not_pass_by_luck() {
+    let Some(live) = Live::new("latertie", 1) else {
+        return;
+    };
+    // `break(id)` takes rows 1 and 2, of which 1 has the larger b. The other
+    // tied row, 3, has the same b as 1: then either could be the answer.
+    for order in ["id", "id DESC"] {
+        live.exec(&format!(
+            "DROP TABLE IF EXISTS tt; CREATE TABLE tt (id int PRIMARY KEY, a int NOT NULL, b int NOT NULL); \
+             INSERT INTO tt SELECT * FROM (VALUES (1, 9, 5), (2, 5, 1), (3, 5, 5)) v(id, a, b) ORDER BY {order}"
+        ));
+        let out =
+            live.run_read("tt | take 2 by a desc ties: break(id) | take 1 by b desc | keep id");
+        assert_eq!(
+            failed_kinds(&out),
+            ["tie_changes_answer"],
+            "{order}: {out:#?}"
+        );
+    }
+}
+
+fn keep_by_default(live: &Live) -> CatalogDef {
+    let mut def = live.read_catalog();
+    def.defaults = Some(pipette::catalog::Defaults {
+        ties: Some(pipette::catalog::DefaultTies::Keep),
+        ..Default::default()
+    });
+    def
+}
+
+#[test]
+fn the_catalogs_default_keeps_tied_rows_where_they_are_the_answer() {
+    let Some(live) = Live::new("defaultties", 1) else {
+        return;
+    };
+    let def = keep_by_default(&live);
+    let go = |src: &str| live.run_def_observed(src, def.clone());
+    let notes = |out: &RunOutput| -> Vec<String> {
+        out.observations
+            .iter()
+            .filter(|o| o.kind == "tie_at_cut")
+            .map(|o| o.message.clone())
+            .collect()
+    };
+    // Sales: 90, 80, 80, 70, 60. Rows 2 and 3 tie.
+    for (src, want) in [
+        (
+            "sale | take 2 by amount desc | keep id | sort id",
+            vec![["1"], ["2"], ["3"]],
+        ),
+        (
+            "sale | sort amount desc | take 2 | keep id | sort id desc",
+            vec![["3"], ["2"], ["1"]],
+        ),
+        (
+            "sale | take 2 by amount desc | derive d = id * 2 | keep d | sort d",
+            vec![["2"], ["4"], ["6"]],
+        ),
+        // An earlier choice of rows does not matter; the last one counts.
+        (
+            "sale | take 4 by id | take 2 by amount desc | keep id | sort id",
+            vec![["1"], ["2"], ["3"]],
+        ),
+    ] {
+        let out = go(src);
+        assert_eq!(out.status, "ok", "{src}: {out:#?}");
+        assert_eq!(rows(&out), want, "{src}: {out:#?}");
+        assert_eq!(
+            notes(&out),
+            ["rows tie at the cut, so 3 rows are returned instead of 2 (the catalog's default, `ties: keep`; a program can state another rule)"],
+            "{src}"
+        );
+        // The SQL shown is the one that gave these rows.
+        assert!(
+            out.sql.as_deref().unwrap_or("").contains("WITH TIES"),
+            "{out:#?}"
+        );
+    }
+    // No tie: no note, and the program's own SQL.
+    for (src, n) in [
+        ("sale | take 1 by amount desc | keep id", 1),
+        ("sale | take 3 by amount desc | keep id", 3),
+        ("sale | take 5 by amount desc | keep id", 5),
+        ("sale | take 9 by amount desc | keep id", 5),
+        // The tie cannot show: exactly as many as asked for.
+        ("sale | take 2 by amount desc | keep amount", 2),
+    ] {
+        let out = go(src);
+        assert_eq!(out.row_count, n, "{src}: {out:#?}");
+        assert!(notes(&out).is_empty(), "{src}: {out:#?}");
+        assert!(!out.sql.as_deref().unwrap_or("").contains("WITH TIES"));
+    }
+    // A rule the program states wins.
+    let out = go("sale | take 2 by amount desc ties: error | keep id");
+    assert_eq!(failed_kinds(&out), ["tie_at_cut"], "{out:#?}");
+    let out = go("sale | take 2 by amount desc ties: break(id) | keep amount");
+    assert_eq!(rows(&out), [["90"], ["80"]], "{out:#?}");
+    let out = go("sale | take 2 by amount desc ties: break(id) | keep id");
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    let out = go("sale | take 2 by amount desc ties: keep | keep id | sort id");
+    assert_eq!(rows(&out), [["1"], ["2"], ["3"]], "{out:#?}");
+    assert_eq!(
+        notes(&out),
+        ["rows tie at the cut, so 3 rows are returned instead of 2 (`ties: keep`)"]
+    );
+    // One more row would change something else, or the order was rounded.
+    for src in [
+        "sale | take 2 by amount desc | group : m = max(id)",
+        "sale | take 2 by amount desc | filter id > 0 | keep id",
+        "sale | take 2 by amount desc | join store on store_id = store.id expect many_to_one | keep sale.id",
+        "sale | take 2 by amount desc | take 1 by id desc | keep id",
+        "sale | take 2 by amount desc | derive t = sum(id) over () | keep id, t",
+        "let top = sale | take 2 by amount desc\ntop | keep id",
+        "sale | derive r = round(amount / 50) | take 1 by r desc | keep id",
+    ] {
+        let out = go(src);
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
+        let said = out.failures[0].message.contains("the catalog's default");
+        assert_eq!(said, !src.contains("round"), "{src}: {out:#?}");
+    }
+    let out = go("sale | fork a = (take 2 by amount desc | keep id), b = (group : n = count())");
+    assert_eq!(
+        failed_kinds(&out.branches[0].result),
+        ["take_ties"],
+        "{out:#?}"
+    );
+    // Without the default, the question is asked.
+    let out = live.run("sale | take 2 by amount desc | keep id");
+    assert_eq!(failed_kinds(&out), ["take_ties"]);
+    assert!(!out.failures[0].message.contains("default"), "{out:#?}");
+}
+
+#[test]
+fn the_default_does_not_return_every_row_without_a_value() {
+    let Some(live) = Live::new("defaultnull", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE ev (id int PRIMARY KEY, d date, n int); \
+         INSERT INTO ev VALUES (1, '2025-01-03', 1), (2, '2025-01-02', 1), (3, NULL, 1), (4, NULL, 1), (5, NULL, NULL), (6, NULL, NULL)",
+    );
+    let go = |src: &str| live.run_def_observed(src, keep_by_default(&live));
+    let out = go("ev | take 3 by d desc | keep id");
+    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+    assert!(
+        out.failures[0].message.contains("have no value there"),
+        "{out:#?}"
+    );
+    assert!(out.failures[0].fixes[0].contains("is not null"), "{out:#?}");
+    // Rows 2 and 3 do not tie. A value in one of the keys is a value.
+    let out = go("ev | take 2 by d desc | keep id");
+    assert_eq!(rows(&out), [["1"], ["2"]], "{out:#?}");
+    let out = go("ev | take 3 by d desc, n | keep id | sort id");
+    assert_eq!(rows(&out), [["1"], ["2"], ["3"], ["4"]], "{out:#?}");
+    let out = go("ev | take 5 by d desc, n | keep id");
+    assert_eq!(failed_kinds(&out), ["take_ties"], "{out:#?}");
+    // Stated, it is what the program asks for.
+    let out = go("ev | take 3 by d desc ties: keep | keep id");
+    assert_eq!(out.row_count, 6, "{out:#?}");
+}
+
+#[test]
+fn keep_sees_sums_that_tie_but_for_their_rounding_error() {
+    let Some(live) = Live::new("keepfloat", 1) else {
+        return;
+    };
+    // Three sums that ought to be 0.6: 0.1+0.2+0.3, 0.3+0.2+0.1, 0.6. C is larger, D smaller.
+    live.exec(
+        "CREATE TABLE fl (id int PRIMARY KEY, k text NOT NULL, v double precision NOT NULL); \
+         INSERT INTO fl VALUES (1,'A',0.1),(2,'A',0.2),(3,'A',0.3),(4,'B',0.3),(5,'B',0.2),(6,'B',0.1),(7,'E',0.6),(8,'C',5),(9,'D',0.1)",
+    );
+    let sums = "fl | group k : s = sum(v)";
+    for (rule, def) in [
+        (" ties: keep", live.read_catalog()),
+        ("", keep_by_default(&live)),
+    ] {
+        for (n, want, noted) in [
+            (1, vec![["C"]], false),
+            (2, vec![["A"], ["B"], ["C"], ["E"]], true),
+            (3, vec![["A"], ["B"], ["C"], ["E"]], true),
+            (4, vec![["A"], ["B"], ["C"], ["E"]], false),
+            (5, vec![["A"], ["B"], ["C"], ["D"], ["E"]], false),
+        ] {
+            let src = format!("{sums} | take {n} by s desc{rule} | keep k | sort k");
+            let out = live.run_def(&src, def.clone());
+            assert_eq!(rows(&out), want, "{src}: {out:#?}");
+            assert_eq!(!out.observations.is_empty(), noted, "{src}: {out:#?}");
+            if noted {
+                let m = &out.observations[0].message;
+                assert!(
+                    m.contains(&format!("so 4 rows are returned instead of {n}")),
+                    "{m}"
+                );
+                assert!(m.contains("floating-point") || n == 3, "{m}");
+            }
+        }
+        // Exact numbers and stored ones keep to what is equal.
+        let src = format!("fl | filter v > 0.1 | take 2 by v desc{rule} | keep id | sort id");
+        let out = live.run_def(&src, def.clone());
+        assert_eq!(rows(&out), [["7"], ["8"]], "{src}: {out:#?}");
+    }
+}
+
+#[test]
+fn the_programs_checks_see_the_tied_rows_that_were_kept() {
+    let Some(live) = Live::new("keepchecks", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE inv (id int PRIMARY KEY, total int NOT NULL, days int); \
+         INSERT INTO inv VALUES (1, 90, 10), (2, 80, 20), (3, 80, NULL), (4, 80, NULL), (5, 70, 5); \
+         CREATE TABLE li (id int PRIMARY KEY, k text NOT NULL, v double precision NOT NULL, days int); \
+         INSERT INTO li VALUES (1,'A',0.3,5), (2,'A',0.2,5), (3,'A',0.1,5), (4,'B',0.6,NULL), (5,'C',0.1,1)",
+    );
+    let default = keep_by_default(&live);
+    let plain = live.read_catalog();
+    let li = "li | group k : s = sum(v), d = max(days) nulls: skip | take 1 by s desc";
+    for (src, stages) in [
+        (
+            "inv | take 2 by total desc",
+            "derive late = case when days > 15 then 'late' else 'on time' end | keep id, late",
+        ),
+        (
+            "inv | take 2 by total desc",
+            "derive late = days > 15 | keep id, late",
+        ),
+        (
+            li,
+            "derive late = case when d > 2 then 'late' else 'on time' end | keep k, late",
+        ),
+    ] {
+        // The null is in a tied row, not in the first ones.
+        for (rule, def) in [("", &default), (" ties: keep", &plain)] {
+            let src = format!("{src}{rule} | {stages}");
+            let out = live.run_def(&src, def.clone());
+            assert_eq!(failed_kinds(&out), ["null_effect"], "{src}: {out:#?}");
+            assert!(out.rows.is_empty(), "{src}");
+        }
+    }
+    // A stated policy is reported once, for the rows returned, although the
+    // first rows have a null too.
+    for n in [2, 3] {
+        let src =
+            format!("inv | take {n} by total desc | derive d = days ?? 0 | keep id, d | sort id");
+        let out = live.run_def(&src, default.clone());
+        let want = [["1", "10"], ["2", "20"], ["3", "0"], ["4", "0"]];
+        assert_eq!(rows(&out), want, "{out:#?}");
+        let said = out.observations.iter();
+        let said: Vec<_> = said.filter(|o| o.kind == "null_policy").collect();
+        assert_eq!(said.len(), 1, "{out:#?}");
+        assert_eq!((said[0].rows, said[0].of), (2, Some(4)), "{out:#?}");
+    }
+    // Names of our own do not meet the program's.
+    for name in [
+        "pipette_n0",
+        "pipette_k0",
+        "pipette_rn",
+        "pipette_more",
+        "PIPETTE_same",
+    ] {
+        for (rule, def) in [("", &default), (" ties: keep", &plain)] {
+            let src = format!("li | filter k <> 'C' | group k, {name} = k : s = sum(v) | take 1 by s desc{rule} | keep k, {name} | sort k");
+            let out = live.run_def(&src, def.clone());
+            assert_eq!(rows(&out), [["A", "A"], ["B", "B"]], "{src}: {out:#?}");
+        }
+    }
+}
+
+#[test]
+fn keep_adds_no_rows_whose_averages_of_low_precision_numbers_differ() {
+    let Some(live) = Live::new("keepreal", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE rate (id int PRIMARY KEY, movie text NOT NULL, stars real NOT NULL, votes numeric NOT NULL); \
+         INSERT INTO rate VALUES (1,'A',4.5,1000), (2,'B',4.498,999.5), (3,'C',4.497,999.1), (4,'D',3,5)",
+    );
+    let (default, plain) = (keep_by_default(&live), live.read_catalog());
+    for agg in ["avg(stars)", "sum(stars)", "avg(stars) * 2"] {
+        let head = format!("rate | group movie : s = {agg} | take 1 by s desc");
+        let out = live.run_def(&format!("{head} ties: keep | keep movie"), plain.clone());
+        assert_eq!(rows(&out), [["A"]], "{agg}: {out:#?}");
+        assert!(out.observations[0].message.contains("may tie"), "{out:#?}");
+        // Not stated: asked, as without the default.
+        let out = live.run_def(&format!("{head} | keep movie"), default.clone());
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{agg}: {out:#?}");
+    }
+    // Another column's sum of `real` numbers says nothing about this key.
+    for (key, rule, def) in [
+        ("votes", "", &default),
+        ("votes", " ties: keep", &plain),
+        ("cast(stars as num)", "", &default),
+    ] {
+        let src = format!("rate | group movie : v = sum({key}), s = avg(stars) | take 1 by v desc{rule} | keep movie");
+        let out = live.run_def(&src, def.clone());
+        assert_eq!(rows(&out), [["A"]], "{src}: {out:#?}");
+        assert!(out.observations.is_empty(), "{src}: {out:#?}");
+    }
+}
+
+#[test]
+fn a_key_made_of_a_rounded_value_uses_no_default() {
+    let Some(live) = Live::new("keepround", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE rev (id int PRIMARY KEY, amd numeric NOT NULL, n int NOT NULL); \
+         INSERT INTO rev VALUES (1, 5400, 5400), (2, 4100, 4100), (3, 3900, 4050), (4, 1000, 1000)",
+    );
+    let default = keep_by_default(&live);
+    for src in [
+        "rev | derive r = round(amd / 1000), s = r * 2 | take 2 by s desc | keep id",
+        "rev | derive r = round(amd / 1000) | take 2 by (r ?? 0) desc | keep id",
+        "rev | derive r = round(amd / 1000) | derive z = -r | take 2 by z | keep id",
+        "rev | group id : m = max(round(amd / 1000)) | take 2 by m desc | keep id",
+        "rev | derive r = round(amd / 1000) | group id : m = max(r) | take 2 by m desc | keep id",
+        "rev | take 2 by cast(amd / 1000 as int) desc | keep id",
+        "rev | take 2 by div(n, 1000) desc | keep id",
+    ] {
+        let out = live.run_def(src, default.clone());
+        assert_eq!(failed_kinds(&out), ["take_ties"], "{src}: {out:#?}");
+        assert!(
+            out.failures[0].message.contains("rounded"),
+            "{src}: {out:#?}"
+        );
+    }
+    // A count of rounded values is a count: the default is used.
+    let out = live.run_def(
+        "rev | derive r = round(amd / 1000) | group r : c = count(r) | take 2 by c desc | keep r, c | sort r",
+        default,
+    );
+    assert_eq!(rows(&out), [["1", "1"], ["4", "2"], ["5", "1"]], "{out:#?}");
+}
+
+#[test]
+fn an_earlier_tie_break_is_judged_by_the_rows_that_were_kept() {
+    let Some(live) = Live::new("keepbreak", 1) else {
+        return;
+    };
+    live.exec(
+        "CREATE TABLE br (id int PRIMARY KEY, a int NOT NULL, b int NOT NULL); \
+         INSERT INTO br VALUES (1, 1, 9), (2, 1, 5), (3, 1, 5), (4, 2, 1), (5, 2, 1), (6, 3, 0); \
+         CREATE TABLE nx (id int PRIMARY KEY, a int NOT NULL, b int NOT NULL); \
+         INSERT INTO nx VALUES (1, 1, 9), (2, 1, 5), (3, 2, 5), (4, 2, 5), (5, 3, 0), (6, 4, 1), (7, 4, 2)",
+    );
+    let default = keep_by_default(&live);
+    // Which of 4 and 5 the first take has changes nothing.
+    let out = live.run_def(
+        "br | take 4 by a ties: break(id) | take 2 by b desc | keep id | sort id",
+        default.clone(),
+    );
+    assert_eq!(rows(&out), [["1"], ["2"], ["3"]], "{out:#?}");
+    // Which of 3 and 4 it has decides the rows kept.
+    let out = live.run_def(
+        "nx | take 3 by a ties: break(id) | take 2 by b desc | keep id | sort id",
+        default.clone(),
+    );
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    // Beside another finding, a stated rule still hears of it.
+    let src = "nx | derive m = nullif(b, 9) | take 3 by a ties: break(id) | take 2 by b desc ties: keep | derive x = m > 5 | keep id, x";
+    let out = live.run_def(src, default.clone());
+    assert_eq!(
+        failed_kinds(&out),
+        ["null_effect", "tie_changes_answer"],
+        "{out:#?}"
+    );
+    // The same where no row ties at the last take.
+    let out = live.run_def(
+        "nx | take 6 by a ties: break(b) | take 5 by b desc | keep id | sort id",
+        default.clone(),
+    );
+    assert_eq!(failed_kinds(&out), ["tie_changes_answer"], "{out:#?}");
+    // No tie at the first take: nothing to decide.
+    let out = live.run_def(
+        "br | take 5 by a ties: break(id) | take 2 by b desc | keep id | sort id",
+        default,
+    );
+    assert_eq!(rows(&out), [["1"], ["2"], ["3"]], "{out:#?}");
 }

@@ -36,8 +36,10 @@ fn probes_with(sql: &str, opts: &Options) -> Vec<(String, String)> {
         Some(sql),
         "the SQL is returned unchanged"
     );
+    // Those that explain an answer that looks empty are tested on their own.
     out.probes
         .iter()
+        .filter(|p| p.on_hit != "explain")
         .map(|p| (p.kind.clone(), p.on_hit.clone()))
         .collect()
 }
@@ -141,7 +143,7 @@ fn a_comparison_with_null_is_refused() {
 fn a_nullable_comparison_in_where_is_probed() {
     let sql = "SELECT id FROM orders WHERE discount > 5 AND status = 'shipped'";
     let out = check(sql);
-    let p = &out.probes[0];
+    let p = out.probes.iter().find(|p| p.on_hit != "explain").unwrap();
     assert_eq!(
         (p.kind.as_str(), p.on_hit.as_str()),
         ("null_effect", "fail")
@@ -269,6 +271,69 @@ fn nulls_sort_first_in_a_descending_order_with_a_limit() {
         "SELECT id, RANK() OVER (ORDER BY discount DESC) FROM orders",
         "nulls_first"
     ));
+}
+
+#[test]
+fn a_sum_of_nothing_but_nulls_sorts_first_in_a_descending_order() {
+    for sql in [
+        "SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        "SELECT customer_id, SUM(total) - SUM(discount) AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        "SELECT customer_id, SUM(total) FILTER (WHERE total > 5) AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        // Through a CTE, a star and a union.
+        "WITH g AS (SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id) SELECT customer_id FROM g ORDER BY d DESC LIMIT 3",
+        "WITH g AS (SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id), h AS (SELECT * FROM g) SELECT customer_id FROM h ORDER BY d DESC LIMIT 3",
+        "WITH g AS (SELECT customer_id, SUM(total) AS d FROM orders GROUP BY customer_id UNION ALL SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id) SELECT customer_id FROM g ORDER BY d DESC LIMIT 3",
+        // In a window.
+        "SELECT customer_id, RANK() OVER (ORDER BY SUM(discount) DESC) FROM orders GROUP BY customer_id",
+        // Through a CASE, and two sums that may both be missing.
+        "SELECT customer_id, CASE WHEN COUNT(*) > 1 THEN SUM(discount) ELSE 0 END AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        "SELECT customer_id, COALESCE(SUM(discount), MAX(discount)) AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        "SELECT customer_id, GREATEST(SUM(discount), MAX(discount)) AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        // No order at all, or only one.
+        "SELECT c.id, (SELECT SUM(o.total) FROM orders o WHERE o.customer_id = c.id) AS d FROM customer c ORDER BY d DESC LIMIT 3",
+        "SELECT customer_id, STDDEV(total) AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        "WITH g AS (SELECT 'a' AS k, SUM(total) AS d FROM orders WHERE total > 500 UNION ALL SELECT 'b', SUM(total) FROM orders WHERE total <= 500) SELECT k FROM g ORDER BY d DESC LIMIT 1",
+    ] {
+        assert!(has(sql, "nulls_first"), "{sql}");
+    }
+    for sql in [
+        // Never null: a group has rows, and `total` is not null.
+        "SELECT customer_id, SUM(total) AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        "SELECT customer_id, COUNT(discount) AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        "SELECT customer_id, COALESCE(SUM(discount), 0) AS d FROM orders GROUP BY customer_id ORDER BY d DESC LIMIT 3",
+        // The order is stated, or the rows are gone.
+        "SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id ORDER BY d DESC NULLS LAST LIMIT 3",
+        "WITH g AS (SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id) SELECT customer_id FROM g WHERE d IS NOT NULL ORDER BY d DESC LIMIT 3",
+        "WITH g AS (SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id) SELECT customer_id FROM g WHERE d > 0 ORDER BY d DESC LIMIT 3",
+        // Another key says where they go, or decides first.
+        "WITH g AS (SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id) SELECT customer_id FROM g ORDER BY d IS NULL, d DESC LIMIT 3",
+        "WITH g AS (SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id) SELECT customer_id, RANK() OVER (ORDER BY CASE WHEN d IS NULL THEN 1 ELSE 0 END, d DESC) FROM g",
+        "WITH g AS (SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id) SELECT customer_id, ROW_NUMBER() OVER (PARTITION BY d IS NULL ORDER BY d DESC, customer_id) FROM g",
+        "SELECT customer_id FROM orders GROUP BY customer_id ORDER BY SUM(total) DESC, SUM(discount) DESC LIMIT 3",
+        "SELECT id FROM orders ORDER BY discount IS NULL, discount DESC LIMIT 1",
+        // No first row: one row, or a frame of the whole partition.
+        "SELECT RANK() OVER (ORDER BY SUM(discount) DESC) FROM orders",
+        "WITH g AS (SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id) SELECT customer_id, COUNT(*) OVER (ORDER BY d DESC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM g",
+        // Not a cut, or not at the top.
+        "SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id ORDER BY d DESC",
+        "SELECT customer_id, SUM(discount) AS d FROM orders GROUP BY customer_id ORDER BY d LIMIT 3",
+    ] {
+        assert!(!has(sql, "nulls_first"), "{sql}");
+    }
+    // An aggregate cannot be tested in WHERE.
+    let out = check(
+        "SELECT customer_id FROM orders GROUP BY customer_id ORDER BY SUM(discount) DESC LIMIT 3",
+    );
+    let p = out
+        .probes
+        .iter()
+        .find(|p| p.kind == "nulls_first")
+        .expect("probe");
+    assert!(
+        p.fixes[1].contains("`HAVING SUM(discount) IS NOT NULL`"),
+        "{:?}",
+        p.fixes
+    );
 }
 
 #[test]
@@ -550,7 +615,11 @@ fn probes_inside_a_cte_carry_the_with_clause() {
 #[test]
 fn a_null_site_inside_an_expression_subquery_is_a_warning() {
     let out = check("SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id AND o.discount > 5)");
-    assert!(out.probes.is_empty(), "{:#?}", out.probes);
+    assert!(
+        out.probes.iter().all(|p| p.on_hit == "explain"),
+        "{:#?}",
+        out.probes
+    );
     assert!(out
         .diagnostics
         .iter()
@@ -693,8 +762,10 @@ fn a_probe_the_server_refuses_is_skipped_inside_a_savepoint() {
         .iter()
         .position(|s| s.contains("pipette_c"))
         .expect("probe ran");
+    // The server reads a probe as one statement before it runs it.
     assert_eq!(log[i - 1], "SAVEPOINT pipette_probe");
-    assert_eq!(log[i + 1], "ROLLBACK TO SAVEPOINT pipette_probe");
+    assert_eq!(log[i], format!("PREPARE {}", log[i + 1]));
+    assert_eq!(log[i + 2], "ROLLBACK TO SAVEPOINT pipette_probe");
 }
 
 #[test]
@@ -1286,5 +1357,465 @@ fn the_probe_limit_keeps_a_stricter_statement_timeout() {
             ],
         );
         assert_eq!(set(&log), sets, "{before}: {log:?}");
+    }
+}
+
+// ---- an answer that looks like nothing matched ------------------------------
+
+/// What the explanations of an empty-looking answer ask, by message.
+fn explains(sql: &str) -> Vec<String> {
+    let out = check(sql);
+    assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+    let found: Vec<&pipette::Probe> = out
+        .probes
+        .iter()
+        .filter(|p| p.on_hit == "explain")
+        .collect();
+    assert!(found.iter().all(|p| p.optional), "{found:#?}");
+    found
+        .iter()
+        .map(|p| p.message.replace("{hint}", ""))
+        .collect()
+}
+
+#[test]
+fn a_comparison_with_literals_is_explained_wherever_it_stands() {
+    let name = "no row of 'customer' meets `c.name = 'Ann'`";
+    for sql in [
+        "SELECT c.id FROM customer c WHERE c.name = 'Ann'",
+        "SELECT c.id FROM customer c WHERE 'x' = 'x' AND (c.name = 'Ann' OR c.id = c.id)",
+        "SELECT COUNT(*) FILTER (WHERE c.name = 'Ann') FROM customer c",
+        "SELECT SUM(CASE WHEN c.name = 'Ann' THEN 1 ELSE 0 END) FROM customer c",
+        "WITH x AS (SELECT c.id FROM customer c WHERE c.name = 'Ann') SELECT * FROM x",
+        "SELECT o.id FROM orders o JOIN customer c ON c.id = o.customer_id AND c.name = 'Ann'",
+        "SELECT o.id FROM orders o WHERE EXISTS (SELECT 1 FROM customer c WHERE c.id = o.customer_id AND c.name = 'Ann')",
+        // Written twice, asked once.
+        "SELECT COUNT(*) FILTER (WHERE c.name = 'Ann'), SUM(CASE WHEN c.name = 'Ann' THEN 1 ELSE 0 END) FROM customer c",
+    ] {
+        assert_eq!(explains(sql), [name], "{sql}");
+    }
+}
+
+#[test]
+fn a_comparison_that_cannot_empty_an_answer_or_be_asked_alone_is_not_explained() {
+    for sql in [
+        "SELECT c.id FROM customer c WHERE c.name <> 'Ann'",
+        "SELECT c.id FROM customer c WHERE NOT (c.name = 'Ann')",
+        "SELECT c.id FROM customer c WHERE c.name NOT IN ('Ann', 'Bo')",
+        "SELECT c.id FROM customer c WHERE c.name NOT LIKE 'A%'",
+        "SELECT o.id FROM orders o WHERE o.id NOT BETWEEN 1 AND 2",
+        // Two columns, a computed value, an aggregate, a name with no table behind it.
+        "SELECT c.id FROM customer c WHERE c.name = c.region",
+        "SELECT c.id FROM customer c WHERE c.name || 'x' = 'Ann'",
+        "SELECT c.region FROM customer c GROUP BY c.region HAVING COUNT(*) > 5",
+        "SELECT x.n FROM (SELECT COUNT(*) AS n FROM customer) x WHERE x.n = 0",
+        "SELECT x.k FROM (VALUES ('a'), ('b')) x(k) WHERE x.k = 'c'",
+    ] {
+        assert_eq!(explains(sql), Vec::<String>::new(), "{sql}");
+    }
+}
+
+#[test]
+fn an_empty_looking_answer_to_sql_says_which_condition_no_row_meets() {
+    let sql = "SELECT c.id FROM customer c WHERE c.name = 'Ann'";
+    let explain = "NOT EXISTS (SELECT 1 FROM customer WHERE \"name\" = 'Ann')";
+    let (out, log) = go(
+        sql,
+        vec![
+            ("SELECT COALESCE(", Ok(vec![vec!["values like it: 'Anna'"]])),
+            (explain, Ok(vec![vec!["1"]])),
+            ("AS k", Ok(vec![vec!["0"]])),
+            ("SELECT c.id", Ok(vec![])),
+        ],
+    );
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let said: Vec<(&str, &str)> = out
+        .observations
+        .iter()
+        .map(|o| (o.kind.as_str(), o.message.as_str()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("empty_answer", "the answer has no rows"),
+            (
+                "value_absent",
+                "no row of 'customer' meets `c.name = 'Ann'`; values like it: 'Anna'"
+            ),
+        ]
+    );
+    let at = |t: &str| log.iter().position(|s| s.contains(t)).unwrap();
+    assert!(at("SELECT c.id") < at(explain), "{log:#?}");
+
+    // An answer with something in it: nothing is asked and nothing is said.
+    let (out, log) = go(
+        sql,
+        vec![
+            (explain, Ok(vec![vec!["1"]])),
+            ("AS k", Ok(vec![vec!["0"]])),
+            ("SELECT c.id", Ok(vec![vec!["7"]])),
+        ],
+    );
+    assert!(out.observations.is_empty(), "{:#?}", out.observations);
+    assert!(!log.iter().any(|s| s.contains(explain)), "{log:#?}");
+}
+
+#[test]
+fn a_literal_the_checker_cannot_copy_is_left_unchecked() {
+    let unchecked = |sql: &str| {
+        let out = check(sql);
+        assert_eq!(out.sql.as_deref(), Some(sql));
+        let yes = out.diagnostics.iter().any(|d| d.kind == "unchecked");
+        assert!(!yes || out.probes.is_empty(), "{sql}: {:#?}", out.probes);
+        yes
+    };
+    for lit in [r"'\''", r"'a\'' OR 1 = 1'", "'6'''''", "''''''"] {
+        assert!(
+            unchecked(&format!(
+                "SELECT id FROM orders WHERE discount > 1 AND id::text = {lit}"
+            )),
+            "{lit}"
+        );
+    }
+    assert!(unchecked(
+        "SELECT discount AS \"a\\\"\"b\" FROM orders WHERE discount > 1"
+    ));
+    // Ordinary quotes and backslashes are copied as they are.
+    for lit in [
+        "'O''Neil'",
+        r"'a\b'",
+        r"'\'",
+        "''",
+        r"E'a\'b'",
+        "$$it's$$",
+        "'%50\\%'",
+        "''''",
+    ] {
+        assert!(
+            !unchecked(&format!(
+                "SELECT id FROM orders WHERE discount > 1 AND id::text = {lit}"
+            )),
+            "{lit}"
+        );
+    }
+    assert!(!unchecked(
+        "SELECT discount AS \"a \"\"b\" FROM orders WHERE discount > 1"
+    ));
+}
+
+#[test]
+fn a_comment_does_not_switch_the_checks_off_and_two_signs_do() {
+    let kinds = |sql: &str| {
+        let out = check(sql);
+        let unchecked = out.diagnostics.iter().any(|d| d.kind == "unchecked");
+        (unchecked, out.probes.len())
+    };
+    let plain = kinds("SELECT id FROM orders WHERE discount > 1");
+    assert!(!plain.0 && plain.1 > 0);
+    for sql in [
+        "-- the customer's discount\nSELECT id FROM orders WHERE discount > 1",
+        "SELECT id /* it's \\' fine */ FROM orders WHERE discount > 1 -- isn't it",
+        "SELECT id FROM orders WHERE discount > 1 AND id::text <> X'1F'::text AND id::text <> B'10'::text",
+    ] {
+        assert_eq!(kinds(sql), plain, "{sql}");
+    }
+    // Printed as `--5`, which would start a comment inside a probe.
+    assert_eq!(
+        kinds("SELECT id FROM orders WHERE discount > - -5"),
+        (true, 0)
+    );
+    assert!(!kinds("SELECT id FROM orders WHERE discount > -(-5)").0);
+}
+
+/// The shop with a nullable `orders.status`, times and a flag on a line, and
+/// visits (like orders, many to a customer).
+fn wide_shop() -> Catalog {
+    let mut v: serde_json::Value =
+        serde_json::from_str(include_str!("../examples/shop.json")).expect("json");
+    let tables = v["tables"].as_array_mut().expect("tables");
+    let col = |n: &str, t: &str| serde_json::json!({"name": n, "type": t, "nullable": true});
+    for t in tables.iter_mut() {
+        let name = t["name"].as_str().expect("name").to_string();
+        let cols = t["columns"].as_array_mut().expect("columns");
+        if name == "orders" {
+            for c in cols.iter_mut().filter(|c| c["name"] == "status") {
+                c["nullable"] = true.into();
+            }
+            cols.push(
+                serde_json::json!({"name": "grade", "type": "text", "values": ["A", "B", "C"]}),
+            );
+            cols.push(serde_json::json!({"name": "country", "type": "text", "values": ["US", "GB", "FR"], "nullable": true}));
+            cols.push(serde_json::json!({"name": "kind", "type": "text", "values": ["web", "store"], "nullable": true}));
+        }
+        if name == "items" {
+            cols.extend([
+                col("cost", "numeric"),
+                col("returned", "bool"),
+                col("packed_at", "timestamp"),
+                col("spec", "json"),
+            ]);
+        }
+    }
+    tables.push(serde_json::json!({
+        "name": "visits",
+        "columns": [{"name": "id", "type": "int"}, {"name": "customer_id", "type": "int"},
+            {"name": "minutes", "type": "int"},
+            {"name": "status", "type": "text", "values": ["open", "closed"]}],
+        "primary_key": ["id"],
+        "foreign_keys": [{"columns": ["customer_id"], "references": "customer", "ref_columns": ["id"]}]
+    }));
+    Catalog::from_json(&v.to_string()).expect("catalog")
+}
+
+fn check_wide(sql: &str) -> Output {
+    check_sql(sql, &wide_shop(), &Options::default())
+}
+
+/// (errors, warnings) called `unknown_value`.
+fn unlisted(sql: &str) -> (usize, usize) {
+    let out = check_wide(sql);
+    let n = |s: Severity| {
+        let all = out.diagnostics.iter();
+        all.filter(|d| d.kind == "unknown_value" && d.severity == s)
+            .count()
+    };
+    (n(Severity::Error), n(Severity::Warning))
+}
+
+#[test]
+fn an_unlisted_value_beside_which_other_rows_come_through_is_only_mentioned() {
+    for sql in [
+        "SELECT id FROM orders WHERE status IN ('paid', 'shipped')",
+        "SELECT id FROM orders WHERE NOT (status NOT IN ('paid', 'shipped'))",
+        "SELECT id FROM orders WHERE status <> ''",
+        "SELECT id FROM orders WHERE '' <> status",
+        "SELECT id FROM orders WHERE NOT (status = '')",
+        "SELECT id FROM orders WHERE status NOT IN ('')",
+        "SELECT id FROM orders o WHERE o.status IS NULL OR o.status = 'paid'",
+        "SELECT id FROM orders o WHERE total > 1 AND (o.status = 'paid' OR (o.status) IS NULL)",
+        "SELECT id FROM orders o WHERE o.status = 'shipped' OR 'paid' = o.status",
+        "SELECT id FROM orders o WHERE o.status = 'shipped' OR total > 9 OR 'paid' = status",
+        "SELECT id FROM orders WHERE status IN ('shipped') OR status = 'paid'",
+        "SELECT id FROM orders WHERE status = 'shipped' OR (status = 'paid' AND total > 5)",
+        "SELECT SUM(CASE WHEN status IN ('paid', 'shipped') THEN total ELSE 0 END) FROM orders",
+        "SELECT CASE WHEN status IN ('paid', 'shipped') THEN 'no' ELSE 'yes' END FROM orders",
+        // A short code is near every other short code.
+        "SELECT id FROM orders WHERE grade IN ('A', 'X')",
+        "SELECT id FROM orders WHERE country IN ('US', 'DE')",
+        "SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM orders WHERE customer_id = c.id AND (status = 'shipped' OR status = 'paid')) OR id > 9",
+        "SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM orders WHERE status = 'shipped' OR status = 'paid') OR id > 9",
+        "SELECT id FROM customer WHERE id IN (SELECT customer_id FROM orders WHERE status IN ('paid', 'shipped'))",
+        "SELECT id FROM customer c WHERE EXISTS (SELECT 1 FROM orders WHERE customer_id = c.id AND status IN ('paid', 'shipped'))",
+        "SELECT customer_id FROM orders WHERE status IN ('paid', 'shipped') EXCEPT SELECT id FROM customer",
+    ] {
+        assert_eq!(unlisted(sql), (0, 1), "{sql}");
+    }
+    let out = check("SELECT id FROM orders WHERE status IN ('paid', 'shipped')");
+    assert_eq!(
+        out.diagnostics[0].message,
+        "'paid' is not one of this column's known values: that part of the condition changes nothing"
+    );
+    assert_eq!(out.diagnostics[0].candidates.len(), 4);
+}
+
+#[test]
+fn an_unlisted_value_that_decides_the_rows_or_is_nearly_a_listed_one_is_refused() {
+    for sql in [
+        // Nothing else lets a row in.
+        "SELECT id FROM orders WHERE status = 'paid'",
+        "SELECT id FROM orders WHERE status IN ('paid')",
+        "SELECT COUNT(*) FILTER (WHERE status = 'paid') FROM orders",
+        // Another column's test says nothing about this one.
+        "SELECT id FROM orders WHERE discount IS NULL OR status = 'paid'",
+        "SELECT o.id FROM orders o JOIN visits v ON v.customer_id = o.customer_id WHERE v.status = 'open' OR o.status = 'paid'",
+        // Meant to leave rows out, and leaves out none.
+        "SELECT id FROM orders WHERE status <> 'paid'",
+        "SELECT id FROM orders WHERE status NOT IN ('paid', 'shipped')",
+        "SELECT id FROM orders WHERE NOT (status IN ('paid', 'shipped'))",
+        "SELECT id FROM orders WHERE NOT (status = 'shipped' OR status = 'paid')",
+        "SELECT id FROM orders WHERE (status IN ('paid', 'shipped')) = false",
+        "SELECT id FROM orders WHERE (status IN ('paid', 'shipped')) IS NOT TRUE",
+        "SELECT id FROM orders WHERE CASE WHEN status IN ('paid', 'shipped') THEN false ELSE true END",
+        "SELECT SUM(CASE WHEN status IN ('paid', 'shipped') THEN 0 ELSE total END) FROM orders",
+        "SELECT id FROM orders WHERE NOT (status <> '')",
+        "SELECT id FROM orders WHERE (status IN ('paid', 'shipped')) IS DISTINCT FROM true",
+        "SELECT id FROM orders WHERE (status IN ('paid', 'shipped')) IS NOT DISTINCT FROM false",
+        "SELECT id FROM orders WHERE (status IN ('paid', 'shipped'))::int = 0",
+        "SELECT id FROM orders WHERE CASE WHEN status IN ('paid', 'shipped') THEN 1 ELSE 0 END <> 1",
+        "SELECT customer_id FROM orders GROUP BY 1 HAVING COUNT(*) FILTER (WHERE status IN ('paid', 'shipped')) = 0",
+        "SELECT id FROM customer WHERE id NOT IN (SELECT customer_id FROM orders WHERE status IN ('paid', 'shipped') AND customer_id IS NOT NULL)",
+        "SELECT id FROM customer c WHERE NOT EXISTS (SELECT 1 FROM orders WHERE customer_id = c.id AND (status = 'paid' OR status = 'shipped'))",
+        "SELECT id FROM customer EXCEPT SELECT customer_id FROM orders WHERE status IN ('paid', 'shipped')",
+        // Null is ruled out, so `IS NULL` lets nothing in.
+        "SELECT SUM(CASE WHEN kind IS NULL OR kind = 'telephone' THEN total END) FROM orders WHERE kind IS NOT NULL",
+        // A listed value, spelled another way.
+        "SELECT id FROM orders WHERE status IS NULL OR status = 'Shipped'",
+        "SELECT id FROM orders WHERE status IN ('Shipped', 'pending')",
+        "SELECT id FROM orders WHERE status IN ('canceled', 'pending')",
+        "SELECT id FROM orders WHERE grade IN ('A', 'b')",
+        "SELECT id FROM orders WHERE country IN ('USA', 'GB')",
+        "SELECT id FROM orders WHERE kind IN ('store', 'wbe')",
+        "SELECT id FROM orders WHERE kind IN ('web', 'sto')",
+    ] {
+        assert_eq!(unlisted(sql), (1, 0), "{sql}");
+    }
+    for sql in [
+        "SELECT id FROM orders WHERE status IN ('paid', 'lost')",
+        "SELECT id FROM orders WHERE status = 'paid' OR status = 'lost'",
+    ] {
+        assert_eq!(unlisted(sql), (2, 0), "{sql}");
+    }
+    // `IS NULL` lets nothing in where the column holds no null.
+    let out = check("SELECT id FROM orders WHERE status IS NULL OR status = 'paid'");
+    assert_eq!(out.errors().len(), 1, "{:#?}", out.diagnostics);
+}
+
+/// The same words are harmless in one place and decide the answer in another.
+#[test]
+fn an_unlisted_value_is_judged_where_it_stands() {
+    const OR: &str = "status = 'shipped' OR status = 'paid'";
+    for sql in [
+        format!("SELECT id FROM orders WHERE ({OR}) AND status = 'paid'"),
+        format!("SELECT SUM(CASE WHEN status = 'paid' THEN total ELSE 0 END) FROM orders WHERE {OR}"),
+        format!("SELECT COUNT(*) FILTER (WHERE status = 'paid') FROM orders WHERE {OR}"),
+        format!("SELECT id FROM orders WHERE {OR} UNION ALL SELECT id FROM orders WHERE status = 'paid'"),
+        format!("SELECT id FROM orders o WHERE ({OR}) AND EXISTS (SELECT 1 FROM visits WHERE customer_id = o.customer_id AND status = 'paid')"),
+    ] {
+        assert_eq!(unlisted(&sql), (1, 1), "{sql}");
+    }
+}
+
+fn fan(sql: &str) -> bool {
+    let out = check_wide(sql);
+    let e: Vec<&str> = out.errors().iter().map(|d| d.kind.as_str()).collect();
+    assert!(e.iter().all(|k| *k == "fanout"), "{sql}: {e:?}");
+    !e.is_empty()
+}
+
+#[test]
+fn a_value_read_beside_the_rows_that_repeat_it_is_not_a_fan_out() {
+    const J: &str =
+        "FROM items i JOIN orders o ON o.id = i.order_id JOIN customer c ON c.id = o.customer_id";
+    for x in [
+        "SUM(i.qty * o.discount)",
+        "SUM(i.qty * i.price - i.qty * o.discount)",
+        "SUM((i.price - o.discount) * i.qty)",
+        "SUM(i.qty * COALESCE(o.discount, 1) / c.id)",
+        "SUM(COALESCE(i.price, o.discount) * i.qty)",
+        "SUM(COALESCE(i.qty, 0) * o.discount)",
+        "SUM(COALESCE(i.qty, 1) * o.total)",
+        "AVG(COALESCE(i.qty, 0) * o.discount)",
+        "SUM((COALESCE(i.qty, 0) - COALESCE(i.cost, 0)) * COALESCE(o.discount, 1))",
+        "SUM(CASE WHEN i.qty > 1 THEN i.price ELSE 0 END * o.discount)",
+        "ROUND(SUM(ROUND(i.price * o.discount, 2)), 2)",
+        "SUM(CASE WHEN o.status = 'shipped' THEN i.qty * o.discount ELSE 0 END)",
+        "SUM(i.qty * (o.status = 'shipped')::int)",
+        "SUM((i.qty > 1)::int)",
+        "SUM(-(i.qty * o.discount)::numeric)",
+        "SUM((i.spec ->> 'weight')::numeric * o.discount)",
+        "SUM(EXTRACT(EPOCH FROM i.packed_at - o.placed_at) / 3600)",
+        "SUM(i.packed_at - o.placed_at)",
+        "AVG(i.price - o.discount)",
+        "corr(i.price, o.total)",
+        "string_agg(i.sku || o.status, ',')",
+        "jsonb_agg(jsonb_build_object('sku', i.sku, 'status', o.status))",
+    ] {
+        let sql = format!("SELECT c.id, {x} AS v {J} GROUP BY c.id");
+        assert!(!fan(&sql), "{sql}");
+    }
+    for from in [
+        "orders o LEFT JOIN items i ON i.order_id = o.id",
+        "items i LEFT JOIN orders o ON i.order_id = o.id",
+        "orders o RIGHT JOIN items i ON i.order_id = o.id",
+        "customer c LEFT JOIN orders o ON o.customer_id = c.id LEFT JOIN items i ON i.order_id = o.id",
+        "orders o, items i WHERE i.order_id = o.id",
+    ] {
+        assert!(!fan(&format!("SELECT SUM(i.qty * o.discount) AS v FROM {from}")), "{from}");
+    }
+}
+
+#[test]
+fn a_value_added_up_once_per_line_is_still_a_fan_out() {
+    const J: &str =
+        "FROM items i JOIN orders o ON o.id = i.order_id JOIN customer c ON c.id = o.customer_id";
+    for x in [
+        // Each part of a sum is added up for every line, rounded and scaled too.
+        "SUM(o.total - i.price)",
+        "SUM(i.qty * i.price + o.total)",
+        "SUM(-o.total)",
+        "SUM(ROUND(o.total - i.cost, 2))",
+        "SUM((o.total - i.cost) * 0.1)",
+        "SUM(0.1 * (o.total - i.cost))",
+        "SUM((o.total - i.cost) / 100)",
+        "SUM(COALESCE(o.total - i.cost, 0))",
+        "SUM(o.total - EXTRACT(HOUR FROM i.packed_at))",
+        "SUM(EXTRACT(EPOCH FROM o.shipped_at - o.placed_at) - i.cost)",
+        // The value is one table's or the other's.
+        "SUM(CASE WHEN i.qty > 1 THEN o.total ELSE i.price END)",
+        "SUM(1 * CASE WHEN i.qty > 1 THEN i.price ELSE o.total END)",
+        "AVG(CASE WHEN i.qty > 1 THEN o.total ELSE i.cost END)",
+        "SUM(COALESCE(o.discount, i.cost))",
+        "SUM(GREATEST(o.total, i.cost))",
+        "SUM(NULLIF(o.total, i.cost))",
+        "SUM(COALESCE(o.total, 0))",
+        "SUM(o.total * COALESCE(NULLIF(1, i.qty), 0))",
+        // A line that only decides is not part of the value.
+        "SUM(o.total * CASE WHEN i.qty > 1 THEN 1 ELSE 0 END)",
+        "SUM(o.total * (i.qty > 1)::int)",
+        "SUM(o.total * i.returned::int)",
+        "SUM(o.total * (i.spec ->> 'returned')::bool::int)",
+        "SUM(o.total * i.qty::boolean::int)",
+        "SUM(o.total * CAST(CAST(i.qty AS boolean) AS int))",
+        "array_agg(NULLIF('x', o.status))",
+        "array_agg(ROUND(1.234, o.id))",
+        "SUM(o.total * (i.sku ~ 'A')::int)",
+        "SUM(o.total * (i.sku IS DISTINCT FROM 'A')::int)",
+        "SUM(o.total * (i.sku SIMILAR TO 'A%')::int)",
+        "SUM(o.total * (i.returned IS TRUE)::int)",
+        "SUM(o.total * (NOT i.returned)::int)",
+        "SUM(o.total * (i.sku = ANY(ARRAY['A']))::int)",
+        "SUM(o.total * starts_with(i.sku, 'A')::int)",
+        "SUM(o.total * SIGN(i.qty))",
+        "AVG(CASE WHEN i.qty > 1 THEN o.total END)",
+        // A test of a repeated row is repeated.
+        "SUM((o.total > 100)::int)",
+        "AVG((o.total > 100)::int)",
+        "array_agg(o.total > 100)",
+        "corr(o.total, o.discount)",
+        "string_agg(o.status, i.sku)",
+    ] {
+        let sql = format!("SELECT c.id, {x} AS v {J} GROUP BY c.id");
+        assert!(fan(&sql), "{sql}");
+    }
+    // An order without lines is there once more, unless the value is null or adds 0.
+    const L: &str = "FROM customer c JOIN orders o ON o.customer_id = c.id LEFT JOIN items i ON i.order_id = o.id";
+    for (x, refused) in [
+        (
+            "jsonb_agg(jsonb_build_object('c', c.name, 's', i.sku))",
+            true,
+        ),
+        ("string_agg(concat(c.name, i.sku), ',')", true),
+        ("AVG(c.id * COALESCE(i.qty, 0))", true),
+        ("AVG(c.id + COALESCE(i.qty, 0))", true),
+        ("corr(c.id, COALESCE(i.qty, 0))", true),
+        ("array_agg(c.id * i.qty)", true),
+        ("SUM(c.id * COALESCE(i.qty, 1))", true),
+        ("SUM(c.id * COALESCE(i.qty, 0))", false),
+        ("AVG(c.id * i.qty)", false),
+        ("string_agg(c.name || i.sku, ',')", false),
+    ] {
+        assert_eq!(fan(&format!("SELECT {x} AS v {L}")), refused, "{x}");
+    }
+    // Two branches that each repeat the other give every pair.
+    for (x, from) in [
+        ("i.qty * o2.total", "customer c JOIN orders o ON o.customer_id = c.id JOIN items i ON i.order_id = o.id JOIN orders o2 ON o2.customer_id = c.id"),
+        ("o.total * v.minutes", "customer c JOIN orders o ON o.customer_id = c.id JOIN visits v ON v.customer_id = c.id"),
+        ("c.id * o.total", "customer c JOIN orders o ON o.customer_id = c.id JOIN items i ON i.order_id = o.id"),
+        // A line's row pins nothing for the orders that have none.
+        ("c.id * v.minutes", "customer c JOIN visits v ON v.customer_id = c.id JOIN orders o ON o.customer_id = c.id LEFT JOIN orders o2 ON o2.id = o.id AND o2.id = 1"),
+        ("(o.status = 'shipped')::int", "customer c JOIN orders o ON o.customer_id = c.id JOIN visits v ON v.customer_id = c.id"),
+    ] {
+        let sql = format!("SELECT SUM({x}) AS v FROM {from}");
+        assert!(fan(&sql), "{sql}");
     }
 }
