@@ -1,0 +1,8 @@
+{
+  "name": "pilot_full",
+  "description": "PRACTICE.md: Pipette as on main on 28 December 2026 (a631c2a), instructions and compiler, definitions in the catalog.",
+  "system_prompt": "prompts/pipette_day.md",
+  "schema_render_command": ["python3", "pilot/catalog_arm.py", "describe", "pipette", "text"],
+  "executor": ["python3", "pilot/catalog_arm.py", "run", "text"],
+  "env": {"PIPETTE_RUN_FLAGS": "--observe-nulls"}
+}
