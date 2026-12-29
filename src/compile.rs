@@ -5947,9 +5947,15 @@ impl<'a> Cx<'a> {
 
     // ---- joins -------------------------------------------------------------
 
-    fn prep_left(&mut self, left: Rel, how: How) -> Rel {
+    fn prep_left(&mut self, mut left: Rel, how: How) -> Rel {
         let outer_right = matches!(how, How::KeepRight | How::KeepBoth);
-        if left.block.phase != Phase::Rows || (outer_right && !left.block.wheres.is_empty()) {
+        if outer_right && !left.carry.is_empty() {
+            // A right row without a match has no place in the order of the left
+            // rows: a column that only it has null puts it last, whatever the keys.
+            left.carry.insert(0, ("1".to_string(), String::new()));
+            self.wrap(left, None)
+        } else if left.block.phase != Phase::Rows || (outer_right && !left.block.wheres.is_empty())
+        {
             self.wrap(left, None)
         } else {
             left
@@ -6009,12 +6015,6 @@ impl<'a> Cx<'a> {
             left.had_to_many = true;
         }
         if left_null {
-            // A right row without a match has no place in the order: last.
-            for (_, suffix) in &mut left.carry {
-                if suffix == " DESC" {
-                    suffix.push_str(" NULLS LAST");
-                }
-            }
             for e in &mut left.ents {
                 e.null_ext = true;
             }
@@ -6946,7 +6946,10 @@ impl<'a> Cx<'a> {
                             | StageKind::Take(_)
                     )
                 });
-                self.carry_at = (!other && self.only_keys.is_none()).then_some(st.span);
+                // (A form of the program that is only compared with another one is
+                // compared as a set of rows, which an order would add to.)
+                let compared = self.only_keys.is_some() || self.keep_open;
+                self.carry_at = (!other && !compared).then_some(st.span);
             }
             let ents_before = rel.ents.len();
             self.wheres_ahead = ahead(i + 1);

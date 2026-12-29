@@ -17,6 +17,9 @@ INSERT INTO customer SELECT g, 'c' || lpad(g::text, 4, '0') FROM generate_series
 INSERT INTO purchase SELECT g, 1 + g * 7 % 500, g * 389 % 1009, CASE WHEN g % 4 = 0 THEN NULL ELSE g * 11 % 13 END
   FROM generate_series(1, 1000) g ORDER BY g * 53 % 1001;
 INSERT INTO line SELECT g, 1 + g * 3 % 1000, 's' || g % 5 FROM generate_series(1, 3000) g;
+CREATE TABLE visit (id int PRIMARY KEY, customer_id int NOT NULL REFERENCES customer, at timestamp NOT NULL, amount numeric NOT NULL);
+INSERT INTO visit VALUES (1, 1, '2025-01-10 09:00', 100), (2, 2, '2025-01-10 09:00', 90), (3, 3, '2025-01-10 09:00', 80),
+  (4, 4, '2025-01-10 09:00', 1), (5, 3, '2025-01-31 10:00', 15);
 ANALYZE customer; ANALYZE purchase; ANALYZE line;
 ";
 
@@ -70,6 +73,17 @@ impl Live {
         let out = compile(src, &self.catalog, &Options::default());
         assert!(out.errors().is_empty(), "{src}: {:#?}", out.errors());
         out.sql.expect("sql")
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Ok(mut db) = PgDatabase::connect(&self.conn) {
+            let _ = db.query(&format!(
+                "BEGIN READ WRITE; DROP SCHEMA IF EXISTS {} CASCADE; COMMIT",
+                self.schema
+            ));
+        }
     }
 }
 
@@ -163,4 +177,43 @@ fn rows_without_a_match_go_last() {
     let some: Vec<bool> = out.rows.iter().map(|r| r[0].is_some()).collect();
     assert_eq!(some.iter().filter(|x| **x).count(), 5);
     assert!(some[..5].iter().all(|x| *x), "{some:?}");
+}
+
+#[test]
+fn rows_without_a_match_go_last_whatever_the_nulls_do() {
+    let Some(db) = Live::new("marker") else {
+        return;
+    };
+    // Taken rows with a null key, first as stated; the added rows still last.
+    let take = "purchase | filter id <= 40 | take 40 by tip desc nulls: first ties: break(id)";
+    for how in ["keep_right", "keep_both"] {
+        for more in ["", "| derive x = total + 1", "| filter total >= 0"] {
+            let out = db.run(&format!(
+                "{take} {more} | join {how} customer | keep purchase.id, tip, customer.name"
+            ));
+            assert_eq!(out.status, "ok", "{out:#?}");
+            let ids: Vec<Option<String>> = out.rows.iter().map(|r| r[0].clone()).collect();
+            let want: Vec<Option<String>> = db
+                .run(&format!("{take} | keep id"))
+                .rows
+                .iter()
+                .map(|r| r[0].clone())
+                .collect();
+            assert_eq!(ids[..40], want[..], "{how} {more}");
+            assert!(ids[40..].iter().all(|i| i.is_none()), "{how} {more}");
+        }
+    }
+}
+
+#[test]
+fn the_order_is_no_part_of_the_check_of_a_last_day() {
+    let Some(db) = Live::new("day") else { return };
+    // With the last day whole, the same three customers, in another order.
+    let src = "visit | filter at >= date '2025-01-01' and at <= date_trunc('month', date '2025-01-15') + 1mo - 1d \
+               | group customer_id : s = sum(amount) | take 3 by s desc ties: break(customer_id) \
+               | join customer | keep customer.name";
+    let out = db.run(src);
+    assert_eq!(out.status, "ok", "{out:#?}");
+    let names: Vec<_> = out.rows.iter().map(|r| r[0].as_deref().unwrap()).collect();
+    assert_eq!(names, ["c0001", "c0002", "c0003"]);
 }
