@@ -244,6 +244,36 @@ these functions, and one line saying to round only in the last stage. First answ
 - **Exceptions the line does not name:** a floating-point `percentile` is compared with a threshold after rounding (see the README), a question can ask for rounded groups or ranks, and money booked per line is already rounded, so its total is the sum of the booked amounts.
   No answer in these runs was seen to go wrong over the first two. The line is kept as tested.
 
+**All 158 practice questions again, with everything added since V2: 38 real errors after 43, and SQL is still ahead with 27** (29 December 2026). Qwen4-35B, Pipette programs, two runs, the plain second look and the question about another number of columns. V2 is the last full count, above; "with the list" is the second look that asks for a list of requirements.
+How to read the result was fixed before the runs: wrong in content plus failed, at most 30 of 316 for a closed gap, 31 to 38 for better, 39 or more for no gain. It is 38, the last number of the middle band.
+
+| Of 316 answers | Right | Wrong in content | Only labels or order | Failed | Content + failed |
+|---|---|---|---|---|---|
+| Pipette now, first answers | 219 | 67 | 23 | 7 | 74 |
+| Pipette now, after the second look | 257 | 37 | 21 | 1 | **38** |
+| Pipette in V2, stored | 252 | 39 | 21 | 4 | 43 |
+| SQL with the list, stored | 256 | 27 | 33 | 0 | 27 |
+
+- **The step from 43 to 38 may be chance:** 13 questions are better and 10 worse (p = 0.68). Most of it is failed answers, 4 to 1; wrong in content went from 39 to 37. Against SQL 17 are worse and 7 better (p = 0.06),
+  and against SQL with the plain look, which has 25 such errors, 16 and 6 (p = 0.05).
+- **The split decides the band by a hair.** One question counted here is off by a cent (2 answers); one counted as a label names a contact person instead of the shop (2 answers). Moving only the second would give 40.
+- **The set flatters Pipette.** Several of the changes were made after reading errors on these questions. The SQL answers are from before the newest SQL checks.
+- **Half of the 38 leave out one condition.** That condition alone was added to these 19 programs, and all 19 answers became right in content:
+
+| Condition left out | Pipette now | Pipette in V2 | SQL with the list |
+|---|---|---|---|
+| The location, the distribution center (6 questions) | 10 of 12 | 6 | 5 |
+| Goods only, without services (4 questions) | 7 of 8 | 7 | 6 |
+| Deliveries, without returns (1 question) | 2 of 2 | 2 | 0 |
+
+  The columns for V2 and SQL count real errors on the same questions, whatever their cause. The questions were picked by Pipette's errors in this run, so its column is the highest by construction.
+- **The second look rarely finds it.** On the 12 answers to the six location questions it added the location in 2, which became right, and missed it in 10. Of those 10 replies 8 are only NO CHANGE, some with the program repeated; the 2 with an explanation do not mention it.
+- **Services among the goods are partly a reading, not an oversight:** one reply says that the question uses "goods" for products in general, another sees the services and keeps them.
+- **What fits is a rule that is designed and not built:** `must_state` in `column_facts.md` §2.3. A person marks the columns that tell such rows apart, here the warehouse and the kind of product. A program that neither restricts nor
+  shows one is refused, or gets the default if the person declared one. The mark has to be on the warehouse or the location itself: 4 of the 10 programs already filter on the kind of location (`internal`), which both places share.
+- **A refusal would disturb more than it helps here.** By a rough text search, it would stop 38 answers that are right, or wrong only in labels, to catch 18 with wrong content. A note in the second look is the milder form, and is not tested.
+- **Six more add up the wrong accounts:** three take a bank balance by its journal, two of them without looking at the account and one with other current assets in it; three pick accounts by type or code and not by name. No single cause covers more than a few of the other 13.
+
 **C1b: passed, by one answer.** The 292 closed questions, SQL, two runs, the same first answers as C1:
 
 | | No step | Checks and list | Checks and plain look |
