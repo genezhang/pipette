@@ -579,6 +579,7 @@ fn compile_program(
         keep_near: form.keep_near,
         rounded_takes: HashSet::new(),
         more_col: None,
+        carry_at: None,
         rounded_cols: HashSet::new(),
         summed_cols: HashSet::new(),
         double_cols: HashSet::new(),
@@ -1519,6 +1520,9 @@ struct Rel {
     /// order by them, as SQL's ORDER BY can, without returning them.
     hidden: Vec<Col>,
     hidden_keys: Vec<BTreeSet<u32>>,
+    /// The order of the answer's last `take`, as (sql, suffix) valid in this
+    /// block: what it took is returned in that order ([`Cx::carry_at`]).
+    carry: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1918,6 +1922,8 @@ struct Cx<'a> {
     rounded_takes: HashSet<Span>,
     /// The column that says what the row more is, which every stage keeps.
     more_col: Option<u32>,
+    /// The `take` whose order is the answer's, where stages that keep its rows follow.
+    carry_at: Option<Span>,
     /// Columns computed with `round` (or `trunc`, `floor`, `ceil`): rounding
     /// before ranking makes ties.
     rounded_cols: HashSet<u32>,
@@ -4813,6 +4819,7 @@ impl<'a> Cx<'a> {
                 sort: None,
                 hidden: vec![],
                 hidden_keys: vec![],
+                carry: vec![],
             };
         };
         let t = t.clone();
@@ -4866,6 +4873,7 @@ impl<'a> Cx<'a> {
             sort: None,
             hidden: vec![],
             hidden_keys: vec![],
+            carry: vec![],
         }
     }
 
@@ -4886,6 +4894,7 @@ impl<'a> Cx<'a> {
         // What a binding's last `keep` dropped lived in its own block, not here.
         r.hidden.clear();
         r.hidden_keys.clear();
+        r.carry.clear();
         let alias = self.alias(qual);
         r.block = Block::new(if alias == name {
             qi(name)
@@ -4935,6 +4944,7 @@ impl<'a> Cx<'a> {
             sort: None,
             hidden: vec![],
             hidden_keys: vec![],
+            carry: vec![],
         }
     }
 
@@ -5009,6 +5019,7 @@ impl<'a> Cx<'a> {
             sort: None,
             hidden: vec![],
             hidden_keys: vec![],
+            carry: vec![],
         }
     }
 
@@ -5355,9 +5366,26 @@ impl<'a> Cx<'a> {
             .filter(|(c, _)| c.sql != GONE)
             .map(|(c, n)| (c.clone(), n.clone()))
             .unzip();
-        let sql = rel.block.render(&proj(&there, &their), " ");
+        let mut items = proj(&there, &their);
         let alias = self.alias(hint.unwrap_or("t"));
+        let own = own_prefix(&names);
+        // The order to return the rows in goes along: in a column that is there
+        // anyway, or in one more, which the answer does not return.
+        let mut carry = Vec::new();
+        for (i, (key, suffix)) in rel.carry.iter().enumerate() {
+            let name = match there.iter().position(|c| &c.sql == key) {
+                Some(at) => their[at].clone(),
+                None => {
+                    let name = format!("{own}_o{i}");
+                    items.push_str(&format!(", {key} AS {name}"));
+                    name
+                }
+            };
+            carry.push((format!("{}.{}", qi(&alias), qi(&name)), suffix.clone()));
+        }
+        let sql = rel.block.render(&items, " ");
         let mut out = rel;
+        out.carry = carry;
         out.block = Block::new(format!("({sql}) AS {}", qi(&alias)));
         for (c, n) in out.cols.iter_mut().zip(names) {
             if c.sql != GONE {
@@ -5981,6 +6009,12 @@ impl<'a> Cx<'a> {
             left.had_to_many = true;
         }
         if left_null {
+            // A right row without a match has no place in the order: last.
+            for (_, suffix) in &mut left.carry {
+                if suffix == " DESC" {
+                    suffix.push_str(" NULLS LAST");
+                }
+            }
             for e in &mut left.ents {
                 e.null_ext = true;
             }
@@ -6898,6 +6932,22 @@ impl<'a> Cx<'a> {
                     );
                 }
             }
+            // The rows of the last `take` come back in its order, whatever columns
+            // or partners they get after it, unless a later stage makes other rows
+            // or states an order.
+            if top && matches!(st.kind, StageKind::Take(_)) {
+                let after = &p.stages[i + 1..];
+                let other = after.iter().any(|s| {
+                    matches!(
+                        s.kind,
+                        StageKind::Group { .. }
+                            | StageKind::Distinct
+                            | StageKind::Sort(_)
+                            | StageKind::Take(_)
+                    )
+                });
+                self.carry_at = (!other && self.only_keys.is_none()).then_some(st.span);
+            }
             let ents_before = rel.ents.len();
             self.wheres_ahead = ahead(i + 1);
             self.denied += shows(i);
@@ -6939,6 +6989,10 @@ impl<'a> Cx<'a> {
             }
         }
         self.last_chasm = chasm;
+        if top && rel.block.order_by.is_empty() && !rel.carry.is_empty() {
+            rel.block.order_by = rel.carry.iter().map(|(k, s)| format!("{k}{s}")).collect();
+            rel.block.phase = Phase::Sorted;
+        }
         rel
     }
 
@@ -8303,6 +8357,18 @@ impl<'a> Cx<'a> {
             && i32::try_from(n).is_ok()
         {
             rel = self.all_that_tie(rel, &sort_keys, &maybe_float, n);
+        }
+        if self.carry_at == Some(span) {
+            // The two above number the rows and order by that.
+            rel.carry = match rel.block.phase {
+                Phase::Sorted => rel
+                    .block
+                    .order_by
+                    .iter()
+                    .map(|k| (k.clone(), String::new()))
+                    .collect(),
+                _ => order_keys,
+            };
         }
         rel
     }

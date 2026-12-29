@@ -372,7 +372,9 @@ Notes:
   else gets an `order_discarded` diagnostic. Ordered aggregates and windows state their own
   order. Draft 0.3 tracked order as a property that `join` preserves; SQL does not guarantee
   that, and a subquery ordered by `total desc` came back in join-key order under a merge join on
-  PostgreSQL 17.
+  PostgreSQL 17. One order is kept, by stating it again at the end of the query: that of the
+  program's last `take`, where only `keep`, `derive`, `filter` or `join` follow, since "the top 15
+  by balance" is a list in that order.
 - **Aggregates.** `count(distinct x)`; a per-aggregate condition `sum(total) where status =
   'shipped'` (SQL's `FILTER`); ordered-set and ordered aggregates state their order
   (`percentile(total, 0.5)`, `array_agg(sku order: sku)`). Over an empty set they follow SQL

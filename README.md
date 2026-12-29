@@ -259,7 +259,7 @@ by stages after `|`. `--` starts a comment.
 | `group` | `group <keys> : name = <aggregate>, ...`. Keys may be `name = <expr>`. No keys: one row. |
 | `join` | `join [pair\|keep_left\|keep_right\|keep_both] <relationship>`, or `join ... (<pipeline>) via <relationship>`, or `join ... <source> on <condition> [expect <cardinality>]`. |
 | `sort` | `sort a desc, b nulls: last`. Must be directly before `take`, or last (only `keep` may follow it, so a sort key need not be returned). Before a `take ... by ...`, which states its own order, a sort is redundant and ignored. Directly after a `keep`, a sort (or `take ... by`) may name a column the keep dropped, as SQL's `ORDER BY` can (`keep text \| sort date desc`); it is not returned. |
-| `take` | `take n by <keys> ties: keep \| break(<cols>) \| error`, `sort ... \| take n ...`, or `take any n`. A tie-break column may say `desc` (`break(order_id desc)`). With no `ties:`, the answer is withheld only where rows really tie at the cut and which of them are taken could show (*Ties*, below). |
+| `take` | `take n by <keys> ties: keep \| break(<cols>) \| error`, `sort ... \| take n ...`, or `take any n`. A tie-break column may say `desc` (`break(order_id desc)`). With no `ties:`, the answer is withheld only where rows really tie at the cut and which of them are taken could show (*Ties*, below). The rows of the program's last `take` are returned in its order, also after a later `keep`, `derive`, `filter` or `join`; a `sort` after it states another order, and a `group` or `distinct` after it leaves none. |
 | `expect` | `expect unique(<cols>)`, `expect not_empty`. |
 | `distinct` | One row per distinct combination of the current columns (`keep a, b \| distinct`). A null counts as one value. |
 
