@@ -1,6 +1,8 @@
 # The coverage step: check the answer against the question
 
-Status: agreed, 26 December 2026. `--review` (§3) and the README's rules for hosts (§4) are built; the tests V2 and V3 are not run. §8 has the decisions.
+Status: agreed, 26 December 2026. `--review` (§3) and the README's rules for hosts (§4) are built; tests V1, V2 and C1b are done (§7), V3 is not. §8 has the decisions.
+A plain "is the query right?" is close to the list: 55 silent errors against 60 on the practice questions (V1), 97 against 87 on the closed ones (C1b). `--review` sends the plain text for Pipette
+programs, for which it was tested (V2), and the list for SQL.
 
 Pipette's checks find what is wrong with a query whatever the question was: a join that repeats amounts, a value no row has. They cannot know that the question said "resellers only" and the query does not.
 The model that wrote the query can. So after an answer has passed the checks, the model gets it back with one request: list every requirement of the question, name the part of the query that meets each one, and
@@ -38,7 +40,7 @@ practice questions, so this step is not stronger. The difference is that it mend
 - **The model often skips the list.** Of the 207 changes with no fault marked, 182 replies had nothing before the new query. (The model's thinking is not in the reply.)
 - **"No change" is no guarantee:** about 1 in 8 of those answers is silently wrong.
 
-**Not known:** whether the list matters or any second look would do (test V1, running); whether it works for Pipette programs, other models, agents or short questions. The test ran with `--observe-nulls` and a time limit of 30 seconds for the
+**Not known:** whether it works for other models, agents or short questions. (Whether the list matters, and Pipette programs: §7.) The test ran with `--observe-nulls` and a time limit of 30 seconds for the
 checks' own queries. The closed test used one database, long
 questions that state every condition, and references that were written and rechecked by one family of models.
 
@@ -60,12 +62,12 @@ Pipette calls no models, and that stays so. It has the answer and the wording; t
 { "status": "ok", "rows": [ ... ], "review": { "text": "Your query runs. Before its answer is used, check it against the question. ..." } }
 ```
 
-- `text` is the tested prompt with the number of rows and the first 8 of them filled in, each cell cut at 60 characters. The version for Pipette programs, which says "program" and asks for a `pipette` block, is new and
-  untested, and so is the version for `--review-rows 0`.
+- `text` is the tested prompt with the number of rows and the first 8 of them filled in, each cell cut at 60 characters. For Pipette programs it is the plain text of §7, as V2
+  tested it; until 27 December 2026 it was the list, which was never tested for them. The version for `--review-rows 0` is untested.
 - **No `review`** where the answer is withheld, rejected or in error (the model has something to mend already), and for `fork` and `readings`, also when the readings agree.
 - **An answer that looks as if nothing matched has one too,** but its note comes first (§4). These are the notes `empty_answer`, `null_answer`, `zero_answer`, `null_column`, `zero_column` and `value_elsewhere`.
 - The library has the same as `review_text(&RunOutput, sql, rows) -> Option<String>`.
-- A line break in a cell or a column name becomes a space, so that a row stays on its line. The test left it in.
+- A line break in a cell or a column name becomes a space, so that a row stays on its line. The SQL tests left it in; V2 did so only in column names.
 
 **`--review-rows N`** changes how many rows are in the text. With `0` it gives their number and the column names, and leaves out the request to look at them. **This alone does not keep data from a model:** the result
 still has `rows`, and notes may quote stored values, so a host with that need must send only `review.text`. Fewer rows than 8 have not been tested. Cells are data, and a text in one may read like an instruction. The
@@ -88,6 +90,12 @@ README says so to hosts; the prompt is left as it was tested.
 A Pipette program that comes back with `fork`, or with `readings` that differ or could not all run, does not replace the first answer either. In
 that case, and where the new query's answer is empty (below), the correction failed too.
 
+**A new query with another number of columns than the first answer** is asked about once: is it the answer, or does it only look something up? The agreed
+rule was simpler, that such a query never replaces the answer. In the practice runs V1 and V2 this occurred four times, all in V2, and that rule would keep two right answers and undo the
+one real correction (`inventory-08`, where a column nobody asked for was dropped). Asked, the model kept both right answers, sent the real correction again, and
+answered the fourth with another wrong program. It takes one more reply, in 4 of 316 answers. Four cases show that it can work, not how often; and a lookup with
+as many columns as the answer (`accounting-04`, SQL with the list) is not caught. The words are in the README; the test is `eval/newq/lookup_test.py` on the branch `eval/v2-review`.
+
 **Two differences from the test**
 
 - 59 replies had both a query and NO CHANGE, nearly all on a line of its own, and the test ran the query. None of the 59 mended anything and one broke a right answer. So here NO CHANGE wins.
@@ -108,7 +116,7 @@ Never "verified".
 
 An agent that calls Pipette as a tool cannot be given this text as it is. The text asks for a reply that ends in NO CHANGE or in a query, and an agent might show just that to the person. Pipette also cannot tell
 which of an agent's queries is the answer and which only looks something up. That mistake occurred in the test itself: the one right answer broken on the practice questions was a lookup of account names that was
-taken for the answer.
+taken for the answer. V2 broke two more in the same way (§7).
 
 So an agent needs its own text ("if something is missing, call the tool again with the corrected query; otherwise answer") and must say which query is its answer. Neither is tested. This is a later step, with its own
 test, and it is not switched on by default anywhere before that.
@@ -126,12 +134,136 @@ Two to three minutes and 3,000 to 4,000 tokens an answer on Qwen4-35B, three to 
 
 | Test | What it settles | Rule |
 |---|---|---|
-| **V1, running** | the list against a plain "is the query right?", after the same first answers, practice questions, two runs | fixed before the run in `new_questions.md`: the list stays if it leaves significantly fewer silent errors; the plain look replaces it if it mends at least as many and breaks no more right answers; otherwise undecided, and the list stays |
-| **V2** | Pipette programs: the saved answers with definitions (`q4t_p1_r1` and `q4t_p1_r2`, 158 practice questions each), run again with today's compiler, repaired where it refuses them, then the review with the rules of §4 and the text that wins V1. After V1 | the coverage step alone mends at least 13 of 316 answers (4%), breaks at most 3 (1%), and more questions get better than worse (sign test per question over both runs, p < 0.05). In SQL the step alone mended 14 and broke 1: 10 questions better, 1 worse |
+| **V1, done** | the list against a plain "is the query right?", after the same first answers, practice questions, two runs | fixed before the run in `new_questions.md`, on the branch `eval/new-questions`: the list stays if it leaves significantly fewer silent errors; the plain look replaces it if it mends at least as many and breaks no more right answers; otherwise undecided, and the list stays |
+| **V2, done** | Pipette programs: the saved answers with definitions (`q4t_p1_r1` and `q4t_p1_r2`, 158 practice questions each), run again with today's compiler, repaired where it refuses them, then the review with the rules of §4 and the text that wins V1. After V1 | the review alone mends at least 13 of 316 answers (4%), breaks at most 3 (1%), and more questions get better than worse (sign test per question over both runs, p < 0.05). In SQL the step alone mended 14 and broke 1: 10 questions better, 1 worse. Settings and scorer: `eval/newq/V2.md` and `v2_test.py`, on the branch `eval/v2-review` |
+| **C1b, done** | the plain text in SQL on the closed questions, after the saved first answers of C1 (the closed test of §1) | fixed before the run in `new_questions.md`, on the branch `eval/new-questions`: fewer silent errors than without steps (sign test, p < 0.05) and no fewer right answers; against the list at most 2% of the answers more silently wrong and at most 2% fewer right. If it passes, SQL gets the plain text |
 | **V3** | an agent that calls Pipette as a tool, with the text of §5 | to be written with that text |
 
-- **If the plain look wins V1,** the closed result is still that of the list. The plain text would then need its own closed test before the README recommends it.
-- **If Pipette passes V2,** the README says so with its limits: practice questions only.
+**V1: the plain look won, by the rule fixed beforehand.** 158 practice questions, SQL, two runs, the same first answers:
+
+| | No step | Checks and list | Checks and plain look |
+|---|---|---|---|
+| Silently wrong, of 316 | 76 | 60 | 55 |
+| Right | 240 | 256 | 261 |
+| Mended / broken | – | 17 / 1 | 21 / 0 |
+| Time and tokens a review | – | 120 s, 3,168 | 70 s, 1,755 |
+
+It is at least as good, not proven better: 9 questions had fewer silent errors with the plain look, 5 with the list (p = 0.42). So on these questions the list was not needed. V1 did not switch SQL,
+because the plain text had no closed test yet; C1b below is that test. Which part of
+the second look helps was not tested. The text (for Pipette, "program" for "query" and a `pipette` block):
+
+> Your query runs. Before its answer is used, check it again.
+>
+> It returned {{COUNT}}. {{ROWS}}
+>
+> Read the question and your query once more. Is the query right?
+>
+> If it is, end with the single line NO CHANGE. Otherwise end with the corrected query in one \`\`\`sql fenced block. Change only what is wrong; a different way to write the same thing is no reason to change it.
+
+`{{COUNT}}` is "12 rows" or "1 row". `{{ROWS}}` is "The rows:" (or "The first 8:"), an empty line, the column names, then the rows, one a line, with ` | ` between the cells and NULL for an empty one. Without rows it is left
+out.
+
+**V2: passed.** The same questions, Pipette programs, with the plain text:
+
+| | Checks | Checks and plain look |
+|---|---|---|
+| Silently wrong, of 316 | 86 | 60 |
+| Right | 226 | 252 |
+| Failed | 4 | 4 |
+
+- The review alone mended 28 answers (13 needed) and broke 2 (at most 3). 25 questions got better, 2 worse (p < 0.001). It took about 2 minutes and 2,800 tokens.
+- **Both broken answers were lookups.** The model said it wanted to verify the data first, listed invoices or subscriptions, and by the rules of §4 that became the answer. A rule that refuses a new answer with another number
+  of columns would have saved these 2 and lost 1 mended answer, too little to build it on.
+- **Against SQL with the same step,** Pipette is not ahead on these questions: 60 silent errors to 55 (22 questions with more in Pipette, 15 with more in SQL, p = 0.32), and 252 right answers to 261 (p = 0.12). Neither
+  difference is significant, but in content alone Pipette is behind (below). The SQL runs used an older version of the checks and got the definitions as a page, not from the catalog.
+
+**How many of these errors are only labels** (counted on 28 December 2026, after all results were known). On the practice questions, after the second look, about half of SQL's silent errors and a third of Pipette's
+have every number and the number of rows as in the reference, and differ only in text, dates or the order of rows: `Goods / Hydration` for "Hydration", `not_paid` for "Not paid". On the closed questions, whose references allow for this, it is at most 2 of 584 in any
+version. Practice questions, two runs, silent errors in content + in labels or order:
+
+| | No step | Checks | Checks and list | Checks and plain look |
+|---|---|---|---|---|
+| SQL | 45 + 31 | 42 + 31 | 27 + 33 | 25 + 30 |
+| Pipette | – | 67 + 19 | – | 39 + 21 |
+
+- **The second look mends content, not labels.** The model often prints a stored code or a full path, or numbers the ranges, and sees nothing wrong with it.
+- **The split is mechanical, and a reader moves a few answers.** Of the labels in SQL 2 are really wrong without a step and with the list (a wrong month, a contact person for the shop) and none with the plain look; in Pipette 3 are, with
+  the plain look. In the other direction, with the plain look 5 of SQL's 30 and 4 of Pipette's 21 are fair answers that the strict comparison of order rejects.
+- **In content Pipette is behind SQL:** 39 against 25 with the plain look (16 questions with more in Pipette, 5 with more in SQL, p = 0.03), and 42 against 25 after that reading. The totals above hid that. The comparison was made after the fact, and the SQL runs differ
+  in the ways named under V2.
+
+**Why Pipette is behind SQL in content** (read on 28 December 2026). In the 16 questions where it has more such errors, 21 answers are wrong. The language could express every one of them:
+
+| What went wrong | Answers |
+|---|---|
+| A condition of the question was left out: the location, the start of a running total, services listed with the goods | 10 |
+| The calculation or the meaning: the wrong month, the wrong account, prices rounded before they are subtracted | 7 |
+| A query that only looks something up became the answer. In 3 of these the second look itself sent it, in 2 of them over a right answer | 4 |
+
+- **Most of the conditions left out are a location** (6 of the 10). The answer about products without stock lists services too, which the question does not rule out in words.
+- **Lookups as answers are mostly Pipette's:** 4 with the plain look, against none in SQL with the same text and one in SQL with the list. The 4 have more columns than the question asks for; the one in SQL has as many.
+- **In 5 of the 21 the second look came to nothing:** 4 replies did not finish and one corrected query was refused.
+- **The four that failed all ask for statistics:** a rolling standard deviation, one over a year, percentiles and a correlation. Two ended at the limit of 16,000 tokens with no program. The other two had a complete one that was refused: the correlation, written by hand,
+  for a `take` after a many-to-many join, and the percentiles for a JSON name cast to text, which has nothing to do with statistics.
+- **The instructions list only `count`, `sum`, `avg`, `min` and `max`,** though the language has `stddev`; it has no percentile and no correlation. On the 7 practice questions that need one of these, two runs, 9 of Pipette's 14 answers are right after
+  the plain look and 13 of SQL's (first answers: 6 and 9). A first answer takes 15,100 tokens on average with all its attempts, against 2,400 in SQL (medians 6,000 and 1,800).
+
+**A check for rounding too early was tried and is not built** (28 December 2026). A query that ranks by a rounded ratio or subtracts rounded prices can name the wrong product or be off by a cent. The check ran such a query again
+with eight more decimals and noted a different answer. On the practice questions' stored answers (six arms with two runs each, one of them Sonnet's), it noted none of the 801 right ones that use `round` and 11 that are wrong in content (6 queries, three questions); on LiveSQLBench's development
+half none of 255 right queries that use `round` and two wrong ones. But two reviews with queries written for the purpose kept finding right ones that get the note: a list whose rows have different decimals, an average added as a last row, a decimal comma, a rounded value
+compared with 0. That is much code and some false notes for few questions. The code is on the branch `feat/early-rounding`. Telling the model to round only at the end costs one line; it was tested with the list of statistics functions and then alone, both below.
+
+**Naming the statistics functions and "round last" in the instructions: missed its rule** (28 December 2026). The language got `median`, `percentile`, `corr`, covariance and regression, and the instructions two changes: the list of
+these functions, and one line saying to round only in the last stage. First answers of Qwen4-35B, two runs, against the same questions before:
+
+| Practice questions | Right before | Right with both changes | Needed | SQL |
+|---|---|---|---|---|
+| 7 that need statistics, of 14 | 6 | 8 | 9 | 9 |
+| 20 others drawn at random, of 40 | 30 | 25 | 27 | 27 |
+| 4 on rounding, of 8 | 2 | 6 | no rule, too few | 4 |
+
+- **So neither change went into the instructions** on this test. The functions stay in the language: they change nothing for a program that does not use them (382 saved programs give the same results).
+- **The model does use the functions:** 7 of the 14 statistics programs do. Three still failed, on a pair of months joined to itself and on a daily balance per account, not for want of a function.
+- **The losses among the others are not about statistics or rounding:** of 6 answers that were right before, two left out "top 5", two gave the right rows in the wrong order, and two have other values. One went the other way. That can be chance (p = 0.13),
+  and one test of both changes cannot say which of them, if either, did it.
+- **Two of the 6 took the top 15 `by` a value and gave no `sort` after it,** so the rows came out in no order. The language now returns such rows in the order they were taken.
+
+**"Round only in the last stage", alone: passed, and now in the instructions** (28 December 2026). Qwen4-35B, first answers, the instructions with and without this one line, both run anew. The rule was set before the runs:
+
+| Practice questions | Right without | Right with | Needed |
+|---|---|---|---|
+| The 4 on rounding, six runs, of 24 | 8 | 16 | 14 |
+| 40 not used in the test above, one run, of 40 | 21 | 24 | 18 |
+
+- **The gain is in three questions,** right 8 times of 18 without the line and 16 with it. Without it, programs subtracted rounded prices, divided rounded rates or ranked by a rounded ratio.
+- **In the fourth the line removes a wrong order, but the answers stay wrong for other reasons.** All six programs without it ranked by a rounded percentage, and in five of them two shops changed places; with it none did.
+- **It shows what the line does where early rounding matters, not how often that is.** These questions were picked because it was known to break three of them, of the 158 practice questions; these runs add the fourth.
+- **The 3 more among the 40 are not a gain:** 8 answers became right and 5 stopped being right. Two answers failed with the line and none without it, neither over rounding. One run shows no harm large enough to see; it cannot rule out a small one.
+  Half of the 40 were drawn from questions where an earlier answer had rounded early.
+- "Right" allows a number that was not rounded as asked. Taken strictly it is 7 and 16 of 24, and 15 and 17 of 40. The runs used the compiler from before `take` kept its order.
+- **Exceptions the line does not name:** a floating-point `percentile` is compared with a threshold after rounding (see the README), a question can ask for rounded groups or ranks, and money booked per line is already rounded, so its total is the sum of the booked amounts.
+  No answer in these runs was seen to go wrong over the first two. The line is kept as tested.
+
+**C1b: passed, by one answer.** The 292 closed questions, SQL, two runs, the same first answers as C1:
+
+| | No step | Checks and list | Checks and plain look |
+|---|---|---|---|
+| Silently wrong, of 584 | 131 | 87 | 97 (at most 98) |
+| Right | 451 | 494 | 485 (at least 483) |
+| Mended / broken | – | 45 / 2 | 36 / 2 |
+| Time and tokens a reply | – | 155 s, 4,036 | 135 s, 3,204 |
+
+- Against no step, 34 questions have fewer silent errors and 2 have more (p < 0.0001). So a second look works on closed questions in either wording.
+- **The checks were run again, with the model's repairs.** They left 124 silent errors this time and 127 in the list's run, so the plain look started 3 ahead, more than the one answer it passed by. After the checks it left 27 fewer, the
+  list 40 fewer.
+- Against the list, 6 questions have fewer silent errors and 16 have more (p = 0.053). In V1 it was the other way round. Over both sets it is 152 against 147 of 900.
+- 2 questions are wrong with the plain look and right in every version of C1. Their references were not rechecked; that could move the count by a few answers.
+
+**What follows**
+
+- **SQL keeps the list,** against the rule, which said to switch if the plain text passed. The user decided this on 27 December 2026, after seeing the result: the limit was met by one answer, the list left fewer silent errors on the closed questions, and the plain text
+  saves only 20 seconds a reply there.
+- For Pipette programs only the plain text has been tested, and only on practice questions. `--review` sends it since 27 December 2026.
 - **Short questions and dialogs** come with `dialog.md`. The prompt goes through "the question", so conditions carried over from an earlier step need other words. That pilot is too small to settle it.
 
 ## 8. Decisions

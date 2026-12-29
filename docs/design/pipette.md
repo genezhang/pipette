@@ -372,7 +372,9 @@ Notes:
   else gets an `order_discarded` diagnostic. Ordered aggregates and windows state their own
   order. Draft 0.3 tracked order as a property that `join` preserves; SQL does not guarantee
   that, and a subquery ordered by `total desc` came back in join-key order under a merge join on
-  PostgreSQL 17.
+  PostgreSQL 17. One order is kept, by stating it again at the end of the query: that of the
+  program's last `take`, where only `keep`, `derive`, `filter` or `join` follow, since "the top 15
+  by balance" is a list in that order.
 - **Aggregates.** `count(distinct x)`; a per-aggregate condition `sum(total) where status =
   'shipped'` (SQL's `FILTER`); ordered-set and ordered aggregates state their order
   (`percentile(total, 0.5)`, `array_agg(sku order: sku)`). Over an empty set they follow SQL
@@ -477,7 +479,17 @@ The rule is now stated on **grain**, the set of columns that identifies a row at
   ("aggregate before joining", "use a nest", "`count(distinct orders.id)`"). It applies to
   `group` aggregates and window aggregates alike.
 - **Exempt:** aggregates that duplicates cannot change (`min`, `max`, `count(distinct …)`,
-  `bool_and`, `bool_or`).
+  `bool_and`, `bool_or`), and a `group` whose keys, with the entity's own primary key, contain a
+  key of the rows: each row of the entity is then in a group at most once (a balance added up
+  for each Sunday it was open on). This holds only where the joins that repeated the rows said
+  `expect many_to_many`: `orders | join items | group items.sku : sum(orders.total)` also has an
+  order once per group, but credits its whole total to every item, and stays refused.
+- **A `group` does not undo a repeat.** An entity whose rows were repeated is single again only
+  if one of its rows settles all the group keys: they are its own columns, those of a row it
+  meets one of (an order's customer), equal to such a column by a join, or computed from them.
+  Until then, or until a `group` holds each of its rows once again (duplicates taken out, then
+  a total per category), a value carried from it is not added up; the groups' own values are, also as a
+  share of a window's total or multiplied by a carried one.
 - **Unknown grain** is not guessed: the diagnostic asks for an `expect unique(…)` at that stage,
   which then supplies the key.
 

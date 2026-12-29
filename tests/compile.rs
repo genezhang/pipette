@@ -224,6 +224,248 @@ fn duplicate_insensitive_aggregates_pass_after_fan_out() {
 }
 
 #[test]
+fn a_group_that_holds_each_repeated_row_once_may_add_it_up() {
+    let days = "series d = date '2026-05-03' to date '2026-05-31' step 7d
+        | join orders on orders.placed_at < series.d expect many_to_many";
+    // Every order so far, for each Sunday: an order repeats across the
+    // groups, never within one.
+    let got = sql(&format!(
+        "{days} | group d : n = count(orders), s = sum(orders.total)"
+    ));
+    assert!(
+        got.contains("COUNT(*) AS n, SUM(orders.total) AS s"),
+        "{got}"
+    );
+    // By the other side's primary key, and with a filter on a window between.
+    sql(
+        "customer | join orders on orders.total > customer.id expect many_to_many
+        | group customer.id : n = count(orders)",
+    );
+    sql(&format!(
+        "{days} | derive rn = row_number() over (partition series.d, orders.customer_id order orders.placed_at desc, orders.id)
+         | filter rn = 1 | group d : s = sum(orders.total)"
+    ));
+    // Not where a group spans several Sundays, or none is named.
+    for g in [
+        "group m = date_trunc('month', d) : s = sum(orders.total)",
+        "group orders.customer_id : s = sum(orders.total)",
+        "group : s = sum(orders.total)",
+        "group d : n = count()",
+    ] {
+        assert_eq!(errors(&format!("{days} | {g}")), ["fanout"], "{g}");
+    }
+    // Nor where another join repeats the orders within a Sunday.
+    assert_eq!(
+        errors(&format!(
+            "{days} | join items | group d : s = sum(orders.total)"
+        )),
+        ["fanout"]
+    );
+}
+
+#[test]
+fn rows_a_join_repeated_stay_repeated_after_a_group_that_spreads_them() {
+    let per_status =
+        "customer | join orders | group customer.id, orders.status : n = count(orders)";
+    for src in [
+        // A customer is in a group for each status, so joining them repeats
+        // the orders; so does the way back.
+        format!("let st = {per_status}
+            orders | join st via customer | group orders.customer_id : s = sum(orders.total)"),
+        format!("{per_status} | join orders as o via orders | group : s = sum(o.total)"),
+        format!("let st = {per_status}
+            series d = date '2026-05-10' to date '2026-05-17' step 7d
+            | join orders on orders.placed_at < d expect many_to_many
+            | join st via orders.customer | group d : s = sum(orders.total)"),
+        // An order is in a group for each of its items.
+        "orders | join items | group orders.id, orders.total, items.sku : q = sum(items.qty) | group orders.id : s = sum(orders.total)".to_string(),
+        "orders | join items | group orders.id, orders.total, m = items.qty + 1 : q = count(items) | group : s = sum(orders.total)".to_string(),
+        "orders | join items | keep orders.id, orders.total, items.sku | distinct | group : s = sum(orders.total)".to_string(),
+        // Each group is one item, so `t` is the order's total once per item.
+        "items | join orders | group items.order_id, items.sku : t = sum(orders.total) | group : s = sum(t)".to_string(),
+    ] {
+        assert!(errors(&src).iter().all(|k| k == "fanout"), "{src}");
+        assert!(!errors(&src).is_empty(), "{src}");
+    }
+    // A group an order is in once: its keys are the order's, or of the one
+    // customer it has.
+    for keys in [
+        "orders.id, orders.total",
+        "items.order_id, orders.total",
+        "orders.id, orders.total, customer.region",
+        "orders.id, orders.total, m = date_trunc('month', orders.placed_at)",
+    ] {
+        sql(&format!(
+            "items | join orders | join customer | group {keys} : q = sum(items.qty) | group : s = sum(orders.total)"
+        ));
+    }
+    sql("items | join orders | group orders.id, orders.total, orders.customer.region : q = sum(items.qty) | group region : s = sum(orders.total)");
+    sql(
+        "items | join orders | derive m = date_trunc('month', orders.placed_at)
+        | group orders.id, orders.total, m : q = sum(items.qty) | group m : s = sum(orders.total)",
+    );
+}
+
+#[test]
+fn a_value_carried_out_of_a_spreading_group_is_not_added_up_but_the_groups_own_are() {
+    let per_item =
+        "items | join orders | group orders.id, orders.total, items.sku : n = sum(items.qty)";
+    for rest in [
+        "derive t2 = orders.total * 2 | group : s = sum(t2)",
+        "derive s = sum(orders.total) over ()",
+        "group : s = sum(case when items.sku = 'a' then orders.total else 0 end)",
+    ] {
+        assert_eq!(
+            errors(&format!("{per_item} | {rest}")),
+            ["fanout"],
+            "{rest}"
+        );
+    }
+    // The group's own values, also weighted by a carried one or chosen by it.
+    for rest in [
+        "group : s = sum(orders.total * n)",
+        "group : s = sum(case when orders.total > 5 then n else 0 end)",
+        "derive tot = sum(n) over (partition items.sku) | derive share = n * 1.0 / tot | group orders.id : a = avg(share)",
+        "derive a = avg(n) over (order orders.id rows between 2 preceding and current row) | derive b = sum(a) over ()",
+    ] {
+        sql(&format!("{per_item} | {rest}"));
+    }
+}
+
+#[test]
+fn what_settles_a_group_key_decides_whether_rows_stay_repeated() {
+    // A path in an expression, a condition beside the join's keys, a computed
+    // key or column (also through a `let`), a partition that holds them twice.
+    for src in [
+        "let st = orders | join items | group orders.id, m = orders.status || items.product.category : n = count(items)
+             items | join st via orders | join customer on items.qty > 0 expect many_to_many | group customer.id : s = sum(items.qty)",
+        "orders | join items | group orders.id, m = case when items.product.name = 'P' then orders.total else 0 end, orders.total : n = count(items) | group : s = sum(orders.total)",
+        "series d = 1 to 2 | join orders on orders.total > d expect many_to_many | join keep_left customer on customer.id = orders.customer_id and d > 1 expect many_to_one | keep orders.id, orders.total, customer.region | distinct | group : s = sum(orders.total)",
+        "items | join orders | derive net = orders.total - (orders.discount ?? 0) | group orders.id, net, items.sku : q = sum(items.qty) | group : s = sum(net)",
+        "items | join orders | group orders.id, amount = orders.total * 2, items.sku : q = sum(items.qty) | group : s = sum(amount)",
+        "let a = items | join orders | group orders.id, orders.total, items.sku : q = sum(items.qty) | derive t2 = orders.total * 2
+             a | group : s = sum(t2)",
+        "items | join orders | group orders.id, orders.total, items.sku : q = sum(items.qty) | group : s = sum(orders.total % 1000)",
+        "items | join orders | group orders.id, orders.total, orders.status, items.sku : q = sum(items.qty) | derive s = sum(orders.total) over (partition orders.status)",
+    ] {
+        assert_eq!(errors(src), ["fanout"], "{src}");
+    }
+    // Duplicates taken out, then added up: once per category, status, day, month.
+    for src in [
+        "orders | join items | join product | keep orders.id, orders.total, product.category | distinct | group category : s = sum(orders.total)",
+        "orders | join items | join product | group orders.id, orders.total, product.category : q = sum(items.qty) | group category : s = sum(orders.total)",
+        "customer | join orders | keep customer.id, customer.name, orders.status | distinct | group status : n = count(customer)",
+        "customer | join orders | group customer.id, customer.region, orders.status : n = count(orders) | group status : c = count(customer), s = sum(n)",
+        "series d = 1 to 2 | join orders on orders.total > d expect many_to_many | group d, orders.id, orders.total | group d : s = sum(orders.total)",
+        "items | join orders | keep orders.id, orders.total, date_trunc('month', orders.placed_at) as m | distinct | group m : s = sum(orders.total)",
+        "items | join orders | group orders.id, orders.total, items.sku : q = sum(items.qty) | derive s = sum(orders.total) over (partition items.sku)",
+        "items | join orders | derive k = 1 | group orders.id, orders.total, k : q = sum(items.qty) | group : s = sum(orders.total)",
+        "items | join keep_left orders | group orders.id nulls: group, orders.total nulls: group : q = sum(items.qty) | group : s = sum(orders.total) nulls: skip",
+    ] {
+        sql(src);
+    }
+}
+
+#[test]
+fn a_repeat_nobody_stated_stays_refused_also_in_two_steps() {
+    // An order's total per item, then added up; and a carried count.
+    for src in [
+        "orders | join items | group orders.id, items.sku : t = sum(orders.total) | group : s = sum(t)",
+        "orders | join items | group orders.id, items.sku : t = sum(orders.total) | group id : s = sum(t)",
+        "orders | join items | group items.sku : s = sum(orders.total)",
+        "let c1 = customer | join orders | group customer.id : n = count(orders)
+             c1 | join orders as o on o.customer_id = c1.id expect one_to_many | group c1.id, c1.n, o.status : k = count(o) | group : s = sum(n)",
+    ] {
+        assert_eq!(errors(src), ["fanout"], "{src}");
+    }
+    for src in [
+        "let c1 = customer | join orders | group customer.id : n = count(orders)
+             items | join orders | join c1 on c1.id = orders.customer_id expect many_to_one | keep orders.id, orders.total, c1.n | distinct | group : s = sum(orders.total)",
+        "items | join orders | group orders.id, orders.total, k = lower(orders.customer.name) : q = sum(items.qty) | group k : s = sum(orders.total)",
+        "orders | join items | join customer as v on v.id >= orders.customer_id expect many_to_many | keep orders.id, orders.total, v.region | distinct | group region : s = sum(orders.total)",
+        "orders | join items | group orders.id, orders.total, items.sku, items.qty : n = count(items) | group sku : s = sum(orders.total)",
+        "items | join orders | join customer as cu on cu.id = orders.customer_id and items.qty > 0 | group orders.id, orders.total, cu.region : q = sum(items.qty) | group region : s = sum(orders.total)",
+    ] {
+        sql(src);
+    }
+}
+
+#[test]
+fn a_null_key_left_by_an_outer_join_determines_nothing() {
+    // The customers without an order are not one row.
+    let st = "customer | join keep_left orders | join items on items.qty > 0 expect many_to_many";
+    assert_eq!(
+        errors(&format!(
+            "{st} | group orders.id nulls: group : s = sum(items.qty)"
+        )),
+        ["fanout"]
+    );
+    sql(&format!(
+        "{st} | group customer.id, orders.id nulls: group : s = sum(items.qty)"
+    ));
+    let got = probe_kinds(
+        "customer | join keep_left orders \
+         | group customer.id, orders.id nulls: group : n = count(orders) \
+         | keep customer.id as cid, orders.id as oid | take 4 by oid nulls: last",
+    );
+    assert!(got.iter().any(|(k, _)| k == "take_ties"), "{got:?}");
+    // Of two keys that say the same, the first one written stays.
+    for _ in 0..8 {
+        let got = probe_kinds(
+            "items | join orders | group orders.id, items.order_id : q = sum(items.qty) \
+             | keep orders.id, q | take 1 by id",
+        );
+        assert!(got.iter().all(|(k, _)| k != "take_ties"), "{got:?}");
+    }
+}
+
+#[test]
+fn equal_values_of_different_types_do_not_make_a_key() {
+    // Two numerics may equal one double, and 'a' and 'a ' one `char(3)`.
+    for (a, b, proven) in [
+        ("numeric", "double precision", false),
+        ("character varying(5)", "character(3)", false),
+        ("numeric(10,2)", "numeric", true),
+        ("character varying(5)", "text", true),
+    ] {
+        let table = |name: &str, ty: &str, unique: &str| {
+            format!(
+                r#"{{"name": "{name}", "primary_key": ["id"], "unique": [{unique}], "columns": [
+                    {{"name": "id", "type": "integer", "nullable": false}},
+                    {{"name": "x", "type": "{ty}", "nullable": false}}]}}"#
+            )
+        };
+        let (l, r) = (table("l", a, ""), table("r", b, r#"["x"]"#));
+        let cat = Catalog::from_json(&format!(r#"{{"tables": [{l}, {r}], "relationships": []}}"#))
+            .expect("catalog");
+        let out = compile(
+            "l | join r on l.x = r.x expect many_to_one | group r.id, l.x : n = count(l) \
+             | expect unique(r.id) | keep r.id, n",
+            &cat,
+            &Options::default(),
+        );
+        assert!(out.errors().is_empty(), "{:#?}", out.diagnostics);
+        let checked = checks(&out).iter().any(|p| p.kind == "expect_unique");
+        assert_eq!(checked, !proven, "{a} = {b}");
+    }
+}
+
+#[test]
+fn a_full_join_of_null_keys_has_no_key() {
+    // An unmatched row of `a` with a null key and one of `b` look alike.
+    assert_eq!(
+        errors(
+            "let a = customer | group referrer_id nulls: group : n = count()
+             let b = orders | group discount nulls: group : m = count()
+             a | join keep_both b on a.referrer_id = b.discount expect one_to_one
+             | join orders on orders.total > 0 expect many_to_many
+             | group a.referrer_id nulls: group, b.discount nulls: group : s = sum(orders.total)"
+        ),
+        ["fanout"]
+    );
+}
+
+#[test]
 fn a_to_one_join_does_not_repeat_the_left_side() {
     sql("orders | join customer | group customer.region : s = sum(total), n = count()");
 }
@@ -490,7 +732,7 @@ fn an_on_join_must_have_a_known_cardinality() {
         [("join_cardinality".to_string(), "fail".to_string())]
     );
     assert_eq!(
-        errors("orders | join product on orders.status = product.category expect many_to_many | group product.sku : s = sum(orders.total)"),
+        errors("orders | join product on orders.status = product.category expect many_to_many | group product.category : s = sum(orders.total)"),
         ["fanout"]
     );
 }
@@ -1574,8 +1816,13 @@ fn a_window_value_is_computed_in_a_derive_and_read_from_a_sub_query() {
         ["window_order"]
     );
     assert_eq!(
-        errors("orders | derive r = median(total) over (order id)"),
+        errors("orders | derive r = mode(total) over (order id)"),
         ["unknown_function"]
+    );
+    // An aggregate of a group, and SQL has it over no window.
+    assert_eq!(
+        errors("orders | derive r = median(total) over (order id)"),
+        ["wrong_arguments"]
     );
 }
 

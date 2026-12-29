@@ -1,6 +1,6 @@
 {
   "name": "pipette_day",
-  "description": "pipette_compact for the language since whole-day dates (TM-1): one more line says that a date is the whole day.",
+  "description": "pipette_compact for the language since whole-day dates (TM-1): one more line says that a date is the whole day. Since 28 December 2026 another says to round only in the last stage; runs before that did not have it.",
   "system_prompt": "prompts/pipette_day.md",
   "schema_render_command": [
     "python3",

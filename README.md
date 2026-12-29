@@ -166,16 +166,23 @@ can, so `pipette run --review` adds the request to a good answer, for Pipette pr
 ```
 
 Pipette calls no model. The host (the script or application that calls Pipette and the model) sends `review.text` in the
-same conversation, where the model still has the question, the schema and the definitions. The text asks the model to list every requirement
-of the question, name the part of the query that meets each one, and end with NO CHANGE or with a corrected query. It
-holds the first 8 rows of the answer, each cell cut at 60 characters.
+same conversation, where the model still has the question, the schema and the definitions. For SQL the text asks the model to list every requirement
+of the question and name the part of the query that meets each one; for a Pipette program it only asks to read both once more and say whether the program is
+right. Both end with NO CHANGE or with a corrected query, and hold the first 8 rows of the answer, each cell cut at 60 characters.
 
 **How well it works.** With Qwen4-35B (thinking on) writing SQL, on 292 questions nobody working on Pipette had read, asked
 twice each: silently wrong answers fell from 131 to 87 of 584, and right ones rose from 451 to 494. On 158 practice questions
 the gain was smaller: from 76 to 60 of 316. That is Pipette's
 checks and this step together; the checks alone account for a handful. The 292 questions were on one database, and each stated every condition.
 The runs used `--observe-nulls --probe-timeout-ms 30000`; without `--observe-nulls` more answers and more corrected queries are withheld. It takes two to three minutes and 3,000 to 4,000 tokens an answer on that model, so it is off
-unless asked for. **Not tested yet:** the text for Pipette programs, other models, short questions, and agents. An agent that calls
+unless asked for. A plain "is the query right?" is close to the list: it left 55 silent errors against 60 on the practice questions, and 97
+against 87 on the 292 unread ones, where it took 135 seconds a reply instead of 155. So for SQL `--review` keeps the list.
+
+**For Pipette programs** `--review` sends that plain text, tested on the practice questions only: silent errors fell from 86 to 60 of 316 and right answers rose
+from 226 to 252, both counted after Pipette's own checks. About a third of those 60 differ from the reference only in a label or in the order of rows. Without these it is
+39 for Pipette and 25 for SQL with the same text (p = 0.03, counted afterwards), so on these practice questions Pipette leaves more real errors than SQL. It takes about 2 minutes and 2,800 tokens an answer.
+
+**Not tested yet:** other models, short questions, and agents. An agent that calls
 Pipette as a tool should not be given this text as it is: it asks for a reply that ends in NO CHANGE or in a query,
 and the agent might show just that to the person. Details: `docs/design/coverage_step.md`.
 
@@ -200,6 +207,17 @@ and the agent might show just that to the person. Details: `docs/design/coverage
 | has a code block | the last one is the new query: run it with all checks. A good answer becomes the answer. If it is refused, the model may mend it once; if that is refused too, or the second reply has no query, the first answer stands and the correction failed |
 | anything else | the first answer stands, and the check did not finish |
 
+**If the new query returns another number of columns** than the first answer, ask once more before it replaces it: it may only look
+something up. The words of the test:
+
+> This program returns 6 columns (subscription_id, customer_id, status, ...). The answer it would replace returns 1 column (last_export).
+>
+> The program you send becomes the answer to the question. If this one is that answer, send it again. If it only looks something up, send
+> the whole corrected program instead, or end with the single line NO CHANGE to keep the first answer.
+
+Handle this reply by the same table; what it sends is not asked about again. (Four cases, all from Pipette programs: two right answers were kept that a
+lookup had replaced, and the one real correction stood. A lookup with as many columns as the answer, seen once in SQL, still gets through.)
+
 A new query does not replace the first answer if it returns no rows, or one row of nulls, where the first had more; nor if it is
 a `fork`, or `readings` that differ or did not all run. Then too the correction failed.
 
@@ -214,7 +232,8 @@ a `fork`, or `readings` that differ or did not all run. Then too the correction 
 
 Where `truncated` is true, a difference after the rows returned does not show; a higher `--max-rows` does.
 
-Never "verified": about 1 in 8 of the answers the model left alone was still wrong. (This and the 4 in 10 are counted over both sets of questions.)
+Never "verified": about 1 in 8 of the answers the model left alone was still wrong. (This and the 4 in 10 are for SQL
+with the list, over both sets of questions. For Pipette programs with the plain text it was about 1 in 6, and 1 in 4.)
 
 **Options and limits**
 
@@ -240,7 +259,7 @@ by stages after `|`. `--` starts a comment.
 | `group` | `group <keys> : name = <aggregate>, ...`. Keys may be `name = <expr>`. No keys: one row. |
 | `join` | `join [pair\|keep_left\|keep_right\|keep_both] <relationship>`, or `join ... (<pipeline>) via <relationship>`, or `join ... <source> on <condition> [expect <cardinality>]`. |
 | `sort` | `sort a desc, b nulls: last`. Must be directly before `take`, or last (only `keep` may follow it, so a sort key need not be returned). Before a `take ... by ...`, which states its own order, a sort is redundant and ignored. Directly after a `keep`, a sort (or `take ... by`) may name a column the keep dropped, as SQL's `ORDER BY` can (`keep text \| sort date desc`); it is not returned. |
-| `take` | `take n by <keys> ties: keep \| break(<cols>) \| error`, `sort ... \| take n ...`, or `take any n`. A tie-break column may say `desc` (`break(order_id desc)`). With no `ties:`, the answer is withheld only where rows really tie at the cut and which of them are taken could show (*Ties*, below). |
+| `take` | `take n by <keys> ties: keep \| break(<cols>) \| error`, `sort ... \| take n ...`, or `take any n`. A tie-break column may say `desc` (`break(order_id desc)`). With no `ties:`, the answer is withheld only where rows really tie at the cut and which of them are taken could show (*Ties*, below). Where the program's own pipeline (not a `let` or a source in parentheses) ends in a `take n by` or a `sort \| take n` that only `keep`, `derive`, `filter` or `join` follow, the rows are returned in the order of that `take`, rows a `keep_right` or `keep_both` adds last. A `sort` after it states another order; `take any`, `group` and `distinct` leave none. |
 | `expect` | `expect unique(<cols>)`, `expect not_empty`. |
 | `distinct` | One row per distinct combination of the current columns (`keep a, b \| distinct`). A null counts as one value. |
 
@@ -505,8 +524,15 @@ before). A to-many path is not a value (`to_many_path`): aggregate it or
 test it with `has(...)`. Among a `group`'s aggregates, `join` the relationship first.
 
 Aggregates are `count sum avg min max bool_and bool_or stddev stddev_pop stddev_samp variance
-var_pop var_samp`, with `distinct`, a condition
-(`sum(total) where status = 'shipped'`) and `nulls: skip`. In `name = <expression>`
+var_pop var_samp`, `median(x)` and `percentile(x, 0.9)` (P90, interpolated: SQL's `percentile_cont`, whose own form is
+read too), and those of two values of each row: `corr(x, y)`, `covar_pop`, `covar_samp`, and
+`regr_slope(y, x)`, `regr_intercept(y, x)`, `regr_r2(y, x)` with the value explained first, as in SQL. The
+last two groups take no `distinct` and are not computed over a window, and those of two values only range over a group's
+rows. A `median` of exact numbers is exact. The server computes `percentile` and the pairs in double precision, so a P90 of
+exactly 0.1 may come out as 0.0999999999999943: compare it with a rounded value (`round(p, 6) >= 0.1`). `take` looks for such
+near-ties itself. All take a condition
+(`sum(total) where status = 'shipped'`) and `nulls: skip` (for two values: a row without both is left out), and
+the others `distinct`. In `name = <expression>`
 (a `derive`, a group's aggregates) the condition runs to the end of its `and`/`or`
 chain, so combine two aggregates as `(count() where a and b) / count()`. In a `filter`
 it is a single condition; parenthesize a compound (`where (a and b)`), since a bare
@@ -1052,7 +1078,7 @@ customer | readings
 | Rule | Example that is rejected | Why |
 |---|---|---|
 | Fan-out | `customer \| join orders \| join items \| group customer.id : n = count()` | a to-many join came first; say `count(distinct orders)` or `count(items)` |
-| Fan-out | `... \| group customer.id : s = sum(orders.total)` | the join to `items` repeated each order. `min`, `max` and `distinct` aggregates pass |
+| Fan-out | `... \| group customer.id : s = sum(orders.total)` | the join to `items` repeated each order. `min`, `max` and `distinct` aggregates pass, and so does, where the join says `expect many_to_many`, a group that by the keys holds each repeated row at most once: `series d = ... \| join orders on placed_at < d expect many_to_many \| group d : s = sum(orders.total)` adds up the orders so far for each `d`. A `group` does not make repeated rows single: after `group orders.id, orders.total, items.sku` an order is still there once per item |
 | Take | `orders \| take 3`, `filter id in (orders \| take 3 by total desc \| keep id)` | no order, or ties not decided where no check can run |
 | Order | `orders \| sort total \| filter ...` | nothing keeps the order |
 | Join | `a \| join b on a.x = b.y` when no key proves the cardinality | add `expect many_to_one` (checked) |
@@ -1168,7 +1194,7 @@ dropped (it cannot run alone), and a null site inside any expression subquery is
 | `value_spelling` (fail) | `col = 'lit'`, `<>`, `IN`, `NOT IN` on a text column, in a condition that must hold for a row to stay (not under `OR`, `NOT`, `CASE`): no row has the literal but a case- or space-variant exists. The probe is the compiler's |
 | `null_effect` (fail) / `null_policy` (observe) | a nullable column reaches a comparison, `LIKE`, `IN`, `BETWEEN` (in `WHERE`, `ON`, `HAVING`, a select item, a `CASE` condition, or an aggregate's argument, as in a Pipette `derive` or aggregate: "make the comparison unknown"), a `GROUP BY` key, the operand of `SUM`/`AVG`/`COUNT`/`MIN`/`MAX`, or a window's `PARTITION BY` (observe) and `ORDER BY` keys. Fails when rows that the rest of the clause keeps are null there. `COUNT(o.col)` of a column that is null only because `LEFT JOIN o` found no match is not a site: it counts the matched rows, as Pipette's `count(o)` over a kept join does; other aggregates of such columns are, as in Pipette |
 | `null_policy` (observe) | `COALESCE(x, d)` (how many rows it filled); an inner join over a nullable link (rows left out) |
-| `nulls_first` (fail) | `ORDER BY x DESC` on a nullable `x` with `LIMIT`/`FETCH`, or in a window, with no `NULLS FIRST`/`LAST`: PostgreSQL puts the nulls first. Fails when `x` has nulls |
+| `nulls_first` (fail) | `ORDER BY x DESC` on a nullable `x` with `LIMIT`/`FETCH`, or in a window, with no `NULLS FIRST`/`LAST`: PostgreSQL puts the nulls first. Fails when `x` has nulls, also those of an aggregate that had no value to work on (`SUM(price) - SUM(cost)` of a group with no cost, `(SELECT SUM(o.total) ...)` of a customer with no orders, `STDDEV` of one row), if it is the first key. An earlier key or `PARTITION BY` that tests `x IS NULL` has said where they go |
 | `not_in_null` (fail) | `x NOT IN (SELECT y ...)` with a nullable `y` and an uncorrelated subquery: one null makes it select nothing |
 | `tie_at_cut` (fail; observe with `WITH TIES`) | `ORDER BY ... LIMIT k` / `FETCH FIRST k` whose keys contain no key of the rows (a table key, the `GROUP BY` keys, `DISTINCT` items): a group of rows tied on them crosses the cut (or the start of the page with `OFFSET`) and the tied rows differ in the select list. Tied rows with the same output do not change the answer, so they pass; Pipette, which decides ties statically, has no such case |
 | `take_unordered` (fail) | `LIMIT k` (k > 0) with no `ORDER BY` when more than `k` different rows qualify |
@@ -1226,7 +1252,9 @@ default (`null_policy`, observed). `NULLS FIRST`/`LAST` states the order. A top-
 makes `x` not null for the rest of the query, since those rows are gone. Nulls the
 query makes itself (`CASE` with no `ELSE`, `NULLIF`, an aggregate, a scalar subquery,
 `LAG`) are its own policy, and an expression holding them is not a null site, since a
-probe could not tell them from the data's. A derived table's or CTE's null group key
+probe could not tell them from the data's. Only `nulls_first` looks at an aggregate's:
+whatever they mean, they are out of place at the top of a descending order (it counts all
+the nulls of such a key, those of a `NULLIF` in it too). A derived table's or CTE's null group key
 is probed only if its null group can reach the answer: an inner join, the equality of an outer join
 that fills that table with nulls, or a `WHERE` comparison on that column outside removes it (through `AS t(a, b)` renames too). `observe_nulls` and `static_nulls` apply as for Pipette.
 
