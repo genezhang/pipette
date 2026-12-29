@@ -180,7 +180,8 @@ against 87 on the 292 unread ones, where it took 135 seconds a reply instead of 
 
 **For Pipette programs** `--review` sends that plain text, tested on the practice questions only: silent errors fell from 86 to 60 of 316 and right answers rose
 from 226 to 252, both counted after Pipette's own checks. About a third of those 60 differ from the reference only in a label or in the order of rows. Without these it is
-39 for Pipette and 25 for SQL with the same text (p = 0.03, counted afterwards), so on these practice questions Pipette leaves more real errors than SQL. It takes about 2 minutes and 2,800 tokens an answer.
+39 for Pipette and 25 for SQL with the same text (p = 0.03, counted afterwards), so on these practice questions Pipette leaves more real errors than SQL. A later run
+with the newest version left 37 and one failed answer; half of them leave out one condition of the question, most often a location. It takes about 2 minutes and 2,800 tokens an answer.
 
 **Not tested yet:** other models, short questions, and agents. An agent that calls
 Pipette as a tool should not be given this text as it is: it asks for a reply that ends in NO CHANGE or in a query,

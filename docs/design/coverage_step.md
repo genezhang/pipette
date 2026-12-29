@@ -244,6 +244,32 @@ these functions, and one line saying to round only in the last stage. First answ
 - **Exceptions the line does not name:** a floating-point `percentile` is compared with a threshold after rounding (see the README), a question can ask for rounded groups or ranks, and money booked per line is already rounded, so its total is the sum of the booked amounts.
   No answer in these runs was seen to go wrong over the first two. The line is kept as tested.
 
+**All 158 practice questions again, with everything added since V2: better, but SQL is still ahead** (29 December 2026). Qwen4-35B, Pipette programs, two runs, the plain second look and the question about another number of columns.
+How to read the result was fixed before the runs: wrong in content plus failed, at most 30 of 316 for a closed gap, 31 to 38 for better, 39 or more for no gain. It is 38.
+
+| Of 316 answers | Right | Wrong in content | Only labels or order | Failed | Content + failed |
+|---|---|---|---|---|---|
+| Pipette now, first answers | 219 | 67 | 23 | 7 | 74 |
+| Pipette now, after the second look | 257 | 37 | 21 | 1 | **38** |
+| Pipette in V2, stored | 252 | 39 | 21 | 4 | 43 |
+| SQL with the list, stored | 256 | 27 | 33 | 0 | 27 |
+
+- **The step from 43 to 38 may be chance:** 13 questions are better and 10 worse (p = 0.68). Against SQL 17 are worse and 7 better (p = 0.06).
+- **The set flatters Pipette.** Several of the changes were made after reading errors on these questions. The SQL answers are from before the newest SQL checks.
+- **Half of the 38 leave out one condition.** That condition alone was added to these 19 programs, and all 19 answers became right in content:
+
+| Condition left out | Pipette now | Pipette in V2 | SQL with the list |
+|---|---|---|---|
+| The location: "in the distribution center" (6 questions) | 10 of 12 | 6 | 5 |
+| Goods only, without services (4 questions) | 7 of 8 | 7 | 6 |
+| Deliveries, without returns (1 question) | 2 of 2 | 2 | 0 |
+
+  The columns for V2 and SQL count real errors on the same questions, whatever their cause. The questions were picked by Pipette's errors in this run, so its column is the highest by construction.
+- **The second look does not find it.** In the replies read, the model goes through what the program does; none mentions that the location is missing.
+- **What fits is a rule that is designed and not built:** `must_state` in `column_facts.md` §2.3. A person marks the columns that tell such rows apart, here the location and the kind of product, and a program that neither restricts nor
+  shows one is refused or gets a note. Whether that helps more than it disturbs is not tested.
+- Four more answers take a bank account's balance from the entries of its journal and not from the account. The other 15 have one or two answers to a question and no cause in common.
+
 **C1b: passed, by one answer.** The 292 closed questions, SQL, two runs, the same first answers as C1:
 
 | | No step | Checks and list | Checks and plain look |
