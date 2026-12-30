@@ -1876,10 +1876,17 @@ struct Said {
     /// is only tested for null, kept or renamed (what is done with it later
     /// counts, and so does returning it); and the columns `distinct` reads.
     keys: HashSet<Span>,
-    /// Kept as the value of a `scalar(...)` or an aggregate.
+    /// Kept as the value of an aggregate.
     returned: HashSet<Span>,
-    /// Compared with a value.
+    /// Held to a value.
     values: HashSet<Span>,
+    /// A path, the column or the list it is compared with, and whether that
+    /// holds it to a value where the other side is made of constants.
+    pairs: Vec<(Span, Span, bool)>,
+    /// The columns made of constants (`values`, `series`, `derive x = 'a'`), and
+    /// where the program writes one.
+    consts: HashSet<u32>,
+    const_at: HashSet<Span>,
     tables: BTreeSet<String>,
     /// The table column each column holds, also renamed or read as text.
     held: HashMap<u32, (String, String)>,
@@ -1953,6 +1960,10 @@ impl Said {
                 self.truth(a);
                 self.truth(b);
             }
+            ExprKind::Binary(BinOp::Default, a, _) => self.truth(a),
+            ExprKind::Call { name, args } if name.name == "coalesce" => {
+                args.first().into_iter().for_each(|a| self.truth(a));
+            }
             _ => {}
         }
     }
@@ -1960,6 +1971,12 @@ impl Said {
     /// `e` and what is inside it; the stages of its sub-pipelines are walked
     /// on their own.
     fn expr(&mut self, e: &Expr) {
+        self.expr_under(e, false);
+    }
+
+    /// `not`: under one, where `x != 'a'` holds `x` to a value and `x = 'a'`
+    /// leaves all the rest.
+    fn expr_under(&mut self, e: &Expr, not: bool) {
         let mut value = |x: &Expr, with: &[&Expr]| {
             if let Some(p) = held_path(x) {
                 if with
@@ -1971,11 +1988,25 @@ impl Said {
             }
         };
         match &e.kind {
+            ExprKind::Not(x) => return self.expr_under(x, !not),
+            ExprKind::Binary(BinOp::And | BinOp::Or, a, b) => {
+                self.expr_under(a, not);
+                return self.expr_under(b, not);
+            }
             ExprKind::Binary(op, a, b) if compares(*op) => {
-                // `name != 'Gift card'` leaves all the rest: it narrows nothing.
-                if *op != BinOp::Ne {
+                let narrows = match op {
+                    BinOp::Eq | BinOp::Same => !not,
+                    BinOp::Ne => not,
+                    _ => true,
+                };
+                if narrows {
                     value(a, &[b]);
                     value(b, &[a]);
+                }
+                for (x, y) in [(a, b), (b, a)] {
+                    if let (Some(x), Some(y)) = (held_path(x), written_path(y)) {
+                        self.pairs.push((x.span, y, narrows));
+                    }
                 }
                 if let (Some(a), Some(b)) = (written_path(a), written_path(b)) {
                     self.keys.extend([a, b]);
@@ -1985,41 +2016,60 @@ impl Said {
             ExprKind::InList {
                 expr,
                 list,
-                negated: false,
-            } => value(expr, &list.iter().collect::<Vec<_>>()),
+                negated,
+            } if *negated == not => value(expr, &list.iter().collect::<Vec<_>>()),
             ExprKind::Call { name, args } => match (name.name.as_str(), args.as_slice()) {
-                ("like" | "ilike", [x, v, ..]) => value(x, &[v]),
-                ("between", [x, lo, hi]) => value(x, &[lo, hi]),
-                (op @ ("in" | "not in"), [x, sub]) => {
-                    if let ExprKind::Scalar(p) = &sub.kind {
-                        let list = matches!(p.source.kind, SourceKind::Values { .. });
-                        if !list {
-                            self.keys.extend(written_path(x));
-                        } else if op == "in" {
-                            value(x, &[]);
-                        }
-                        // What the sub-pipeline keeps is the other key.
-                        return self.expr(x);
+                (op @ ("like" | "ilike" | "not_like" | "not_ilike"), [x, v, ..])
+                    if op.starts_with("not") == not =>
+                {
+                    value(x, &[v]);
+                }
+                (op @ ("between" | "not between"), [x, lo, hi]) if op.starts_with("not") == not => {
+                    value(x, &[lo, hi]);
+                }
+                (op @ ("in" | "not in"), [x, sub]) if matches!(sub.kind, ExprKind::Scalar(_)) => {
+                    self.keys.extend(written_path(x));
+                    if let Some(x) = held_path(x) {
+                        self.pairs
+                            .push((x.span, e.span, op.starts_with("not") == not));
                     }
+                    // What the sub-pipeline keeps is the other key.
+                    return self.expr(x);
                 }
                 _ => {}
             },
-            ExprKind::Scalar(p)
-            | ExprKind::Agg {
-                arg: Some(AggArg::Pipeline(p)),
-                ..
-            } => {
-                let kept = p.stages.iter().rev().find_map(|s| match &s.kind {
-                    StageKind::Keep { items, .. } => Some(items),
-                    _ => None,
-                });
-                self.returned
-                    .extend(kept.into_iter().flatten().map(|it| it.span));
+            ExprKind::Agg { arg, filter, .. } => {
+                filter.iter().for_each(|c| self.truth(c));
+                if let Some(AggArg::Pipeline(p)) = arg {
+                    let kept = p.stages.iter().rev().find_map(|s| match &s.kind {
+                        StageKind::Keep { items, .. } => Some(items),
+                        _ => None,
+                    });
+                    self.returned
+                        .extend(kept.into_iter().flatten().map(|it| it.span));
+                }
             }
+            ExprKind::Case { arms, .. } => arms.iter().for_each(|(c, _)| self.truth(c)),
             ExprKind::Window { order, .. } => order.iter().for_each(|k| self.expr(&k.expr)),
             _ => {}
         }
         sub_exprs(e).into_iter().for_each(|x| self.expr(x));
+    }
+
+    /// What the program holds to a value, with the comparisons whose other side
+    /// turned out to be made of constants, and what it writes besides.
+    fn settled(&self) -> (BTreeSet<&(String, String)>, BTreeSet<&(String, String)>) {
+        let mut written: BTreeSet<_> = self.written.iter().collect();
+        let mut compared: BTreeSet<_> = self.compared.iter().collect();
+        for (x, y, narrows) in &self.pairs {
+            if let Some(c) = self.found.get(x).filter(|_| self.const_at.contains(y)) {
+                written.insert(c);
+                if *narrows {
+                    compared.insert(c);
+                }
+            }
+        }
+        (written, compared)
     }
 
     fn reads(&mut self, table: &str) {
@@ -2039,13 +2089,34 @@ impl Said {
         if let Some(c) = self.held.get(&from).cloned() {
             self.held.insert(to, c);
         }
+        if self.consts.contains(&from) {
+            self.consts.insert(to);
+        }
     }
 
-    /// The program writes column `id` at `span`.
+    fn constant(&mut self, id: u32) {
+        if self.on {
+            self.consts.insert(id);
+        }
+    }
+
+    /// The program writes column `id` at `span`, or a list of its values.
     fn column(&mut self, id: u32, span: Span) {
         if let Some(c) = self.held.get(&id).cloned() {
             self.wrote(c, span);
         }
+        self.list(id, span);
+    }
+
+    fn list(&mut self, id: u32, span: Span) {
+        if self.consts.contains(&id) {
+            self.const_at.insert(span);
+        }
+    }
+
+    /// Column `id` is the value of a `scalar(...)`.
+    fn returns(&mut self, id: u32) {
+        self.written.extend(self.held.get(&id).cloned());
     }
 
     /// `name.en` is the json column `name`, the path at `span`, at a key: for
@@ -2083,6 +2154,9 @@ impl Said {
     fn made(&mut self, id: u32, e: &Expr) {
         if let Some(c) = held_path(e).and_then(|p| self.found.get(&p.span)) {
             self.held.insert(id, c.clone());
+        }
+        if is_const(e) || written_path(e).is_some_and(|p| self.const_at.contains(&p)) {
+            self.constant(id);
         }
     }
 }
@@ -5279,6 +5353,7 @@ impl<'a> Cx<'a> {
         let mut out = Vec::new();
         for (name, ty, nullable) in cols {
             let id = self.col_id();
+            self.said.constant(id);
             out.push(Col {
                 id,
                 qual: Some(qual.to_string()),
@@ -11265,6 +11340,7 @@ impl<'a> Cx<'a> {
     /// unsaid, given what it returns: names, and what the answer covers.
     fn unsaid(&self, rel: &Rel) -> Vec<(String, String)> {
         let said = &self.said;
+        let (written, compared) = said.settled();
         let shown: Vec<_> = rel
             .cols
             .iter()
@@ -11277,12 +11353,8 @@ impl<'a> Cx<'a> {
                 let read = |ts: &[String]| ts.iter().any(|t| said.tables.contains(t));
                 read(&c.reads)
                     && (c.and_reads.is_empty() || read(&c.and_reads))
-                    && !said
-                        .written
-                        .iter()
-                        .chain(shown.iter().copied())
-                        .any(|x| c.states(x))
-                    && !said.compared.iter().any(|x| c.narrows(x))
+                    && !written.iter().chain(&shown).any(|x| c.states(x))
+                    && !compared.iter().any(|x| c.narrows(x))
             })
             .map(|c| (c.name.clone(), c.covers.clone()))
             .collect()
@@ -12452,6 +12524,7 @@ impl<'a> Cx<'a> {
                     );
                     return CExpr::unknown();
                 }
+                self.said.returns(sub.cols[0].id);
                 let mut c = CExpr::new(
                     format!("({})", sub.block.render(&sub.cols[0].sql, " ")),
                     7,
@@ -13487,6 +13560,7 @@ impl<'a> Cx<'a> {
                     );
                     return CExpr::unknown();
                 }
+                self.said.list(sub.cols[0].id, e.span);
                 self.comparable(&x, &CExpr::new("", 7, sub.cols[0].ty), e.span);
                 let item = format!("{} AS v", sub.cols[0].sql);
                 let inner = sub.block.render(&item, " ");

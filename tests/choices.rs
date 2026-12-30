@@ -159,6 +159,10 @@ fn ways_to_hold_a_name_to_a_value() {
         "product.template.category.name in (values p = 'Lamps', 'Tents')",
         "product.template.stocked",
         "not product.template.stocked and amount > 3",
+        "product.template.stocked ?? false",
+        "coalesce(product.template.stocked, false)",
+        "not (product.template.category.name != 'Lamps')",
+        "not (product.template.category.name not in ('Lamps') or amount < 3)",
         "product.template.stocked = true",
         // Without the structure of the json column in the catalog.
         "product.template.name.en = 'Lamp'",
@@ -181,9 +185,43 @@ fn ways_to_hold_a_name_to_a_value() {
         "product.template.category.name not in ('Lamps', 'Tents')",
         "product.template.category.name not like 'Lamp%'",
         "product.template.category.name not between 'A' and 'C'",
+        "not (product.template.category.name = 'Lamps')",
+        "not (product.template.category.name in ('Lamps', 'Tents') and amount < 3)",
+        "not (product.template.category.name like 'Lamp%')",
     ] {
         assert_eq!(unsaid(&of(cond)), ["kind"], "{cond}");
     }
+}
+
+/// Constants in rows are values, not the keys of a join.
+#[test]
+fn a_column_of_constants_is_a_value() {
+    check(
+        &[],
+        &[
+            "values w = 'A', 'B' | derive n = scalar(picking as p | filter p.site.code = values.w | group : c = count()) | keep w, n",
+            "values w = 'A', 'B' | derive n = scalar(line as l | filter l.product.template.category.name = values.w | group : c = count()) | keep w, n",
+            "line | derive c = 'Lamps' | filter product.template.category.name = c | group : n = sum(amount)",
+            "move | filter location_id in (series n = 4 to 5) | group : n = sum(qty)",
+            "let ids = values x = 4, 5\nmove | filter location_id in (ids | keep x) | group : n = sum(qty)",
+        ],
+    );
+    check(
+        &["kind"],
+        &["line | derive c = 'Lamps' | filter product.template.category.name != c | group : n = sum(amount)"],
+    );
+}
+
+#[test]
+fn a_condition_inside_an_aggregate_or_a_case() {
+    check(
+        &[],
+        &[
+            "line | group : n = sum(amount) where product.template.stocked",
+            "line | group : n = sum(case when product.template.stocked then amount else 0 end)",
+            "let last = picking | take 1 by id desc ties: break(id) | keep site_id\nvalues x = 1 | derive t = scalar(last) | keep t",
+        ],
+    );
 }
 
 struct One;
