@@ -1,6 +1,6 @@
 # A warning when two answers differ: rule, written before the count
 
-**Status:** 30 December 2026, agreed with the user. Uses saved answers only.
+**Status:** 30 December 2026: **passes** (result below). The rule was committed before the count (`6493cca`). Uses saved answers only.
 
 **Question.** `docs/design/ask_twice.md` was tested on 24 December and narrowly missed its mark (ratio 0.65 to 0.70, 0.60 needed). Since then the first answers have become better: definitions, checks and the second look
 with the requirement list. Do two answers that differ now point to a silent error often enough to warn the user?
@@ -33,3 +33,22 @@ wrong in content: 158 questions, two answers each: right 289, wrong 27, failed 0
   wrong: 8.5% of all shown, 5.0% without a warning, ratio 0.59 (95% interval 0.29 to 0.83); right answers warned about 8.7%: met
 RULE: passes for content only
 ```
+
+## Result, 30 December 2026: passes
+
+```
+any silent error: 292 questions, two answers each: right 494, wrong 87, failed 3
+  warned 88: right 35, wrong 53; not warned: right 459, wrong 34
+  wrong: 15.0% of all shown, 6.9% without a warning, ratio 0.46 (95% interval 0.30 to 0.60); right answers warned about 7.1%: met
+wrong in content: 292 questions, two answers each: right 494, wrong 87, failed 3
+  warned 88: right 35, wrong 53; not warned: right 459, wrong 34
+  wrong: 15.0% of all shown, 6.9% without a warning, ratio 0.46 (95% interval 0.30 to 0.60); right answers warned about 7.1%: met
+RULE: passes
+```
+
+- **A warning on 88 of 581 answers (15%) catches 53 of the 87 silent errors.** Six in ten warned answers are wrong. Without a warning, 6.9% are.
+- **Both marks give the same figures** because on this set no silent error is only a label. A separate check agrees: with all text cells left out, none of the 87 becomes right.
+- **Beside the rule:** after the plain question instead of the list, ratio 0.46 as well (97 wrong, 37 without a warning). On the first answers, before any second look, 0.41 (131 wrong, 41 without a warning), with 11.1% of the right answers warned about.
+
+**What it does not show.** SQL only; one model; the time per question doubles. When both attempts make the same mistake there is no warning: that is what the 34 are. On the practice questions the same count is weaker (ratio 0.74 for all silent errors, 0.59 for wrong content).
+Why it passes here and missed in December is not tested: other questions, other data, and other steps before the comparison.
