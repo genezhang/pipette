@@ -25,7 +25,7 @@ class Rule(unittest.TestCase):
     def test_kind(self):
         q = {"gold_rows": [["a", "1.00"], ["b", "2.00"]], "ordered": True, "money": []}
         rec = lambda rows: {"outcome": "wrong_silent", "turns": [{"status": "ok", "rows": rows, "row_count": len(rows)}]}
-        for rows, k in [([["a", "1"], ["b", "2"]], "right"), ([["A", "1"], ["B", "2"]], "label"), ([["a", "1"], ["b", "3"]], "content"), ([["a", "1"]], "content")]:
+        for rows, k in [([["a", "1"], ["b", "2"]], "right"), ([["x", "1"], ["y", "2"]], "label"), ([["a", "1"], ["b", "3"]], "content"), ([["a", "1"]], "content")]:
             self.assertEqual(kind(q, rec(rows)), k, rows)
 
 
