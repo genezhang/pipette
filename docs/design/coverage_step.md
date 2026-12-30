@@ -315,7 +315,26 @@ and 11 of its 27 errors are on the same questions as the 19. SQL needs the same 
 - **1 good answer was spoiled** (at most 2): in inventory-17 the model moved the period from the day of shipping to the day of the order, which the note does not ask for.
 - Counted by note (some answers get two, so 65 in all): it led to a condition in 24 of the 48 cases where the reference has one, against 1 without it, and in none of the 17 where the reference covers everything.
 - **All 316 answers would then have 17 real errors in SQL** (264 right), against 21 for Pipette (271 right). So with the note in both, the languages are about level, and the note helps both by about as much.
-- The gain is flattered here too: the marks come from errors on these questions. A test on questions nobody had read is next.
+- The gain is flattered here too: the marks come from errors on these questions. On new questions it was much smaller (next).
+
+**On questions nobody had read: no clear gain** (30 December 2026). Blind sessions of another model wrote 80 questions about the practice company, nearly all around a trap; 77 were kept, those where a checker and two more sessions got the same rows. The marks and the rule were fixed first: real
+errors among the noted answers of both languages had to fall by a third. One run, Qwen4-35B:
+
+| Real errors | First answers | Second look | With the note |
+|---|---|---|---|
+| SQL, 77 answers | 29 | 19 | 16 |
+| Pipette, 77 answers | 29 | 22 | 21 |
+| Both, only the 64 answers that got a note | | 21 | 17 (6 mended, 2 spoiled, p = 0.29) |
+
+- **The second look holds:** 17 answers mended and none spoiled (p < 0.001), on questions harder than the practice ones.
+- **The note mends what it is about, and that was rare here.** Of the 21 errors 4 were a left-out site or kind of product, and 3 of those were mended. The other 3 mended and the 2 spoiled answers changed something the note does not name. On the practice questions all 19 errors were of this kind,
+  because the marks had been picked from them.
+- **It does no measurable harm:** 2 of 43 good answers, as many as the rule allowed. It stays: it costs nothing without `choices`, and a person marks a choice after seeing it go wrong.
+- **Pipette is not ahead of SQL:** with the note it has fewer real errors on 4 questions and more on 9 (p = 0.27).
+- **What the 37 errors left are** (one reading, not blind): a fact about the database that the model did not know or use, 12; a condition of the question left out, 9; showroom sales counted twice, as till sales and as stock moves, 6; the sign of an amount, 4; order, form or rows of zeros, 4; other, 2.
+  Most of the 12 and all of the 6 are facts someone at the company could write down once. That points at the definitions (`catalog_definitions.md`), not at more questions about the query.
+- **Tried on saved answers and not built:** a warning for a column that is never positive (35% of flagged practice answers are wrong, against 25% of all), and one for a `scalar` that does not name the outer row beside others that do (34 right answers flagged for 5 wrong).
+- One Pipette answer was lost because our catalog file lacked a column that the page of definitions names (`create_date`).
 
 **C1b: passed, by one answer.** The 292 closed questions, SQL, two runs, the same first answers as C1:
 
