@@ -51,5 +51,7 @@ RULE: passes
 - **Both marks give the same figures** because on this set no silent error is only a label. A separate check agrees: with all text cells left out, none of the 87 becomes right.
 - **Beside the rule:** after the plain question instead of the list, ratio 0.46 as well (97 wrong, 37 without a warning). On the first answers, before any second look, 0.41 (131 wrong, 41 without a warning), with 11.1% of the right answers warned about.
 
-**What it does not show.** SQL only; one model; the time per question doubles. When both attempts make the same mistake there is no warning: 32 of the 34 (16 questions); for the other 2 the second attempt failed. On the practice questions the same count is weaker (ratio 0.74 for all silent errors, 0.59 for wrong content).
+**What it does not show.** SQL only; one model. **Both runs were at temperature 0:** the two attempts differ only through the server's numerical noise (10 of the 292 first queries have the same text). A server that repeats itself exactly
+would never give a warning, and a second attempt that is sampled on purpose is not tested here. The time per question doubles if every answer gets its second look; with looks only where the first answers differ it is 296 s against 244 s for one answer with its look,
+and 8.6% instead of 6.9% are wrong without a warning (counted after the result, ratio 0.54). When both attempts make the same mistake there is no warning: 32 of the 34 (16 questions); for the other 2 the second attempt failed. On the practice questions the same count is weaker (ratio 0.74 for all silent errors, 0.59 for wrong content).
 Why it passes here and missed in December is not tested: other questions, other data, and other steps before the comparison.
