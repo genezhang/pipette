@@ -5,53 +5,54 @@
 
 ## 1. Why now
 
-Ask the same model the same question twice, separately. If the two answers differ, at least one is usually wrong, and the person should know. In December
-this missed its mark narrowly. On 30 December the same mark was set for the answers Pipette gets now, with definitions, checks and
+Ask the same model the same question twice, separately. If the two answers differ, at least one is usually wrong, and the person should know. The mark for
+this, set in December: among the answers that get no warning, the share of silently wrong ones is at most 0.60 of the share among all answers (below: the *ratio*), and
+at most 15% of the right answers get a warning. In December it missed narrowly.
+
+On 30 December the same mark was set for the answers Pipette gets now, with definitions, checks and
 the second look. It was committed before the count, which used saved answers to the 292 questions nobody working on Pipette has read (Qwen4-35B, thinking on, SQL,
-two runs). It passed:
+two runs at temperature 0). It passed: ratio 0.46, and 7% of the right answers with a warning.
 
 | 581 answers | Answers | Silently wrong |
 |---|---|---|
 | All | 581 | 87 (15.0%) |
-| The two differ | 88 | 53 (60%) |
-| The two agree, or the other attempt failed | 493 | 34 (6.9%) |
+| The two differ: a warning | 88 | 53 (60%) |
+| The two agree, or the other attempt failed: no warning | 493 | 34 (6.9%) |
 
-The silent share among answers without a warning is 0.46 of the share among all (0.60 was needed), and 7% of the right answers get a
-warning (15% allowed). In each of the 44 questions with a warning at least one answer was wrong, and in 35 of them the other was right.
+In each of the 44 questions with a warning at least one answer was wrong, and in 35 of them the other was right.
 
 **What this does not show:**
 
-- **Those runs used temperature 0.** The two attempts differed because the server's arithmetic is not exactly repeatable when it
-  serves two requests at once. It was enough: only 10 of the 292 first queries had the same text both times. A server that repeats itself
+- **Temperature 0.** The two attempts differed because the server's arithmetic is not exactly repeatable when it
+  serves two requests at once. It was enough: only 9 of the 292 first queries were the same both times. A server that repeats itself
   exactly would give the same answer twice, and there would never be a warning. So a tool has to ask for variation (§3), and that is not what was
   tested. December's test did sample (temperature 0.6), on other questions and without the second look, and gave 0.65 for Pipette and 0.70 for SQL.
 - One model, one database, SQL only.
-- On the 158 practice questions the ratio is 0.74, or 0.59 where a wrong label or order alone does not count as wrong.
+- On the 158 practice questions the ratio is 0.74, or 0.59 *in content*, where an answer with only a wrong label or order counts as right.
 
 ## 2. The second look only where the first answers differ
 
 The count above gives every answer its second look, then compares. That is four long replies a question. Comparing the first
 answers, and looking again only where they differ, keeps most of the gain. Counted afterwards on the same saved runs, so this is a finding and not a test:
 
-| SQL | Silently wrong, no warning | Right answers with a warning | Model time a question |
+| SQL | Silently wrong among answers without a warning | Right answers with a warning | Model time a question |
 |---|---|---|---|
 | **292 unread questions** | | | |
-| One answer and its second look (`--review` today) | 15.0% | | 244 s |
-| Two answers, a second look at both | 6.9% | 7.1% | 488 s |
-| Two answers, a second look only where they differ (24% of questions) | **8.6%** | 6.6% | **296 s** |
+| One answer and its second look (`--review` today; never a warning) | 15.0% | | 253 s |
+| Two answers, a second look at both | 6.9% | 7.1% | 505 s |
+| Two answers, a second look only where they differ (24% of questions) | **8.6%** | 6.6% | **313 s** |
 | **158 practice questions** | | | |
-| One answer and its second look | 19.0% | | 159 s |
-| Two answers, a second look at both | 14.0% | 6.6% | 318 s |
-| Two answers, a second look only where they differ (19%) | 14.6% | 6.3% | 149 s |
+| One answer and its second look | 19.0% | | 160 s |
+| Two answers, a second look at both | 14.0% | 6.6% | 321 s |
+| Two answers, a second look only where they differ (19%) | 14.6% | 6.3% | 151 s |
 
-So in SQL it costs about as much model time as the second look does today, up to a fifth more. With both attempts running at once
-the person waits less. After the looks, 41 of the 292 questions still have a warning, and in 32 of these one of the two answers is right.
+So in SQL it costs about as much model time as the second look does today, up to a quarter more. After the looks, 41 of the 292 questions still have a warning, and in 32 of these one of the two answers is right.
 
 **Pipette programs are different.** On the practice questions this order leaves 20.7% silently wrong without a warning, worse than one answer with
 its second look (18.4%), because both attempts more often make the same mistake at first. A look at both gives 12.3%, for twice the time. So this note proposes SQL first.
 
 **The other language as the second attempt** is not clearly better or worse. On the practice questions, an SQL answer checked by a Pipette answer has ratio 0.57 and one checked
-by SQL 0.74; without labels it is 0.66 against 0.59, with more right answers warned about (14% against 9%). On the 77 newer questions it is 0.69. It also
+by SQL 0.74; in content it is 0.66 against 0.59, with more right answers warned about (14% against 9%). On 77 newer questions it is 0.69. It also
 needs two sets of instructions. Left out for now.
 
 ## 3. What the host does
@@ -59,18 +60,23 @@ needs two sets of instructions. Left out for now.
 Pipette calls no model, so the host asks twice, as it does the second look (README, *Checking the answer against the question*).
 
 1. **Ask twice, separately.** The same instructions and question in two conversations; the second does not see the first. The first attempt
-   uses the host's usual settings, the second is sampled (temperature 0.6, the setting of December's test). Each runs with all checks and mends a refused query as today.
+   uses the host's usual settings, the second is sampled (temperature 0.6, the setting of December's test). Each runs with all checks, mends a refused query, and gets the
+   README's "nothing matched" note where it applies, as today. The runs above used `--observe-nulls --probe-timeout-ms 30000`.
 2. **Compare** the two results with `pipette compare` (§4).
-3. **The same rows:** show the answer. No second look. If they cannot be compared in full (§4), treat them as different here.
-4. **They differ, or one attempt failed:** give each answer that ran its second look, in its own conversation, by the README's rules. Then compare again.
+3. **The same:** show the first attempt's answer. No second look, with one exception: if the program leaves a marked choice unsaid (`choices`), the first answer gets its
+   look, because both attempts can leave out the same condition and only the look's note points at it. `pipette run --review` will name such choices in a field, `review.choices`; today they are only inside the text. The answer after that look is shown, by the README's rules.
+4. **They differ, cannot be compared in full, or one attempt failed:** give each answer that ran its second look, in its own conversation, by the README's rules. If both ran, compare again.
 5. **Tell the person:**
 
 | | |
 |---|---|
-| The same rows, at once or after the looks | the answer. Where a look changed it, the README's words for that |
+| The same, at once or after the looks | the first attempt's answer. If its look changed it, failed or did not finish, the README's words for that |
 | Still different | both answers, neither marked as the right one (§5) |
 | Not comparable in full | both, with "too long to compare in full" |
 | Only one attempt gave an answer | that answer, with "a second attempt gave no answer to compare with" |
+| Neither did | as today when the one attempt fails |
+
+Leaving out the look where the two agree has a price: on the unread questions the look mended 7 answers in such pairs and spoiled 1.
 
 Never "confirmed" or "verified" because two attempts agree. About 1 in 12 answers without a warning was still wrong on the unread questions and 1 in 7
 on the practice questions, mostly the same mistake made twice. Checks, definitions and `choices` are for those.
@@ -84,18 +90,22 @@ pipette compare first.json second.json
 Two outputs of `pipette run` in, one JSON out; also a library function on two `RunOutput`s. It runs no query, so it costs the
 database nothing, and it takes results from programs and from SQL alike.
 
-**The same answer** means the same rows as in the test:
+**The same answer** means the same rows, by the rules of the test (`eval/newq/score.py` and `twice_test.py`, on the branch `eval/new-questions`):
 
 - rows in any order, and columns in any order; column names do not count;
-- numbers equal at the decimals that one of the two shows (11.8 and 11.83), or to one part in a million; whole numbers exactly;
-- an empty cell and 0 the same; a date and its midnight, or a month and its first day, the same; text without regard to case or runs of spaces.
+- numbers equal to within half a unit of the last decimal that one of the two shows (11.8 and 11.83; zeros at the end do not count, so 11.80 is 11.8), at most 0.05, or
+  to one part in a million, also for whole numbers;
+- an empty cell and 0 the same; a date and its midnight, or a month and its first day, the same; `t` and `yes` the same; text without regard to case or runs of spaces.
 
-Lenient on purpose. On the practice answers, comparing values exactly found no more of the wrong SQL answers in content and warned about more right ones (9.3% against 8.7%); for
-Pipette programs it found a few more and warned about 11.9% against 7.6%. A different label does count as a difference, since one of the two may be wrong. The order of rows does not, so a wrong order gets no warning:
-counting it would have doubled the warnings about right SQL answers. The scorer's allowances for the test data (a cent more for sums of money, one renamed place) are not taken over.
+Four things are left out or changed, because outside the test they could hide a difference: `Q1` is not 1, nor `FY24 Q1` the same as `FY25 Q1`; a text with a zero in front (`01234`) is not a number; and
+the one renamed place of the test data is dropped.
 
-**Three verdicts:** `same`, `differ`, and `not_compared`: both outputs are truncated at `--max-rows` with the same `row_count` and the rows they
-hold agree. Hosts should run both with a higher `--max-rows`. One of 292 questions had more than 200 rows. An answer that is not `ok` is an error of the call, and a `fork` or
+Lenient on purpose. On the practice answers, comparing values exactly found no more of the SQL answers wrong in content and warned about more right ones (9.3% against 8.7%); for
+Pipette programs it found 19 instead of 17 and warned about 11.9% against 7.6%. A different label does count as a difference, since one of the two may be wrong. The order of rows does not, so a wrong order gets no warning:
+counting it would have doubled the warnings about right SQL answers.
+
+**Three verdicts:** `same`, `differ` and `not_compared`. The last is for two answers with equal `row_count` of which either is truncated, whether the rows they hold agree or not, since
+unsorted answers may hold different parts of the same result. Different row counts are `differ`. Hosts should give both runs a high `--max-rows`. An answer that is not `ok` is an error of the call, and a `fork` or
 `readings` that differ cannot be compared.
 
 **What differs** is mostly not whole rows. In 29 of the 38 practice pairs that differ (both languages), the two answers have as many rows and agree in at least one column. So the output
@@ -108,17 +118,19 @@ names the columns:
   "differ_columns": [
     { "first": "discount_share", "second": "discount_pct", "rows": 10,
       "examples": [ { "row": ["Northside Books", "14"], "first": "12.4", "second": "11.8" } ] } ],
+  "only_first_columns": [], "only_second_columns": [],
   "text": "..." }
 ```
 
 Columns are paired where they hold the same values, the rest by name and then by position. If the shared columns identify each row in both answers, rows are
-paired by them and up to 5 differing cells are shown a column. Otherwise the output has what `readings` has: how many rows only one answer has, and up
+paired by them and up to 5 differing cells are shown a column. Otherwise, also when every column holds the same values but in other rows, the output has what `readings` has: how many rows only one answer has, and up
 to 5 of each.
 
-**Test of the build:** on every saved pair of answers the Rust comparison gives the verdict of the test's script (`eval/newq/twice_test.py`), but for the allowances above; on the unread questions as counts only.
+**Test of the build:** on every saved pair of answers the Rust comparison gives the verdict of `twice_test.py`, except where one of the four changes above explains it; each such pair is listed for the practice questions. On the
+unread questions only counts are printed.
 
 **One snapshot.** Two runs see the data at two moments, so a table that changes in between can make right answers differ. That gives a needless
-warning and never hides one. A host that minds runs on a copy or repeats the comparison.
+warning, and is very unlikely to hide one. A host that minds runs on a copy or repeats the comparison.
 
 ## 5. What the person sees
 
@@ -132,35 +144,48 @@ warning and never hides one. A host that minds runs on a copy or repeats the com
 > **Did you mean the discount on everything ordered, or only on what was not cancelled?**
 
 - The first part, the counts and the table, comes from `compare` and not from a model.
-- **The last part is a model's.** `text` is a request for it: both queries, what differs, and the task to say in the words of the question what each takes
+- **The last part is a model's.** `text` is a request for it, sent in the first attempt's conversation, which has the question and the schema: both queries, what differs, and the task to say in the words of the question what each takes
   into account that the other does not, and to ask the person which was meant. It says not to choose, and to say so where one simply left out something the question states. How good these
   sentences are is untested. A host without this step shows the two queries.
 - The person picks A, B or neither. A choice about what a word means can become a definition or a `choices` entry, with their consent (`fork_and_save.md` §4.5).
 
-**`readings`** is for a question the model sees as ambiguous: one program with both meanings. This is for a difference it did not see.
-The person gets the same kind of question from both.
+**How this relates to `readings`:** there the model sees that the question is ambiguous and writes both meanings into one program. Here nobody saw it, and it shows only because two attempts
+took it differently. The person gets the same kind of question either way.
 
 ## 6. Cost on a warehouse
 
-The database runs two queries a question instead of one, and up to four where they differ (with today's second look: up to two).
+Apart from the checks' own queries and refused queries that are mended, the database runs two queries a question instead of one, and up to four where the answers differ (with today's second look: up to two).
 
-- If the two attempts are the same query apart from spaces and comments, the second need not run. That is rare: 10 of 292.
-- With the time budget of `fork_and_save.md` §4.2, when it is built: the first attempt comes first, the second gets half of what remains, and one that does not finish
+- If the two attempts are the same query apart from spaces and comments, the second need not run. That is rare: 9 of 292.
+- With the time budget of `fork_and_save.md` §4.2, when it is built: the attempts then run one after the other, and the second gets half of what remains, and one that does not finish
   counts as "a second attempt gave no answer".
 - **A sample is not used.** Two attempts can differ in any way, and most queries here fall outside the forms for which a sample can be trusted (§4.3 there).
 - For an expensive database a host can ask the person first, or ask twice only where the answer matters.
 
 ## 7. How we will know it works
 
-**W1, before the README recommends it.** Does it hold when the second attempt is sampled? SQL, Qwen4-35B, the 158 practice questions, whose first answers and
-looks are saved twice at temperature 0. New: one attempt at temperature 0.6, and the second look for it where it differs. Compared with each saved run, by the steps of §3, each answer counted once as the one shown.
+**W1, before the README recommends it.** Does the warning work when the second attempt is sampled? SQL, Qwen4-35B, the 158 practice questions and the 77 newer ones.
 
-- **Mark, in content** (a wrong label or order alone counts as right): the silent share among answers without a warning is at most 0.70 of the share among all answers shown, and at most 15% of the right
-  answers get a warning. The two saved runs give 0.64 and 8.3% with these steps. This asks whether sampling keeps what the noise gave; the unread questions remain the evidence that the warning is worth having.
-- **Beside it:** all silent errors; the 77 newer questions with a sampled second attempt against their one saved run; how often the text is the same.
-- About 3 hours on the local server.
+- **First attempts:** the saved answers at temperature 0 with their saved looks, two runs of the 158 and one of the 77: 393 answers.
+- **New:** one attempt at temperature 0.6 for each of the 235 questions, with checks, and its look where it differs from a saved first attempt. It serves as the check for every saved run of its question.
+- **Counted:** only the first attempt's answer, since that is the one shown, after the steps of §3 (without the exception for `choices`, as the saved looks had no such note), over all 393 together. Wrong means wrong in content. `twice_test.py` decides
+  whether two answers differ. If the second attempt fails there is no warning; such cases are also reported apart.
 
-If it misses the mark, `compare` stays as a tool, and the README says what was found and recommends nothing.
+Today, with one answer and its look, 46 of these 393 are silently wrong in content (11.7%). Among the answers without a warning the share must fall by a quarter, which is the least that seems worth a second query:
+
+| Word | Share silently wrong among answers without a warning | Right answers with a warning |
+|---|---|---|
+| **works** | at most 8.8% | at most 15% |
+| **undecided:** a second sampled attempt at every question, then the mean of both | more than 8.8%, less than 11.7% | at most 15% |
+| **does not work** | 11.7% or more | or more than 15% |
+
+If the mean is still in the middle row, it counts as "does not work". The comparison is with today and not with the ratio of §1, because the first answers shown without a look are a little worse than today's, and a ratio to them
+could pass while the result got worse. The two saved practice runs, each checked by the other, would give 5.7% where today's is 8.5%: enough, but on 16 wrong answers, so chance matters and the middle row is needed.
+
+Reported beside it: all silent errors (the two saved practice runs: ratio 0.76); each set alone; how many questions needed looks, which sampling may raise from the 19% to 24% above, and the model time; how often the queries are the same. About 3 hours on
+the local server.
+
+If it does not work, `compare` stays as a tool, and the README says what was found and recommends nothing.
 
 **Later, each with its own mark:**
 
