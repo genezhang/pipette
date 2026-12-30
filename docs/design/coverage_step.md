@@ -317,22 +317,22 @@ and 11 of its 27 errors are on the same questions as the 19. SQL needs the same 
 - **All 316 answers would then have 17 real errors in SQL** (264 right), against 21 for Pipette (271 right). So with the note in both, the languages are about level, and the note helps both by about as much.
 - The gain is flattered here too: the marks come from errors on these questions. On new questions it was much smaller (next).
 
-**On questions nobody had read: no clear gain** (30 December 2026). Blind sessions of another model wrote 80 questions about the practice company, nearly all around a trap; 77 were kept, those where a checker and two more sessions got the same rows. The marks and the rule were fixed first: real
-errors among the noted answers of both languages had to fall by a third. One run, Qwen4-35B:
+**On questions nobody had read: no clear gain** (30 December 2026). Blind sessions of another model wrote 80 questions about the practice company; 77 were kept, those where a checker and two more sessions got the same rows. For 72 of them the checker named a likely mistake that changes the answer. The rule was fixed before the model answered any of them and before anyone on
+the project had read one; the marks before they were written, but for columns that pick out one product or site, which a code review added to them afterwards. The rule: real errors among the noted answers of both languages had to fall by a third. One run, Qwen4-35B:
 
 | Real errors | First answers | Second look | With the note |
 |---|---|---|---|
 | SQL, 77 answers | 29 | 19 | 16 |
 | Pipette, 77 answers | 29 | 22 | 21 |
-| Both, only the 64 answers that got a note | | 21 | 17 (6 mended, 2 spoiled, p = 0.29) |
+| Both, only the 64 answers that got a note | | 21 | 17 (6 mended, 2 not mended that were without it, p = 0.29) |
 
 - **The second look holds:** 17 answers mended and none spoiled (p < 0.001), on questions harder than the practice ones.
-- **The note mends what it is about, and that was rare here.** Of the 21 errors 4 were a left-out site or kind of product, and 3 of those were mended. The other 3 mended and the 2 spoiled answers changed something the note does not name. On the practice questions all 19 errors were of this kind,
-  because the marks had been picked from them.
-- **It does no measurable harm:** 2 of 43 good answers, as many as the rule allowed. It stays: it costs nothing without `choices`, and a person marks a choice after seeing it go wrong.
+- **The note works on what it is about, and that was rare here.** Of the 21 errors, 6 left out a site or a kind of product. The note got the condition added in 5; 3 of those became right, and 2 were wrong for another reason too. The other 3 mended answers changed something the note does not name. On the practice
+  questions nearly every error was of this kind, because the marks had been picked from them. One more goods error got no note, because the program never read the product table.
+- **It does no measurable harm:** 2 answers that the look without the note had mended stayed as wrong as they were at first (2 of 43, as many as the rule allowed). No answer that was right at first was lost. It stays: it costs nothing without `choices`, and a person marks a choice after seeing it go wrong.
 - **Pipette is not ahead of SQL:** with the note it has fewer real errors on 4 questions and more on 9 (p = 0.27).
-- **What the 37 errors left are** (one reading, not blind): a fact about the database that the model did not know or use, 12; a condition of the question left out, 9; showroom sales counted twice, as till sales and as stock moves, 6; the sign of an amount, 4; order, form or rows of zeros, 4; other, 2.
-  Most of the 12 and all of the 6 are facts someone at the company could write down once. That points at the definitions (`catalog_definitions.md`), not at more questions about the query.
+- **What the 37 errors left are** (read once, not blind, and checked by a reviewer): a fact about the database that the model did not know or use, 12; a condition of the question left out, 9; showroom sales counted twice, as till sales and as stock moves, 6; the sign of an amount, 4; order, form or rows of zeros, 4; other, 2.
+  Many of these facts were on the page the model had, but in passing: a column description says that `qty_delivered` is less returns, a table description that transfers include showroom sales. Whether stating them as rules in the definitions (`catalog_definitions.md`) helps is untested.
 - **Tried on saved answers and not built:** a warning for a column that is never positive (35% of flagged practice answers are wrong, against 25% of all), and one for a `scalar` that does not name the outer row beside others that do (34 right answers flagged for 5 wrong).
 - One Pipette answer was lost because our catalog file lacked a column that the page of definitions names (`create_date`).
 
