@@ -183,6 +183,10 @@ from 226 to 252, both counted after Pipette's own checks. About a third of those
 39 for Pipette and 25 for SQL with the same text (p = 0.03, counted afterwards), so on these practice questions Pipette leaves more real errors than SQL. A run
 with the newest version left 37, and 1 failed answer instead of 4, which may be chance; half of these 38 leave out one condition of the question, most often a location. It takes about 2 minutes and 2,800 tokens an answer.
 
+**If the program leaves a choice unsaid** that the catalog marks (`choices`, below), the text for a Pipette program says what the answer covers: "place: both the distribution
+center and the showroom". On the 77 practice answers that get this note, real errors (wrong in content or failed) fell from 19 to 2, and no good answer was spoiled. The two choices were
+marked after reading the errors on these same questions, so elsewhere it will help less.
+
 **Not tested yet:** other models, short questions, and agents. An agent that calls
 Pipette as a tool should not be given this text as it is: it asks for a reply that ends in NO CHANGE or in a query,
 and the agent might show just that to the person. Details: `docs/design/coverage_step.md`.
@@ -505,6 +509,29 @@ advice names the default. A catalog has no default until someone writes one, and
 
 `describe` prints them for either language, under "How answers are written, unless the question says otherwise". They are for the model:
 nothing checks that an answer follows them. Leave ties to `ties`, and say what a word means in a definition.
+
+**A choice many questions make** (`docs/design/coverage_step.md`). Is the question about both shops or one of them, about all products
+or only the goods? A program that leaves this out runs, and its answer covers all of them. `choices` in the catalog file lists such choices, and
+`run --review` then tells the model what the answer covers:
+
+```json
+"choices": [
+  {"name": "kind of product", "covers": "both goods and services",
+   "reads": ["sale_order_line", "purchase_order_line"], "and_reads": ["product_product"],
+   "stated_by": ["product_template.type"],
+   "narrowed_by": ["product_template.name", "product_category.name"]}
+]
+```
+
+- **When it applies:** the program reads one of the tables in `reads`, also by a path, and one of those in `and_reads` if there are any.
+- **`stated_by`** (`table.column` or `table.*`): the choice is stated when the program writes such a column anywhere, as a condition or as something it shows, or returns it. The keys of
+  a join say nothing: those behind a path, an equality of two columns, and `x in (... | keep y)`.
+- **`narrowed_by`:** such a column counts only where it is compared with a value (`product.template.name = 'Lamp'`, also renamed or inside `lower(...)`, `cast(...)` or `->>`). A
+  program about one product by its name covers only that product; one that only shows the name still covers both kinds.
+- If the choice is unsaid, `review.text` says `kind of product: both goods and services`, and that nothing is missing if the question is about all of them. Nothing is refused, no answer
+  changes by itself, and the person need not see it: many right answers get the note.
+- A table or column that is not in the catalog is an error. `catalog --merge` keeps the list. For now the note is for Pipette programs, not for SQL text.
+- Mark only choices where both readings are common. For rows nearly every question leaves out, such as drafts, write a definition.
 
 **A date moved by whole days, months or years is a date** (`d + 30d`, `date '2025-01-01' + 1mo - 1d`,
 `d + n * 1d` with a whole `n`), where PostgreSQL makes a timestamp of it. So it shows as `2025-03-02` and not

@@ -327,9 +327,9 @@ and 11 of its 27 errors are on the same questions as the 19. SQL needs the same 
 - For Pipette programs only the plain text has been tested, and only on practice questions. `--review` sends it since 27 December 2026.
 - **Short questions and dialogs** come with `dialog.md`. The prompt goes through "the question", so conditions carried over from an earlier step need other words. That pilot is too small to settle it.
 
-**Proposed: building the note** (not agreed yet)
+**The note in Pipette** (agreed on 29 December 2026; built for Pipette programs)
 
-A new list in the catalog, written by a person:
+A list in the catalog, written by a person:
 
 ```json
 "choices": [
@@ -352,10 +352,13 @@ A new list in the catalog, written by a person:
 - **Why two lists of tables:** `product_product` alone would add 33 notes, nearly all on stock programs, some false and none tested. The four line tables alone would mark accounting programs that have no product in them.
 - **Why not `must_state`** (`column_facts.md` §2.3)? That rule refuses or applies a default, and it asks for one column. Here several columns can name the place, and a refusal would stop many right answers. The two can live side by side:
   `must_state` for rows nearly every question leaves out, such as drafts, and `choices` where both readings are common.
-- **Before it is merged,** all 316 programs of the practice run go through it, not only the 77. Differences expected now: the 4 false notes go (time-18 and time-21, both runs), and both runs of inventory-17, which have a note on the place, get one on the kind of product too. Any other
-  difference is a fault, or is explained here.
+- **What the program returns counts as shown,** also when it is not written: `stock_picking | filter state = 'done'` returns `picking_type_id`.
+- **`x in (... | keep y)` is a join** too, so neither `x` nor `y` states anything.
+- **A table or column the catalog does not have is an error,** because a misspelt one would make the note wrong without a word.
+- **Checked on all 316 programs of the practice run** (315 that worked). The build gives the notes of the test but for six, all expected: the 4 false notes are gone (time-18 and time-21, both runs), and both runs of inventory-17,
+  which have a note on the place, get one on the kind of product too.
 
-| Decision | Pick |
+| Decision, all agreed as picked | Pick |
 |---|---|
 | 1. Build it for Pipette programs now, and for SQL only after the same test on SQL's saved answers? | yes |
 | 2. A list of its own, `choices`, and not a mild form of `must_state`? | yes |

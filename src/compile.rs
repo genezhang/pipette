@@ -149,6 +149,10 @@ pub struct Output {
     /// branch. Absent when a diagnostic is an error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fork: Option<ForkOutput>,
+    /// Of the catalog's `choices`, those the program leaves unsaid: their name
+    /// and what its answer covers. Not for a fork.
+    #[serde(skip)]
+    pub unsaid: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -366,6 +370,7 @@ fn compile_parsed(src: &str, cat: &Catalog, opts: &Options) -> Output {
                 probes: Vec::new(),
                 diagnostics: vec![d],
                 fork: None,
+                unsaid: Vec::new(),
             }
         }
     };
@@ -466,6 +471,7 @@ fn compile_fork(program: &Program, f: &Fork, src: &str, cat: &Catalog, opts: &Op
             .to_string(),
             branches,
         }),
+        unsaid: Vec::new(),
     }
 }
 
@@ -643,6 +649,7 @@ fn compile_program(
         json_exact: false,
         agg_cond: false,
         filter_rejects: BTreeSet::new(),
+        said: Said::of(program, cat),
     };
     for l in &program.lets {
         let name = &l.name.name;
@@ -709,6 +716,7 @@ fn compile_program(
     };
     let body = rel.block.render(&proj(&rel.cols, &names), "\n");
     let failed = cx.diags.iter().any(|d| d.severity == Severity::Error);
+    let unsaid = cx.unsaid(&rel);
     let columns: Vec<OutColumn> = rel
         .cols
         .iter()
@@ -753,6 +761,7 @@ fn compile_program(
         probes: if failed { Vec::new() } else { probes },
         diagnostics: cx.diags,
         fork: None,
+        unsaid,
     }
 }
 
@@ -1856,8 +1865,188 @@ enum RelPath {
     Bad(Diagnostic),
 }
 
+/// What a program says of the catalog's `choices`: the tables it reads and the
+/// table columns it writes. Only what the program writes counts, not the keys
+/// of the join behind a path. Nothing is kept for a catalog without choices.
+#[derive(Default)]
+struct Said {
+    on: bool,
+    /// Written, but saying nothing: the sides of an equality of two columns or
+    /// of `x in (... | keep y)`, which are the keys of a join, and the columns
+    /// `distinct` reads.
+    keys: HashSet<Span>,
+    /// Compared with a value.
+    values: HashSet<Span>,
+    tables: BTreeSet<String>,
+    /// The table column each column holds, also renamed or read as text.
+    held: HashMap<u32, (String, String)>,
+    /// The table column each path was found to be.
+    found: HashMap<Span, (String, String)>,
+    written: BTreeSet<(String, String)>,
+    compared: BTreeSet<(String, String)>,
+}
+
+impl Said {
+    fn of(program: &Program, cat: &Catalog) -> Said {
+        let mut s = Said {
+            on: !cat.choices.is_empty(),
+            ..Said::default()
+        };
+        if s.on {
+            // The walk is over a program it may change; this one does not.
+            let mut p = program.clone();
+            walk_program_mut(&mut p, &mut |st| s.stage(st));
+        }
+        s
+    }
+
+    fn stage(&mut self, st: &Stage) {
+        let exprs: Vec<&Expr> = match &st.kind {
+            StageKind::Filter(e) => vec![e],
+            StageKind::Derive(items) => items.iter().map(|(_, e)| e).collect(),
+            StageKind::Keep { items, .. } => {
+                items.iter().filter_map(|it| it.expr.as_ref()).collect()
+            }
+            StageKind::Group { keys, aggs } => {
+                let keys = keys.iter().map(|k| &k.expr);
+                keys.chain(aggs.iter().map(|(_, e)| e)).collect()
+            }
+            StageKind::Join(j) => j.on.iter().collect(),
+            StageKind::Sort(keys) => keys.iter().map(|k| &k.expr).collect(),
+            StageKind::Take(t) => t.by.iter().map(|k| &k.expr).collect(),
+            StageKind::Distinct => {
+                self.keys.insert(st.span);
+                vec![]
+            }
+            StageKind::Expect(_) => vec![],
+        };
+        exprs.into_iter().for_each(|e| self.expr(e));
+    }
+
+    /// `e` and what is inside it; the stages of its sub-pipelines are walked
+    /// on their own.
+    fn expr(&mut self, e: &Expr) {
+        let path = |x: &Expr| matches!(x.kind, ExprKind::Path(_)).then_some(x.span);
+        let mut value = |x: &Expr, with: &[&Expr]| {
+            if let Some(p) = held_path(x) {
+                if with
+                    .iter()
+                    .all(|v| is_const(v) && !matches!(v.kind, ExprKind::Null))
+                {
+                    self.values.insert(p.span);
+                }
+            }
+        };
+        match &e.kind {
+            ExprKind::Binary(op, a, b) if compares(*op) => {
+                value(a, &[b]);
+                value(b, &[a]);
+                if let (BinOp::Eq | BinOp::Same, Some(a), Some(b)) = (op, path(a), path(b)) {
+                    self.keys.extend([a, b]);
+                }
+            }
+            ExprKind::InList { expr, list, .. } => value(expr, &list.iter().collect::<Vec<_>>()),
+            ExprKind::Call { name, args } => match (name.name.as_str(), args.as_slice()) {
+                ("like" | "not_like" | "ilike" | "not_ilike", [x, v, ..]) => value(x, &[v]),
+                ("in" | "not in", [x, sub]) => {
+                    if let ExprKind::Scalar(p) = &sub.kind {
+                        self.keys.extend(path(x));
+                        if let Some(StageKind::Keep { items, .. }) =
+                            p.stages.last().map(|s| &s.kind)
+                        {
+                            self.keys.extend(items.iter().map(|it| it.span));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        sub_exprs(e).into_iter().for_each(|x| self.expr(x));
+    }
+
+    fn reads(&mut self, table: &str) {
+        if self.on {
+            self.tables.insert(table.to_string());
+        }
+    }
+
+    fn stored(&mut self, id: u32, table: &str, column: &str) {
+        if self.on {
+            self.held
+                .insert(id, (table.to_string(), column.to_string()));
+        }
+    }
+
+    fn copied(&mut self, from: u32, to: u32) {
+        if let Some(c) = self.held.get(&from).cloned() {
+            self.held.insert(to, c);
+        }
+    }
+
+    /// The program writes column `id` at `span`.
+    fn column(&mut self, id: u32, span: Span) {
+        if let Some(c) = self.held.get(&id).cloned() {
+            self.wrote(c, span);
+        }
+    }
+
+    /// The program writes a path at `span`, with this value.
+    fn value(&mut self, c: &CExpr, span: Span) {
+        if !self.on {
+            return;
+        }
+        let json = c.json_raw.as_ref().and_then(|r| r.json_at.as_ref());
+        let json = c.json_at.as_ref().or(json);
+        let at = c.base.clone();
+        if let Some(at) = at.or_else(|| json.map(|j| (j.table.clone(), j.column.clone()))) {
+            self.wrote(at, span);
+        }
+    }
+
+    fn wrote(&mut self, column: (String, String), span: Span) {
+        if self.values.contains(&span) {
+            self.compared.insert(column.clone());
+        }
+        if !self.keys.contains(&span) {
+            self.written.insert(column.clone());
+        }
+        self.found.insert(span, column);
+    }
+
+    /// Column `id` was made of `e`: it holds a table column's value where `e`
+    /// only renames it or reads it as text.
+    fn made(&mut self, id: u32, e: &Expr) {
+        if let Some(c) = held_path(e).and_then(|p| self.found.get(&p.span)) {
+            self.held.insert(id, c.clone());
+        }
+    }
+}
+
+fn compares(op: BinOp) -> bool {
+    use BinOp::*;
+    matches!(op, Eq | Ne | Lt | Le | Gt | Ge | Same)
+}
+
+/// The path whose value `e` is, but for its case, its type as written or a
+/// json key: `lower(name)`, `cast(name as text)`, `name ->> 'en_US'`, `name ?? ''`.
+fn held_path(e: &Expr) -> Option<&Expr> {
+    match &e.kind {
+        ExprKind::Path(_) => Some(e),
+        ExprKind::Binary(BinOp::Default, a, _) => held_path(a),
+        ExprKind::Call { name, args } => match name.name.as_str() {
+            "lower" | "upper" | "trim" | "coalesce" | "->" | "->>" => held_path(args.first()?),
+            n if n.starts_with("cast") => held_path(args.first()?),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 struct Cx<'a> {
     cat: &'a Catalog,
+    /// See [`Said`].
+    said: Said,
     /// The program's text, for a fix that repeats part of it.
     src: &'a str,
     opts: Options,
@@ -4835,11 +5024,13 @@ impl<'a> Cx<'a> {
             };
         };
         let t = t.clone();
+        self.said.reads(&t.name);
         let alias = self.alias(qual);
         let from = t.from_sql(&alias);
         let mut cols = Vec::new();
         for c in &t.columns {
             let id = self.col_id();
+            self.said.stored(id, &t.name, &c.name);
             cols.push(Col {
                 id,
                 qual: Some(qual.to_string()),
@@ -4918,6 +5109,7 @@ impl<'a> Cx<'a> {
             let id = self.col_id();
             map.insert(c.id, id);
             self.copies.push((c.id, id));
+            self.said.copied(c.id, id);
             if let Some(s) = self.day_spans.get(&c.id).copied() {
                 self.day_spans.insert(id, s);
             }
@@ -7493,6 +7685,7 @@ impl<'a> Cx<'a> {
                     if c.span != DaySpan::None {
                         self.day_spans.insert(id, c.span);
                     }
+                    self.said.made(id, e);
                     if let Some(ops) = self.int_divs.get(&e.span).cloned() {
                         self.int_div_cols.insert(id, ops);
                     }
@@ -7721,6 +7914,9 @@ impl<'a> Cx<'a> {
                             }
                             c.name = a.name.clone();
                             c.qual = None;
+                        }
+                        if !*except {
+                            self.said.column(c.id, it.span);
                         }
                         picked.push(c);
                     }
@@ -8713,6 +8909,7 @@ impl<'a> Cx<'a> {
             let id = self.col_id();
             bare_ids.extend(bare.map(|old| (old, id)));
             self.note_made(id, &k.expr, made);
+            self.said.made(id, &k.expr);
             if c.span != DaySpan::None {
                 self.day_spans.insert(id, c.span);
             }
@@ -10965,6 +11162,33 @@ impl<'a> Cx<'a> {
         self.column_of(rel, c).is_some_and(|x| x.single)
     }
 
+    /// The catalog's choices that apply to the program and that it leaves
+    /// unsaid, given what it returns: names, and what the answer covers.
+    fn unsaid(&self, rel: &Rel) -> Vec<(String, String)> {
+        let said = &self.said;
+        let shown: Vec<_> = rel
+            .cols
+            .iter()
+            .filter_map(|c| said.held.get(&c.id))
+            .collect();
+        self.cat
+            .choices
+            .iter()
+            .filter(|c| {
+                let read = |ts: &[String]| ts.iter().any(|t| said.tables.contains(t));
+                read(&c.reads)
+                    && (c.and_reads.is_empty() || read(&c.and_reads))
+                    && !said
+                        .written
+                        .iter()
+                        .chain(shown.iter().copied())
+                        .any(|x| c.states(x))
+                    && !said.compared.iter().any(|x| c.narrows(x))
+            })
+            .map(|c| (c.name.clone(), c.covers.clone()))
+            .collect()
+    }
+
     /// What a value of unknown origin is: none of what [`KeyFlags`] says is safe.
     fn unknown_flags(&self) -> KeyFlags {
         KeyFlags {
@@ -11174,6 +11398,9 @@ impl<'a> Cx<'a> {
         // under the same span: the outermost expression, compiled last, is the
         // one recorded.
         self.span_types.insert(e.span, c.ty);
+        if matches!(e.kind, ExprKind::Path(_)) {
+            self.said.value(&c, e.span);
+        }
         if (c.ty == Type::Unknown && !c.is_null_lit)
             || self.column_of(rel, &c).is_some_and(|x| !x.deterministic)
         {
@@ -11314,6 +11541,7 @@ impl<'a> Cx<'a> {
             ExprKind::Path(path) => match self.lookup(rel, path) {
                 Found::Col(c, outer) => {
                     self.reads.push(c.id);
+                    self.said.column(c.id, e.span);
                     if let Some(a) = self.col_atoms.get(&c.id) {
                         let a = a.clone();
                         self.atoms.extend(a);
@@ -12431,6 +12659,7 @@ impl<'a> Cx<'a> {
             return None;
         };
         let span = path_span(path);
+        hops.iter().for_each(|h| self.said.reads(&h.to));
         if let Some(k) = hops.iter().position(|h| !h.to_one) {
             let many = &hops[k];
             let mut fixes = vec![
@@ -14671,6 +14900,7 @@ impl<'a> Cx<'a> {
             self.agg_host = saved_host;
             if over.is_none() {
                 if let Some(c) = &column {
+                    self.said.column(c.id, e.span);
                     let base = c.origin.as_ref().and_then(|(ent, name)| {
                         Some((sub.ents.get(*ent)?.table.clone(), name.clone()))
                     });

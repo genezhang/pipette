@@ -1,0 +1,189 @@
+//! The catalog's `choices`: what a program leaves unsaid, for the text of
+//! `run --review` (`docs/design/coverage_step.md`).
+
+use pipette::{compile, review_text, run, Catalog, Database, Options, QueryResult, RunOptions};
+
+const CATALOG: &str = r#"{
+  "choices": [
+    {"name": "place", "covers": "both the warehouse and the showroom", "reads": ["move", "picking"],
+     "stated_by": ["site.*", "location.id", "location.path", "move.location_id", "picking.site_id"]},
+    {"name": "kind", "covers": "both goods and services", "reads": ["line"], "and_reads": ["product"],
+     "stated_by": ["template.kind"], "narrowed_by": ["template.name", "category.name"]}],
+  "tables": [
+    {"name": "site", "columns": [{"name": "id", "type": "int"}, {"name": "code", "type": "text"}], "primary_key": ["id"]},
+    {"name": "location", "columns": [{"name": "id", "type": "int"}, {"name": "path", "type": "text"}, {"name": "usage", "type": "text"}], "primary_key": ["id"]},
+    {"name": "picking", "columns": [{"name": "id", "type": "int"}, {"name": "site_id", "type": "int"}, {"name": "state", "type": "text"}], "primary_key": ["id"],
+     "foreign_keys": [{"columns": ["site_id"], "references": "site", "ref_columns": ["id"]}]},
+    {"name": "move", "columns": [{"name": "id", "type": "int"}, {"name": "product_id", "type": "int"}, {"name": "location_id", "type": "int"}, {"name": "qty", "type": "int"}], "primary_key": ["id"],
+     "foreign_keys": [{"columns": ["location_id"], "references": "location", "ref_columns": ["id"]}, {"columns": ["product_id"], "references": "product", "ref_columns": ["id"]}]},
+    {"name": "category", "columns": [{"name": "id", "type": "int"}, {"name": "name", "type": "text"}], "primary_key": ["id"]},
+    {"name": "template", "columns": [{"name": "id", "type": "int"}, {"name": "name", "type": "json"}, {"name": "kind", "type": "text"}, {"name": "category_id", "type": "int"}], "primary_key": ["id"],
+     "foreign_keys": [{"columns": ["category_id"], "references": "category", "ref_columns": ["id"]}]},
+    {"name": "product", "columns": [{"name": "id", "type": "int"}, {"name": "template_id", "type": "int"}], "primary_key": ["id"],
+     "foreign_keys": [{"columns": ["template_id"], "references": "template", "ref_columns": ["id"]}]},
+    {"name": "line", "columns": [{"name": "id", "type": "int"}, {"name": "product_id", "type": "int"}, {"name": "amount", "type": "int"}], "primary_key": ["id"],
+     "foreign_keys": [{"columns": ["product_id"], "references": "product", "ref_columns": ["id"]}]}
+  ]}"#;
+
+fn catalog() -> Catalog {
+    Catalog::from_json(CATALOG).expect("catalog")
+}
+
+fn unsaid(src: &str) -> Vec<String> {
+    let out = compile(src, &catalog(), &Options::default());
+    assert!(out.is_ok(), "{src}\n{:?}", out.diagnostics);
+    out.unsaid.into_iter().map(|(name, _)| name).collect()
+}
+
+fn check(want: &[&str], programs: &[&str]) {
+    for p in programs {
+        assert_eq!(unsaid(p), want, "{p}");
+    }
+}
+
+#[test]
+fn a_place_left_unsaid() {
+    check(
+        &["place"],
+        &[
+            "picking | filter state = 'done' | group : n = count()",
+            // A path's join has keys the program did not write.
+            "move | filter location.usage = 'internal' | group : n = sum(qty)",
+            // Keys the program did write say no more.
+            "move | join location as l on l.id = location_id | filter l.usage = 'internal' | group : n = sum(qty)",
+            "move | filter location_id in (location | filter usage = 'internal' | keep id) | group : n = sum(qty)",
+            // Read by a path only.
+            "location | filter usage = 'internal' | derive n = sum(move.qty) ?? 0 | keep usage, n",
+        ],
+    );
+}
+
+#[test]
+fn a_place_stated() {
+    check(
+        &[],
+        &[
+            "picking | filter site.code = 'SPK' | group : n = count()",
+            "picking | group site.code : n = count()",
+            "picking | filter site_id = 3 | group : n = count()",
+            "picking | group site_id : n = count()",
+            "move | filter location.path like 'SPK/%' | group : n = sum(qty)",
+            "move | filter location_id in (4, 5) | group : n = sum(qty)",
+            "move | filter location_id in (location | filter path like 'SPK/%' | keep id) | group : n = sum(qty)",
+            "let p = picking | derive place = site.code | keep id, place\np | group place : n = count()",
+            "picking | derive a = case when site.code = 'SPK' then 1 else 0 end | group : n = sum(a)",
+            "site | derive n = count(picking) | keep code, n",
+            // Returned, though not written.
+            "picking | filter state = 'done'",
+            // Nothing of the kind is read.
+            "line | group : n = sum(amount)",
+        ],
+    );
+}
+
+#[test]
+fn a_kind_of_product() {
+    check(
+        &["kind"],
+        &[
+            "line | group p = product.template.name ->> 'en' : n = sum(amount)",
+            // Compared, but not with a value of the name.
+            "line | group p = product.template.name ->> 'en' : n = sum(amount) | derive rk = row_number() over (order n desc, p) | filter rk <= 3 | keep p, n",
+            "line | filter product.template.name is not null | group : n = sum(amount)",
+            "line | filter product.template.category.id = 7 | group : n = sum(amount)",
+        ],
+    );
+    check(
+        &[],
+        &[
+            "line | filter product.template.kind = 'goods' | group : n = sum(amount)",
+            "line | group product.template.kind : n = sum(amount)",
+            "line | filter product.template.name ->> 'en' = 'Lamp' | group : n = sum(amount)",
+            "line | filter lower(product.template.name ->> 'en') like '%lamp%' | group : n = sum(amount)",
+            "line | derive p = product.template.name ->> 'en' | filter p in ('Lamp', 'Desk') | group : n = sum(amount)",
+            "let s = line | derive p = product.template.name ->> 'en' | group p : n = sum(amount)\ns | filter p = 'Lamp'",
+            "line | filter product.template.category.name = 'Lamps' | group : n = sum(amount)",
+            // No product is read: the lines are of no kind the program could name.
+            "line | group : n = sum(amount)",
+        ],
+    );
+}
+
+struct One;
+
+impl Database for One {
+    fn query(&mut self, sql: &str) -> Result<QueryResult, String> {
+        if sql.contains(" AS k") {
+            return Ok(QueryResult {
+                columns: vec!["k".to_string(), "n".to_string()],
+                rows: vec![vec![Some("0".to_string()), Some("1".to_string())]],
+            });
+        }
+        Ok(QueryResult {
+            columns: vec!["n".to_string()],
+            rows: vec![vec![Some("{{NOTE}}".to_string())]],
+        })
+    }
+}
+
+/// The wording is the one that was tested.
+#[test]
+fn the_note_is_in_the_review_and_nowhere_else() {
+    let opts = RunOptions::default();
+    let text = |src: &str| {
+        let out = run(&mut One, src, &catalog(), &opts);
+        assert_eq!(out.status, "ok", "{out:?}");
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(!json.contains("showroom"), "{json}");
+        review_text(&out, false, 8).unwrap()
+    };
+    let noted = text("picking | group : n = count()");
+    assert_eq!(
+        noted,
+        "Your program runs. Before its answer is used, check it again.\n\
+         \n\
+         It returned 1 row. The rows:\n\
+         \n\
+         n\n\
+         {{NOTE}}\n\
+         \n\
+         The program does not say which of these it is about, so its answer covers all of them:\n\
+         \n\
+         - place: both the warehouse and the showroom\n\
+         \n\
+         If the question is about only some of them, the program needs that condition. If it is about all of them, nothing is missing here.\n\
+         \n\
+         Read the question and your program once more. Is the program right?\n\
+         \n\
+         If it is, end with the single line NO CHANGE. Otherwise end with the corrected program in one ```pipette fenced block. Change only what is wrong; a different way to write the same thing is no reason to change it.\n"
+    );
+    assert!(!text("picking | filter site_id = 3 | group : n = count()").contains("does not say"));
+}
+
+#[test]
+fn a_misspelt_mark_is_refused() {
+    for (from, to, says) in [
+        (
+            "\"move\", \"picking\"]",
+            "\"moves\"]",
+            "there is no table 'moves'",
+        ),
+        (
+            "\"location.path\"",
+            "\"location.paths\"",
+            "has no column 'paths'",
+        ),
+        ("\"site.*\"", "\"site\"", "'site' is not `table.column`"),
+        (
+            "\"covers\": \"both goods and services\"",
+            "\"covers\": \" \"",
+            "what it `covers`",
+        ),
+        ("\"narrowed_by\"", "\"narrows\"", "unknown field `narrows`"),
+    ] {
+        let text = CATALOG.replacen(from, to, 1);
+        assert_ne!(text, CATALOG, "{from}");
+        let e = Catalog::from_json(&text).unwrap_err();
+        assert!(e.contains(says), "{e}");
+    }
+}

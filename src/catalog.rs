@@ -295,6 +295,75 @@ pub enum DefaultTies {
     Keep,
 }
 
+/// A choice that many questions make and a program can leave unsaid, so that
+/// its answer covers every side of it: which of the two shops, goods or
+/// services (`docs/design/coverage_step.md`). `run --review` says so in the
+/// text it adds; nothing is refused.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    pub name: String,
+    /// What an answer that leaves it unsaid covers: "both goods and services".
+    pub covers: String,
+    /// The choice applies to a program that reads one of these tables...
+    pub reads: Vec<String>,
+    /// ... and one of these, where there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub and_reads: Vec<String>,
+    /// `table.column`, or `table.*`: written anywhere in the program, or
+    /// returned by it, such a column states the choice.
+    pub stated_by: Vec<String>,
+    /// Such a column does so only where it is compared with a value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub narrowed_by: Vec<String>,
+}
+
+impl Choice {
+    /// Whether `column` of `table` is in `list`.
+    fn names(list: &[String], table: &str, column: &str) -> bool {
+        list.iter()
+            .filter_map(|x| x.rsplit_once('.'))
+            .any(|(t, c)| t == table && (c == "*" || c == column))
+    }
+
+    pub(crate) fn states(&self, (table, column): &(String, String)) -> bool {
+        Choice::names(&self.stated_by, table, column)
+    }
+
+    pub(crate) fn narrows(&self, (table, column): &(String, String)) -> bool {
+        Choice::names(&self.narrowed_by, table, column)
+    }
+
+    /// A misspelt name would make the note wrong without a word, so every table
+    /// and column must be in the catalog.
+    fn check(&self, tables: &[Table]) -> Result<(), String> {
+        let bad = |what: String| Err(format!("catalog: choice '{}': {what}", self.name));
+        if self.name.trim().is_empty() || self.covers.trim().is_empty() {
+            return bad("needs a name and what it `covers`".to_string());
+        }
+        if self.reads.is_empty() || self.stated_by.is_empty() {
+            return bad("needs `reads` (tables) and `stated_by` (columns)".to_string());
+        }
+        for t in self.reads.iter().chain(&self.and_reads) {
+            if !tables.iter().any(|x| &x.name == t) {
+                return bad(format!("there is no table '{t}'"));
+            }
+        }
+        for x in self.stated_by.iter().chain(&self.narrowed_by) {
+            let Some((t, c)) = x.rsplit_once('.') else {
+                return bad(format!("'{x}' is not `table.column`"));
+            };
+            let Some(table) = tables.iter().find(|y| y.name == t) else {
+                return bad(format!("there is no table '{t}' ('{x}')"));
+            };
+            if c != "*" && table.column(c).is_none() {
+                return bad(format!("table '{t}' has no column '{c}'"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CatalogDef {
     /// Short paragraphs about the business, for the model.
@@ -307,6 +376,9 @@ pub struct CatalogDef {
     pub time_zone: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defaults: Option<Defaults>,
+    /// See [`Choice`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<Choice>,
     pub tables: Vec<TableDef>,
     #[serde(default)]
     pub relationships: Vec<RelationshipDef>,
@@ -679,6 +751,8 @@ pub struct Catalog {
     pub default_ties: Option<DefaultTies>,
     /// See [`Defaults::form`].
     pub form: Vec<String>,
+    /// See [`CatalogDef::choices`].
+    pub choices: Vec<Choice>,
     pub tables: Vec<Table>,
     pub relationships: Vec<Relationship>,
 }
@@ -787,12 +861,16 @@ impl Catalog {
         if let Some(z) = &def.time_zone {
             check_zone(z).map_err(|e| format!("catalog: time_zone: {e}"))?;
         }
+        for c in &def.choices {
+            c.check(&tables)?;
+        }
         let mut cat = Catalog {
             about: def.about.clone(),
             definitions: def.definitions.clone(),
             time_zone: def.time_zone.clone(),
             default_ties: def.defaults.as_ref().and_then(|d| d.ties),
             form: def.defaults.iter().flat_map(|d| d.form.clone()).collect(),
+            choices: def.choices.clone(),
             tables,
             relationships: Vec::new(),
         };

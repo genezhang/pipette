@@ -51,16 +51,36 @@ pub fn review_text(out: &RunOutput, sql: bool, rows: usize) -> Option<String> {
             .collect();
         (format!("{head}:\n\n{names}\n{}", lines.join("\n")), LOOK)
     };
+    let note = unsaid(&out.unsaid);
     // The rows go in last: a cell may hold anything, `{{COUNT}}` too.
     let text = if sql { SQL } else { PIPETTE }
         .replace("{{LOOK}}", look)
-        .replace("{{COUNT}}", &count);
+        .replace("{{COUNT}}", &count)
+        .replace("{{NOTE}}", &note);
     let text = if table.is_empty() {
         text.replace(" {{ROWS}}", "")
     } else {
         text.replace("{{ROWS}}", &table)
     };
     Some(text)
+}
+
+/// What the program leaves unsaid of the catalog's `choices`, in the words that
+/// were tested, or nothing.
+fn unsaid(choices: &[(String, String)]) -> String {
+    if choices.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = choices
+        .iter()
+        .map(|(name, covers)| format!("- {}: {}", one_line(name), one_line(covers)))
+        .collect();
+    format!(
+        "The program does not say which of these it is about, so its answer covers all of them:\n\n\
+         {}\n\n\
+         If the question is about only some of them, the program needs that condition. If it is about all of them, nothing is missing here.\n\n",
+        list.join("\n")
+    )
 }
 
 fn cell(v: &Option<String>) -> String {
