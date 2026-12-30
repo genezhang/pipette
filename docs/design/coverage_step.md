@@ -296,7 +296,7 @@ again. The saved conversations were continued with the note as the only differen
 
 - **Both marks work:** place 12 to 0 of 40 answers, kind of product 7 to 2 of 37. 10 questions are better and none is worse (p = 0.002).
 - **It did not lead to conditions nobody asked for.** Every place or kind condition the model added is one its question names.
-- **"Goods" is still missed at times.** The reference needs that condition in 20 of the noted answers; the model added it in 13. Five of the other 7 are right only because no service reached the answer. For the place it was added in 16 of 16. So the note
+- **"Goods" is still missed at times.** The reference needs that condition in 20 of the noted answers; the model added it in 13. Five of the other 7 are right only because no service reached the answer. Where the question asks for one place, it was added in 16 of 16. So the note
   on the kind of product is less reliable than "7 to 2" looks.
 - The 2 that are left are one question in both runs: the model was shown the note and answered NO CHANGE.
 - **All 316 answers would then have 21 real errors:** 271 right, 24 wrong only in labels or order. That is below the line of 30 for a closed gap.
@@ -346,9 +346,9 @@ A new list in the catalog, written by a person:
 
 - **When the note appears:** the program reads one of `reads`, and one of `and_reads` if there is such a list, and states the choice nowhere. `run --review` then puts the text above into `review.text`. Nothing is refused and no answer changes by itself.
 - **`stated_by`:** using such a column anywhere in the program states the choice, as a condition or as something shown. **Only what the program writes counts,** not the keys of the join behind a path: `location.usage` joins on `stock_location.id`, and
-  counting that would silence 20 of the 40 notes on the place, 4 of them on errors the note mended.
-- **`narrowed_by`:** such a column counts only when it is compared with a value, also inside `lower(...)` or `->>`. A program about one product by its name covers only that product, and the note would be false; the test sent 4 such notes, without harm. A program that merely *shows* the product's
-  name narrows nothing. If showing counted, 28 of the 37 notes on the kind of product would be gone.
+  counting that would silence 20 of the 40 notes on the place, 4 of them on errors the note mended. For the same reason an equality between two columns in a join the program writes itself states nothing.
+- **`narrowed_by`:** such a column counts only when it is compared with a value. It must be the column itself, also renamed or inside `lower(...)` or `->>`, and not a rank or a total computed from it: `rk <= 3` after a rank over the product's name narrows nothing (sales-03 and sales-08, run 2). A program about one product by its name covers only that product, and the note would be false; the test sent 4 such notes, without harm. A program that merely *shows* the product's
+  name narrows nothing. If showing the name counted, 28 of the 37 notes on the kind of product would be gone, and 36 with the category columns too.
 - **Why two lists of tables:** `product_product` alone would add 33 notes, nearly all on stock programs, some false and none tested. The four line tables alone would mark accounting programs that have no product in them.
 - **Why not `must_state`** (`column_facts.md` §2.3)? That rule refuses or applies a default, and it asks for one column. Here several columns can name the place, and a refusal would stop many right answers. The two can live side by side:
   `must_state` for rows nearly every question leaves out, such as drafts, and `choices` where both readings are common.
