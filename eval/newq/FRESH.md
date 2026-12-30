@@ -11,7 +11,7 @@ a note themselves (place 22, kind of product 7), so the note is also sent where 
 
 **Runs.** Qwen4-35B, thinking on, as in the practice runs, in both languages: first answers; checks and second look (SQL: the list; Pipette: the plain question); then the same second look with the note, for the answers that get one.
 SQL uses the marks of NOTE_SQL.md, Pipette the note the tool itself writes (branch `feat/choices-note`). After the marks were locked, a code review added ways to pick out one product or one site (codes, ids, the transfer's name) to
-Pipette's list; that was before anyone read a question, and it can only take notes away.
+Pipette's list, and changed the tool's rules for keys that are only kept for a join, and for comparisons it had not recognised. That was before anyone read a question, and it changed no note on the practice programs.
 
 **Rule,** on the noted answers of both languages together (real error: wrong in content, or no answer):
 
