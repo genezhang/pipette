@@ -295,12 +295,14 @@ again. The saved conversations were continued with the note as the only differen
 | After it, with the note | 68 | 7 | **2** |
 
 - **Both marks work:** place 12 to 0 of 40 answers, kind of product 7 to 2 of 37. 10 questions are better and none is worse (p = 0.002).
-- **It did not lead to conditions nobody asked for.** Every place or kind condition the model added is one its question names. 48 programs still leave the choice unsaid after the note, 46 of them rightly.
+- **It did not lead to conditions nobody asked for.** Every place or kind condition the model added is one its question names.
+- **"Goods" is still missed at times.** The reference needs that condition in 20 of the noted answers; the model added it in 13. Five of the other 7 are right only because no service reached the answer. For the place it was added in 16 of 16. So the note
+  on the kind of product is less reliable than "7 to 2" looks.
 - The 2 that are left are one question in both runs: the model was shown the note and answered NO CHANGE.
 - **All 316 answers would then have 21 real errors:** 271 right, 24 wrong only in labels or order. That is below the line of 30 for a closed gap.
-- It took no longer: 116 s a reply in this run, against 148 s for the same answers without it.
+- It took no longer: 116 s per second look in this run, against 148 s for the same answers without it.
 
-**What this does not show.** The marks were picked after reading the errors on these same questions, so the gain is flattered; only the lack of harm is measured fairly. And **21 is not a lead over SQL's 27:** SQL's answers were made without a note,
+**What this does not show.** The marks were picked after reading the errors on these same questions, so the gain is flattered; only the lack of harm is measured fairly, and only for these 77 notes. The 77 were not asked again without the note, so the 19 is one draw; 17 mended and none broken is hard to explain by chance. And **21 is not a lead over SQL's 27:** SQL's answers were made without a note,
 and 11 of its 27 errors are on the same questions as the 19. SQL needs the same test before the languages are compared again.
 
 **C1b: passed, by one answer.** The 292 closed questions, SQL, two runs, the same first answers as C1:
@@ -332,18 +334,26 @@ A new list in the catalog, written by a person:
 ```json
 "choices": [
   {"name": "place", "covers": "both the distribution center (SPK) and the showroom (SHOW)",
-   "tables": ["stock_picking", "stock_move", "stock_move_line", "stock_quant", "stock_scrap"],
-   "stated_by": ["stock_warehouse.*", "stock_location.id", "stock_location.complete_name"]},
+   "reads": ["stock_picking", "stock_move", "stock_move_line", "stock_quant", "stock_scrap"],
+   "stated_by": ["stock_warehouse.*", "stock_location.id", "stock_location.complete_name", "stock_picking.picking_type_id",
+                 "stock_move_line.location_id", "stock_move_line.location_dest_id"]},
   {"name": "kind of product", "covers": "both goods and services",
-   "tables": ["product_product"], "stated_by": ["product_template.type"]}]
+   "reads": ["sale_order_line", "purchase_order_line", "pos_order_line", "account_move_line"], "and_reads": ["product_product"],
+   "stated_by": ["product_template.type"], "narrowed_by": ["product_template.name", "product_category.name", "product_category.complete_name"]}]
 ```
 
-- **When the note appears:** the program reads one of `tables` and uses no column of `stated_by`, anywhere. `run --review` then puts the text above into `review.text`. Nothing is refused and no answer changes by itself.
-- **The compiler decides which columns are used,** where the test searched the program's text. A column reached through a path, a join or a sub-pipeline counts. The 77 programs must get the same notes; each difference is looked at.
-- **Why not `must_state`** (`column_facts.md` §2.3)? That rule refuses or applies a default, and it asks for one column on one table. Here several columns can name the place, and a refusal would stop many right answers. The two can live
-  side by side: `must_state` for rows nearly every question leaves out, such as drafts, and `choices` where both readings are common.
-- **A mark is wrong when the program narrows the choice in another way,** for example by a product's category or by the till, which is only in the showroom. The note would then claim too much. The person who writes the marks can list such
-  columns in `stated_by`.
+(Shortened: `stock_move`, `stock_quant` and `stock_scrap` have location columns of their own.)
+
+- **When the note appears:** the program reads one of `reads`, and one of `and_reads` if there is such a list, and states the choice nowhere. `run --review` then puts the text above into `review.text`. Nothing is refused and no answer changes by itself.
+- **`stated_by`:** using such a column anywhere in the program states the choice, as a condition or as something shown. **Only what the program writes counts,** not the keys of the join behind a path: `location.usage` joins on `stock_location.id`, and
+  counting that would silence 20 of the 40 notes on the place, 4 of them on errors the note mended.
+- **`narrowed_by`:** such a column counts only when it is compared with a value, also inside `lower(...)` or `->>`. A program about one product by its name covers only that product, and the note would be false; the test sent 4 such notes, without harm. A program that merely *shows* the product's
+  name narrows nothing. If showing counted, 28 of the 37 notes on the kind of product would be gone.
+- **Why two lists of tables:** `product_product` alone would add 33 notes, nearly all on stock programs, some false and none tested. The four line tables alone would mark accounting programs that have no product in them.
+- **Why not `must_state`** (`column_facts.md` §2.3)? That rule refuses or applies a default, and it asks for one column. Here several columns can name the place, and a refusal would stop many right answers. The two can live side by side:
+  `must_state` for rows nearly every question leaves out, such as drafts, and `choices` where both readings are common.
+- **Before it is merged,** all 316 programs of the practice run go through it, not only the 77. Differences expected now: the 4 false notes go (time-18 and time-21, both runs), and both runs of inventory-17, which have a note on the place, get one on the kind of product too. Any other
+  difference is a fault, or is explained here.
 
 | Decision | Pick |
 |---|---|
