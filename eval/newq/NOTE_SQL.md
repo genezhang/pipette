@@ -32,3 +32,19 @@ Also reported, without a rule: each mark apart, conditions added where the quest
 
 **What a pass would not show.** The marks were picked after reading Pipette's errors on these same questions, and 11 of SQL's 27 errors are on them, so the gain is
 flattered in SQL too. How much the note helps elsewhere needs other questions.
+
+## Result (29 December 2026): passed
+
+| The 59 answers with a note | Right | Wrong only in labels or order | Real errors |
+|---|---|---|---|
+| Second look, saved | 37 | 9 | 13 |
+| Second look with the note | 45 | 11 | **3** |
+
+- **1 of the 46 good answers was spoiled** (2 allowed): inventory-17, run 2, where the model moved the period from the day of shipping to the day of the order. The note did not ask for that. 8 questions got better, 1 worse.
+- **By mark:** place 32 answers, 5 real errors to 1; kind of product 33 answers, 8 to 3 (some have both).
+- **Conditions added:** where the reference states the marked choice, the note led to a condition in 24 of 48 cases, against 1 of 48 without it; in the other 24 it is often redundant. Where the reference covers everything, none was added (0 of 17).
+- **The 3 left:** sales-14 (run 1, NO CHANGE), sales-36 (run 2, the reply was cut off while thinking) and the spoiled one.
+- **All 316 answers would have 17 real errors** (264 right, 35 label), against 27 without the note and 21 for Pipette with its note.
+- **Time:** 106 s a reply, against 166 s for the same answers in the saved run.
+
+The marks were chosen after reading errors on these questions, so the gain is flattered here as it was for Pipette. FRESH.md tests both on questions nobody had read.
