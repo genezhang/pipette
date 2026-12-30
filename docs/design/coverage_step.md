@@ -342,7 +342,7 @@ A list in the catalog, written by a person:
    "stated_by": ["product_template.type"], "narrowed_by": ["product_template.name", "product_category.name", "product_category.complete_name"]}]
 ```
 
-(Shortened: `stock_move`, `stock_quant` and `stock_scrap` have location columns of their own.)
+(Shortened: `stock_move` and `stock_quant` have location columns of their own, and a product can also be picked out by its code or its id.)
 
 - **When the note appears:** the program reads one of `reads`, and one of `and_reads` if there is such a list, and states the choice nowhere. `run --review` then puts the text above into `review.text`. Nothing is refused and no answer changes by itself.
 - **`stated_by`:** using such a column anywhere in the program states the choice, as a condition or as something shown. **Only what the program writes counts,** not the keys of the join behind a path: `location.usage` joins on `stock_location.id`, and
@@ -353,7 +353,10 @@ A list in the catalog, written by a person:
 - **Why not `must_state`** (`column_facts.md` §2.3)? That rule refuses or applies a default, and it asks for one column. Here several columns can name the place, and a refusal would stop many right answers. The two can live side by side:
   `must_state` for rows nearly every question leaves out, such as drafts, and `choices` where both readings are common.
 - **What the program returns counts as shown,** also when it is not written: `stock_picking | filter state = 'done'` returns `picking_type_id`.
-- **`x in (... | keep y)` is a join** too, so neither `x` nor `y` states anything.
+- **More that states nothing:** the two sides of `x in (... | keep y)`, which is a join too; a column that is only kept or renamed, until it is returned, grouped or compared; and a null test.
+- **More that narrows:** `between`, a column that is a condition by itself, dotted json names, and parts or spellings of the name (`split_part`, `initcap`, `max(name)` of one product's rows). **`!=`, `not in` and `not like` narrow nothing:** without gift
+  cards the answer still covers both kinds. A program that leaves out one category by name, and with it all services, gets a note that is not quite true; the test's 4 false notes did no harm.
+- **Known gaps:** the name returned by a `case` or a `scalar` and compared later gets a false note; a condition that only splits the answer (`sum(amount where category.name = 'Tents')` beside a total) hides the note.
 - **A table or column the catalog does not have is an error,** because a misspelt one would make the note wrong without a word.
 - **Checked on all 316 programs of the practice run** (315 that worked). The build gives the notes of the test but for six, all expected: the 4 false notes are gone (time-18 and time-21, both runs), and both runs of inventory-17,
   which have a note on the place, get one on the kind of product too.

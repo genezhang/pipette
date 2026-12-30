@@ -1871,15 +1871,20 @@ enum RelPath {
 #[derive(Default)]
 struct Said {
     on: bool,
-    /// Written, but saying nothing: the sides of an equality of two columns or
-    /// of `x in (... | keep y)`, which are the keys of a join, and the columns
-    /// `distinct` reads.
+    /// Written, but saying nothing: both sides of a comparison of two columns
+    /// and of `x in (... | keep y)`, which are the keys of a join; a column that
+    /// is only tested for null, kept or renamed (what is done with it later
+    /// counts, and so does returning it); and the columns `distinct` reads.
     keys: HashSet<Span>,
+    /// Kept as the value of a `scalar(...)` or an aggregate.
+    returned: HashSet<Span>,
     /// Compared with a value.
     values: HashSet<Span>,
     tables: BTreeSet<String>,
     /// The table column each column holds, also renamed or read as text.
     held: HashMap<u32, (String, String)>,
+    /// See [`Said::json`].
+    of_json: Option<(String, String)>,
     /// The table column each path was found to be.
     found: HashMap<Span, (String, String)>,
     written: BTreeSet<(String, String)>,
@@ -1903,8 +1908,16 @@ impl Said {
     fn stage(&mut self, st: &Stage) {
         let exprs: Vec<&Expr> = match &st.kind {
             StageKind::Filter(e) => vec![e],
-            StageKind::Derive(items) => items.iter().map(|(_, e)| e).collect(),
+            StageKind::Derive(items) => {
+                let renamed = items.iter().filter_map(|(_, e)| written_path(e));
+                self.keys.extend(renamed);
+                items.iter().map(|(_, e)| e).collect()
+            }
             StageKind::Keep { items, .. } => {
+                let kept = items
+                    .iter()
+                    .filter(|it| it.expr.as_ref().is_none_or(|e| written_path(e).is_some()));
+                self.keys.extend(kept.map(|it| it.span));
                 items.iter().filter_map(|it| it.expr.as_ref()).collect()
             }
             StageKind::Group { keys, aggs } => {
@@ -1921,12 +1934,32 @@ impl Said {
             StageKind::Expect(_) => vec![],
         };
         exprs.into_iter().for_each(|e| self.expr(e));
+        match &st.kind {
+            StageKind::Filter(e) => self.truth(e),
+            StageKind::Join(j) => j.on.iter().for_each(|e| self.truth(e)),
+            _ => {}
+        }
+    }
+
+    /// `filter is_storable and not archived`: a column that is a condition by
+    /// itself is compared with true.
+    fn truth(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Path(_) => {
+                self.values.insert(e.span);
+            }
+            ExprKind::Not(x) => self.truth(x),
+            ExprKind::Binary(BinOp::And | BinOp::Or, a, b) => {
+                self.truth(a);
+                self.truth(b);
+            }
+            _ => {}
+        }
     }
 
     /// `e` and what is inside it; the stages of its sub-pipelines are walked
     /// on their own.
     fn expr(&mut self, e: &Expr) {
-        let path = |x: &Expr| matches!(x.kind, ExprKind::Path(_)).then_some(x.span);
         let mut value = |x: &Expr, with: &[&Expr]| {
             if let Some(p) = held_path(x) {
                 if with
@@ -1939,27 +1972,51 @@ impl Said {
         };
         match &e.kind {
             ExprKind::Binary(op, a, b) if compares(*op) => {
-                value(a, &[b]);
-                value(b, &[a]);
-                if let (BinOp::Eq | BinOp::Same, Some(a), Some(b)) = (op, path(a), path(b)) {
+                // `name != 'Gift card'` leaves all the rest: it narrows nothing.
+                if *op != BinOp::Ne {
+                    value(a, &[b]);
+                    value(b, &[a]);
+                }
+                if let (Some(a), Some(b)) = (written_path(a), written_path(b)) {
                     self.keys.extend([a, b]);
                 }
             }
-            ExprKind::InList { expr, list, .. } => value(expr, &list.iter().collect::<Vec<_>>()),
+            ExprKind::IsNull { expr, .. } => self.keys.extend(written_path(expr)),
+            ExprKind::InList {
+                expr,
+                list,
+                negated: false,
+            } => value(expr, &list.iter().collect::<Vec<_>>()),
             ExprKind::Call { name, args } => match (name.name.as_str(), args.as_slice()) {
-                ("like" | "not_like" | "ilike" | "not_ilike", [x, v, ..]) => value(x, &[v]),
-                ("in" | "not in", [x, sub]) => {
+                ("like" | "ilike", [x, v, ..]) => value(x, &[v]),
+                ("between", [x, lo, hi]) => value(x, &[lo, hi]),
+                (op @ ("in" | "not in"), [x, sub]) => {
                     if let ExprKind::Scalar(p) = &sub.kind {
-                        self.keys.extend(path(x));
-                        if let Some(StageKind::Keep { items, .. }) =
-                            p.stages.last().map(|s| &s.kind)
-                        {
-                            self.keys.extend(items.iter().map(|it| it.span));
+                        let list = matches!(p.source.kind, SourceKind::Values { .. });
+                        if !list {
+                            self.keys.extend(written_path(x));
+                        } else if op == "in" {
+                            value(x, &[]);
                         }
+                        // What the sub-pipeline keeps is the other key.
+                        return self.expr(x);
                     }
                 }
                 _ => {}
             },
+            ExprKind::Scalar(p)
+            | ExprKind::Agg {
+                arg: Some(AggArg::Pipeline(p)),
+                ..
+            } => {
+                let kept = p.stages.iter().rev().find_map(|s| match &s.kind {
+                    StageKind::Keep { items, .. } => Some(items),
+                    _ => None,
+                });
+                self.returned
+                    .extend(kept.into_iter().flatten().map(|it| it.span));
+            }
+            ExprKind::Window { order, .. } => order.iter().for_each(|k| self.expr(&k.expr)),
             _ => {}
         }
         sub_exprs(e).into_iter().for_each(|x| self.expr(x));
@@ -1991,15 +2048,22 @@ impl Said {
         }
     }
 
+    /// `name.en` is the json column `name`, the path at `span`, at a key: for
+    /// the path as a whole ([`Said::value`]).
+    fn json(&mut self, span: Span) {
+        self.of_json = self.found.get(&span).cloned();
+    }
+
+    /// What this compile finds at `span`, not an earlier one of the same span.
+    fn again(&mut self, span: Span) {
+        self.found.remove(&span);
+        self.of_json = None;
+    }
+
     /// The program writes a path at `span`, with this value.
     fn value(&mut self, c: &CExpr, span: Span) {
-        if !self.on {
-            return;
-        }
-        let json = c.json_raw.as_ref().and_then(|r| r.json_at.as_ref());
-        let json = c.json_at.as_ref().or(json);
-        let at = c.base.clone();
-        if let Some(at) = at.or_else(|| json.map(|j| (j.table.clone(), j.column.clone()))) {
+        let json = self.of_json.take();
+        if let Some(at) = c.base.clone().or(json).filter(|_| self.on) {
             self.wrote(at, span);
         }
     }
@@ -2008,7 +2072,7 @@ impl Said {
         if self.values.contains(&span) {
             self.compared.insert(column.clone());
         }
-        if !self.keys.contains(&span) {
+        if !self.keys.contains(&span) || self.returned.contains(&span) {
             self.written.insert(column.clone());
         }
         self.found.insert(span, column);
@@ -2028,17 +2092,49 @@ fn compares(op: BinOp) -> bool {
     matches!(op, Eq | Ne | Lt | Le | Gt | Ge | Same)
 }
 
-/// The path whose value `e` is, but for its case, its type as written or a
-/// json key: `lower(name)`, `cast(name as text)`, `name ->> 'en_US'`, `name ?? ''`.
+/// The span of `e` where it is a path and nothing else.
+fn written_path(e: &Expr) -> Option<Span> {
+    matches!(e.kind, ExprKind::Path(_)).then_some(e.span)
+}
+
+/// The path `e` is the value of, or a part or a spelling of its text:
+/// `lower(name)`, `cast(name as text)`, `name ->> 'en_US'`, `name ?? ''`,
+/// `split_part(path, ' / ', 2)`, and `max(name)` over the rows of one item.
 fn held_path(e: &Expr) -> Option<&Expr> {
     match &e.kind {
         ExprKind::Path(_) => Some(e),
         ExprKind::Binary(BinOp::Default, a, _) => held_path(a),
         ExprKind::Call { name, args } => match name.name.as_str() {
-            "lower" | "upper" | "trim" | "coalesce" | "->" | "->>" => held_path(args.first()?),
+            "lower"
+            | "upper"
+            | "trim"
+            | "btrim"
+            | "ltrim"
+            | "rtrim"
+            | "initcap"
+            | "left"
+            | "right"
+            | "substring"
+            | "substr"
+            | "split_part"
+            | "strpos"
+            | "replace"
+            | "regexp_replace"
+            | "translate"
+            | "nullif"
+            | "coalesce"
+            | "->"
+            | "->>"
+            | "json_extract_path_text"
+            | "jsonb_extract_path_text" => held_path(args.first()?),
             n if n.starts_with("cast") => held_path(args.first()?),
             _ => None,
         },
+        ExprKind::Agg {
+            func,
+            arg: Some(AggArg::Expr(x)),
+            ..
+        } if matches!(func.name.as_str(), "min" | "max") => held_path(x),
         _ => None,
     }
 }
@@ -3836,6 +3932,7 @@ impl<'a> Cx<'a> {
             return Some(CExpr::unknown());
         };
         let mut t = self.expr_exact(rel, &json_chain(&full, k), ctx);
+        self.said.json((full[0].span.0, full[k - 1].span.1));
         if let Some(def) = def {
             self.json_meta(rel, &full[..k], def, None, &mut t);
         }
@@ -7916,6 +8013,7 @@ impl<'a> Cx<'a> {
                             c.qual = None;
                         }
                         if !*except {
+                            self.said.again(it.span);
                             self.said.column(c.id, it.span);
                         }
                         picked.push(c);
@@ -9052,6 +9150,7 @@ impl<'a> Cx<'a> {
             if fraction {
                 self.fraction_cols.insert(id);
             }
+            self.said.made(id, e);
             self.note_made(id, e, made);
             for w in &mut self.where_probes[pending..] {
                 w.col = Some((id, name.name.clone()));
@@ -11393,6 +11492,7 @@ impl<'a> Cx<'a> {
         // What this compile finds, not an earlier one of the same span.
         self.path_keys.remove(&e.span);
         self.path_flags.remove(&e.span);
+        self.said.again(e.span);
         let c = self.expr_at(rel, e, ctx);
         // A json path read as a typed field compiles its `->>` chain first,
         // under the same span: the outermost expression, compiled last, is the

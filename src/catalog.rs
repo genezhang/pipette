@@ -310,10 +310,12 @@ pub struct Choice {
     /// ... and one of these, where there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub and_reads: Vec<String>,
-    /// `table.column`, or `table.*`: written anywhere in the program, or
-    /// returned by it, such a column states the choice.
+    /// `table.column`, or `table.*`: such a column states the choice as a
+    /// condition, a group or part of a calculation, and where the program
+    /// returns it. As the key of a join, or kept and not used, it says nothing.
     pub stated_by: Vec<String>,
-    /// Such a column does so only where it is compared with a value.
+    /// Such a column does so only where it is held to a value (`=`, `in`,
+    /// `like`, `between`; not `!=`, which leaves all the rest).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub narrowed_by: Vec<String>,
 }
@@ -861,8 +863,11 @@ impl Catalog {
         if let Some(z) = &def.time_zone {
             check_zone(z).map_err(|e| format!("catalog: time_zone: {e}"))?;
         }
-        for c in &def.choices {
+        for (i, c) in def.choices.iter().enumerate() {
             c.check(&tables)?;
+            if def.choices[..i].iter().any(|x| x.name == c.name) {
+                return Err(format!("catalog: choice '{}' is defined twice", c.name));
+            }
         }
         let mut cat = Catalog {
             about: def.about.clone(),

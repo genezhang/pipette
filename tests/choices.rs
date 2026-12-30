@@ -8,7 +8,7 @@ const CATALOG: &str = r#"{
     {"name": "place", "covers": "both the warehouse and the showroom", "reads": ["move", "picking"],
      "stated_by": ["site.*", "location.id", "location.path", "move.location_id", "picking.site_id"]},
     {"name": "kind", "covers": "both goods and services", "reads": ["line"], "and_reads": ["product"],
-     "stated_by": ["template.kind"], "narrowed_by": ["template.name", "category.name"]}],
+     "stated_by": ["template.kind"], "narrowed_by": ["template.name", "template.stocked", "category.name"]}],
   "tables": [
     {"name": "site", "columns": [{"name": "id", "type": "int"}, {"name": "code", "type": "text"}], "primary_key": ["id"]},
     {"name": "location", "columns": [{"name": "id", "type": "int"}, {"name": "path", "type": "text"}, {"name": "usage", "type": "text"}], "primary_key": ["id"]},
@@ -17,7 +17,7 @@ const CATALOG: &str = r#"{
     {"name": "move", "columns": [{"name": "id", "type": "int"}, {"name": "product_id", "type": "int"}, {"name": "location_id", "type": "int"}, {"name": "qty", "type": "int"}], "primary_key": ["id"],
      "foreign_keys": [{"columns": ["location_id"], "references": "location", "ref_columns": ["id"]}, {"columns": ["product_id"], "references": "product", "ref_columns": ["id"]}]},
     {"name": "category", "columns": [{"name": "id", "type": "int"}, {"name": "name", "type": "text"}], "primary_key": ["id"]},
-    {"name": "template", "columns": [{"name": "id", "type": "int"}, {"name": "name", "type": "json"}, {"name": "kind", "type": "text"}, {"name": "category_id", "type": "int"}], "primary_key": ["id"],
+    {"name": "template", "columns": [{"name": "id", "type": "int"}, {"name": "name", "type": "json"}, {"name": "kind", "type": "text"}, {"name": "stocked", "type": "bool", "nullable": false}, {"name": "category_id", "type": "int"}], "primary_key": ["id"],
      "foreign_keys": [{"columns": ["category_id"], "references": "category", "ref_columns": ["id"]}]},
     {"name": "product", "columns": [{"name": "id", "type": "int"}, {"name": "template_id", "type": "int"}], "primary_key": ["id"],
      "foreign_keys": [{"columns": ["template_id"], "references": "template", "ref_columns": ["id"]}]},
@@ -109,6 +109,83 @@ fn a_kind_of_product() {
     );
 }
 
+/// A key kept or renamed for a join is still a key; what is done with it counts.
+#[test]
+fn a_key_carried_to_a_join_says_nothing() {
+    check(
+        &["place"],
+        &[
+            "move | join (location | filter usage = 'internal' | keep id, usage) as l on l.id = location_id expect many_to_one | group : n = sum(qty)",
+            "let inner = location | filter usage = 'internal' | keep id\nmove | filter location_id in (inner | keep id) | group : n = sum(qty)",
+            "move | filter location_id in (location | filter usage = 'internal' | keep id | distinct) | group : n = sum(qty)",
+            "let m = move | keep product_id, location_id, qty\nm | join location as l on l.id = location_id | filter l.usage = 'internal' | group : n = sum(qty)",
+            "move | derive at = location_id | join location as l on l.id = at | filter l.usage = 'internal' | group : n = sum(qty)",
+            "move | filter location_id is not null | group : n = sum(qty)",
+        ],
+    );
+    check(
+        &[],
+        &[
+            "move | derive at = location_id | group at : n = sum(qty)",
+            "let m = move | keep product_id, location_id, qty\nm | filter location_id = 4 | group : n = sum(qty)",
+            "let m = move | keep location_id, qty\nm | group location_id : n = sum(qty)",
+            "picking | derive place = scalar(site | filter id = picking.site_id | keep code) | group place : n = count()",
+            "move | filter location_id in (values x = 4, 5) | group : n = sum(qty)",
+        ],
+    );
+}
+
+/// `distinct` reads every column at one place in the program: a computed one is
+/// not the column before it.
+#[test]
+fn distinct_keeps_columns_apart() {
+    check(
+        &["kind"],
+        &["line | group p = product.template.name ->> 'en' : n = count() | distinct | filter n > 200"],
+    );
+    check(
+        &["place"],
+        &["picking | derive y = id + 1 | keep except id, state | distinct | group y : n = count()"],
+    );
+}
+
+#[test]
+fn ways_to_hold_a_name_to_a_value() {
+    let of = |cond: &str| format!("line | filter {cond} | group : n = sum(amount)");
+    for cond in [
+        "product.template.category.name between 'A' and 'C'",
+        "split_part(product.template.category.name, ' / ', 2) = 'Tents'",
+        "strpos(product.template.category.name, 'Tent') > 0",
+        "product.template.category.name in (values p = 'Lamps', 'Tents')",
+        "product.template.stocked",
+        "not product.template.stocked and amount > 3",
+        "product.template.stocked = true",
+        // Without the structure of the json column in the catalog.
+        "product.template.name.en = 'Lamp'",
+        "product.template.name['en'] = 'Lamp'",
+        "lower(product.template.name.en) like '%lamp%'",
+    ] {
+        assert_eq!(unsaid(&of(cond)), [""; 0], "{cond}");
+    }
+    check(
+        &[],
+        &[
+            "line | derive p = product.template.name | filter p.en = 'Lamp' | group : n = sum(amount)",
+            "line | keep product.template.name.en as p, amount | filter p = 'Lamp' | group : n = sum(amount)",
+            "line | group product_id : p = max(product.template.name ->> 'en'), n = sum(amount) | filter p ilike '%tent%'",
+        ],
+    );
+    // All the rest is of both kinds.
+    for cond in [
+        "product.template.category.name != 'Lamps'",
+        "product.template.category.name not in ('Lamps', 'Tents')",
+        "product.template.category.name not like 'Lamp%'",
+        "product.template.category.name not between 'A' and 'C'",
+    ] {
+        assert_eq!(unsaid(&of(cond)), ["kind"], "{cond}");
+    }
+}
+
 struct One;
 
 impl Database for One {
@@ -180,6 +257,11 @@ fn a_misspelt_mark_is_refused() {
             "what it `covers`",
         ),
         ("\"narrowed_by\"", "\"narrows\"", "unknown field `narrows`"),
+        (
+            "\"name\": \"kind\", \"covers\"",
+            "\"name\": \"place\", \"covers\"",
+            "'place' is defined twice",
+        ),
     ] {
         let text = CATALOG.replacen(from, to, 1);
         assert_ne!(text, CATALOG, "{from}");
