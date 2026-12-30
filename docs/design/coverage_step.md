@@ -271,8 +271,39 @@ How to read the result was fixed before the runs: wrong in content plus failed, 
 - **Services among the goods are partly a reading, not an oversight:** one reply says that the question uses "goods" for products in general, another sees the services and keeps them.
 - **What fits is a rule that is designed and not built:** `must_state` in `column_facts.md` §2.3. A person marks the columns that tell such rows apart, here the warehouse and the kind of product. A program that neither restricts nor
   shows one is refused, or gets the default if the person declared one. The mark has to be on the warehouse or the location itself: 4 of the 10 programs already filter on the kind of location (`internal`), which both places share.
-- **A refusal would disturb more than it helps here.** By a rough text search, it would stop 38 answers that are right, or wrong only in labels, to catch 18 with wrong content. A note in the second look is the milder form, and is not tested.
+- **A refusal would disturb more than it helps here.** By a rough text search, it would stop 38 answers that are right, or wrong only in labels, to catch 18 with wrong content. A note in the second look is the milder form: tested next.
 - **Six more add up the wrong accounts:** three take a bank balance by its journal, two of them without looking at the account and one with other current assets in it; three pick accounts by type or code and not by name. No single cause covers more than a few of the other 13.
+
+**A note that says what the answer covers: passed, 19 real errors down to 2, none added** (29 December 2026). When a program neither restricts nor shows a choice that a person has marked, the second look says so, between the rows
+and the question whether the program is right:
+
+```
+The program does not say which of these it is about, so its answer covers all of them:
+
+- place: both the distribution center (SPK) and the showroom (SHOW)
+
+If the question is about only some of them, the program needs that condition. If it is about all of them, nothing is missing here.
+```
+
+Two choices were marked, the place and the kind of product (goods or services). The note never sees the question. 77 of the 316 answers above get it; the other 239 are asked exactly what they were asked before, so they were not run
+again. The saved conversations were continued with the note as the only difference. The rule was fixed before: at most 11 real errors among the 77, and at most 2 good answers spoiled.
+
+| The 77 answers | Right | Only labels or order | Real errors |
+|---|---|---|---|
+| Before the second look | 49 | 4 | 24 |
+| After it, without the note | 54 | 4 | 19 |
+| After it, with the note | 68 | 7 | **2** |
+
+- **Both marks work:** place 12 to 0 of 40 answers, kind of product 7 to 2 of 37. 10 questions are better and none is worse (p = 0.002).
+- **It did not lead to conditions nobody asked for.** Every place or kind condition the model added is one its question names.
+- **"Goods" is still missed at times.** The reference needs that condition in 20 of the noted answers; the model added it in 13. Five of the other 7 are right only because no service reached the answer. Where the question asks for one place, it was added in 16 of 16. So the note
+  on the kind of product is less reliable than "7 to 2" looks.
+- The 2 that are left are one question in both runs: the model was shown the note and answered NO CHANGE.
+- **All 316 answers would then have 21 real errors:** 271 right, 24 wrong only in labels or order. That is below the line of 30 for a closed gap.
+- It took no longer: 116 s per second look in this run, against 148 s for the same answers without it.
+
+**What this does not show.** The marks were picked after reading the errors on these same questions, so the gain is flattered; only the lack of harm is measured fairly, and only for these 77 notes. The 77 were not asked again without the note, so the 19 is one draw; 17 mended and none broken is hard to explain by chance. And **21 is not a lead over SQL's 27:** SQL's answers were made without a note,
+and 11 of its 27 errors are on the same questions as the 19. SQL needs the same test before the languages are compared again.
 
 **C1b: passed, by one answer.** The 292 closed questions, SQL, two runs, the same first answers as C1:
 
@@ -295,6 +326,40 @@ How to read the result was fixed before the runs: wrong in content plus failed, 
   saves only 20 seconds a reply there.
 - For Pipette programs only the plain text has been tested, and only on practice questions. `--review` sends it since 27 December 2026.
 - **Short questions and dialogs** come with `dialog.md`. The prompt goes through "the question", so conditions carried over from an earlier step need other words. That pilot is too small to settle it.
+
+**Proposed: building the note** (not agreed yet)
+
+A new list in the catalog, written by a person:
+
+```json
+"choices": [
+  {"name": "place", "covers": "both the distribution center (SPK) and the showroom (SHOW)",
+   "reads": ["stock_picking", "stock_move", "stock_move_line", "stock_quant", "stock_scrap"],
+   "stated_by": ["stock_warehouse.*", "stock_location.id", "stock_location.complete_name", "stock_picking.picking_type_id",
+                 "stock_move_line.location_id", "stock_move_line.location_dest_id"]},
+  {"name": "kind of product", "covers": "both goods and services",
+   "reads": ["sale_order_line", "purchase_order_line", "pos_order_line", "account_move_line"], "and_reads": ["product_product"],
+   "stated_by": ["product_template.type"], "narrowed_by": ["product_template.name", "product_category.name", "product_category.complete_name"]}]
+```
+
+(Shortened: `stock_move`, `stock_quant` and `stock_scrap` have location columns of their own.)
+
+- **When the note appears:** the program reads one of `reads`, and one of `and_reads` if there is such a list, and states the choice nowhere. `run --review` then puts the text above into `review.text`. Nothing is refused and no answer changes by itself.
+- **`stated_by`:** using such a column anywhere in the program states the choice, as a condition or as something shown. **Only what the program writes counts,** not the keys of the join behind a path: `location.usage` joins on `stock_location.id`, and
+  counting that would silence 20 of the 40 notes on the place, 4 of them on errors the note mended. For the same reason an equality between two columns in a join the program writes itself states nothing.
+- **`narrowed_by`:** such a column counts only when it is compared with a value. It must be the column itself, also renamed or inside `lower(...)` or `->>`, and not a rank or a total computed from it: `rk <= 3` after a rank over the product's name narrows nothing (sales-03 and sales-08, run 2). A program about one product by its name covers only that product, and the note would be false; the test sent 4 such notes, without harm. A program that merely *shows* the product's
+  name narrows nothing. If showing the name counted, 28 of the 37 notes on the kind of product would be gone, and 36 with the category columns too.
+- **Why two lists of tables:** `product_product` alone would add 33 notes, nearly all on stock programs, some false and none tested. The four line tables alone would mark accounting programs that have no product in them.
+- **Why not `must_state`** (`column_facts.md` §2.3)? That rule refuses or applies a default, and it asks for one column. Here several columns can name the place, and a refusal would stop many right answers. The two can live side by side:
+  `must_state` for rows nearly every question leaves out, such as drafts, and `choices` where both readings are common.
+- **Before it is merged,** all 316 programs of the practice run go through it, not only the 77. Differences expected now: the 4 false notes go (time-18 and time-21, both runs), and both runs of inventory-17, which have a note on the place, get one on the kind of product too. Any other
+  difference is a fault, or is explained here.
+
+| Decision | Pick |
+|---|---|
+| 1. Build it for Pipette programs now, and for SQL only after the same test on SQL's saved answers? | yes |
+| 2. A list of its own, `choices`, and not a mild form of `must_state`? | yes |
+| 3. Show the note only in the second look, and not to the person? The person would see it on many right answers. | yes |
 
 ## 8. Decisions
 
