@@ -130,6 +130,11 @@ pub struct RunOutput {
     pub branches: Vec<BranchResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub readings: Option<Readings>,
+    /// The catalog's `choices` the program leaves unsaid, name and what the
+    /// answer covers: for [`crate::review_text`]. Not in the JSON: the note is
+    /// for the model that has the question, and says nothing is wrong.
+    #[serde(skip)]
+    pub unsaid: Vec<(String, String)>,
     /// The request to check the answer against the question, where the caller
     /// asked for one ([`crate::review_text`]); `run` leaves it out.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -271,6 +276,7 @@ fn empty(status: &str, out: &crate::compile::Output) -> RunOutput {
         error: None,
         branches: Vec::new(),
         readings: None,
+        unsaid: out.unsaid.clone(),
         review: None,
     }
 }
@@ -359,6 +365,7 @@ fn run_fork(
                 probes: b.probes.clone(),
                 diagnostics: Vec::new(),
                 fork: None,
+                unsaid: Vec::new(),
             };
             let mut r = empty("error", &one);
             if in_txn {

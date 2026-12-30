@@ -327,9 +327,9 @@ and 11 of its 27 errors are on the same questions as the 19. SQL needs the same 
 - For Pipette programs only the plain text has been tested, and only on practice questions. `--review` sends it since 27 December 2026.
 - **Short questions and dialogs** come with `dialog.md`. The prompt goes through "the question", so conditions carried over from an earlier step need other words. That pilot is too small to settle it.
 
-**Proposed: building the note** (not agreed yet)
+**The note in Pipette** (agreed on 29 December 2026; built for Pipette programs)
 
-A new list in the catalog, written by a person:
+A list in the catalog, written by a person:
 
 ```json
 "choices": [
@@ -342,20 +342,26 @@ A new list in the catalog, written by a person:
    "stated_by": ["product_template.type"], "narrowed_by": ["product_template.name", "product_category.name", "product_category.complete_name"]}]
 ```
 
-(Shortened: `stock_move`, `stock_quant` and `stock_scrap` have location columns of their own.)
+(Shortened: `stock_move` and `stock_quant` have location columns of their own, and a product can also be picked out by its code or its id.)
 
 - **When the note appears:** the program reads one of `reads`, and one of `and_reads` if there is such a list, and states the choice nowhere. `run --review` then puts the text above into `review.text`. Nothing is refused and no answer changes by itself.
 - **`stated_by`:** using such a column anywhere in the program states the choice, as a condition or as something shown. **Only what the program writes counts,** not the keys of the join behind a path: `location.usage` joins on `stock_location.id`, and
   counting that would silence 20 of the 40 notes on the place, 4 of them on errors the note mended. For the same reason an equality between two columns in a join the program writes itself states nothing.
-- **`narrowed_by`:** such a column counts only when it is compared with a value. It must be the column itself, also renamed or inside `lower(...)` or `->>`, and not a rank or a total computed from it: `rk <= 3` after a rank over the product's name narrows nothing (sales-03 and sales-08, run 2). A program about one product by its name covers only that product, and the note would be false; the test sent 4 such notes, without harm. A program that merely *shows* the product's
+- **`narrowed_by`:** such a column counts only when it is compared with a value. It must be the column itself, also renamed or as a part or spelling of its text (`lower(...)`, `->>`, `split_part(...)`), and not a rank or a total computed from it: `rk <= 3` after a rank over the product's name narrows nothing (sales-03 and sales-08, run 2). A program about one product by its name covers only that product, and the note would be false; the test sent 4 such notes, without harm. A program that merely *shows* the product's
   name narrows nothing. If showing the name counted, 28 of the 37 notes on the kind of product would be gone, and 36 with the category columns too.
 - **Why two lists of tables:** `product_product` alone would add 33 notes, nearly all on stock programs, some false and none tested. The four line tables alone would mark accounting programs that have no product in them.
 - **Why not `must_state`** (`column_facts.md` §2.3)? That rule refuses or applies a default, and it asks for one column. Here several columns can name the place, and a refusal would stop many right answers. The two can live side by side:
   `must_state` for rows nearly every question leaves out, such as drafts, and `choices` where both readings are common.
-- **Before it is merged,** all 316 programs of the practice run go through it, not only the 77. Differences expected now: the 4 false notes go (time-18 and time-21, both runs), and both runs of inventory-17, which have a note on the place, get one on the kind of product too. Any other
-  difference is a fault, or is explained here.
+- **What the program returns counts as shown,** also when it is not written: `stock_picking | filter state = 'done'` returns `picking_type_id`.
+- **More that states nothing:** the two sides of any comparison of two columns, and of `x in (... | keep y)`, which are joins too; a column that is only kept or renamed, until it is returned, grouped or compared; and a null test.
+- **More that narrows:** `between`, a column that is a condition by itself, dotted json names, and parts or spellings of the name (`split_part`, `initcap`, `max(name)` of one product's rows). A column of constants (`values`, `series`, `derive c = 'a'`) is a value, not a key. **`!=`, `not in`, `not like` and `not (name = ...)` narrow nothing:** without gift
+  cards the answer still covers both kinds. A program that leaves out one category by name, and with it all services, gets a note that is not quite true; the test's 4 false notes did no harm.
+- **Known gaps.** A false note: the name returned by a `case` or a `scalar`, joined with other text (`||`), or taken with `max` over a path, and compared later; a comparison with something computed from a column of constants (`= upper(w)`). A hidden note: a condition that only splits the answer (`sum(amount where category.name = 'Tents')` beside a total), `product_id > 0`, and exclusions in other words (`lacks(...)`, `strpos(...) = 0`, `not (... ?? false)`).
+- **A table or column the catalog does not have is an error,** because a misspelt one would make the note wrong without a word.
+- **Checked on all 316 programs of the practice run** (315 that worked). The build gives the notes of the test but for six, all expected: the 4 false notes are gone (time-18 and time-21, both runs), and both runs of inventory-17,
+  which have a note on the place, get one on the kind of product too.
 
-| Decision | Pick |
+| Decision, all agreed as picked | Pick |
 |---|---|
 | 1. Build it for Pipette programs now, and for SQL only after the same test on SQL's saved answers? | yes |
 | 2. A list of its own, `choices`, and not a mild form of `must_state`? | yes |

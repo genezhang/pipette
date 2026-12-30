@@ -268,6 +268,7 @@ pub fn introspect(
         tables,
         relationships: Vec::new(),
         definitions: Vec::new(),
+        choices: Vec::new(),
     })
 }
 
