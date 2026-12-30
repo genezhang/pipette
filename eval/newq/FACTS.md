@@ -2,7 +2,7 @@
 
 **Status:** draft of 30 December 2026, for a decision. Nothing has been run on the model.
 
-**In short.** After the second look, about a third of the real errors on last night's new questions came from facts about the company's database that the model did not know or overlooked. We could state such facts as short rules.
+**In short.** After the second look, 22 of the 37 real errors on last night's new questions had to do with how the company's database works: a fact not known or not used (12), till sales counted twice (6), a sign (4). We could state such facts as short rules.
 Nine are drafted in §1 and checked in the data. **They should not be tested as they are:** they fit the questions they were written from and hardly touch the older practice questions (§2). §3 proposes a sheet of rules written
 by someone who has not seen the errors, and two cheap checks before a night of runs.
 
