@@ -183,8 +183,8 @@ from 226 to 252, both counted after Pipette's own checks. About a third of those
 39 for Pipette and 25 for SQL with the same text (p = 0.03, counted afterwards), so on these practice questions Pipette leaves more real errors than SQL. A run
 with the newest version left 37, and 1 failed answer instead of 4, which may be chance; half of these 38 leave out one condition of the question, most often a location. It takes about 2 minutes and 2,800 tokens an answer.
 
-**If the program leaves a choice unsaid** that the catalog marks (`choices`, below), the text for a Pipette program says what the answer covers: "place: both the distribution
-center and the showroom". In a test on the 77 practice answers that got this note, real errors (wrong in content or failed) fell from 19 to 2, and no good answer was spoiled. The two choices were
+**If a program or query leaves a choice unsaid** that the catalog marks (`choices`, below), the text says what the answer covers: "place: both the distribution
+center and the showroom". In tests on the practice answers that got this note, real errors (wrong in content or failed) fell from 19 to 2 of 77 for Pipette programs, with no good answer spoiled, and from 13 to 3 of 59 for SQL, with one spoiled. The two choices were
 marked after reading the errors on these same questions, so elsewhere it will help less.
 
 **Not tested yet:** other models, short questions, and agents. An agent that calls
@@ -511,7 +511,7 @@ advice names the default. A catalog has no default until someone writes one, and
 nothing checks that an answer follows them. Leave ties to `ties`, and say what a word means in a definition.
 
 **A choice many questions make** (`docs/design/coverage_step.md`). Is the question about both shops or one of them, about all products
-or only the goods? A program that leaves this out runs, and its answer covers all of them. `choices` in the catalog file lists such choices, and
+or only the goods? A program or query that leaves this out runs, and its answer covers all of them. `choices` in the catalog file lists such choices, and
 `run --review` then tells the model what the answer covers:
 
 ```json
@@ -528,11 +528,11 @@ or only the goods? A program that leaves this out runs, and its answer covers al
 - **`stated_by`** (`table.column` or `table.*`): such a column states the choice as a condition, a group or part of a calculation, and when the program returns it. As the key of a join it says nothing: the keys
   behind a path, a comparison of two columns, `x in (... | keep y)`, and a column that is only kept or renamed for such a join. A null test says nothing either.
 - **`narrowed_by`:** such a column counts only where it is held to a value with `=`, `<` and the like, `in`, `like` or `between`, or is a condition by itself (`filter is_storable`, `where is_storable ?? false`). `product.template.name = 'Lamp'` counts, also when the name is
-  renamed first, read with `->>` or a dotted name, or inside `lower`, `cast`, `split_part`, `max` and the like. `!=`, `not in`, `not like` and `not (name = ...)` do not count: without gift cards there are still both kinds. A program
+  renamed first, read with `->>` or a dotted name, or inside `lower`, `cast`, `split_part`, `max` and the like. `!=`, `not in` a list of values, `not like` and `not (name = ...)` do not count: without gift cards there are still both kinds. A program
   about one product by its name covers only that product; one that only shows the name still covers both kinds. List every column that can pick a product out, its code and its id too: with one missing, the note will be wrong for programs that use it.
 - If the choice is unsaid, `review.text` says `kind of product: both goods and services`, and that nothing is missing if the question is about all of them. Nothing is refused, no answer
   changes by itself, and the person need not see it: many right answers get the note.
-- A table or column that is not in the catalog is an error. `catalog --merge` keeps the list. For now the note is for Pipette programs, not for SQL text.
+- A table or column that is not in the catalog is an error. `catalog --merge` keeps the list. SQL text has the same rules: a column that a CTE or a subquery only passes on says nothing until it is used.
 - Mark only choices where both readings are common. For rows nearly every question leaves out, such as drafts, write a definition.
 
 **A date moved by whole days, months or years is a date** (`d + 30d`, `date '2025-01-01' + 1mo - 1d`,
