@@ -23,3 +23,48 @@ Pipette's list, and changed the tool's rules for keys that are only kept for a j
 | no clear gain | anything else |
 
 **Also reported, without a rule:** each language apart, all 77 questions with and without the note, and Pipette beside SQL. `fresh_test.py` computes all of it and prints counts only; the questions are read after that.
+
+## Result (30 December 2026): no clear gain
+
+One run, 77 questions in each language, no faults, locked files unchanged. The rule did not ask for a second run.
+
+| Noted answers | Real errors without the note | With it | Mended | Spoiled |
+|---|---|---|---|---|
+| SQL (32) | 10 | 7 | 4 | 1 |
+| Pipette (32) | 11 | 10 | 2 | 1 |
+| Both (64) | 21 | 17 | 6 | 2 |
+
+A fall of 19%, where the rule asked for a third, and p = 0.29. Not harm: 2 of the 43 good answers were spoiled, and 2 were allowed.
+
+| All 77 questions | First answers: real errors | Second look | With the note |
+|---|---|---|---|
+| SQL | 29 | 19 | 16 |
+| Pipette | 29 | 22 | 21 |
+
+**The second look holds on new questions:** 17 mended (SQL 10, Pipette 7), none spoiled, p < 0.001 together. **Pipette is not ahead of SQL:** with the note it has fewer real errors on 4 questions and more on 9 (p = 0.27).
+
+### Why the note did less (read after scoring)
+
+- **Few errors were about the marked choices.** Of the 21 real errors among the noted answers, 4 were a left-out site or kind of product (`fa-05`, `fb-10`, each in both languages). The note mended 3 of them. On the practice questions it was 19 of 19, because the marks had been
+  chosen from those errors.
+- **The other 3 mended and the 2 spoiled answers have nothing to do with the note's content.** The model changed something else when asked again: a sign, a lookup replaced by the answer, a sort by time instead of day, a dropped filter.
+- **One goods error got no note** (`fb-16`, Pipette): the program reads the ledger and never the product table, which the mark asks for.
+
+### What the 37 real errors left are
+
+Read by one person, not blind; the double counting and the extra suppliers were checked in the data, to the unit.
+
+| Cause | Errors | Questions |
+|---|---|---|
+| A fact about this database the model did not know or use: goods between the sites pass through a transit location; reserved is not owed; orders are placed by a shop's contact persons; delivered quantities are net of returns; the variance has its own account | 12 | fa-06, fa-17, fb-07, fb-18, fc-10 (both languages); fb-15, fc-12 (SQL) |
+| A condition of the question left out, not one of the marked choices but for two | 9 | fc-11, fc-14 (both: "suppliers we place purchase orders with"); fb-10 (SQL); fa-10, fa-16, fb-16, fc-06 (Pipette) |
+| Showroom sales counted twice, as till sales and as stock moves | 6 | fa-09, fa-14, fc-17 (both) |
+| Sign of a `_signed` column or of credits | 4 | fc-19 (both); fb-19, fd-05 (Pipette) |
+| Order, form, or an extra row of zeros | 4 | fa-01 (both); fa-11, fd-20 (Pipette) |
+| A condition on the outer join that does not restrict the sum (SQL); no answer (Pipette) | 2 | fc-07; fb-17 |
+
+`fb-17` is partly our fault: the page says every table has `create_date`, but the catalog file for Pipette does not list it, so a right program was refused.
+
+**Tried on the saved answers and not worth building:** a warning for a column that is never positive (35% of the flagged practice answers are wrong, 25% of all), and one for a `scalar` that does not name the outer row beside others that do (flags 34 right answers and 5 wrong).
+
+The questions have been read now. They can serve for practice, not for another test of this kind.
