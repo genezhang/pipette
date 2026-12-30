@@ -14,6 +14,8 @@ number of columns"): is it the answer, or does it only look something up?
 With --marks DB=FILE and --checked CHECKS.jsonl (newq/covers.py, eval/newq/NOTE.md), only answers whose program leaves a marked choice unsaid are asked
 about, with a note that says so. The conversation up to the second look is the saved one, so the note is the only difference.
 
+With --tool-note and --checked the note is the tool's own: --catalog has the marked `choices`, and only answers whose review.text names one are asked about.
+
 Writes DIR/checks.jsonl and DIR/both.jsonl, in the form of records.jsonl; `how` says what the review did. Resumable.
 """
 import argparse, concurrent.futures as cf, json, os, random, re, sys, threading
@@ -154,8 +156,10 @@ def work(q, rec, system, env, backend, a, template, ask=None):
 def noted(q, rec, saved, system, env, backend, template, ask, marks):
     """The second look on a saved checks answer, with the note. None when the program has nothing unsaid."""
     query = saved["turns"][-1]["query"]
-    added = covers.note(query, marks) if saved["outcome"] == "answered" else None
-    if not added:
+    if saved["outcome"] != "answered":
+        return None
+    added = covers.note(query, marks) if marks is not None else None
+    if marks is not None and not added:
         return None
     msgs = rec["messages"] + [{"role": "assistant", "content": rec["turns"][-1]["reply"]}]
     for t in saved["steps"]:
@@ -163,9 +167,17 @@ def noted(q, rec, saved, system, env, backend, template, ask, marks):
     res = run(query, env)
     if res["status"] != "ok" or res["rows"][:R.MAX_STORED_ROWS] != saved["turns"][-1]["rows"]:
         raise RuntimeError("the saved answer did not come back")
+    if marks is None:                             # the note is in the tool's text already
+        at = res["review"].find(covers.HEAD)
+        if at < 0:
+            return None
+        added = res["review"][at:res["review"].index(covers.TAIL)] + covers.TAIL
+        text = res["review"]
+    else:
+        text = covers.placed(filled(template, res) if template else res["review"], added)
     talk = Talk(system, msgs, backend, dict(id=q["id"], turn=0, arm="both"))
     first = res
-    query2, res2, how = review(talk, res, query, env, covers.placed(filled(template, res) if template else res["review"], added))
+    query2, res2, how = review(talk, res, query, env, text)
     if ask and how in ("same rows", "other rows") and len(res2["columns"]) != len(first["columns"]):
         (query2, res2), how = which(talk, (query, first), (query2, res2), env, ask)
     return [saved, finish(rec, "both", talk, query2, res2, how=how, note=added)]
@@ -181,7 +193,8 @@ def main():
     ap.add_argument("--text", help="another review text, with {{COUNT}} and {{ROWS}}")
     ap.add_argument("--ask-columns", help="the question for a corrected program with another number of columns, with {{NEW}} and {{FIRST}}")
     ap.add_argument("--marks", type=pair, nargs="+", default=[], help="per database, the choices a note names when a program leaves them unsaid")
-    ap.add_argument("--checked", help="with --marks: the saved checks.jsonl to start from")
+    ap.add_argument("--tool-note", action="store_true", help="the note comes from the `choices` in --catalog")
+    ap.add_argument("--checked", help="with --marks or --tool-note: the saved checks.jsonl to start from")
     ap.add_argument("--ids", default="")
     ap.add_argument("--repairs", type=int, default=3)
     ap.add_argument("--concurrency", type=int, default=2)
@@ -195,7 +208,7 @@ def main():
     env = dict(pg_scratch.conn_env(a), PIPETTE_EVAL_STATEMENT_TIMEOUT_MS="30000", PIPETTE_RUN_FLAGS="--observe-nulls --review")
     Q = {q["id"]: q for q in map(json.loads, open(a.questions, encoding="utf-8"))}
     S = {r["id"]: r for r in map(json.loads, open(a.saved, encoding="utf-8")) if r["arm"] == a.saved_arm}
-    assert bool(a.marks) == bool(a.checked), "--marks and --checked go together"
+    assert (bool(a.marks) != a.tool_note) == bool(a.checked), "--checked goes with either --marks or --tool-note"
     marks = {k: json.load(open(v)) for k, v in a.marks}
     checked = {r["id"]: r for r in map(json.loads, open(a.checked))} if a.checked else {}
     want = set(a.ids.split(",")) if a.ids else set(Q)
@@ -217,11 +230,14 @@ def main():
         db = Q[i]["dbname"]
         try:
             e = dict(R.question_env(env, Q[i]), PIPETTE_CATALOG_FILE=catalog[db])
-            out = noted(Q[i], S[i], checked[i], system[db], e, backend, template, ask, marks[db]) if a.marks else work(Q[i], S[i], system[db], e, backend, a, template, ask)
+            out = noted(Q[i], S[i], checked[i], system[db], e, backend, template, ask, None if a.tool_note else marks[db]) if a.checked else work(Q[i], S[i], system[db], e, backend, a, template, ask)
         except (R.BackendError, RuntimeError) as e:
             with lock:
                 faults.append(i)
             print("fault", type(e).__name__, str(e)[:120], file=sys.stderr)
+            return
+        if out is None:
+            print(i, "says it all", flush=True)
             return
         with lock:
             for p, r in zip(paths, out):
