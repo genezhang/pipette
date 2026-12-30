@@ -52,6 +52,6 @@ that need no change measure the harm fairly. A pass means it is worth building; 
 | after it, with the note | 68 | 7 | 2 |
 
 - Place: 12 real errors to 0, of 40 answers. Kind of product: 7 to 2, of 37. 10 questions better, none worse (p = 0.002).
-- Every place or kind condition the model added is one its question names. 48 final programs still leave the choice unsaid, 46 of them rightly. The other 2 are sales-14 in both runs, answered NO CHANGE.
-- 116 s a reply, against 148 s for the same answers without the note.
+- Every place or kind condition the model added is one its question names. 48 final programs still leave the choice unsaid. 46 of them have no real error, but in 5 the question says goods and the answer is right only because no service reached it. The other 2 are sales-14 in both runs, answered NO CHANGE.
+- 116 s per second look, against 148 s for the same answers without the note.
 - No faults; the locked files were unchanged at the end.
