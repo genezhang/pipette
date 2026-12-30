@@ -99,7 +99,7 @@ be the silent default the language exists to remove.
 
 ## 4. The cost of readings
 
-Status: proposal, 2026-12-17; not implemented.
+Status: proposal, 2026-12-17, updated 2026-12-30 for what has been built since; not implemented.
 
 As built, every reading runs in full, each with its own data checks: two readings cost two
 queries and their probes. On a test database that is invisible; on a warehouse a reading can scan
@@ -148,6 +148,8 @@ cares about, and the engine enforces it.
 - **Enforcement.** Each statement runs under a statement timeout equal to the budget that
   remains. A statement that would overrun is stopped at the budget, never predicted to overrun:
   the waste is bounded by the budget, and the reading falls to the next layer (§4.3, §4.4).
+  The data checks keep their own limits (`--probe-timeout-ms`, `--optional-probe-timeout-ms`);
+  the shorter of the two applies.
 - **Prediction, learned from measured runs.** To choose up front (run a reading in full, sample
   it, or report it not run), the runner predicts each statement's time from the engine's estimate
   (`Database::estimate`: `EXPLAIN` cost and rows, a dry run's bytes). The conversion is learned,
@@ -220,8 +222,10 @@ When a user chooses a reading, the choice can be kept as a definition in the cat
 the database: "'revenue' means `payment.amount`", "'last year' means the calendar year",
 "'customers who ordered' counts customers". The schema text a model sees (`pipette describe`)
 lists the definitions, so the next question that uses the phrase has one reading and nothing
-extra runs. The design's domain definitions (pipette.md) are the home for these; recording one is
-a catalog operation of the MCP tool (S2) or a `pipette define` command. In a warehouse, where the
+extra runs. The catalog has a place for these since `catalog_definitions.md` (built): a named entry in
+`definitions` with `says`, `also_called` and its query. They are text for the model, and the compiler
+enforces none of them. What is missing is the step from a chosen reading to such an entry: a catalog
+operation of the MCP tool (S2) or a `pipette define` command. In a warehouse, where the
 same questions recur, this is likely where most of the saving lies.
 
 ### 4.6 Measuring it

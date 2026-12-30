@@ -7,7 +7,7 @@
         --backend openai-compat --model qwen4-35b --openai-base-url http://HOST:PORT/v1 \\
         [--per-call 6] [--calls 1] [--only db1,db2] [--concurrency 2]
 
-docs/design/fork_and_save.md §5. For each training database a model that knows only SQL (it is not
+docs/design/fork_and_save.md §6. For each training database a model that knows only SQL (it is not
 told about Pipette or `readings`) is asked for questions an analyst might really ask that have two
 reasonable readings, each reading with a reference PostgreSQL query, and for as many clear questions
 with one reference query. Training databases only: never BIRD dev, Mini-Dev or LiveSQLBench.

@@ -47,7 +47,7 @@ can list a supplier elsewhere with the same price.
 | **DySQL-Bench** (2025) | 1,072 tasks with a simulated user, on BIRD and Spider 2 databases | later, perhaps |
 | **TPC-DS** | 99 query templates: three sales channels, returns, stock, dimensions with history | practice, taken apart into steps. We keep its text on our machines, since the licence attaches conditions to passing it on. No timings and no benchmark results |
 
-`fork_and_save.md` §5 already plans tasks of 3 to 5 programs to measure saved results. The dialogs here can serve for that too.
+`fork_and_save.md` §6 already plans tasks of 3 to 5 programs to measure saved results. The dialogs here can serve for that too.
 
 SParC gives accuracy by turn. What we have not found is how many of the errors are silent, of which kind they are, or whether a pipeline language helps.
 
@@ -224,7 +224,7 @@ In this order, and only if the pilot shows the mistake it is for.
    together are left out of this count, since the note does not help there. In a dialog from parts it compares with the earlier step the program is most like, not always the last. It is a note and never a refusal, since dropping a condition is often what was asked.
 2. **Reading the program back.** One sentence saying what was computed: "Reseller sales before tax by category, 2013 against 2012, by order date." It has to be
    made from the program and not by the model, because a model describes what it meant to write. A person who sees "by order date" can object.
-3. **`save`** (`fork_and_save.md` §4) lets a step start from an earlier result. A dialog shows a gap in that design: `refresh paid` runs one saved result again,
+3. **`save`** (`fork_and_save.md` §5) lets a step start from an earlier result. A dialog shows a gap in that design: `refresh paid` runs one saved result again,
    but not those built on it. Changing an early step needs both a new definition for a saved name and a re-run of everything after it.
 
 **Tried and not built: a warning about rows lost in a join.** A plain join of two grouped results leaves out what only one of them has, like the three products in §4. We tried such a
