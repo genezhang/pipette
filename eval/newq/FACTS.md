@@ -77,7 +77,7 @@ Agreed on 30 December 2026:
 
 ## 5. Result: stopped after step 2
 
-**Step 1.** A blind Sonnet session wrote 33 rules in 5 minutes, each with a proof query. A second one, also blind, checked them: 13 kept, 20 narrowed, none dropped. Without having seen an error, the sheet has the facts of five of our nine rules (transit, contact
+**Step 1.** A blind Sonnet session wrote 33 rules in 5 minutes, each with a proof query. A second one, also blind, checked them: 12 kept as they were, 21 changed (some only in when they are shown), none dropped. Without having seen an error, the sheet has the facts of five of our nine rules (transit, contact
 persons, still to ship, reserved, exchange differences).
 
 **Step 2.** Other readers first wrote down what is wrong in each of the 96 answers, before seeing a rule. Then two readers, each alone, matched mistakes and rules, with both sheets mixed and no marks. They agreed on all 96 about whether any rule names the mistake, and nearly always on which.
