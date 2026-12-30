@@ -60,7 +60,13 @@ struct Col {
 struct Source {
     name: String,
     cols: Vec<Col>,
+    /// What every column of a function holds: that of its arguments, as in
+    /// `jsonb_each_text(name) e` with `e.value`.
+    rest: Option<Col>,
 }
+
+/// PostgreSQL's limit on the columns of a select. Past it the query cannot run.
+const COLUMNS: usize = 1664;
 
 struct Said<'a> {
     cat: &'a Catalog,
@@ -143,10 +149,28 @@ impl Walk<'_, '_> {
                 under(self, left, not);
                 under(self, right, not);
             }
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } if matches!(
+                (unparen(left), unparen(right)),
+                (Expr::Tuple(_), Expr::Tuple(_))
+            ) =>
+            {
+                if let (Expr::Tuple(xs), Expr::Tuple(ys)) = (unparen(left), unparen(right)) {
+                    for (x, y) in xs.iter().zip(ys) {
+                        self.compare(x, &[y], !not);
+                        self.compare(y, &[x], !not);
+                        self.join_keys(x, y);
+                    }
+                }
+            }
             Expr::BinaryOp { left, op, right } => {
                 use BinaryOperator::*;
                 let narrows = match op {
-                    Eq | PGRegexMatch | PGRegexIMatch | PGLikeMatch | PGILikeMatch => !not,
+                    Eq | PGRegexMatch | PGRegexIMatch | PGLikeMatch | PGILikeMatch
+                    | PGStartsWith => !not,
                     NotEq | PGRegexNotMatch | PGRegexNotIMatch | PGNotLikeMatch
                     | PGNotILikeMatch => not,
                     Lt | LtEq | Gt | GtEq => true,
@@ -170,6 +194,20 @@ impl Walk<'_, '_> {
             } => {
                 let narrows = *compare_op == BinaryOperator::Eq && !not;
                 self.compare(left, &[right], narrows);
+                // `'Lamps' = any(string_to_array(path, '/'))`.
+                self.compare(right, &[left], narrows);
+                self.key_of_list(left, &[right]);
+                match unparen(right) {
+                    Expr::Subquery(q) => {
+                        self.quiet.insert(&**q);
+                    }
+                    Expr::Function(f) => {
+                        if let FunctionArguments::Subquery(q) = &f.args {
+                            self.quiet.insert(&**q);
+                        }
+                    }
+                    _ => {}
+                }
             }
             Expr::Like {
                 negated,
@@ -199,7 +237,24 @@ impl Walk<'_, '_> {
                 expr,
                 list,
                 negated,
-            } => self.compare(expr, &list.iter().collect::<Vec<_>>(), *negated == not),
+            } => {
+                let list: Vec<&Expr> = list.iter().collect();
+                if let Expr::Tuple(xs) = unparen(expr) {
+                    for (i, x) in xs.iter().enumerate() {
+                        let with: Option<Vec<&Expr>> = list
+                            .iter()
+                            .map(|v| match unparen(v) {
+                                Expr::Tuple(vs) => vs.get(i),
+                                _ => None,
+                            })
+                            .collect();
+                        self.compare(x, &with.unwrap_or_default(), *negated == not);
+                    }
+                } else {
+                    self.compare(expr, &list, *negated == not);
+                    self.key_of_list(expr, &list);
+                }
+            }
             Expr::InSubquery {
                 expr,
                 subquery,
@@ -207,22 +262,29 @@ impl Walk<'_, '_> {
             } => {
                 self.read.insert(&**subquery);
                 let cols = self.said.query(subquery, false);
-                if cols.first().is_some_and(|c| c.constant) {
-                    if *negated == not {
-                        self.values.extend(held_column(expr).map(|c| c as *const _));
+                let xs = match unparen(expr) {
+                    Expr::Tuple(xs) => xs.iter().collect(),
+                    _ => vec![&**expr],
+                };
+                for (i, x) in xs.into_iter().enumerate() {
+                    if !cols.get(i).is_some_and(|c| c.constant) {
+                        self.key(x);
+                    } else if *negated == not {
+                        self.values.extend(held_column(x).map(|c| c as *const _));
                     }
-                } else if let Expr::Tuple(xs) = unparen(expr) {
-                    xs.iter().for_each(|x| self.key(x));
-                } else {
-                    self.key(expr);
                 }
             }
             Expr::Exists { subquery, .. } => {
                 self.quiet.insert(&**subquery);
             }
             Expr::IsNull(x) | Expr::IsNotNull(x) => self.key(x),
-            Expr::IsTrue(x) | Expr::IsNotTrue(x) | Expr::IsFalse(x) | Expr::IsNotFalse(x) => {
-                self.truth(x)
+            Expr::IsTrue(x) | Expr::IsNotFalse(x) => {
+                self.truth(x);
+                under(self, x, not);
+            }
+            Expr::IsNotTrue(x) | Expr::IsFalse(x) => {
+                self.truth(x);
+                under(self, x, !not);
             }
             Expr::Case {
                 operand,
@@ -235,7 +297,14 @@ impl Walk<'_, '_> {
                 }
                 None => conditions.iter().for_each(|c| self.truth(&c.condition)),
             },
-            Expr::Function(f) => f.filter.iter().for_each(|c| self.truth(c)),
+            Expr::Function(f) => {
+                f.filter.iter().for_each(|c| self.truth(c));
+                match (name_of(f).as_str(), args_of(f).as_slice()) {
+                    ("coalesce", [x, ..]) => under(self, x, not),
+                    ("starts_with" | "regexp_like", [x, v, ..]) => self.compare(x, &[v], !not),
+                    _ => {}
+                }
+            }
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
                 let Some(c) = self.said.column(e) else { return };
                 if self.values.contains(&(e as *const _)) {
@@ -256,11 +325,25 @@ impl Walk<'_, '_> {
         }
     }
 
-    /// Both sides of a comparison of two columns are the keys of a join.
+    /// Both sides of a comparison of two columns are the keys of a join, also
+    /// where one is `coalesce(a, b)`.
     fn join_keys(&mut self, a: &Expr, b: &Expr) {
-        if is_column(a) && is_column(b) && !self.said.constant(a) && !self.said.constant(b) {
-            self.key(a);
-            self.key(b);
+        if let (Some(xs), Some(ys)) = (key_columns(a), key_columns(b)) {
+            let all: Vec<&Expr> = xs.into_iter().chain(ys).collect();
+            if !all.iter().any(|x| self.said.constant(x)) {
+                all.iter().for_each(|x| self.key(x));
+            }
+        }
+    }
+
+    /// `d.id in (m.from_id, m.to_id)`, `x = any(ids)`, `x = any(select y ...)`.
+    fn key_of_list(&mut self, x: &Expr, list: &[&Expr]) {
+        let all: Option<Vec<Vec<&Expr>>> = list.iter().map(|v| listed_keys(v)).collect();
+        let Some(all) = all.map(|v| v.concat()) else {
+            return;
+        };
+        if is_column(x) && !self.said.constant(x) && !list.iter().all(|v| self.said.constant(v)) {
+            all.into_iter().chain([x]).for_each(|k| self.key(k));
         }
     }
 
@@ -365,7 +448,26 @@ impl Said<'_> {
                     })
                     .collect()
             }
+            SetExpr::Table(t) => {
+                let name = t.table_name.as_ref().map(|n| n.to_lowercase());
+                let cols = name.map(|n| self.named(&n, t.schema_name.is_none()));
+                let cols = cols.unwrap_or_default();
+                if shown {
+                    let all = cols.iter().flat_map(|c| c.held.iter().cloned());
+                    self.written.extend(all);
+                }
+                cols
+            }
             _ => Vec::new(),
+        }
+    }
+
+    /// The columns of the CTE or table `name`.
+    fn named(&mut self, name: &str, cte: bool) -> Vec<Col> {
+        let own = self.ctes.iter().rev().find(|(n, _)| cte && n == name);
+        match own {
+            Some((_, cols)) => cols.clone(),
+            None => self.table(name),
         }
     }
 
@@ -399,13 +501,21 @@ impl Said<'_> {
             c.name = alias.map_or_else(|| output_name(e), lower);
             cols.push(c);
         }
+        cols.truncate(COLUMNS);
         if shown {
             let all = cols.iter().flat_map(|c| c.held.iter().cloned());
             self.written.extend(all);
         }
         s.selection.iter().for_each(|e| self.condition(e));
         if let GroupByExpr::Expressions(keys, _) = &s.group_by {
-            keys.iter().for_each(|k| self.group_key(k, s));
+            for k in keys {
+                match k {
+                    Expr::Rollup(ks) | Expr::Cube(ks) | Expr::GroupingSets(ks) => {
+                        ks.iter().flatten().for_each(|k| self.group_key(k, s));
+                    }
+                    k => self.group_key(k, s),
+                }
+            }
         }
         s.having.iter().for_each(|e| self.condition(e));
         if let Some(Distinct::On(on)) = &s.distinct {
@@ -445,14 +555,16 @@ impl Said<'_> {
         self.expr(e.unwrap_or(k));
     }
 
-    /// A column of the list is looked at where it is made, not here.
+    /// A name of the list, before a column of the tables: which rows a `limit`
+    /// or `distinct on` takes depends on it, also where it is only passed on.
     fn sort_key(&mut self, e: &Expr, cols: &[Col]) {
         let listed = match unparen(e) {
-            Expr::Identifier(id) => cols.iter().any(|c| c.name == lower(id)),
-            _ => false,
+            Expr::Identifier(id) => cols.iter().find(|c| c.name == lower(id)),
+            _ => None,
         };
-        if !listed {
-            self.expr(e);
+        match listed {
+            Some(c) => self.written.extend(c.held.iter().cloned()),
+            None => self.expr(e),
         }
     }
 
@@ -473,6 +585,7 @@ impl Said<'_> {
     }
 
     fn factor(&mut self, f: &TableFactor) {
+        let mut rest = None;
         let (alias, name, mut cols) = match f {
             TableFactor::Table {
                 name,
@@ -484,19 +597,25 @@ impl Said<'_> {
                     return;
                 };
                 let own = lower(id);
-                let cte = self.ctes.iter().rev().find(|(n, _)| *n == own);
-                let cols = match cte.filter(|_| name.0.len() == 1) {
-                    Some((_, cols)) => cols.clone(),
-                    None => self.table(&own),
-                };
+                let cols = self.named(&own, name.0.len() == 1);
                 (alias, own, cols)
             }
             TableFactor::Derived {
                 subquery, alias, ..
             } => (alias, String::new(), self.query(subquery, false)),
             TableFactor::NestedJoin {
-                table_with_joins, ..
-            } => return self.from(table_with_joins),
+                table_with_joins,
+                alias,
+            } => {
+                let before = self.scopes.last().map_or(0, Vec::len);
+                self.from(table_with_joins);
+                if alias.is_none() {
+                    return;
+                }
+                let inner = self.scopes.last_mut().map(|s| s.split_off(before));
+                let cols = inner.into_iter().flatten().flat_map(|s| s.cols).collect();
+                (alias, String::new(), cols)
+            }
             TableFactor::Table {
                 alias,
                 args: Some(args),
@@ -504,18 +623,21 @@ impl Said<'_> {
                 ..
             } => {
                 let last = name.0.last().and_then(|p| p.as_ident());
-                let cols = self.function(&args.args);
-                (alias, last.map(lower).unwrap_or_default(), cols)
+                let c = self.function(args.args.iter().filter_map(arg));
+                rest = Some(c.clone());
+                (alias, last.map(lower).unwrap_or_default(), vec![c])
             }
             TableFactor::Function { alias, args, .. } => {
-                (alias, String::new(), self.function(args))
+                let c = self.function(args.iter().filter_map(arg));
+                rest = Some(c.clone());
+                (alias, String::new(), vec![c])
             }
             TableFactor::UNNEST {
                 alias, array_exprs, ..
             } => {
-                array_exprs.iter().for_each(|e| self.expr(e));
-                let constant = array_exprs.iter().all(|e| self.constant(e));
-                (alias, String::new(), vec![Col::of_constant(constant)])
+                let c = self.function(array_exprs.iter());
+                rest = Some(c.clone());
+                (alias, String::new(), vec![c])
             }
             TableFactor::TableFunction { alias, expr } => {
                 self.expr(expr);
@@ -532,17 +654,31 @@ impl Said<'_> {
                     c.name.clone_from(&name);
                 }
             }
+            if let Some(c) = &rest {
+                cols.resize(a.columns.len().max(1), c.clone());
+            }
             rename(&mut cols, a);
         }
         if let Some(s) = self.scopes.last_mut() {
-            s.push(Source { name, cols });
+            s.push(Source { name, cols, rest });
         }
     }
 
-    fn function(&mut self, args: &[FunctionArg]) -> Vec<Col> {
-        let args: Vec<&Expr> = args.iter().filter_map(arg).collect();
-        args.iter().for_each(|e| self.expr(e));
-        vec![Col::of_constant(args.iter().all(|e| self.constant(e)))]
+    /// A column of a function in `from`.
+    fn function<'e>(&mut self, args: impl Iterator<Item = &'e Expr>) -> Col {
+        let mut c = Col {
+            constant: true,
+            ..Col::default()
+        };
+        for e in args {
+            // What is done with the function's columns counts, not the call.
+            if held_column(e).is_none() {
+                self.expr(e);
+            }
+            c.held.extend(self.made(e).held);
+            c.constant &= self.constant(e);
+        }
+        c
     }
 
     /// The columns of a table of the catalog.
@@ -572,8 +708,15 @@ impl Said<'_> {
 
     /// Two sources have it only after `using`: then it is of both.
     fn among(sources: &[Source], name: &str) -> Option<Col> {
-        let all = sources.iter().flat_map(|s| &s.cols);
-        all.filter(|c| c.name == name).cloned().reduce(|mut a, b| {
+        let of_function = |s: &Source| {
+            let named = ["key", "value"].contains(&name);
+            s.rest.clone().filter(|_| named)
+        };
+        let of = |s: &Source| {
+            let own = s.cols.iter().find(|c| c.name == name).cloned();
+            own.or_else(|| of_function(s))
+        };
+        sources.iter().filter_map(of).reduce(|mut a, b| {
             a.held.extend(b.held);
             a.constant &= b.constant;
             a
@@ -591,7 +734,9 @@ impl Said<'_> {
                     return None;
                 };
                 let (t, c) = (lower(t), lower(c));
-                self.source(&t)?.cols.iter().find(|x| x.name == c).cloned()
+                let s = self.source(&t)?;
+                let own = s.cols.iter().find(|x| x.name == c);
+                own.or(s.rest.as_ref()).cloned()
             }
             _ => None,
         }
@@ -619,15 +764,6 @@ impl Said<'_> {
                 .0
                 .iter()
                 .all(|x| !is_column(x) || self.column(x).is_some_and(|c| c.constant))
-    }
-}
-
-impl Col {
-    fn of_constant(constant: bool) -> Col {
-        Col {
-            constant,
-            ..Col::default()
-        }
     }
 }
 
@@ -670,7 +806,8 @@ fn held_column(e: &Expr) -> Option<&Expr> {
         | Expr::Trim { expr, .. }
         | Expr::Substring { expr, .. }
         | Expr::Collate { expr, .. }
-        | Expr::Position { r#in: expr, .. } => held_column(expr),
+        | Expr::Position { r#in: expr, .. }
+        | Expr::CompoundFieldAccess { root: expr, .. } => held_column(expr),
         Expr::BinaryOp {
             left,
             op:
@@ -699,6 +836,10 @@ fn held_column(e: &Expr) -> Option<&Expr> {
             | "coalesce"
             | "json_extract_path_text"
             | "jsonb_extract_path_text"
+            | "string_to_array"
+            | "regexp_match"
+            | "regexp_substr"
+            | "concat"
             | "min"
             | "max" => held_column(first_arg(f)?),
             _ => None,
@@ -727,10 +868,39 @@ fn arg(a: &FunctionArg) -> Option<&Expr> {
     }
 }
 
-fn first_arg(f: &Function) -> Option<&Expr> {
+fn args_of(f: &Function) -> Vec<&Expr> {
     match &f.args {
-        FunctionArguments::List(l) => arg(l.args.first()?),
-        _ => None,
+        FunctionArguments::List(l) => l.args.iter().filter_map(arg).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn first_arg(f: &Function) -> Option<&Expr> {
+    args_of(f).first().copied()
+}
+
+/// The keys in what a column is looked for in: those of `array[a, b]`; none that
+/// matter in a query, whose own columns are looked at there.
+fn listed_keys(e: &Expr) -> Option<Vec<&Expr>> {
+    match unparen(e) {
+        Expr::Subquery(_) => Some(Vec::new()),
+        Expr::Array(a) => {
+            let all: Option<Vec<_>> = a.elem.iter().map(key_columns).collect();
+            all.map(|v| v.concat())
+        }
+        Expr::Function(f) if name_of(f) == "array" => Some(Vec::new()),
+        x => key_columns(x),
+    }
+}
+
+/// The columns of a key: a column, or `coalesce` of columns.
+fn key_columns(e: &Expr) -> Option<Vec<&Expr>> {
+    match unparen(e) {
+        Expr::Function(f) if name_of(f) == "coalesce" => {
+            let all = args_of(f);
+            all.iter().all(|x| is_column(x)).then_some(all)
+        }
+        x => is_column(x).then(|| vec![x]),
     }
 }
 

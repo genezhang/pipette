@@ -528,7 +528,7 @@ or only the goods? A program or query that leaves this out runs, and its answer 
 - **`stated_by`** (`table.column` or `table.*`): such a column states the choice as a condition, a group or part of a calculation, and when the program returns it. As the key of a join it says nothing: the keys
   behind a path, a comparison of two columns, `x in (... | keep y)`, and a column that is only kept or renamed for such a join. A null test says nothing either.
 - **`narrowed_by`:** such a column counts only where it is held to a value with `=`, `<` and the like, `in`, `like` or `between`, or is a condition by itself (`filter is_storable`, `where is_storable ?? false`). `product.template.name = 'Lamp'` counts, also when the name is
-  renamed first, read with `->>` or a dotted name, or inside `lower`, `cast`, `split_part`, `max` and the like. `!=`, `not in`, `not like` and `not (name = ...)` do not count: without gift cards there are still both kinds. A program
+  renamed first, read with `->>` or a dotted name, or inside `lower`, `cast`, `split_part`, `max` and the like. `!=`, `not in` a list of values, `not like` and `not (name = ...)` do not count: without gift cards there are still both kinds. A program
   about one product by its name covers only that product; one that only shows the name still covers both kinds. List every column that can pick a product out, its code and its id too: with one missing, the note will be wrong for programs that use it.
 - If the choice is unsaid, `review.text` says `kind of product: both goods and services`, and that nothing is missing if the question is about all of them. Nothing is refused, no answer
   changes by itself, and the person need not see it: many right answers get the note.

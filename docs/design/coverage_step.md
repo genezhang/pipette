@@ -313,7 +313,7 @@ and 11 of its 27 errors are on the same questions as the 19. SQL needs the same 
 | With the note | 45 | 11 | **3** (at most 7) |
 
 - **1 good answer was spoiled** (at most 2): in inventory-17 the model moved the period from the day of shipping to the day of the order, which the note does not ask for.
-- The note led to a condition in 24 of the 48 cases where the reference has one, against 1 without it, and in none of the 17 where the reference covers everything.
+- Counted by note (some answers get two, so 65 in all): it led to a condition in 24 of the 48 cases where the reference has one, against 1 without it, and in none of the 17 where the reference covers everything.
 - **All 316 answers would then have 17 real errors in SQL** (264 right), against 21 for Pipette (271 right). So with the note in both, the languages are about level, and the note helps both by about as much.
 - The gain is flattered here too: the marks come from errors on these questions. A test on questions nobody had read is next.
 
@@ -372,8 +372,11 @@ A list in the catalog, written by a person:
 - **A table or column the catalog does not have is an error,** because a misspelt one would make the note wrong without a word.
 - **Checked on all 316 programs of the practice run** (315 that worked). The build gives the notes of the test but for six, all expected: the 4 false notes are gone (time-18 and time-21, both runs), and both runs of inventory-17,
   which have a note on the place, get one on the kind of product too.
-- **SQL has the same rules** (`src/sqlsaid.rs`), on the columns a query uses, followed through CTEs and subqueries. A bare column that a CTE or a subquery passes on says nothing until it is used. The checks do not depend on it. On all 315 different queries of
-  the practice run it gives the notes of the test, and on 2,880 queries of earlier runs it differs in two, both for a `!=` or `not like`, which narrow nothing here (10 more could not be read by the test's parser).
+- **SQL has the same rules** (`src/sqlsaid.rs`), on the columns a query uses, followed through CTEs and subqueries. A bare column that a CTE or a subquery passes on says nothing until it is used; `distinct on` and `order by` use it. The checks do not depend
+  on any of this. On all 315 different queries of the practice run it gives the notes of the test. On 2,880 queries of earlier runs it differs in four that the test's parser could read: twice for a `!=` or `not like`, which narrow nothing here, and twice where a review found
+  the test's note false (a name read with `jsonb_each_text`, and `'Tents' = any(string_to_array(...))`). Both versions follow the same rules, so this does not show that the rules are right.
+- **Known gaps in SQL,** besides those above. A false note: a name joined with other text or taken from a `case` before it is compared, `name @> '{...}'`, a whole row returned as json, `order by 1` with a `limit` inside a CTE. A hidden note: a location held to a subquery that names no place
+  (`= (select id ... where usage = 'customer')`), and exclusions with a subquery (`not in (select ...)`, `not exists (...)` on a name).
 
 | Decision, all agreed as picked | Pick |
 |---|---|

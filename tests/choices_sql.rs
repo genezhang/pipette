@@ -45,6 +45,12 @@ fn a_place_left_unsaid() {
             "with m as (select product_id, to_id dst, qty q from move) select sum(q) from m join location d on d.id = m.dst where d.usage = 'internal'",
             "with m(p, dst, q) as (select product_id, to_id, qty from move) select sum(q) from m join location d on d.id = m.dst",
             "with m as (select * from move) select sum(m.qty) from m join location d on d.id = m.to_id",
+            "select sum(m.qty) from move m join location d on d.id in (m.location_id, m.to_id) where d.usage = 'internal'",
+            "select sum(m.qty) from move m join location d on d.id = coalesce(m.to_id, m.location_id)",
+            "select sum(qty) from move where location_id = any(select id from location where usage = 'internal')",
+            "select sum(qty) from move where location_id = any(array(select id from location where usage = 'internal'))",
+            "select sum(m.qty) from move m join move o on (o.product_id, o.to_id) = (m.product_id, m.location_id)",
+            "select sum(qty) from move where (location_id, product_id) in (select id, 3 from location)",
             "select sum(q) from (select qty q, location_id l from move union all select qty, to_id from move) x join location d on d.id = x.l",
         ],
     );
@@ -62,6 +68,11 @@ fn a_place_stated() {
             "with m as (select to_id dst, qty q from move) select dst, sum(q) from m group by 1",
             "select sum(qty) from move where location_id = 8",
             "select sum(qty) from move where location_id in (4, 5)",
+            "select sum(qty) from move where (location_id, product_id) in ((4, 1), (5, 2))",
+            "with last as (select distinct on (location_id) location_id, qty from move order by location_id, id desc) select sum(qty) from last",
+            "with a as (select * from move) table a",
+            "select sum(x.qty) from (move cross join site) as x where x.code = 'A'",
+            "with m as (select location_id l, sum(qty) q from move group by rollup (l)) select max(q) from m",
             "select sum(qty) from move where location_id in (select x from generate_series(4, 5) as g(x))",
             "select count(*) from picking p join site s on s.id = p.site_id where s.code = 'A'",
             "select count(*) from PICKING P join Site S on S.id = P.site_id where S.Code = 'A'",
@@ -108,7 +119,25 @@ fn a_kind_of_product() {
     ask(&["kind"], format!("with x as (select p.name->>'en' as n, sum(l.amount) v {LINES} group by 1), y as (select n, rank() over (order by v, n) rk from x) select n from y where rk <= 3"));
     ask(&[], format!("select max(p.name->>'en') {LINES} group by p.id having max(p.name->>'en') ilike '%tent%'"));
     ask(&[], format!("select w.c, (select sum(l.amount) {LINES} where p.category like w.c) from (values ('A%'), ('B%')) w(c)"));
+    ask(
+        &[],
+        format!("select sum(v) from (select l.amount v, p.kind k {LINES} order by k limit 5) q"),
+    );
+    ask(&[], format!("select sum(l.amount) {LINES} cross join lateral jsonb_each_text(p.name) n(k, v) where n.v = 'Lamp'"));
+    ask(&["kind"], format!("select n.v, sum(l.amount) {LINES} cross join lateral jsonb_each_text(p.name) n(k, v) group by 1"));
+    ask(
+        &["kind"],
+        format!("select sum(l.amount) {LINES} cross join generate_series(1, 2) g where g = 1"),
+    );
     for cond in [
+        "exists (select 1 from jsonb_each_text(p.name) e where e.value ilike '%lamp%')",
+        "exists (select 1 from jsonb_each_text(p.name) where value ilike '%lamp%')",
+        "'Lamps' = any(string_to_array(p.category, ' / '))",
+        "(string_to_array(p.category, '/'))[1] = 'Lamps'",
+        "starts_with(p.category, 'Lamp')",
+        "p.category ^@ 'Lamp'",
+        "(p.name->>'en', l.amount) in (('Lamp', 3))",
+        "(p.category = 'Lamps') is true",
         "p.kind = 'goods'",
         "p.kind != 'goods'",
         "p.name->>'en' = 'Lamp'",
@@ -128,7 +157,7 @@ fn a_kind_of_product() {
         "p.category = (select 'Lamps')",
     ] {
         // What a subquery returns is not known to be a constant.
-        let want: &[&str] = if cond.contains("select") {
+        let want: &[&str] = if cond.contains("(select 'Lamps')") {
             &["kind"]
         } else {
             &[]
@@ -141,6 +170,9 @@ fn a_kind_of_product() {
         "p.category not like 'Lamp%'",
         "not (p.category = 'Lamps' or l.amount < 3)",
         "p.category is not null",
+        "(p.category = 'Lamps') is not true",
+        "not coalesce(p.category = 'Lamps', false)",
+        "not starts_with(p.category, 'Lamp')",
         "p.category = null",
         "l.amount > 3",
     ] {
@@ -206,4 +238,15 @@ impl Database for One {
             rows: vec![vec![Some("3".to_string())]],
         })
     }
+}
+
+/// Every step doubles the columns: PostgreSQL refuses this, and so it must not
+/// take the memory of the machine here.
+#[test]
+fn columns_do_not_grow_without_end() {
+    let mut q = "with recursive c0 as (select * from picking)".to_string();
+    for i in 1..40 {
+        q += &format!(", c{i} as (select a.*, b.* from c{0} a, c{0} b)", i - 1);
+    }
+    check(&[], &[&format!("{q} select * from c39")]);
 }
