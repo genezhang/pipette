@@ -1,0 +1,10 @@
+[{"name": "place", "covers": "both the distribution center (SPK) and the showroom (SHOW)",
+  "reads": ["stock_picking", "stock_move", "stock_move_line", "stock_quant", "stock_scrap"],
+  "stated_by": ["stock_warehouse.*", "stock_location.id", "stock_location.complete_name", "stock_location.name", "stock_location.warehouse_id",
+                "stock_picking.picking_type_id", "stock_picking.location_id", "stock_picking.location_dest_id", "stock_picking_type.id", "stock_picking_type.warehouse_id",
+                "stock_move.location_id", "stock_move.location_dest_id", "stock_move.picking_type_id", "stock_move.warehouse_id",
+                "stock_move_line.location_id", "stock_move_line.location_dest_id", "stock_quant.location_id", "stock_scrap.location_id", "stock_scrap.scrap_location_id"]},
+ {"name": "kind of product", "covers": "both goods and services",
+  "reads": ["sale_order_line", "purchase_order_line", "pos_order_line", "account_move_line"], "and_reads": ["product_product"],
+  "stated_by": ["product_template.type", "product_template.is_storable"],
+  "narrowed_by": ["product_template.name", "product_template.default_code", "product_product.default_code", "product_category.name", "product_category.complete_name", "product_template.categ_id", "product_product.id", "product_template.id"]}]
