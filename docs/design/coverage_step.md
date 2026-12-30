@@ -271,8 +271,37 @@ How to read the result was fixed before the runs: wrong in content plus failed, 
 - **Services among the goods are partly a reading, not an oversight:** one reply says that the question uses "goods" for products in general, another sees the services and keeps them.
 - **What fits is a rule that is designed and not built:** `must_state` in `column_facts.md` §2.3. A person marks the columns that tell such rows apart, here the warehouse and the kind of product. A program that neither restricts nor
   shows one is refused, or gets the default if the person declared one. The mark has to be on the warehouse or the location itself: 4 of the 10 programs already filter on the kind of location (`internal`), which both places share.
-- **A refusal would disturb more than it helps here.** By a rough text search, it would stop 38 answers that are right, or wrong only in labels, to catch 18 with wrong content. A note in the second look is the milder form, and is not tested.
+- **A refusal would disturb more than it helps here.** By a rough text search, it would stop 38 answers that are right, or wrong only in labels, to catch 18 with wrong content. A note in the second look is the milder form: tested next.
 - **Six more add up the wrong accounts:** three take a bank balance by its journal, two of them without looking at the account and one with other current assets in it; three pick accounts by type or code and not by name. No single cause covers more than a few of the other 13.
+
+**A note that says what the answer covers: passed, 19 real errors down to 2, none added** (29 December 2026). When a program neither restricts nor shows a choice that a person has marked, the second look says so, between the rows
+and the question whether the program is right:
+
+```
+The program does not say which of these it is about, so its answer covers all of them:
+
+- place: both the distribution center (SPK) and the showroom (SHOW)
+
+If the question is about only some of them, the program needs that condition. If it is about all of them, nothing is missing here.
+```
+
+Two choices were marked, the place and the kind of product (goods or services). The note never sees the question. 77 of the 316 answers above get it; the other 239 are asked exactly what they were asked before, so they were not run
+again. The saved conversations were continued with the note as the only difference. The rule was fixed before: at most 11 real errors among the 77, and at most 2 good answers spoiled.
+
+| The 77 answers | Right | Only labels or order | Real errors |
+|---|---|---|---|
+| Before the second look | 49 | 4 | 24 |
+| After it, without the note | 54 | 4 | 19 |
+| After it, with the note | 68 | 7 | **2** |
+
+- **Both marks work:** place 12 to 0 of 40 answers, kind of product 7 to 2 of 37. 10 questions are better and none is worse (p = 0.002).
+- **It did not lead to conditions nobody asked for.** Every place or kind condition the model added is one its question names. 48 programs still leave the choice unsaid after the note, 46 of them rightly.
+- The 2 that are left are one question in both runs: the model was shown the note and answered NO CHANGE.
+- **All 316 answers would then have 21 real errors:** 271 right, 24 wrong only in labels or order. That is below the line of 30 for a closed gap.
+- It took no longer: 116 s a reply in this run, against 148 s for the same answers without it.
+
+**What this does not show.** The marks were picked after reading the errors on these same questions, so the gain is flattered; only the lack of harm is measured fairly. And **21 is not a lead over SQL's 27:** SQL's answers were made without a note,
+and 11 of its 27 errors are on the same questions as the 19. SQL needs the same test before the languages are compared again.
 
 **C1b: passed, by one answer.** The 292 closed questions, SQL, two runs, the same first answers as C1:
 
@@ -295,6 +324,32 @@ How to read the result was fixed before the runs: wrong in content plus failed, 
   saves only 20 seconds a reply there.
 - For Pipette programs only the plain text has been tested, and only on practice questions. `--review` sends it since 27 December 2026.
 - **Short questions and dialogs** come with `dialog.md`. The prompt goes through "the question", so conditions carried over from an earlier step need other words. That pilot is too small to settle it.
+
+**Proposed: building the note** (not agreed yet)
+
+A new list in the catalog, written by a person:
+
+```json
+"choices": [
+  {"name": "place", "covers": "both the distribution center (SPK) and the showroom (SHOW)",
+   "tables": ["stock_picking", "stock_move", "stock_move_line", "stock_quant", "stock_scrap"],
+   "stated_by": ["stock_warehouse.*", "stock_location.id", "stock_location.complete_name"]},
+  {"name": "kind of product", "covers": "both goods and services",
+   "tables": ["product_product"], "stated_by": ["product_template.type"]}]
+```
+
+- **When the note appears:** the program reads one of `tables` and uses no column of `stated_by`, anywhere. `run --review` then puts the text above into `review.text`. Nothing is refused and no answer changes by itself.
+- **The compiler decides which columns are used,** where the test searched the program's text. A column reached through a path, a join or a sub-pipeline counts. The 77 programs must get the same notes; each difference is looked at.
+- **Why not `must_state`** (`column_facts.md` §2.3)? That rule refuses or applies a default, and it asks for one column on one table. Here several columns can name the place, and a refusal would stop many right answers. The two can live
+  side by side: `must_state` for rows nearly every question leaves out, such as drafts, and `choices` where both readings are common.
+- **A mark is wrong when the program narrows the choice in another way,** for example by a product's category or by the till, which is only in the showroom. The note would then claim too much. The person who writes the marks can list such
+  columns in `stated_by`.
+
+| Decision | Pick |
+|---|---|
+| 1. Build it for Pipette programs now, and for SQL only after the same test on SQL's saved answers? | yes |
+| 2. A list of its own, `choices`, and not a mild form of `must_state`? | yes |
+| 3. Show the note only in the second look, and not to the person? The person would see it on many right answers. | yes |
 
 ## 8. Decisions
 
