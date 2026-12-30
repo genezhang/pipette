@@ -185,7 +185,8 @@ with the newest version left 37, and 1 failed answer instead of 4, which may be 
 
 **If a program or query leaves a choice unsaid** that the catalog marks (`choices`, below), the text says what the answer covers: "place: both the distribution
 center and the showroom". In tests on the practice answers that got this note, real errors (wrong in content or failed) fell from 19 to 2 of 77 for Pipette programs, with no good answer spoiled, and from 13 to 3 of 59 for SQL, with one spoiled. The two choices were
-marked after reading the errors on these same questions, so elsewhere it will help less.
+marked after reading the errors on these same questions. On 77 new questions about the same database (one run) there was no clear gain: 21 real errors fell to 17 among the 64 answers with a note, both languages together, where the rule asked for a fall of a third. Only 6 of those 21 left out
+a marked choice; the note got it added in 5, and 3 became right. So mark a choice when you see it go wrong in your own questions, and do not expect more from the note than that. The second look itself held on the new questions: 17 answers mended, none spoiled.
 
 **Not tested yet:** other models, short questions, and agents. An agent that calls
 Pipette as a tool should not be given this text as it is: it asks for a reply that ends in NO CHANGE or in a query,
