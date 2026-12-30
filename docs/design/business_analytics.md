@@ -85,7 +85,7 @@ change:
 | keys are enforced, so a key *proves* that a join repeats nothing or that a `take` has no ties | primary, unique and foreign keys "are informational only and aren't enforced" | a key read from the catalog is a claim. Its proofs become data checks |
 | a check reads the data | a key declared `RELY` lets the optimizer drop a `DISTINCT` or a join, and a false one "can lead to incorrect query results" | a check could be answered from the claim it tests. Checks have to be written so the optimizer cannot use the key, and this has to be tested |
 | the answer and its checks see one snapshot | within an explicit transaction each table is fixed at its first use, not all at one moment | the checks agree with the answer table by table; two tables may differ by a moment, and the answer should say so |
-| checks are cheap | tables are large, and a check is another scan | checks share the answer's scan, with a budget (proposed in [pipette#8](https://github.com/genezhang/pipette/pull/8)) |
+| checks are cheap | tables are large, and a check is another scan | a time budget that covers the checks too (proposed in `fork_and_save.md` §4). Checks that share the answer's scan are not designed yet |
 
 - **The first two rows are a correctness problem.** The PostgreSQL backend emitting Databricks syntax would keep promising
   what it no longer proves. The catalog needs a mark on each key: enforced, checked on a date, or only claimed.

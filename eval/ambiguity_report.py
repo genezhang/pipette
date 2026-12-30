@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Flag metrics for an ambiguity question set (docs/design/fork_and_save.md §5).
+"""Flag metrics for an ambiguity question set (docs/design/fork_and_save.md §6).
 
 The questions are run_eval.py's format with one more field, `ambiguous`: true for a question with
 two readings that give different answers on the data, false for a control with one reading. The

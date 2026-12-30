@@ -346,7 +346,7 @@ These sets were added to test small models trained on Pipette and on SQL
   without calling the model.
 - **Ambiguity set.** `train/gen_ambiguity.py` asks a model for questions on BIRD's training
   databases that have two reasonable readings with different answers, and for as many clear
-  controls (`docs/design/fork_and_save.md` §5). A run on them records which intended readings its
+  controls (`docs/design/fork_and_save.md` §6). A run on them records which intended readings its
   `readings` answers cover, and `ambiguity_report.py` reports flagged, covered and false-flag
   rates. Output in `bird/ambiguity/` (ignored by git).
 - **JSON training databases.** BIRD has no JSON. `train/json_repack.py` copies BIRD's training
