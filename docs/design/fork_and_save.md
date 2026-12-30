@@ -148,8 +148,8 @@ empties, null keys, and a reading that fails. Sums of floats may differ in the l
 where `WHERE EXISTS` is a hash join, and two narrow windows far apart can be cheaper as two scans.
 So the engine's estimates of both forms are compared, and without estimates nothing is fused. With
 a budget (§4.2) the primary reading no longer comes first, so it is protected: nothing is fused
-without a prediction, the fused query must be predicted to fit in half of what remains, and it is
-stopped there, which leaves the other half to run the primary reading alone.
+without a prediction, the fused query and the later readings' checks must be predicted to fit in half
+of what remains, and they are stopped there, which leaves the other half to run the primary reading alone.
 
 **One statement for other readings was considered and dropped:** the shared part as a `MATERIALIZED`
 CTE and the readings joined by `UNION ALL`. The union can turn an exact `numeric` into a float when
@@ -190,7 +190,7 @@ their own, but for the separate tie check of a `take` with no rule (`--probe-tim
 answer is withheld). The `optional` ones have `--optional-probe-timeout-ms` and are skipped with a
 `probe_skipped` note when they exceed it. With a budget:
 
-1. The primary reading and its checks run first. If they do not finish, the status is
+1. The primary reading and its checks run first, unless the readings are fused (§4.1). If they do not finish, the status is
    `over_budget`, with what ran and each statement's estimate: the caller can raise the budget, or
    the agent can ask the user before spending.
 2. An `optional` check is skipped with its note, as today, also when it is one that could have
@@ -209,7 +209,8 @@ a budget, which is also what the fit learns from.
 To decide whether the user must choose, the runner needs to know whether the readings differ, not
 their exact answers. A later reading that does not fit in full can run on a sample of the largest
 table that both it and the primary reading scan, together with the primary reading on the same
-sample. Its checks run on that sample too, and the verdict says so. The share `p` is the largest for
+sample. Its checks run on that sample too, and the verdict says so; a check that fails there may pass in
+full, so that is provisional as well. The share `p` is the largest for
 which both sampled readings and their checks are predicted to fit in half of what remains; without a
 prediction it is 1%.
 
@@ -219,7 +220,7 @@ It applies only where:
   lists rows would return other rows on a sample for reasons that have nothing to do with the
   ambiguity;
 - neither tests for presence or absence in the sampled table: `has`, `lacks`, an `in`, a filter on
-  a group's count, and also `count(distinct ...)`, `min` and `max`. Customers with an order and all
+  a group's count, and also `count(distinct ...)`, an earlier `group` or `distinct` over it, `min` and `max`. Customers with an order and all
   customers are the same 100 when each has one, and 30 against 100 on a tenth of the orders. Customers with
   an order and customers with a paid order can both be 1,000 in full, and 300 against 100 on the sample;
 - the sampled table is a table, not a view, and the engine can take the same sample twice
@@ -260,7 +261,8 @@ verdict: `differ`, then `differ_sampled`, `incomplete`, `agree_sampled`, `agree`
 is listed under every verdict, so a known difference is not hidden behind a missing reading. (Today
 any reading that did not run makes it `incomplete`; the README changes with this.) The rows are chosen
 and the status is `ok` only for `agree` and `agree_sampled`. The status is `differ` for `differ` and
-`differ_sampled`, and `partial` for `incomplete`, as today. In these cases each reading's rows are in
+`differ_sampled`, and `partial` for `incomplete`, as today; rows from a sample are marked as such in
+`branches`. In these cases each reading's rows are in
 `branches`, and the caller decides.
 
 ### 4.5 Remember the choice
