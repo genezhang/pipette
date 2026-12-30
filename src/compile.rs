@@ -2019,10 +2019,14 @@ impl Said {
                 negated,
             } if *negated == not => value(expr, &list.iter().collect::<Vec<_>>()),
             ExprKind::Call { name, args } => match (name.name.as_str(), args.as_slice()) {
-                (op @ ("like" | "ilike" | "not_like" | "not_ilike"), [x, v, ..])
-                    if op.starts_with("not") == not =>
-                {
-                    value(x, &[v]);
+                (op @ ("like" | "ilike" | "not_like" | "not_ilike"), [x, v, ..]) => {
+                    let narrows = op.starts_with("not") == not;
+                    if narrows {
+                        value(x, &[v]);
+                    }
+                    if let (Some(x), Some(v)) = (held_path(x), written_path(v)) {
+                        self.pairs.push((x.span, v, narrows));
+                    }
                 }
                 (op @ ("between" | "not between"), [x, lo, hi]) if op.starts_with("not") == not => {
                     value(x, &[lo, hi]);
@@ -2128,6 +2132,7 @@ impl Said {
     /// What this compile finds at `span`, not an earlier one of the same span.
     fn again(&mut self, span: Span) {
         self.found.remove(&span);
+        self.const_at.remove(&span);
         self.of_json = None;
     }
 

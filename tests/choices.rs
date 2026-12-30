@@ -145,7 +145,10 @@ fn distinct_keeps_columns_apart() {
     );
     check(
         &["place"],
-        &["picking | derive y = id + 1 | keep except id, state | distinct | group y : n = count()"],
+        &[
+            "picking | derive y = id + 1 | keep except id, state | distinct | group y : n = count()",
+            "let m = move | keep src = 'x', location_id, product_id, qty | distinct\nm | join location as l on l.id = m.location_id expect many_to_one | filter l.usage = 'internal' | group : n = sum(m.qty)",
+        ],
     );
 }
 
@@ -201,6 +204,7 @@ fn a_column_of_constants_is_a_value() {
         &[
             "values w = 'A', 'B' | derive n = scalar(picking as p | filter p.site.code = values.w | group : c = count()) | keep w, n",
             "values w = 'A', 'B' | derive n = scalar(line as l | filter l.product.template.category.name = values.w | group : c = count()) | keep w, n",
+            "values w = 'A%', 'B%' | derive n = scalar(line as l | filter l.product.template.category.name like values.w | group : c = count()) | keep w, n",
             "line | derive c = 'Lamps' | filter product.template.category.name = c | group : n = sum(amount)",
             "move | filter location_id in (series n = 4 to 5) | group : n = sum(qty)",
             "let ids = values x = 4, 5\nmove | filter location_id in (ids | keep x) | group : n = sum(qty)",
