@@ -372,11 +372,11 @@ A list in the catalog, written by a person:
 - **A table or column the catalog does not have is an error,** because a misspelt one would make the note wrong without a word.
 - **Checked on all 316 programs of the practice run** (315 that worked). The build gives the notes of the test but for six, all expected: the 4 false notes are gone (time-18 and time-21, both runs), and both runs of inventory-17,
   which have a note on the place, get one on the kind of product too.
-- **SQL has the same rules** (`src/sqlsaid.rs`), on the columns a query uses, followed through CTEs and subqueries. A bare column that a CTE or a subquery passes on says nothing until it is used; `distinct on` and `order by` use it. The checks do not depend
+- **SQL has the same rules** (`src/sqlsaid.rs`), on the columns a query uses, followed through CTEs and subqueries. A bare column that a CTE or a subquery passes on says nothing until it is used; `distinct on` uses it, and so does an `order by` that is seen or that a `limit` follows. The checks do not depend
   on any of this. On all 315 different queries of the practice run it gives the notes of the test. On 2,880 queries of earlier runs it differs in four that the test's parser could read: twice for a `!=` or `not like`, which narrow nothing here, and twice where a review found
   the test's note false (a name read with `jsonb_each_text`, and `'Tents' = any(string_to_array(...))`). Both versions follow the same rules, so this does not show that the rules are right.
-- **Known gaps in SQL,** besides those above. A false note: a name joined with other text or taken from a `case` before it is compared, `name @> '{...}'`, a whole row returned as json, `order by 1` with a `limit` inside a CTE. A hidden note: a location held to a subquery that names no place
-  (`= (select id ... where usage = 'customer')`), and exclusions with a subquery (`not in (select ...)`, `not exists (...)` on a name).
+- **Known gaps in SQL,** besides those above. A false note: a name joined with other text or taken from a `case` before it is compared, `name @> '{...}'`, a whole row returned as json, a list of columns searched for a value (`'A1' in (code, old_code)`), `order by 1` with a `limit` inside a CTE. A hidden note: a location held to a subquery that names no place
+  (`= (select id ... where usage = 'customer')`, or `= any(ids)` with ids gathered by `array_agg`), and exclusions with a subquery (`not in (select ...)`, `not exists (...)` on a name). A query the parser cannot read, such as one with `lateral ... with ordinality`, gets no note, as it gets no checks.
 
 | Decision, all agreed as picked | Pick |
 |---|---|

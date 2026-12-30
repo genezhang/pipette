@@ -45,6 +45,10 @@ fn a_place_left_unsaid() {
             "with m as (select product_id, to_id dst, qty q from move) select sum(q) from m join location d on d.id = m.dst where d.usage = 'internal'",
             "with m(p, dst, q) as (select product_id, to_id, qty from move) select sum(q) from m join location d on d.id = m.dst",
             "with m as (select * from move) select sum(m.qty) from m join location d on d.id = m.to_id",
+            "with l as (select id from location where usage = 'internal' order by id) select sum(m.qty) from move m join l on l.id = m.location_id",
+            "select sum(qty) from move where location_id = any(array(select l.id from location l order by l.id))",
+            "select l.usage, sum(v.q) from move m cross join lateral (values (m.location_id, -m.qty), (m.to_id, m.qty)) v(loc, q) join location l on l.id = v.loc group by 1",
+            "select l.usage, sum(m.qty) from move m cross join lateral unnest(array[m.location_id, m.to_id]) v(loc) join location l on l.id = v.loc group by 1",
             "select sum(m.qty) from move m join location d on d.id in (m.location_id, m.to_id) where d.usage = 'internal'",
             "select sum(m.qty) from move m join location d on d.id = coalesce(m.to_id, m.location_id)",
             "select sum(qty) from move where location_id = any(select id from location where usage = 'internal')",
@@ -71,6 +75,9 @@ fn a_place_stated() {
             "select sum(qty) from move where (location_id, product_id) in ((4, 1), (5, 2))",
             "with last as (select distinct on (location_id) location_id, qty from move order by location_id, id desc) select sum(qty) from last",
             "with a as (select * from move) table a",
+            "select v.loc, sum(v.q) from move m cross join lateral (values (m.location_id, -m.qty), (m.to_id, m.qty)) v(loc, q) group by 1",
+            "select v.loc, sum(m.qty) from move m cross join lateral unnest(array[m.location_id, m.to_id]) v(loc) group by 1",
+            "with m as (select location_id l, qty q from move order by l limit 9) select sum(q) from m",
             "select sum(x.qty) from (move cross join site) as x where x.code = 'A'",
             "with m as (select location_id l, sum(qty) q from move group by rollup (l)) select max(q) from m",
             "select sum(qty) from move where location_id in (select x from generate_series(4, 5) as g(x))",
@@ -177,6 +184,34 @@ fn a_kind_of_product() {
         "l.amount > 3",
     ] {
         ask(&["kind"], of(cond));
+    }
+}
+
+/// The key of `jsonb_each` and the number of a row are not the name itself.
+#[test]
+fn columns_of_a_function() {
+    let of = |f: &str| {
+        format!(
+            "select sum(l.amount) from line l join product p on p.id = l.product_id cross join {f}"
+        )
+    };
+    for f in [
+        "jsonb_each_text(p.name) n where n.key = 'en' group by n.value",
+        "jsonb_each_text(p.name) where key = 'en' group by value",
+        "jsonb_each_text(p.name) n(k, v) where n.k = 'en' group by n.v",
+        "unnest(string_to_array(p.category, '/')) with ordinality u(part, i) where u.i = 1 group by u.part",
+        "unnest(string_to_array(p.category, '/')) with ordinality where ordinality = 1",
+    ] {
+        check(&["kind"], &[&of(f)]);
+    }
+    for f in [
+        "jsonb_each_text(p.name) n where n.key = 'en' and n.value = 'Lamp'",
+        "jsonb_each_text(p.name) n(k, v) where n.v = 'Lamp'",
+        "unnest(string_to_array(p.category, '/')) with ordinality u(part, i) where u.part = 'Lamps'",
+        "jsonb_array_elements_text(p.name) where value = 'Lamp'",
+        "regexp_split_to_table(p.category, '/') u where u = 'Lamps'",
+    ] {
+        check(&[], &[&of(f)]);
     }
 }
 

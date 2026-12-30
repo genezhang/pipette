@@ -60,8 +60,8 @@ struct Col {
 struct Source {
     name: String,
     cols: Vec<Col>,
-    /// What every column of a function holds: that of its arguments, as in
-    /// `jsonb_each_text(name) e` with `e.value`.
+    /// What a column of a function holds: that of its arguments, as in
+    /// `jsonb_array_elements_text(names) e` with `e.value`.
     rest: Option<Col>,
 }
 
@@ -436,17 +436,20 @@ impl Said<'_> {
                 cols
             }
             SetExpr::Values(v) => {
-                let rows = &v.rows;
-                rows.iter().flatten().for_each(|e| self.expr(e));
-                (0..rows.first().map_or(0, Vec::len))
-                    .map(|i| Col {
+                let width = v.rows.first().map_or(0, Vec::len);
+                let mut cols: Vec<Col> = Vec::new();
+                for i in 0..width {
+                    let cells: Vec<&Expr> = v.rows.iter().filter_map(|r| r.get(i)).collect();
+                    cols.push(Col {
                         name: format!("column{}", i + 1),
-                        held: Held::new(),
-                        constant: rows
-                            .iter()
-                            .all(|r| r.get(i).is_some_and(|e| self.constant(e))),
-                    })
-                    .collect()
+                        ..self.together(&cells)
+                    });
+                }
+                if shown {
+                    let all = cols.iter().flat_map(|c| c.held.iter().cloned());
+                    self.written.extend(all);
+                }
+                cols
             }
             SetExpr::Table(t) => {
                 let name = t.table_name.as_ref().map(|n| n.to_lowercase());
@@ -522,9 +525,15 @@ impl Said<'_> {
             on.iter().for_each(|e| self.sort_key(e, &cols));
         }
         s.named_window.iter().for_each(|w| self.walk(w, None));
-        if let Some(OrderByKind::Expressions(keys)) =
-            q.and_then(|q| q.order_by.as_ref()).map(|o| &o.kind)
-        {
+        // An order that is not seen and takes no rows says nothing.
+        let matters = |q: &&Query| {
+            shown
+                || q.limit_clause.is_some()
+                || q.fetch.is_some()
+                || matches!(s.distinct, Some(Distinct::On(_)))
+        };
+        let order = q.filter(matters).and_then(|q| q.order_by.as_ref());
+        if let Some(OrderByKind::Expressions(keys)) = order.map(|o| &o.kind) {
             keys.iter().for_each(|k| self.sort_key(&k.expr, &cols));
         }
         self.scopes.pop();
@@ -555,8 +564,7 @@ impl Said<'_> {
         self.expr(e.unwrap_or(k));
     }
 
-    /// A name of the list, before a column of the tables: which rows a `limit`
-    /// or `distinct on` takes depends on it, also where it is only passed on.
+    /// A name of the list, before a column of the tables.
     fn sort_key(&mut self, e: &Expr, cols: &[Col]) {
         let listed = match unparen(e) {
             Expr::Identifier(id) => cols.iter().find(|c| c.name == lower(id)),
@@ -620,24 +628,41 @@ impl Said<'_> {
                 alias,
                 args: Some(args),
                 name,
+                with_ordinality,
                 ..
             } => {
                 let last = name.0.last().and_then(|p| p.as_ident());
-                let c = self.function(args.args.iter().filter_map(arg));
-                rest = Some(c.clone());
-                (alias, last.map(lower).unwrap_or_default(), vec![c])
+                let own = last.map(lower).unwrap_or_default();
+                let args: Vec<&Expr> = args.args.iter().filter_map(arg).collect();
+                let cols = self.function(&own, &args, *with_ordinality);
+                rest = cols.first().filter(|c| c.name.is_empty()).cloned();
+                (alias, own, cols)
             }
-            TableFactor::Function { alias, args, .. } => {
-                let c = self.function(args.iter().filter_map(arg));
-                rest = Some(c.clone());
-                (alias, String::new(), vec![c])
+            TableFactor::Function {
+                alias, args, name, ..
+            } => {
+                let own = name.0.last().and_then(|p| p.as_ident());
+                let own = own.map(lower).unwrap_or_default();
+                let args: Vec<&Expr> = args.iter().filter_map(arg).collect();
+                let cols = self.function(&own, &args, false);
+                rest = cols.first().filter(|c| c.name.is_empty()).cloned();
+                (alias, own, cols)
             }
             TableFactor::UNNEST {
-                alias, array_exprs, ..
+                alias,
+                array_exprs,
+                with_ordinality,
+                ..
             } => {
-                let c = self.function(array_exprs.iter());
-                rest = Some(c.clone());
-                (alias, String::new(), vec![c])
+                // `unnest(a, b) x(p, q)`: one column for each.
+                let mut cols: Vec<Col> = array_exprs.iter().map(|e| self.together(&[e])).collect();
+                if *with_ordinality {
+                    cols.push(Col {
+                        name: "ordinality".to_string(),
+                        ..Col::default()
+                    });
+                }
+                (alias, String::new(), cols)
             }
             TableFactor::TableFunction { alias, expr } => {
                 self.expr(expr);
@@ -649,12 +674,11 @@ impl Said<'_> {
         if let Some(a) = alias {
             name = lower(&a.name);
             // `generate_series(4, 5) n`: the one column has the alias's name.
-            if let [c] = cols.as_mut_slice() {
-                if c.name.is_empty() {
-                    c.name.clone_from(&name);
-                }
+            if let Some(c) = cols.first_mut().filter(|c| c.name.is_empty()) {
+                c.name.clone_from(&name);
             }
-            if let Some(c) = &rest {
+            // `f(x) t(a, b)`: columns of a function whose names are not known here.
+            if let Some(c) = rest.as_ref().filter(|_| cols.len() == 1) {
                 cols.resize(a.columns.len().max(1), c.clone());
             }
             rename(&mut cols, a);
@@ -664,21 +688,47 @@ impl Said<'_> {
         }
     }
 
-    /// A column of a function in `from`.
-    fn function<'e>(&mut self, args: impl Iterator<Item = &'e Expr>) -> Col {
+    /// A column that puts `es` below one another: `values`, or a function in
+    /// `from`. A bare column is passed on, and what is done with it counts.
+    fn together(&mut self, es: &[&Expr]) -> Col {
         let mut c = Col {
             constant: true,
             ..Col::default()
         };
-        for e in args {
-            // What is done with the function's columns counts, not the call.
-            if held_column(e).is_none() {
+        for e in es {
+            if let Expr::Array(a) = unparen(e) {
+                let inner = self.together(&a.elem.iter().collect::<Vec<_>>());
+                c.held.extend(inner.held);
+                c.constant &= inner.constant;
+                continue;
+            }
+            if !is_column(e) && held_column(e).is_none() {
                 self.expr(e);
             }
             c.held.extend(self.made(e).held);
             c.constant &= self.constant(e);
         }
         c
+    }
+
+    /// The columns of a function in `from`. The key of `jsonb_each` and the
+    /// number of a row are not what the argument holds.
+    fn function(&mut self, name: &str, args: &[&Expr], numbered: bool) -> Vec<Col> {
+        let c = self.together(args);
+        let of = |name: &str, c: Col| Col {
+            name: name.to_string(),
+            ..c
+        };
+        let mut cols = match name {
+            "json_each" | "jsonb_each" | "json_each_text" | "jsonb_each_text" => {
+                vec![of("key", Col::default()), of("value", c)]
+            }
+            _ => vec![c],
+        };
+        if numbered {
+            cols.push(of("ordinality", Col::default()));
+        }
+        cols
     }
 
     /// The columns of a table of the catalog.
@@ -708,10 +758,7 @@ impl Said<'_> {
 
     /// Two sources have it only after `using`: then it is of both.
     fn among(sources: &[Source], name: &str) -> Option<Col> {
-        let of_function = |s: &Source| {
-            let named = ["key", "value"].contains(&name);
-            s.rest.clone().filter(|_| named)
-        };
+        let of_function = |s: &Source| s.rest.clone().filter(|_| name == "value");
         let of = |s: &Source| {
             let own = s.cols.iter().find(|c| c.name == name).cloned();
             own.or_else(|| of_function(s))
