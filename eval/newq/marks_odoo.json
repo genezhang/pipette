@@ -1,0 +1,8 @@
+[
+ {"name": "place", "covers": "both the distribution center (SPK) and the showroom (SHOW)",
+  "read": "\\bstock_(picking|move|move_line|quant|scrap)\\b",
+  "stated": "warehouse|lot_stock|location(_dest)?\\.complete_name|\\blocation(_dest)?_id\\b|picking_type(_id|\\.id|\\.name)\\b"},
+ {"name": "kind of product", "covers": "both goods and services",
+  "read": "\\b(sale_order_line|purchase_order_line|pos_order_line|account_move_line)\\b[\\s\\S]*\\bproduct(_id)?\\b",
+  "stated": "product_tmpl\\.type\\b|product_template[\\s\\S]*\\btype\\b|is_storable|default_code\\s*(=|in\\b|like)|categ[\\w.]*\\s*(=|in\\b|like)\\s*\\(?'"}
+]

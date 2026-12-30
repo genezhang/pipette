@@ -11,13 +11,16 @@
 With --ask-columns FILE, a corrected program that returns another number of columns than the first answer is asked about once more (README, "another
 number of columns"): is it the answer, or does it only look something up?
 
+With --marks DB=FILE and --checked CHECKS.jsonl (newq/covers.py, eval/newq/NOTE.md), only answers whose program leaves a marked choice unsaid are asked
+about, with a note that says so. The conversation up to the second look is the saved one, so the note is the only difference.
+
 Writes DIR/checks.jsonl and DIR/both.jsonl, in the form of records.jsonl; `how` says what the review did. Resumable.
 """
 import argparse, concurrent.futures as cf, json, os, random, re, sys, threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(1, os.path.join(HERE, ".."))
-import pg_scratch, run_eval as R  # noqa: E402
+import covers, pg_scratch, run_eval as R  # noqa: E402
 
 EXEC = ["python3", "newq/pipette_exec.py"]
 SHOWN = 8
@@ -148,6 +151,26 @@ def work(q, rec, system, env, backend, a, template, ask=None):
     return [checks, finish(rec, "both", talk2, query2, res2, how=how)]
 
 
+def noted(q, rec, saved, system, env, backend, template, ask, marks):
+    """The second look on a saved checks answer, with the note. None when the program has nothing unsaid."""
+    query = saved["turns"][-1]["query"]
+    added = covers.note(query, marks) if saved["outcome"] == "answered" else None
+    if not added:
+        return None
+    msgs = rec["messages"] + [{"role": "assistant", "content": rec["turns"][-1]["reply"]}]
+    for t in saved["steps"]:
+        msgs += [{"role": "user", "content": t["asked"]}, {"role": "assistant", "content": t["reply"]}]
+    res = run(query, env)
+    if res["status"] != "ok" or res["rows"][:R.MAX_STORED_ROWS] != saved["turns"][-1]["rows"]:
+        raise RuntimeError("the saved answer did not come back")
+    talk = Talk(system, msgs, backend, dict(id=q["id"], turn=0, arm="both"))
+    first = res
+    query2, res2, how = review(talk, res, query, env, covers.placed(filled(template, res) if template else res["review"], added))
+    if ask and how in ("same rows", "other rows") and len(res2["columns"]) != len(first["columns"]):
+        (query2, res2), how = which(talk, (query, first), (query2, res2), env, ask)
+    return [saved, finish(rec, "both", talk, query2, res2, how=how, note=added)]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for f in ("questions", "saved", "saved-arm", "out", "openai-base-url", "model"):
@@ -157,6 +180,8 @@ def main():
     ap.add_argument("--catalog", type=pair, nargs="+", required=True)
     ap.add_argument("--text", help="another review text, with {{COUNT}} and {{ROWS}}")
     ap.add_argument("--ask-columns", help="the question for a corrected program with another number of columns, with {{NEW}} and {{FIRST}}")
+    ap.add_argument("--marks", type=pair, nargs="+", default=[], help="per database, the choices a note names when a program leaves them unsaid")
+    ap.add_argument("--checked", help="with --marks: the saved checks.jsonl to start from")
     ap.add_argument("--ids", default="")
     ap.add_argument("--repairs", type=int, default=3)
     ap.add_argument("--concurrency", type=int, default=2)
@@ -170,7 +195,12 @@ def main():
     env = dict(pg_scratch.conn_env(a), PIPETTE_EVAL_STATEMENT_TIMEOUT_MS="30000", PIPETTE_RUN_FLAGS="--observe-nulls --review")
     Q = {q["id"]: q for q in map(json.loads, open(a.questions, encoding="utf-8"))}
     S = {r["id"]: r for r in map(json.loads, open(a.saved, encoding="utf-8")) if r["arm"] == a.saved_arm}
+    assert bool(a.marks) == bool(a.checked), "--marks and --checked go together"
+    marks = {k: json.load(open(v)) for k, v in a.marks}
+    checked = {r["id"]: r for r in map(json.loads, open(a.checked))} if a.checked else {}
     want = set(a.ids.split(",")) if a.ids else set(Q)
+    if a.marks:
+        want = {i for i in want if checked[i]["outcome"] == "answered" and covers.unstated(checked[i]["turns"][-1]["query"], marks.get(Q[i]["dbname"], []))}
     assert want <= set(S) and want <= set(Q), "questions without a saved answer: %d" % len(want - set(S))
     os.makedirs(a.out, exist_ok=True)
     paths = [os.path.join(a.out, n + ".jsonl") for n in ("checks", "both")]
@@ -186,7 +216,8 @@ def main():
     def one(i):
         db = Q[i]["dbname"]
         try:
-            out = work(Q[i], S[i], system[db], dict(R.question_env(env, Q[i]), PIPETTE_CATALOG_FILE=catalog[db]), backend, a, template, ask)
+            e = dict(R.question_env(env, Q[i]), PIPETTE_CATALOG_FILE=catalog[db])
+            out = noted(Q[i], S[i], checked[i], system[db], e, backend, template, ask, marks[db]) if a.marks else work(Q[i], S[i], system[db], e, backend, a, template, ask)
         except (R.BackendError, RuntimeError) as e:
             with lock:
                 faults.append(i)
