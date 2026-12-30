@@ -52,7 +52,7 @@ The runner already runs a program's probes and its SQL in one read-only snapshot
 program runs every branch in that snapshot, one statement per branch, each with the shared
 prefix as a CTE. A read-only transaction cannot create a temporary table, so the prefix is
 recomputed per branch; a session (§5) can materialize it instead,
-and §4.1 shares it between readings.
+and §4.1 shares it between readings that end in the same `group`.
 
 Output: `results` is a map from branch name to what a single program returns today (columns,
 rows, observations), and `failures` names the branch a failed check belongs to. A failed check
@@ -99,13 +99,12 @@ be the silent default the language exists to remove.
 
 ## 4. The cost of readings
 
-Status: proposal, 2026-12-17, updated 2026-12-30 for what has been built since; not implemented.
+Status: proposal, 2026-12-17, revised 2026-12-30 after a review; not implemented.
 
 As built, every reading runs in full, each with its own data checks: two readings cost two
 queries and their probes. On a test database that is invisible; on a warehouse a reading can scan
 terabytes. The cost has to be bounded without bringing back the silent guess: a reading may be
-computed more cheaply, approximately, or not at all, but never dropped without saying so. Four
-layers, cheapest first, then a way to stop paying for the same ambiguity twice.
+computed more cheaply, approximately, or not at all, but never dropped without saying so.
 
 The model's part does not change: it writes the readings it sees, most likely first. It does not
 decide on cost; it cannot see the data volume, and a model that leaves out expensive readings
@@ -113,26 +112,47 @@ would be guessing again.
 
 ### 4.1 Share the work
 
-Readings usually differ only at the end: count the entities or the rows, include nulls or not,
-one date window or another. The compiler knows where the branches split, so the runner need not
-repeat the shared part.
+Readings often differ only at the end: count one thing or another, one date window or another.
+Where every reading, after the shared pipeline, is zero or more `filter` stages and then one last
+`group` with the same keys, the readings can become one query with one scan. For `orders | readings
+paid = (filter status = 'paid' | group day : v = sum(total)), all = (group day : v = sum(total))`:
 
-- **Fused aggregates.** When every reading, after the shared pipeline, is zero or more `filter`
-  stages and then a `group` with the same keys, the readings become one query with one scan: each
-  reading's aggregates are wrapped in `FILTER (WHERE <its filters>)`, and a reading's group
-  exists only where `count(*) FILTER (WHERE <its filters>) > 0`, so that groups a reading's filter
-  empties are still missing from its answer, as they would be when run alone. Example: "how many
-  customers, or how many orders" becomes `SELECT count(DISTINCT c.id), count(o.id) FROM ...`.
-  On a column store a second aggregate over the same scan costs little.
-- **One statement for the rest.** Readings return the same columns (§3), so any readings can run
-  as one statement: the shared part as `WITH input AS MATERIALIZED (...)`, then each reading over
-  `input`, joined by `UNION ALL` with a column naming the reading. The shared part is computed
-  once; the runner splits the rows by that column. A fork's branches have different columns and
-  cannot be combined this way; in a session (§5) the shared part can be a temporary table.
-- The data checks of the shared part run once, not once per reading.
+```sql
+SELECT day,
+       sum(total) FILTER (WHERE status = 'paid'), count(*) FILTER (WHERE status = 'paid'),
+       sum(total), count(*)
+FROM orders GROUP BY day
+```
 
-Fusion is chosen by the compiler and changes no answer: the fused statement's rows, split by
-reading, are the rows each reading returns when run alone (a test runs both and compares).
+The readings of §3 cannot be fused: one has a join that the other lacks.
+
+It has to give each reading the rows it gives when run alone, so:
+
+- **Groups.** With keys, a reading has a group only where its own `count(*) FILTER (...)` is above
+  zero. A `group` with no keys always gives one row, also over no rows, and keeps it.
+- **Rows no reading wants.** The query gets `WHERE f1 OR f2 OR ...`, the readings' filters, unless
+  one reading has none. Without it a key such as `round(100 / total)` can fail on a row that every
+  reading leaves out, and an index or a partition could not be used.
+- **The same keys** means the same expressions and the same handling of nulls. A condition that a
+  key brings along (`nulls: drop`, a key through a relationship) counts as one of the reading's
+  filters.
+- **Checks.** Only checks with the same SQL run once. The others run per reading, as now.
+- **Errors.** In one query an error in one reading loses them all. When the fused query fails, the
+  readings run one by one as today, and only the one at fault is withheld.
+
+A test runs fused and separate forms and compares them, with empty inputs, groups that a filter
+empties, null keys, and a reading that fails.
+
+**It is used only where it is cheaper.** `FILTER (WHERE EXISTS ...)` can run a subquery per row
+where `WHERE EXISTS` is a hash join, and two narrow windows far apart can be cheaper as two scans.
+So the engine's estimates of both forms are compared, and without estimates nothing is fused. With
+a budget (§4.2) it must also fit as a whole, since the primary reading no longer comes first.
+
+**One statement for other readings was considered and dropped:** the shared part as a `MATERIALIZED`
+CTE and the readings joined by `UNION ALL`. The union can turn an exact `numeric` into a float when
+another reading's column is one, pairs columns by position where readings are compared by name, does
+not promise a reading's order, and shares every error. The CTE also keeps filters from reaching the
+scan. In a session (§5) the shared part can be a temporary table, which has none of these problems.
 
 ### 4.2 A budget in seconds, enforced by the engine
 
@@ -141,61 +161,68 @@ depends on the engine, the hardware, the cache and the load, and the estimate it
 by orders of magnitude when the planner misjudges a join. So the budget is in the unit the caller
 cares about, and the engine enforces it.
 
-- **The unit.** `pipette run --budget 30s` (the library's `RunOptions::budget`) bounds the
-  wall time the program may spend, probes included. Where a warehouse bills by bytes scanned
-  (BigQuery), `--budget-bytes` bounds the bytes instead: there the dry run's byte count is exact
-  and is what costs money. There is no default budget: without one, everything runs, as today.
-- **Enforcement.** Each statement runs under a statement timeout equal to the budget that
-  remains. A statement that would overrun is stopped at the budget, never predicted to overrun:
-  the waste is bounded by the budget, and the reading falls to the next layer (§4.3, §4.4).
-  The data checks keep their own limits (`--probe-timeout-ms`, `--optional-probe-timeout-ms`);
-  the shorter of the two applies.
-- **Prediction, learned from measured runs.** To choose up front (run a reading in full, sample
-  it, or report it not run), the runner predicts each statement's time from the engine's estimate
-  (`Database::estimate`: `EXPLAIN` cost and rows, a dry run's bytes). The conversion is learned,
-  not set: every statement the runner executes records (estimate, actual time), and a fit per
-  database, with the engine's as a fallback, predicts a high percentile of the time (the 90th),
-  not the mean, so that a reading likely to hit the timeout is sampled before it is started.
-  Until a database has enough measured statements, there is no prediction and the timeout alone
-  governs. The measurements are kept by the session (§5) or the MCP tool's store, per database.
+- **The unit.** `pipette run --budget 30s` (a new `RunOptions::budget`) bounds the time the program
+  may take in the database, probes included. Where a warehouse bills by bytes scanned,
+  `--budget-bytes` bounds these instead, with the engine's own limit where it has one
+  (`maximumBytesBilled` on BigQuery; a dry run there estimates the bytes and says how exact the
+  estimate is). There is no default budget: without one, everything runs, as today.
+- **Enforcement.** The primary reading may use the whole budget. Every later reading runs under a
+  statement timeout of at most half of what remains, so that something is left for a sample (§4.3)
+  or the next reading. When less than a second remains, nothing more is started. (`statement_timeout =
+  0` means no limit, so a remainder must never be rounded to it.)
+- **Prediction, learned from measured runs.** To choose beforehand, the runner predicts each
+  statement's time from the engine's estimate (a new `Database::estimate`: the plan's cost and rows,
+  or a dry run's bytes). The conversion is learned: every statement records its estimate and its
+  time, and a fit per database predicts a high percentile (the 90th), not the mean. A statement
+  that was stopped is kept as "at least this long"; leaving it out would remove the slowest cases.
+  Until a database has enough measured statements there is no prediction, and the timeout alone
+  governs. The measurements need a place that outlives a run, a file named by the caller at first,
+  later the MCP tool's store.
 
-With a budget:
+**What happens to the checks.** Today a Pipette program's ordinary checks have no time limit of
+their own; the `optional` ones have `--optional-probe-timeout-ms` and are skipped with a
+`probe_skipped` note when they exceed it. With a budget:
 
-1. The primary reading and the shared part, with their data checks, run first. If the budget runs
-   out before they finish, the status is `over_budget`, with what ran and each statement's
-   estimate: the caller can raise the budget, or the agent can ask the user before spending.
-2. The other readings follow in order, each under the budget that remains: in full when the
-   prediction fits (or there is no prediction), otherwise as the next layer says.
-3. A data check that does not fit is never skipped silently. A check that only reports (an
-   observation) is skipped with a `probe_skipped` note, as a check that errs is today. A check
-   that can withhold the answer makes the whole run `over_budget`, unless the caller passed
-   `--allow-unchecked`, in which case the answer is returned marked `unchecked` with the check
-   named.
+1. The primary reading and its checks run first. If they do not finish, the status is
+   `over_budget`, with what ran and each statement's estimate: the caller can raise the budget, or
+   the agent can ask the user before spending.
+2. An `optional` check is skipped with its note, as today, also when it is one that could have
+   withheld the answer.
+3. Any other check that can withhold the answer (an `observe` check that finds only nulls is one)
+   is not skipped silently: without it the primary reading is `over_budget`. With
+   `--allow-unchecked` the answer is returned and names the check that did not run.
+4. The same in a later reading makes that reading `not_run` (§4.4) and leaves the primary alone.
 
-The run output records each statement's estimate, its predicted time and its actual time
-(`cost`), with or without a budget, which is also what the fit learns from.
+The output records each statement's estimate, prediction and actual time (`cost`), with or without
+a budget, which is also what the fit learns from.
 
 ### 4.3 Find out cheaply whether the readings differ
 
 To decide whether the user must choose, the runner needs to know whether the readings differ, not
-their exact answers. A reading whose answer is an aggregate (it ends in a `group`, or in a
-`derive` of aggregates over the whole input) and that does not fit the budget in full can run on
-a sample:
-`TABLESAMPLE SYSTEM (p) REPEATABLE (seed)` on the largest table the readings scan, with the same
-sample for the primary reading, so that the two are compared on the same rows. `p` is chosen so
-the sampled estimate fits the remaining budget.
+their exact answers. A later reading that does not fit in full can run on a sample of the largest
+table that both it and the primary reading scan, together with the primary reading on the same
+sample.
 
-- If the sampled answers differ, the verdict is `differ_sampled`: the primary reading's exact
-  answer, and the sampled answers of both, marked as from a `p`% sample and not scaled (a distinct
-  count does not scale with the sample). The agent can say "about 55 customers or about 80
-  orders; which did you mean?", and the exact query runs only for the reading chosen.
-- If they agree on the sample, the verdict is `agree_sampled`: the primary reading's exact answer,
-  with a note that the other reading agreed on a sample. A difference confined to rows the sample
-  missed is possible, and the note says so.
-- Sampling applies to aggregate readings only. A reading that lists rows (a `take ... by`, a
-  filter and `keep`) would return different rows on a sample for reasons unrelated to the
-  ambiguity, so it runs in full or is reported not run. A fork's branches are answers, which a
-  sample would change, so they are never sampled.
+It applies only where:
+
+- both readings end in a `group`. A reading that lists rows would return other rows on a sample for
+  reasons that have nothing to do with the ambiguity;
+- neither tests for presence or absence in the sampled table (`has`, `lacks`, an `in` or a filter on
+  a group's count). Customers with an order and all customers are the same 100 when each has one, and
+  30 against 100 on a tenth of the orders;
+- the sampled table is a table, not a view, and the engine can take the same sample twice
+  (`TABLESAMPLE SYSTEM (p) REPEATABLE (seed)` in PostgreSQL). BigQuery documents no way to repeat
+  a sample; there both readings must be in one fused query (§4.1), or it is not used;
+- each reading's sample holds at least 100 rows that pass its filters. Nothing against nothing is
+  not agreement.
+
+Both verdicts are provisional and say so. `differ_sampled`: the agent asks which was meant, in
+words ("customers, or orders?"), and the exact query runs for the one chosen. The sampled figures
+are given as evidence, marked as from a `p`% sample, never as answers: a count of a tenth of the
+rows is not the count, and a distinct count cannot be scaled up. `agree_sampled`: the primary
+reading's exact answer, with a note that the other reading agreed on a sample.
+
+A fork's branches are answers, which a sample would change, so they are never sampled.
 
 ### 4.4 Report what did not run
 
@@ -205,6 +232,7 @@ A reading that fits neither in full nor on a sample is reported as not run, with
 "readings": {
   "verdict": "incomplete",
   "primary": "per_customer",
+  "columns": ["n"],
   "counts": [{"name": "per_customer", "rows": 1}, {"name": "per_order", "rows": null}],
   "not_run": [{"name": "per_order",
                "estimate": {"cost": 4.1e7, "rows": 3.2e8, "predicted_seconds_p90": 240},
@@ -213,26 +241,38 @@ A reading that fits neither in full nor on a sample is reported as not run, with
 ```
 
 The agent can then ask before spending: "This could also mean orders, which would take about
-four minutes. Run it?" Each statement's estimate and actual time are in the output (`cost` per branch
-and per probe) whether or not a budget was set.
+four minutes. Run it?"
+
+**With three or four readings** each is compared with the primary, and the strongest finding is the
+verdict: `differ`, then `differ_sampled`, `incomplete`, `agree_sampled`, `agree`. What did not run
+is listed under every verdict, so a known difference is not hidden behind a missing reading. The
+rows are chosen (the status is `ok`) only for `agree` and `agree_sampled`; otherwise each reading's
+rows are in `branches`, as today, and the caller decides.
 
 ### 4.5 Remember the choice
 
-When a user chooses a reading, the choice can be kept as a definition in the catalog, scoped to
-the database: "'revenue' means `payment.amount`", "'last year' means the calendar year",
-"'customers who ordered' counts customers". The schema text a model sees (`pipette describe`)
-lists the definitions, so the next question that uses the phrase has one reading and nothing
-extra runs. The catalog has a place for these since `catalog_definitions.md` (built): a named entry in
-`definitions` with `says`, `also_called` and its query. They are text for the model, and the compiler
-enforces none of them. What is missing is the step from a chosen reading to such an entry: a catalog
-operation of the MCP tool (S2) or a `pipette define` command. In a warehouse, where the
-same questions recur, this is likely where most of the saving lies.
+When a user chooses a reading, the choice can be kept in the catalog, so that the next question
+that uses the phrase has one reading and nothing extra runs. In a warehouse, where the same
+questions recur, this is likely where most of the saving lies. The catalog has places for it, and
+the models see them through `pipette describe` or in the review:
+
+- a phrase that means a figure ("'revenue' means `payment.amount`"): an entry in `definitions`,
+  with its query (`catalog_definitions.md`);
+- a phrase that means a period or a habit of speech ("'last year' is the calendar year"): a line in
+  `about`;
+- a choice that stays open, because both readings are common: `choices`, which has the review say
+  what the answer covers;
+- how ties at a cut are handled: `defaults`.
+
+Except for `defaults` they are text, and the compiler enforces none of it. What is missing is the
+step from a chosen reading to an entry: a catalog operation of the MCP tool (S2) or a `pipette
+define` command, with a person's consent, since it changes later answers for everyone.
 
 ### 4.6 Measuring it
 
 A first measurement, 2026-12-17: the 1,567 reference queries of the coverage set on the 69 BIRD
 training databases (PostgreSQL 17, one machine, no other load), each run twice with `EXPLAIN
-ANALYZE`, timing the second run. Execution times ran from under 2 ms (median) to 15 s.
+ANALYZE`, timing the second run. The median execution time was under 2 ms and the longest 15 s.
 
 | Signal | Result |
 |---|---|
@@ -245,17 +285,16 @@ ANALYZE`, timing the second run. Execution times ran from under 2 ms (median) to
 
 So on one machine with fresh statistics the planner ranks queries well, and a fitted conversion
 is within about 2x for 80% of queries; no fixed rate is (13x spread). The largest error is the
-cache: a cold first run took up to 15 times as long. A prediction therefore needs a per-database
-fit and a margin for the cache, and the timeout stays the hard stop. These databases are small
-and their statistics fresh; a warehouse, a loaded server and stale statistics are where C5 must
-check whether this holds.
+cache: for one query in ten the cold first run took 15 times as long or more. A prediction
+therefore needs a per-database fit and a margin for the cache, and the timeout stays the hard stop.
+These databases are small and their statistics fresh; a warehouse, a loaded server and stale
+statistics are where C5 must check whether this holds.
 
 The databases used so far are too small to show any of this. The evaluation needs one large
 fact table (a BIRD training database scaled to tens of millions of rows, or TPC-H at scale 10)
 and ambiguous questions over it, and records per run: each statement's estimate and actual time,
 which layer each reading went through, and the verdicts. Two questions to answer: how much fusion
-and the shared statement save against running readings alone, and how often a sampled verdict
-disagrees with the exact one.
+saves against running readings alone, and how often a sampled verdict disagrees with the exact one.
 
 ## 5. `save`
 
@@ -338,17 +377,17 @@ and is planned with the next teacher run.
 |---|---|
 | F1 | `fork` and `readings` in the parser, checker and runner; JSON output with `results`, `agree`/`differ` and the difference |
 | F2 | The ambiguity set and harness support (score by branch, flag metrics) |
-| C1 | Shared work for readings (§4.1): fused aggregates and the one-statement form, each tested against the readings run alone |
+| C1 | Shared work for readings (§4.1): fused aggregates, tested against the readings run alone. Needs the estimates of C2 to choose |
 | C2 | The budget (§4.2, §4.4): `--budget` in seconds enforced by timeouts, `--budget-bytes`, `over_budget`, `not_run`, `cost` (estimate, prediction, actual) in the output; the learned prediction |
 | C3 | Sampled verdicts for aggregate readings (§4.3) |
-| C4 | Remembered definitions (§4.5), with S2 |
+| C4 | Remembered choices (§4.5), with S2 |
 | C5 | The large fixture and the cost measurements (§4.6) |
 | S1 | Sessions in the library and a `pipette session` command; `save`, `refresh`, `drop`; the session catalog |
 | S2 | The MCP tool (sessions are its natural shape) |
 | T1 | Teacher data for both, then the next small-model training round |
 
 F1 and F2 come first because they address losses we have measured. C1 and C2 come before any
-use of readings on a warehouse; C1 changes no answer and C2 makes skipping explicit.
+use of readings on a warehouse, C2 first: it makes skipping explicit and gives C1 its estimates.
 
 ## 8. Open questions
 
