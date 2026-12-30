@@ -108,10 +108,12 @@ pub fn check_sql(src: &str, cat: &Catalog, opts: &Options) -> Output {
             ))
         }
     };
+    let unsaid = crate::sqlsaid::unsaid(q, cat);
     if !renders_as_written(src) || !reprints(q) {
-        return pass(
+        let out = pass(
             "not checked: the checker cannot copy this SQL into a query of its own (a literal or a quoted name with a quote after a backslash or two side by side, or two signs in a row); it runs as written".to_string(),
         );
+        return Output { unsaid, ..out };
     }
     let mut ck = Ck::new(src, cat, opts);
     let shape = ck.query(
@@ -130,7 +132,7 @@ pub fn check_sql(src: &str, cat: &Catalog, opts: &Options) -> Output {
         probes: if failed { Vec::new() } else { ck.probes },
         diagnostics: ck.diags,
         fork: None,
-        unsaid: Vec::new(),
+        unsaid,
     }
 }
 

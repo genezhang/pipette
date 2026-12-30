@@ -305,6 +305,18 @@ again. The saved conversations were continued with the note as the only differen
 **What this does not show.** The marks were picked after reading the errors on these same questions, so the gain is flattered; only the lack of harm is measured fairly, and only for these 77 notes. The 77 were not asked again without the note, so the 19 is one draw; 17 mended and none broken is hard to explain by chance. And **21 is not a lead over SQL's 27:** SQL's answers were made without a note,
 and 11 of its 27 errors are on the same questions as the 19. SQL needs the same test before the languages are compared again.
 
+**The same test in SQL: passed** (29 December 2026). The same marks, on the saved SQL answers of the practice run. 59 of the 316 leave a marked choice unsaid; the second look (the list) was asked again with the note.
+
+| The 59 answers | Right | Wrong only in labels or order | Real errors |
+|---|---|---|---|
+| Second look, saved | 37 | 9 | 13 |
+| With the note | 45 | 11 | **3** (at most 7) |
+
+- **1 good answer was spoiled** (at most 2): in inventory-17 the model moved the period from the day of shipping to the day of the order, which the note does not ask for.
+- The note led to a condition in 24 of the 48 cases where the reference has one, against 1 without it, and in none of the 17 where the reference covers everything.
+- **All 316 answers would then have 17 real errors in SQL** (264 right), against 21 for Pipette (271 right). So with the note in both, the languages are about level, and the note helps both by about as much.
+- The gain is flattered here too: the marks come from errors on these questions. A test on questions nobody had read is next.
+
 **C1b: passed, by one answer.** The 292 closed questions, SQL, two runs, the same first answers as C1:
 
 | | No step | Checks and list | Checks and plain look |
@@ -327,7 +339,7 @@ and 11 of its 27 errors are on the same questions as the 19. SQL needs the same 
 - For Pipette programs only the plain text has been tested, and only on practice questions. `--review` sends it since 27 December 2026.
 - **Short questions and dialogs** come with `dialog.md`. The prompt goes through "the question", so conditions carried over from an earlier step need other words. That pilot is too small to settle it.
 
-**The note in Pipette** (agreed on 29 December 2026; built for Pipette programs)
+**The note in the tool** (agreed on 29 December 2026; built for Pipette programs, and for SQL after it passed there)
 
 A list in the catalog, written by a person:
 
@@ -360,6 +372,8 @@ A list in the catalog, written by a person:
 - **A table or column the catalog does not have is an error,** because a misspelt one would make the note wrong without a word.
 - **Checked on all 316 programs of the practice run** (315 that worked). The build gives the notes of the test but for six, all expected: the 4 false notes are gone (time-18 and time-21, both runs), and both runs of inventory-17,
   which have a note on the place, get one on the kind of product too.
+- **SQL has the same rules** (`src/sqlsaid.rs`), on the columns a query uses, followed through CTEs and subqueries. A bare column that a CTE or a subquery passes on says nothing until it is used. The checks do not depend on it. On all 315 different queries of
+  the practice run it gives the notes of the test, and on 2,880 queries of earlier runs it differs in two, both for a `!=` or `not like`, which narrow nothing here (10 more could not be read by the test's parser).
 
 | Decision, all agreed as picked | Pick |
 |---|---|

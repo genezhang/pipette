@@ -42,6 +42,7 @@ mod rerun;
 mod review;
 pub mod run;
 mod sqlcheck;
+mod sqlsaid;
 
 pub use catalog::Catalog;
 pub use compile::{
