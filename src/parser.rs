@@ -10,7 +10,7 @@ use crate::lexer::{lex, Tok, Token};
 const STAGES: [&str; 10] = [
     "filter", "derive", "keep", "group", "join", "sort", "take", "expect", "distinct", "window",
 ];
-pub(crate) const AGGS: [&str; 13] = [
+pub(crate) const AGGS: [&str; 21] = [
     "count",
     "sum",
     "avg",
@@ -24,7 +24,28 @@ pub(crate) const AGGS: [&str; 13] = [
     "variance",
     "var_pop",
     "var_samp",
+    "median",
+    "percentile",
+    "corr",
+    "covar_pop",
+    "covar_samp",
+    "regr_slope",
+    "regr_intercept",
+    "regr_r2",
 ];
+
+/// Aggregates of two values of each row.
+pub(crate) fn of_two(aggregate: &str) -> bool {
+    matches!(
+        aggregate,
+        "corr" | "covar_pop" | "covar_samp" | "regr_slope" | "regr_intercept" | "regr_r2"
+    )
+}
+
+/// Aggregates that sort the values and read off the one at a fraction.
+pub(crate) fn at_fraction(aggregate: &str) -> bool {
+    matches!(aggregate, "median" | "percentile")
+}
 
 pub fn parse(src: &str) -> Result<Program, Diagnostic> {
     let toks = lex(src)?;
@@ -455,6 +476,17 @@ impl Parser {
                 let mut items = Vec::new();
                 loop {
                     let start = self.peek().span.0;
+                    let from = self.pos;
+                    // `keep id, total = round(total, 2)` names a value, as `derive`
+                    // and `group` do; `total = 5 as five` is the comparison.
+                    let named = !except && self.is_name_at(0) && self.is_sym_at(1, "=");
+                    if named && !self.item_has_alias() {
+                        items.push(self.named_item()?);
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                        continue;
+                    }
                     let (path, expr) = if except {
                         (self.path("a column")?, None)
                     } else {
@@ -475,12 +507,19 @@ impl Parser {
                     } else {
                         None
                     };
-                    items.push(KeepItem {
-                        expr,
-                        path,
-                        alias,
-                        span: (start, self.prev_end()),
-                    });
+                    if named && alias.is_none() {
+                        // The `as` seen ahead was the next statement's.
+                        self.pos = from;
+                        items.push(self.named_item()?);
+                    } else {
+                        items.push(KeepItem {
+                            expr,
+                            path,
+                            alias,
+                            named: false,
+                            span: (start, self.prev_end()),
+                        });
+                    }
                     if !self.eat_sym(",") {
                         break;
                     }
@@ -551,6 +590,61 @@ impl Parser {
         Ok(Stage {
             kind,
             span: (head.span.0, self.prev_end()),
+        })
+    }
+
+    /// Whether the `keep` item that starts here ends in `as name`.
+    fn item_has_alias(&self) -> bool {
+        let mut open = 0usize;
+        for k in 0..self.toks.len() - self.pos {
+            match &self.peek_at(k).tok {
+                Tok::Sym("(" | "[" | "{") => open += 1,
+                Tok::Sym(")" | "]" | "}") if open == 0 => return false,
+                Tok::Sym(")" | "]" | "}") => open -= 1,
+                Tok::Sym("," | "|") if open == 0 => return false,
+                Tok::Word(w) if open == 0 && w == "as" && self.is_name_at(k + 1) => {
+                    // `share = round(x, 1) as share` says the same name twice.
+                    let name = |k: usize| match &self.peek_at(k).tok {
+                        Tok::Word(w) | Tok::Quoted(w) => Some(w.clone()),
+                        _ => None,
+                    };
+                    return name(k + 1) != name(0);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// `name = expression` in a `keep`.
+    fn named_item(&mut self) -> PResult<KeepItem> {
+        let start = self.peek().span.0;
+        let name = self.ident("a column name")?;
+        self.next();
+        let wide = std::mem::replace(&mut self.wide_where, true);
+        let e = self.expr();
+        self.wide_where = wide;
+        let (path, expr) = match e? {
+            Expr {
+                kind: ExprKind::Path(p),
+                ..
+            } => (p, None),
+            e => (Vec::new(), Some(e)),
+        };
+        let again = match &self.peek_at(1).tok {
+            Tok::Word(w) | Tok::Quoted(w) => *w == name.name,
+            _ => false,
+        };
+        if self.is_word("as") && again {
+            self.next();
+            self.next();
+        }
+        Ok(KeepItem {
+            expr,
+            path,
+            alias: Some(name),
+            named: true,
+            span: (start, self.prev_end()),
         })
     }
 
@@ -996,7 +1090,7 @@ impl Parser {
     }
 
     fn mul_expr(&mut self) -> PResult<Expr> {
-        let mut left = self.unary_expr()?;
+        let mut left = self.pow_expr()?;
         loop {
             let op = if self.is_sym("*") {
                 BinOp::Mul
@@ -1009,10 +1103,171 @@ impl Parser {
             };
             self.next();
             self.deeper()?;
-            let right = self.unary_expr()?;
+            let right = self.pow_expr()?;
             left = bin(op, left, right);
         }
         Ok(left)
+    }
+
+    /// `a ^ b` (and `a ** b`): `power(a, b)`, binding tighter than `*`. The two
+    /// forms whose reading differs between SQL and the usual one are refused:
+    /// PostgreSQL reads `-a ^ b` as `(-a) ^ b` and `a ^ b ^ c` as `(a ^ b) ^ c`.
+    fn pow_expr(&mut self) -> PResult<Expr> {
+        // `-a ^ b`, not `(-a) ^ b`.
+        let negative = self.is_sym("-");
+        let base = self.unary_expr()?;
+        if !(self.is_sym("^") || self.is_sym("**")) {
+            return Ok(base);
+        }
+        let op = self.next();
+        if negative {
+            return Err(Diagnostic::error(
+                "syntax",
+                (base.span.0, op.span.1),
+                "a negative base of a power is read differently by SQL ((-a) ^ b) and by arithmetic (-(a ^ b))",
+            )
+            .fixes(&["parenthesize the one meant: `(-a) ^ b` or `-(a ^ b)`"]));
+        }
+        self.deeper()?;
+        let exp = self.unary_expr()?;
+        if self.is_sym("^") || self.is_sym("**") {
+            return Err(Diagnostic::error(
+                "syntax",
+                self.peek().span,
+                "a chain of powers is read differently by SQL ((a ^ b) ^ c) and by arithmetic (a ^ (b ^ c))",
+            )
+            .fixes(&["parenthesize the one meant: `(a ^ b) ^ c` or `a ^ (b ^ c)`"]));
+        }
+        let span = (base.span.0, exp.span.1);
+        Ok(Expr {
+            kind: ExprKind::Call {
+                name: Ident {
+                    name: "power".into(),
+                    span: op.span,
+                },
+                args: vec![base, exp],
+            },
+            span,
+        })
+    }
+
+    /// After a value: `[k]` and `::type`, SQL's subscript and cast, which bind
+    /// tighter than any operator. A string subscript of a dotted path is one more
+    /// key of it (`doc['a']['b']` is `doc.a.b`); any other subscript reads a json
+    /// field or array element as json (`x[0]` is `x -> 0`). `x::int` is `cast(x as int)`.
+    fn postfix(&mut self, mut left: Expr) -> PResult<Expr> {
+        loop {
+            if self.is_sym("[") {
+                let open = self.next();
+                if matches!(self.peek().tok, Tok::Quoted(_)) && self.is_sym_at(1, "]") {
+                    return Err(Diagnostic::error(
+                        "syntax",
+                        self.peek().span,
+                        "a double-quoted word is a column name, not a json key",
+                    )
+                    .fixes(&["write the key as a string: `x['key']`"]));
+                }
+                self.deeper()?;
+                let key = self.expr()?;
+                let close = self.expect_sym("]")?;
+                let span = (left.span.0, close.span.1);
+                left = match (left.kind, key.kind) {
+                    (ExprKind::Path(mut p), ExprKind::Str(k)) => {
+                        p.push(Ident {
+                            name: k,
+                            span: key.span,
+                        });
+                        Expr {
+                            kind: ExprKind::Path(p),
+                            span,
+                        }
+                    }
+                    (kind, kkind) => Expr {
+                        kind: ExprKind::Call {
+                            name: Ident {
+                                name: "->".into(),
+                                span: open.span,
+                            },
+                            args: vec![
+                                Expr {
+                                    kind,
+                                    span: left.span,
+                                },
+                                Expr {
+                                    kind: kkind,
+                                    span: key.span,
+                                },
+                            ],
+                        },
+                        span,
+                    },
+                };
+                continue;
+            }
+            // `x['a'].b`: the dotted path goes on.
+            if self.is_sym(".") && self.is_name_at(1) && matches!(left.kind, ExprKind::Path(_)) {
+                self.next();
+                let key = self.ident("a key")?;
+                if let ExprKind::Path(p) = &mut left.kind {
+                    left.span.1 = key.span.1;
+                    p.push(key);
+                }
+                continue;
+            }
+            if self.is_sym("::") {
+                self.next();
+                let (ty, modifier) = self.cast_type()?;
+                let span = (left.span.0, self.prev_end());
+                left = Expr {
+                    kind: ExprKind::Call {
+                        name: Ident {
+                            name: format!("cast {}{modifier}", ty.name.to_lowercase()),
+                            span: ty.span,
+                        },
+                        args: vec![left],
+                    },
+                    span,
+                };
+                continue;
+            }
+            return Ok(left);
+        }
+    }
+
+    /// A primary and its subscripts and casts.
+    fn postfix_primary(&mut self) -> PResult<Expr> {
+        let p = self.primary()?;
+        self.postfix(p)
+    }
+
+    /// A type after `as` in `cast(x as t)` or after `::`: `double precision` and
+    /// `character varying` are one type, and a length or precision may follow.
+    fn cast_type(&mut self) -> PResult<(Ident, String)> {
+        let ty = self.ident("a type: int, num, text, date, timestamp or bool")?;
+        let two_words = matches!(
+            (ty.name.to_lowercase().as_str(), &self.peek().tok),
+            ("double", Tok::Word(w)) if w.eq_ignore_ascii_case("precision")
+        ) || matches!(
+            (ty.name.to_lowercase().as_str(), &self.peek().tok),
+            ("character", Tok::Word(w)) if w.eq_ignore_ascii_case("varying")
+        );
+        if two_words {
+            self.next();
+        }
+        let mut modifier = String::new();
+        if self.eat_sym("(") {
+            loop {
+                match self.peek().tok.clone() {
+                    Tok::Int(n) => modifier.push_str(&n.to_string()),
+                    Tok::Sym(",") => modifier.push(','),
+                    _ => break,
+                }
+                self.next();
+            }
+            self.expect_sym(")")?;
+            modifier = format!("({modifier})");
+        }
+        Ok((ty, modifier))
     }
 
     /// `x -> 'key'` (json) and `x ->> 'key'` (text): PostgreSQL's own operators and
@@ -1023,6 +1278,19 @@ impl Parser {
             let op = self.next();
             self.deeper()?;
             let right = self.primary()?;
+            // `x ->> 'k'::int`: SQL casts the key, which is never what is meant.
+            if self.is_sym("::") {
+                return Err(Diagnostic::error(
+                    "syntax",
+                    self.peek().span,
+                    format!(
+                        "`::` binds tighter than `{name}`, so this casts the key, not the field"
+                    ),
+                )
+                .fixes(&[
+                    "parenthesize the field: `(x ->> 'k')::num`, or write `cast(x ->> 'k' as num)`",
+                ]));
+            }
             let span = (left.span.0, right.span.1);
             left = Expr {
                 kind: ExprKind::Call {
@@ -1057,13 +1325,13 @@ impl Parser {
             });
         }
         // `??` binds tighter than arithmetic: it is the default of one operand.
-        let mut left = self.primary()?;
+        let mut left = self.postfix_primary()?;
         left = self.json_access(left)?;
         while self.eat_sym("??") {
             self.deeper()?;
             let right = if self.is_sym("-") {
                 let start = self.next().span.0;
-                let inner = self.primary()?;
+                let inner = self.postfix_primary()?;
                 let inner = self.json_access(inner)?;
                 let span = (start, inner.span.1);
                 Expr {
@@ -1071,7 +1339,7 @@ impl Parser {
                     span,
                 }
             } else {
-                let p = self.primary()?;
+                let p = self.postfix_primary()?;
                 self.json_access(p)?
             };
             left = bin(BinOp::Default, left, right);
@@ -1276,32 +1544,8 @@ impl Parser {
                         if !self.eat_word("as") {
                             return Err(self.unexpected("`as <type>` (write cast(x as int))"));
                         }
-                        let ty = self.ident("a type: int, num, text, date, timestamp or bool")?;
-                        // `double precision`, `character varying`, and a length or
-                        // precision in parentheses; nothing else may follow the type.
-                        let two_words = matches!(
-                            (ty.name.to_lowercase().as_str(), &self.peek().tok),
-                            ("double", Tok::Word(w)) if w.eq_ignore_ascii_case("precision")
-                        ) || matches!(
-                            (ty.name.to_lowercase().as_str(), &self.peek().tok),
-                            ("character", Tok::Word(w)) if w.eq_ignore_ascii_case("varying")
-                        );
-                        if two_words {
-                            self.next();
-                        }
-                        let mut modifier = String::new();
-                        if self.eat_sym("(") {
-                            loop {
-                                match self.peek().tok.clone() {
-                                    Tok::Int(n) => modifier.push_str(&n.to_string()),
-                                    Tok::Sym(",") => modifier.push(','),
-                                    _ => break,
-                                }
-                                self.next();
-                            }
-                            self.expect_sym(")")?;
-                            modifier = format!("({modifier})");
-                        }
+                        // Nothing may follow the type.
+                        let (ty, modifier) = self.cast_type()?;
                         if !self.is_sym(")") {
                             return Err(self.unexpected(
                                 "')' after the type (int, num, text, date, timestamp or bool)",
@@ -1315,6 +1559,42 @@ impl Parser {
                                     span: ty.span,
                                 },
                                 args: vec![x],
+                            },
+                            span: (t.span.0, close.span.1),
+                        })
+                    }
+                    // SQL's `extract(year from x)` is `date_part('year', x)`.
+                    w if call && w.eq_ignore_ascii_case("extract") => {
+                        self.next();
+                        self.next();
+                        let unit = self.peek().clone();
+                        let name = match &unit.tok {
+                            Tok::Word(u) => u.to_lowercase(),
+                            Tok::Str(u) => u.to_lowercase(),
+                            _ => return Err(self.unexpected("a unit (write extract(year from x))")),
+                        };
+                        self.next();
+                        let from = matches!(&self.peek().tok, Tok::Word(w) if w.eq_ignore_ascii_case("from"));
+                        if from {
+                            self.next();
+                        } else {
+                            return Err(self.unexpected("`from` (write extract(year from x))"));
+                        }
+                        let x = self.expr()?;
+                        let close = self.expect_sym(")")?;
+                        Ok(Expr {
+                            kind: ExprKind::Call {
+                                name: Ident {
+                                    name: "date_part".into(),
+                                    span: t.span,
+                                },
+                                args: vec![
+                                    Expr {
+                                        kind: ExprKind::Str(name),
+                                        span: unit.span,
+                                    },
+                                    x,
+                                ],
                             },
                             span: (t.span.0, close.span.1),
                         })
@@ -1350,6 +1630,7 @@ impl Parser {
                         })
                     }
                     name if call && AGGS.contains(&name) => self.aggregate(),
+                    "percentile_cont" if call => self.percentile_cont(),
                     _ if call => {
                         let name = self.ident("a function")?;
                         self.next();
@@ -1411,6 +1692,11 @@ impl Parser {
         self.next();
         let mut distinct = false;
         let mut arg = None;
+        let mut with = None;
+        // SQL's `count(*)` is `count()`: the rows.
+        if func.name == "count" && self.is_sym("*") && self.is_sym_at(1, ")") {
+            self.next();
+        }
         if !self.is_sym(")") {
             if self.is_word("distinct") && (self.is_name_at(1) || self.is_sym_at(1, "(")) {
                 self.next();
@@ -1450,6 +1736,17 @@ impl Parser {
             } else {
                 arg = Some(AggArg::Expr(Box::new(e)));
             }
+            if of_two(&func.name) || func.name == "percentile" {
+                with = Some(Box::new(self.second_argument(&func)?));
+            }
+            if distinct && (of_two(&func.name) || at_fraction(&func.name)) {
+                return Err(Diagnostic::error(
+                    "wrong_arguments",
+                    func.span,
+                    format!("{} takes no `distinct`", func.name),
+                )
+                .fixes(&["`distinct` the rows in a stage before the `group`"]));
+            }
         }
         // `count(orders where status = 'open')`: the condition inside the parentheses.
         let mut filter = None;
@@ -1457,6 +1754,79 @@ impl Parser {
             filter = Some(Box::new(self.expr()?));
         }
         self.expect_sym(")")?;
+        self.aggregate_end(func, distinct, arg, with, filter)
+    }
+
+    /// The `y` of `corr(x, y)`, or the fraction of `percentile(x, 0.9)`.
+    fn second_argument(&mut self, func: &Ident) -> PResult<Expr> {
+        if self.is_word("where") {
+            return Err(self.unexpected(
+                "the second argument: the `where` goes after both, `percentile(x, 0.9) where ...`",
+            ));
+        }
+        if !self.eat_sym(",") {
+            return Err(second_missing(
+                func,
+                func.span,
+                format!("{} needs a second argument", func.name),
+            ));
+        }
+        if of_two(&func.name) {
+            self.expr()
+        } else {
+            self.fraction(func)
+        }
+    }
+
+    fn fraction(&mut self, func: &Ident) -> PResult<Expr> {
+        let e = self.expr()?;
+        let fraction = match &e.kind {
+            ExprKind::Num(n) => n.parse::<f64>().ok(),
+            ExprKind::Int(n @ 0..=1) => Some(*n as f64),
+            _ => None,
+        };
+        if fraction.is_some_and(|p| (0.0..=1.0).contains(&p)) {
+            return Ok(e);
+        }
+        Err(second_missing(
+            func,
+            e.span,
+            format!("{} needs a number from 0 to 1 here", func.name),
+        ))
+    }
+
+    /// SQL's `percentile_cont(0.9) within group (order by x)`: `percentile(x, 0.9)`.
+    fn percentile_cont(&mut self) -> PResult<Expr> {
+        let mut func = self.ident("an aggregate")?;
+        func.name = "percentile".to_string();
+        self.next();
+        let with = Some(Box::new(self.fraction(&func)?));
+        self.expect_sym(")")?;
+        let words = ["within", "group"].iter().all(|w| self.eat_word(w));
+        if !words || !self.eat_sym("(") || !self.eat_word("order") {
+            return Err(
+                self.unexpected("`within group (order by x)`: or write `percentile(x, 0.9)`")
+            );
+        }
+        self.eat_word("by");
+        let x = self.expr()?;
+        if self.is_word("desc") {
+            return Err(self.unexpected("')': a percentile counts from the smallest value"));
+        }
+        self.eat_word("asc");
+        self.expect_sym(")")?;
+        self.aggregate_end(func, false, Some(AggArg::Expr(Box::new(x))), with, None)
+    }
+
+    /// What may follow an aggregate's parentheses: its `where` and `nulls: skip`.
+    fn aggregate_end(
+        &mut self,
+        func: Ident,
+        distinct: bool,
+        arg: Option<AggArg>,
+        with: Option<Box<Expr>>,
+        mut filter: Option<Box<Expr>>,
+    ) -> PResult<Expr> {
         let mut nulls_skip = false;
         loop {
             if filter.is_none() && self.eat_word("where") {
@@ -1485,12 +1855,22 @@ impl Parser {
                 func: func.clone(),
                 distinct,
                 arg,
+                with,
                 filter,
                 nulls_skip,
             },
             span: (func.span.0, self.prev_end()),
         })
     }
+}
+
+fn second_missing(func: &Ident, span: Span, what: String) -> Diagnostic {
+    let fix = if of_two(&func.name) {
+        "it takes two values of each row: `corr(price, qty)`; in `regr_slope(y, x)` the value explained comes first, as in SQL"
+    } else {
+        "`percentile(x, 0.9)` is P90; `median(x)` is `percentile(x, 0.5)`"
+    };
+    Diagnostic::error("wrong_arguments", span, what).fixes(&[fix])
 }
 
 fn bin(op: BinOp, l: Expr, r: Expr) -> Expr {

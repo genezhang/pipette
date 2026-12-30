@@ -392,11 +392,8 @@ fn scientific_notation_and_big_integers_are_numbers() {
         "{got}"
     );
     // A duration is still a duration.
-    let got = sql("plants | derive d = date '2026-01-01' + 3d | keep d");
-    assert!(
-        got.contains("INTERVAL '3 days'") || got.contains("3 day"),
-        "{got}"
-    );
+    let got = sql("plants | derive d = date '2026-01-01' + 3h | keep d");
+    assert!(got.contains("interval '3 hours'"), "{got}");
 }
 
 #[test]

@@ -64,7 +64,7 @@ questions of BIRD Mini-Dev.
 The language was easy to learn in context: every model wrote it about as accurately as SQL. It was
 not more accurate. Against BIRD answers corrected by a blind audit, \pip{} and SQL score 97.3\% and
 96.9\% with Fable, 92.2\% and 92.0\% with Sonnet, and 83.1\% and 84.0\% with Haiku, and no paired
-difference is significant. \pip{} costs about 1.5 times the prompt tokens. The structural errors its
+difference is statistically significant. \pip{} costs about 1.5 times the prompt tokens. The structural errors its
 rules target are now rare in these models' SQL: plain SQL answered 95--100\% of our trap questions.
 As a by-product, two blind readers agree that 63 of the 495 gold answers we kept are wrong, which
 caps a fully correct system at about 87\% against the benchmark's own gold. We report the design,
@@ -77,7 +77,7 @@ trailed SQL by 4.8 points; after compiler fixes and a second round that added re
 model's own refused programs, the two tie (66.3\% and 66.5\%), with no reference in the prompt and
 the same output cost. In that round \pip{} gained more from repair turns (+3.7 points against +2.2)
 and was silently wrong less often on our suite (12 questions against 18), but no difference between
-the second-round models is significant. SQL trained and run with \pip{}'s data checks did not beat
+the second-round models is statistically significant. SQL trained and run with \pip{}'s data checks did not beat
 plain SQL at this size.
 \end{abstract}
 
@@ -392,6 +392,20 @@ BIRD uses a relative float tolerance of $10^{-5}$ because its port stores decima
 single-precision floats. This is more lenient than BIRD's own execution accuracy, so our BIRD
 numbers are not comparable with its leaderboard. ``Correct'' counts a question
 answered correctly on any of the three turns unless stated as first-try.
+
+\paragraph{Statistics.} Two arms are compared on the same questions. A question both arms got
+right, or both got wrong, says nothing about which arm is better, so a comparison uses only the
+questions where exactly one arm was right: ``only P'' and ``only S'' in the tables, ``23 questions
+against 6'' in the text. If the two arms were equally accurate, each such question would be as
+likely to fall on one side as on the other, like the toss of a fair coin. The $p$-value is the
+probability, under that assumption, of a split at least as uneven as the one observed, in either
+direction (an exact two-sided sign test, the exact form of McNemar's test). For 23 against 6,
+$p=0.002$: a split that uneven would arise by chance about once in 400 comparisons of equally
+accurate arms. For 17 against 11, $p=0.34$, a split chance alone often produces. We call a
+difference significant when $p<0.05$. A difference that is not significant has not been shown to be
+zero: it may be too small for the number of questions to reveal, which is why the counts are given
+too. Silent errors are compared the same way, on the questions where exactly one arm was silently
+wrong. We report many comparisons, so an isolated $p$ just below 0.05 should be read with caution.
 
 \paragraph{Client.} The command-line client was run without its \code{--bare} option, so each
 request also carried about 1,200 tokens the client adds on its own, the same for every arm; it

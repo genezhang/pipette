@@ -112,6 +112,8 @@ pub struct KeepItem {
     pub expr: Option<Expr>,
     pub path: Vec<Ident>,
     pub alias: Option<Ident>,
+    /// Written `name = value`, not `value as name`.
+    pub named: bool,
     pub span: Span,
 }
 
@@ -257,6 +259,9 @@ pub enum ExprKind {
         func: Ident,
         distinct: bool,
         arg: Option<AggArg>,
+        /// The other argument: the `0.9` of `percentile(x, 0.9)`, the `y` of
+        /// `corr(x, y)`.
+        with: Option<Box<Expr>>,
         filter: Option<Box<Expr>>,
         nulls_skip: bool,
     },
@@ -278,4 +283,121 @@ pub enum ExprKind {
         arms: Vec<(Expr, Expr)>,
         otherwise: Option<Box<Expr>>,
     },
+}
+
+/// Every stage of a pipeline and of the pipelines nested in it (sources,
+/// joins, sub-pipelines in expressions), outermost first.
+pub fn walk_stages_mut(p: &mut Pipeline, f: &mut dyn FnMut(&mut Stage)) {
+    walk_source_mut(&mut p.source, f);
+    for st in &mut p.stages {
+        f(st);
+        match &mut st.kind {
+            StageKind::Distinct | StageKind::Expect(_) => {}
+            StageKind::Filter(e) => walk_expr_mut(e, f),
+            StageKind::Derive(items) => items.iter_mut().for_each(|(_, e)| walk_expr_mut(e, f)),
+            StageKind::Keep { items, .. } => items
+                .iter_mut()
+                .filter_map(|it| it.expr.as_mut())
+                .for_each(|e| walk_expr_mut(e, f)),
+            StageKind::Group { keys, aggs } => {
+                keys.iter_mut().for_each(|k| walk_expr_mut(&mut k.expr, f));
+                aggs.iter_mut().for_each(|(_, e)| walk_expr_mut(e, f));
+            }
+            StageKind::Join(j) => {
+                walk_source_mut(&mut j.right, f);
+                if let Some(on) = &mut j.on {
+                    walk_expr_mut(on, f);
+                }
+            }
+            StageKind::Sort(keys) => keys.iter_mut().for_each(|k| walk_expr_mut(&mut k.expr, f)),
+            StageKind::Take(t) => t.by.iter_mut().for_each(|k| walk_expr_mut(&mut k.expr, f)),
+        }
+    }
+}
+
+fn walk_source_mut(s: &mut Source, f: &mut dyn FnMut(&mut Stage)) {
+    match &mut s.kind {
+        SourceKind::Path(_) => {}
+        SourceKind::Sub(p) => walk_stages_mut(p, f),
+        SourceKind::Values { rows, .. } => {
+            rows.iter_mut().flatten().for_each(|e| walk_expr_mut(e, f))
+        }
+        SourceKind::Series { from, to, step, .. } => {
+            walk_expr_mut(from, f);
+            walk_expr_mut(to, f);
+            if let Some(s) = step {
+                walk_expr_mut(s, f);
+            }
+        }
+    }
+}
+
+fn walk_expr_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Stage)) {
+    match &mut e.kind {
+        ExprKind::Int(_)
+        | ExprKind::Num(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Null
+        | ExprKind::Duration(..)
+        | ExprKind::Typed(..)
+        | ExprKind::Path(_) => {}
+        ExprKind::Not(x) | ExprKind::Neg(x) => walk_expr_mut(x, f),
+        ExprKind::Binary(_, a, b) => {
+            walk_expr_mut(a, f);
+            walk_expr_mut(b, f);
+        }
+        ExprKind::IsNull { expr, .. } => walk_expr_mut(expr, f),
+        ExprKind::InList { expr, list, .. } => {
+            walk_expr_mut(expr, f);
+            list.iter_mut().for_each(|x| walk_expr_mut(x, f));
+        }
+        ExprKind::InLast { expr, duration } => {
+            walk_expr_mut(expr, f);
+            walk_expr_mut(duration, f);
+        }
+        ExprKind::Call { args, .. } => args.iter_mut().for_each(|x| walk_expr_mut(x, f)),
+        ExprKind::Agg {
+            arg, with, filter, ..
+        } => {
+            match arg {
+                Some(AggArg::Expr(x)) => walk_expr_mut(x, f),
+                Some(AggArg::Pipeline(p)) => walk_stages_mut(p, f),
+                None => {}
+            }
+            for x in [with, filter].into_iter().flatten() {
+                walk_expr_mut(x, f);
+            }
+        }
+        ExprKind::Window {
+            func,
+            partition,
+            order,
+            ..
+        } => {
+            walk_expr_mut(func, f);
+            partition.iter_mut().for_each(|x| walk_expr_mut(x, f));
+            order.iter_mut().for_each(|k| walk_expr_mut(&mut k.expr, f));
+        }
+        ExprKind::Exists { pipeline, .. } | ExprKind::Scalar(pipeline) => {
+            walk_stages_mut(pipeline, f)
+        }
+        ExprKind::Case { arms, otherwise } => {
+            for (c, v) in arms {
+                walk_expr_mut(c, f);
+                walk_expr_mut(v, f);
+            }
+            if let Some(o) = otherwise {
+                walk_expr_mut(o, f);
+            }
+        }
+    }
+}
+
+/// Every stage of a program: its bindings, then its body.
+pub fn walk_program_mut(p: &mut Program, f: &mut dyn FnMut(&mut Stage)) {
+    for l in &mut p.lets {
+        walk_stages_mut(&mut l.pipeline, f);
+    }
+    walk_stages_mut(&mut p.body, f);
 }

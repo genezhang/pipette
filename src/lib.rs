@@ -30,16 +30,26 @@
 pub mod ast;
 pub mod catalog;
 mod compile;
+mod day;
+pub mod describe;
 pub mod diag;
 mod lexer;
 pub mod parser;
 #[cfg(feature = "runner")]
 pub mod pg;
+mod prove;
+mod rerun;
+mod review;
 pub mod run;
 mod sqlcheck;
+mod sqlsaid;
 
 pub use catalog::Catalog;
-pub use compile::{compile, BranchOutput, ForkOutput, Options, OutColumn, Output, Probe};
+pub use compile::{
+    compile, BranchOutput, ForkOutput, InAnswer, Kept, Options, OutColumn, Output, Probe, ProbeCase,
+};
+pub use describe::describe;
 pub use diag::{Diagnostic, Severity};
-pub use run::{run, run_sql, Database, QueryResult, RunOptions, RunOutput};
+pub use review::{review_text, REVIEW_ROWS};
+pub use run::{run, run_sql, Database, QueryResult, Review, RunOptions, RunOutput};
 pub use sqlcheck::check_sql;

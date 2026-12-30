@@ -10,8 +10,9 @@ use std::collections::HashMap;
 use serde::Serialize;
 
 use crate::catalog::Catalog;
-use crate::compile::{compile, Options, OutColumn};
+use crate::compile::{compile, Options, OutColumn, Probe};
 use crate::diag::Diagnostic;
+use crate::rerun::Rerun;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueryResult {
@@ -30,6 +31,12 @@ pub trait Database {
     fn prepare(&mut self, _sql: &str) -> Result<Option<usize>, String> {
         Ok(None)
     }
+
+    /// Which columns of a statement are numbers, if the server says. Asked only
+    /// about an answer to SQL text that holds a column of zeros.
+    fn numeric(&mut self, _sql: &str) -> Option<Vec<bool>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -44,8 +51,16 @@ pub struct RunOptions {
     /// which may not be the ones the catalog was read from.
     pub schema: Option<String>,
     /// For SQL text (`run_sql`): the longest a probe may run, in milliseconds;
-    /// a probe that takes longer is skipped with a warning. `None`: no limit.
+    /// a probe that takes longer is skipped with a warning. For a Pipette
+    /// program: the longest the check of a `take` with no tie rule may run,
+    /// where it is a query of its own; past it the program is asked for the
+    /// rule. `None`: no limit.
     pub probe_timeout_ms: Option<u64>,
+    /// For a Pipette program: the longest an `optional` probe may run (a
+    /// rerun of the program in another form, a lookup of where a value
+    /// occurs), in milliseconds; one that takes longer is skipped with a note.
+    /// `None`: no limit beyond the session's.
+    pub optional_probe_timeout_ms: Option<u64>,
 }
 
 impl Default for RunOptions {
@@ -56,6 +71,7 @@ impl Default for RunOptions {
             begin: Some("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY".to_string()),
             schema: None,
             probe_timeout_ms: Some(10_000),
+            optional_probe_timeout_ms: Some(2_000),
         }
     }
 }
@@ -114,6 +130,21 @@ pub struct RunOutput {
     pub branches: Vec<BranchResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub readings: Option<Readings>,
+    /// The catalog's `choices` the program leaves unsaid, name and what the
+    /// answer covers: for [`crate::review_text`]. Not in the JSON: the note is
+    /// for the model that has the question, and says nothing is wrong.
+    #[serde(skip)]
+    pub unsaid: Vec<(String, String)>,
+    /// The request to check the answer against the question, where the caller
+    /// asked for one ([`crate::review_text`]); `run` leaves it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<Review>,
+}
+
+/// What to send the model that wrote the query, in the same conversation.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Review {
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -169,7 +200,11 @@ fn count(cell: Option<&Option<String>>) -> Option<u64> {
 /// A probe may return a third column of text for its message's `{hint}`.
 fn with_hint(message: String, row: Option<&Vec<Option<String>>>) -> String {
     match row.and_then(|r| r.get(2)).and_then(|c| c.as_deref()) {
-        Some(h) => message.replace("{hint}", h),
+        // The last one: a text of the program's before it may hold the word.
+        Some(h) => match message.rfind("{hint}") {
+            Some(i) => format!("{}{h}{}", &message[..i], &message[i + "{hint}".len()..]),
+            None => message,
+        },
         None => message,
     }
 }
@@ -184,12 +219,47 @@ fn fill(message: &str, k: u64, n: Option<u64>) -> String {
     }
 }
 
+/// Beside an answer that kept rows whose sums tie but for their rounding error.
+const NEAR_KEPT: &str = ": the sums differ by no more than the rounding error of floating-point numbers, which depends on the order the rows were added up in, and `sum(cast(<column> as num))` is exact";
+
+/// A tie only by the rounding error of floating-point sums: a stated rule
+/// mostly compares exactly, so stating one alone would not see it.
+fn near_tie(failure: &mut Failure) {
+    failure.of = None;
+    failure.message.push_str(
+        " (the values are so close that they may differ only by the rounding error of floating-point sums, and then which is larger depends on the order the rows were added up in)",
+    );
+    failure.fixes.insert(
+        0,
+        "add exact numbers up instead, as in `sum(cast(<column> as num))`, and then state a tie rule: `break` alone does not see such a tie, nor does `keep` where a later stage adds up or filters the taken rows".to_string(),
+    );
+}
+
 pub fn run(db: &mut dyn Database, src: &str, catalog: &Catalog, opts: &RunOptions) -> RunOutput {
     let out = compile(src, catalog, &opts.compile);
-    if out.fork.is_some() {
-        return run_fork(db, out, opts);
+    // A path read with skipped json keys filled in, or unchecked below a cut-off
+    // sample: said beside the answer.
+    let read_as: Vec<Observation> = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == "json_path" || d.kind == "json_unchecked")
+        .map(|d| Observation {
+            kind: d.kind.clone(),
+            span: d.span,
+            message: d.message.clone(),
+            rows: 0,
+            of: None,
+        })
+        .collect();
+    let mut result = if out.fork.is_some() {
+        run_fork(db, out, opts, catalog.time_zone.as_deref())
+    } else {
+        run_output(db, out, opts, false, catalog.time_zone.as_deref())
+    };
+    if !matches!(result.status.as_str(), "rejected" | "error") {
+        result.observations.extend(read_as);
     }
-    run_output(db, out, opts, false)
+    result
 }
 
 fn empty(status: &str, out: &crate::compile::Output) -> RunOutput {
@@ -206,16 +276,23 @@ fn empty(status: &str, out: &crate::compile::Output) -> RunOutput {
         error: None,
         branches: Vec::new(),
         readings: None,
+        unsaid: out.unsaid.clone(),
+        review: None,
     }
 }
 
 /// Open the snapshot and select the schema, run `f`, and roll back.
+/// With the catalog's `time_zone` (`docs/design/time.md` TM-3) as the
+/// session's, so that what a program reads of a moment (its day, its month, a
+/// local time compared with it) does not depend on the server or the connection.
 fn in_snapshot(
     db: &mut dyn Database,
     opts: &RunOptions,
+    zone: Option<&str>,
     f: &mut dyn FnMut(&mut dyn Database, bool) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut in_txn = false;
+    let mut restore = None;
     if let Some(begin) = &opts.begin {
         db.query(begin)
             .map_err(|e| format!("could not open a snapshot ({begin}): {e}"))?;
@@ -232,7 +309,31 @@ fn in_snapshot(
             .map_err(|e| format!("could not select schema '{s}': {e}")),
         None => Ok(()),
     }
+    .and_then(|()| {
+        let Some(z) = zone else { return Ok(()) };
+        if !in_txn {
+            // Outside a transaction the setting would outlast this program.
+            restore = db.query("SHOW TimeZone").ok().and_then(|r| {
+                r.rows
+                    .first()
+                    .and_then(|row| row.first().cloned().flatten())
+            });
+        }
+        db.query(&format!(
+            "SET {}TimeZone TO {}",
+            if in_txn { "LOCAL " } else { "" },
+            crate::compile::str_lit(z)
+        ))
+        .map(|_| ())
+        .map_err(|e| format!("the catalog's time_zone '{z}' is not one the server knows: {e}"))
+    })
     .and_then(|()| f(db, in_txn));
+    if let Some(old) = restore {
+        let _ = db.query(&format!(
+            "SET TimeZone TO {}",
+            crate::compile::str_lit(&old)
+        ));
+    }
     if in_txn {
         // Read-only work: nothing to keep. A failed rollback does not change the answer.
         let _ = db.query("ROLLBACK");
@@ -243,7 +344,12 @@ fn in_snapshot(
 /// Run every branch of a fork in one snapshot, each with its own probes; a
 /// branch that fails or errs withholds its own rows only. Readings' answers
 /// are then compared.
-fn run_fork(db: &mut dyn Database, out: crate::compile::Output, opts: &RunOptions) -> RunOutput {
+fn run_fork(
+    db: &mut dyn Database,
+    out: crate::compile::Output,
+    opts: &RunOptions,
+    zone: Option<&str>,
+) -> RunOutput {
     let mut result = empty("error", &out);
     let Some(fork) = &out.fork else {
         result.status = "rejected".to_string();
@@ -251,7 +357,7 @@ fn run_fork(db: &mut dyn Database, out: crate::compile::Output, opts: &RunOption
     };
     let mut full: Vec<Vec<Vec<Option<String>>>> = Vec::new();
     let mut branches: Vec<BranchResult> = Vec::new();
-    let outcome = in_snapshot(db, opts, &mut |db, in_txn| {
+    let outcome = in_snapshot(db, opts, zone, &mut |db, in_txn| {
         for b in &fork.branches {
             let one = crate::compile::Output {
                 sql: Some(b.sql.clone()),
@@ -259,6 +365,7 @@ fn run_fork(db: &mut dyn Database, out: crate::compile::Output, opts: &RunOption
                 probes: b.probes.clone(),
                 diagnostics: Vec::new(),
                 fork: None,
+                unsaid: Vec::new(),
             };
             let mut r = empty("error", &one);
             if in_txn {
@@ -534,12 +641,21 @@ pub fn run_sql(
     catalog: &Catalog,
     opts: &RunOptions,
 ) -> RunOutput {
-    run_output(
+    let mut out = run_output(
         db,
         crate::sqlcheck::check_sql(src, catalog, &opts.compile),
         opts,
         true,
-    )
+        catalog.time_zone.as_deref(),
+    );
+    // The checker does not know which tables and functions the server has, so a
+    // definition used as one is explained once the server has refused it.
+    if let Some(e) = &mut out.error {
+        if let Some(why) = crate::describe::refused_definition(src, catalog, e) {
+            e.push_str(&why);
+        }
+    }
+    out
 }
 
 fn run_output(
@@ -547,12 +663,13 @@ fn run_output(
     out: crate::compile::Output,
     opts: &RunOptions,
     sql_lang: bool,
+    zone: Option<&str>,
 ) -> RunOutput {
     let mut result = empty("rejected", &out);
     let Some(sql) = &out.sql else {
         return result;
     };
-    let outcome = in_snapshot(db, opts, &mut |db, in_txn| {
+    let outcome = in_snapshot(db, opts, zone, &mut |db, in_txn| {
         if sql_lang {
             // Text the model wrote: the server must read it as one statement
             // before any of it runs (the checker's own count can be fooled).
@@ -579,6 +696,397 @@ fn run_output(
         result.observations.clear();
     }
     result
+}
+
+/// A check failed: no answer, and no notes on one.
+fn withheld(result: &mut RunOutput) -> Vec<Vec<Option<String>>> {
+    result.status = "failed".to_string();
+    result.observations.clear();
+    Vec::new()
+}
+
+/// What probes run under.
+struct Probing<'a> {
+    opts: &'a RunOptions,
+    /// SQL mode, where a refused probe is skipped.
+    sql_lang: bool,
+    in_txn: bool,
+    /// The transaction's limit is the probes' own for now.
+    restores: bool,
+    /// Pipette mode: optional probes run under a short limit of their own,
+    /// read when the first of them runs.
+    short: Option<Option<u64>>,
+    /// The takes whose tied rows were counted, and whether there were any.
+    tied: HashMap<[usize; 2], bool>,
+}
+
+impl Probing<'_> {
+    /// Run a probe and put what it finds into `result`. Returns the rows it
+    /// counted, where it counts one thing and could run.
+    fn probe(
+        &mut self,
+        db: &mut dyn Database,
+        p: &Probe,
+        result: &mut RunOutput,
+    ) -> Result<Option<u64>, String> {
+        let (opts, sql_lang, in_txn) = (self.opts, self.sql_lang, self.in_txn);
+        if p.kind == "take_ties" {
+            return self.open_ties(db, p, result);
+        }
+        // A probe the server refuses is skipped in SQL mode (an error in the
+        // query is then reported by the query), and in both modes when it only
+        // reports (`observe`): a count that would add a note never costs the
+        // answer. A check that can fail it stops the run, unless it is
+        // `optional` (a rerun of the program in another form).
+        let tolerant = sql_lang || p.on_hit == "observe" || p.optional;
+        let r = match tolerant {
+            false => ask(db, &p.sql).map_err(|e| format!("probe {}: {e}", p.kind))?,
+            true => {
+                let limit = optional_limit(db, opts, p, sql_lang, in_txn, &mut self.short);
+                if let Some(rerun) = &p.rerun {
+                    // Under the transaction's own limit in SQL mode.
+                    let own = self.restores.then_some(opts.probe_timeout_ms).flatten();
+                    let limits = (limit, limit.or(own));
+                    rerun_probe(db, p, rerun, in_txn, limits, sql_lang, result)?;
+                    return Ok(None);
+                }
+                match tolerant_probe(db, &p.sql, in_txn, limit)? {
+                    Ok(r) => r,
+                    Err(e) => {
+                        skipped(result, p, &e, sql_lang, limit);
+                        return Ok(None);
+                    }
+                }
+            }
+        };
+        if p.on_hit != "fail" && p.on_hit != "observe" {
+            return Err(format!("probe {}: unknown outcome '{}'", p.kind, p.on_hit));
+        }
+        // Several findings of one query: a row for each case found.
+        if !p.cases.is_empty() {
+            for row in &r.rows {
+                let (Some(k), Some(j)) = (count(row.first()), count(row.get(3))) else {
+                    return Err(format!(
+                        "probe {} did not return a count and a case",
+                        p.kind
+                    ));
+                };
+                let Some(case) = (j as usize).checked_sub(1).and_then(|j| p.cases.get(j)) else {
+                    return Err(format!(
+                        "probe {} returned case {j} of {}",
+                        p.kind,
+                        p.cases.len()
+                    ));
+                };
+                if k == 0 {
+                    continue;
+                }
+                let n = count(row.get(1));
+                let message = with_hint(fill(&case.message, k, n), Some(row));
+                if p.on_hit == "fail" {
+                    result.failures.push(Failure {
+                        kind: p.kind.clone(),
+                        span: case.span,
+                        message,
+                        rows: k,
+                        of: n,
+                        fixes: p.fixes.clone(),
+                    });
+                } else {
+                    result.observations.push(Observation {
+                        kind: p.kind.clone(),
+                        span: case.span,
+                        message,
+                        rows: k,
+                        of: n,
+                    });
+                }
+            }
+            return Ok(None);
+        }
+        let row = r.rows.first();
+        let Some(k) = count(row.and_then(|r| r.first())) else {
+            return Err(format!("probe {} did not return a count", p.kind));
+        };
+        let n = count(row.and_then(|r| r.get(1)));
+        // A value null on every row that reaches it: withheld whatever the
+        // stated policy, observed or not.
+        if let (Some(message), Some(n)) = (&p.all_null, n) {
+            if n >= crate::compile::ALL_NULL_ROWS && k == n {
+                result.failures.push(Failure {
+                    kind: "all_null".to_string(),
+                    span: p.span,
+                    message: message.replace("all n rows", &format!("all {n} rows")),
+                    rows: k,
+                    of: Some(n),
+                    fixes: vec![
+                        "read the value from the column or json path that holds it (the catalog lists a json column's key paths)".to_string(),
+                        "if no row has a value here and that is the answer, test it with `is null` instead".to_string(),
+                        "or give the null rows the value meant for them: `(x ?? 0) > 5`".to_string(),
+                    ],
+                });
+                return Ok(None);
+            }
+        }
+        if p.on_hit == "fail" {
+            if k > 0 {
+                let mut failure = Failure {
+                    kind: p.kind.clone(),
+                    span: p.span,
+                    message: with_hint(fill(&p.message, k, n), row),
+                    rows: k,
+                    of: n,
+                    fixes: p.fixes.clone(),
+                };
+                if p.kind == "tie_at_cut" && n.is_some() {
+                    near_tie(&mut failure);
+                }
+                result.failures.push(failure);
+            }
+        } else if k > 0 {
+            // Reported only when the policy changed something on this data.
+            result.observations.push(Observation {
+                kind: p.kind.clone(),
+                span: p.span,
+                message: with_hint(fill(&p.message, k, n), row),
+                rows: k,
+                of: n,
+            });
+        }
+        Ok(Some(k))
+    }
+
+    /// Whether rows tie at a `take` that states no rule for it. A program that
+    /// states one needs no such check, so one that takes too long asks for the rule.
+    fn open_ties(
+        &mut self,
+        db: &mut dyn Database,
+        p: &Probe,
+        result: &mut RunOutput,
+    ) -> Result<Option<u64>, String> {
+        let limit = match self.opts.probe_timeout_ms {
+            Some(ms) if self.in_txn => tightening(db, ms),
+            _ => None,
+        };
+        let mut failure = Failure {
+            kind: p.kind.clone(),
+            span: p.span,
+            message: p.message.clone(),
+            rows: 0,
+            of: None,
+            fixes: p.fixes.clone(),
+        };
+        let (k, near) = match tolerant_probe(db, &p.sql, self.in_txn, limit)? {
+            Ok(r) => {
+                let row = r.rows.first();
+                let k = count(row.and_then(|r| r.first()))
+                    .ok_or_else(|| format!("probe {} did not return a count", p.kind))?;
+                (k, count(row.and_then(|r| r.get(1))).is_some())
+            }
+            Err(e) if timed_out(&e) => {
+                failure.message = format!(
+                    "whether rows tie at this `take` could not be found out ({}), so say what a tie should do",
+                    probe_error(&e, limit)
+                );
+                failure.fixes.retain(|f| !f.starts_with("`ties: error`"));
+                result.failures.push(failure);
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("probe {}: {e}", p.kind)),
+        };
+        if k > 0 {
+            failure.rows = k;
+            if near {
+                near_tie(&mut failure);
+            }
+            result.failures.push(failure);
+        }
+        Ok(Some(k))
+    }
+
+    /// The tie check at the last `take` as a query of its own, and, where rows
+    /// tie, whether that changes the answer (`after`).
+    fn ties_apart(
+        &mut self,
+        db: &mut dyn Database,
+        p: &Probe,
+        after: &[&Probe],
+        result: &mut RunOutput,
+    ) -> Result<(), String> {
+        if self.probe(db, p, result)? != Some(0) {
+            for q in after {
+                self.probe(db, q, result)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the ties at `p`'s take were counted, and there are none.
+    fn none_tied(&self, p: &Probe) -> bool {
+        self.tied.get(&p.span) == Some(&false)
+    }
+
+    /// Run `checks`; whether nothing found so far withholds the answer.
+    fn all_pass(
+        &mut self,
+        db: &mut dyn Database,
+        checks: &[&Probe],
+        result: &mut RunOutput,
+    ) -> Result<bool, String> {
+        for p in checks {
+            if p.kind != "tie_changes_answer" || !self.none_tied(p) {
+                self.probe(db, p, result)?;
+            }
+        }
+        Ok(result.failures.is_empty())
+    }
+
+    /// The answer, and from its own query whether rows tie at the last `take`
+    /// ([`crate::compile::InAnswer`]). `None`: a check failed.
+    fn answer_with_ties(
+        &mut self,
+        db: &mut dyn Database,
+        sql: &str,
+        p: &Probe,
+        // The checks that compare whole answers, and those for a tie found.
+        (whole, after): (&[&Probe], &[&Probe]),
+        result: &mut RunOutput,
+    ) -> Result<Option<QueryResult>, String> {
+        let Some(own) = &p.in_answer else {
+            return ask(db, sql).map(Some);
+        };
+        let found = |rows: u64, message: String| Observation {
+            kind: p.kind.clone(),
+            span: p.span,
+            message,
+            rows,
+            of: None,
+        };
+        // Tied rows are kept: more rows than asked for are the tied ones.
+        let kept = |db: &mut dyn Database, sql: &str, message: &str, result: &mut RunOutput| {
+            let r = ask(db, sql)?;
+            let extra = (r.rows.len() as u64).saturating_sub(own.rows);
+            if extra > 0 {
+                let counted = format!(
+                    "rows tie at the cut, so {} rows are returned instead of {}",
+                    r.rows.len(),
+                    own.rows
+                );
+                let mut o = found(extra, message.replace(crate::compile::KEPT_MORE, &counted));
+                o.kind = "tie_at_cut".to_string();
+                result.observations.push(o);
+            }
+            Ok(Some(r))
+        };
+        let Some(more) = &own.sql else {
+            if !self.all_pass(db, whole, result)? {
+                return Ok(None);
+            }
+            return kept(db, sql, &p.message, result);
+        };
+        let mut r = match tolerant_probe(db, more, self.in_txn, None)? {
+            Ok(r) => r,
+            Err(e) if timed_out(&e) => return Err(e),
+            Err(_) if own.keep.is_some() && p.on_hit == "observe" => {
+                if !self.all_pass(db, whole, result)? {
+                    return Ok(None);
+                }
+                return kept(db, sql, &p.message, result);
+            }
+            Err(_) => {
+                // The row more may fail (a cast, a division) where the taken rows do not.
+                self.ties_apart(db, p, after, result)?;
+                if !result.failures.is_empty() || !self.all_pass(db, whole, result)? {
+                    return Ok(None);
+                }
+                return ask(db, sql).map(Some);
+            }
+        };
+        let (mut tie, mut near, mut no_value) = (false, false, false);
+        // Sums of `real` numbers too close to say, but not close enough to keep.
+        let mut may = false;
+        let mut rows = Vec::with_capacity(r.rows.len());
+        for mut row in r.rows {
+            match row.pop().flatten().as_deref() {
+                Some("0") => rows.push(row),
+                Some("1") => {}
+                Some("2") => tie = true,
+                Some("3") => (tie, near) = (true, true),
+                Some("4") => (tie, no_value) = (true, true),
+                Some("5") => (tie, near, may) = (true, true, true),
+                _ => return Err(format!("probe {}: the row more is not marked", p.kind)),
+            }
+        }
+        r.rows = rows;
+        r.columns.pop();
+        if !tie {
+            return Ok(self.all_pass(db, whole, result)?.then_some(r));
+        }
+        if may && p.on_hit == "observe" {
+            let message = "the row after the last one taken is so close to it that the two may tie: sums of `real` numbers are off by up to about 1 in 1,000, depending on the order the rows were added up in, and `sum(cast(<column> as num))` is exact".to_string();
+            result.observations.push(found(1, message));
+            return Ok(self.all_pass(db, whole, result)?.then_some(r));
+        }
+        if let (Some(all), false) = (&own.keep, no_value || may) {
+            // What the program's checks found on fewer rows, they find again.
+            result.observations.retain(|o| {
+                let again = |q: &Probe| q.kind == o.kind && q.span == o.span;
+                !all.probes.iter().any(again)
+            });
+            // One not made anew compares the same answers with these rows.
+            let anew = |p: &Probe| {
+                let same = |q: &Probe| q.kind == p.kind && q.span == p.span;
+                all.probes.iter().any(same)
+            };
+            let same = whole.iter().copied().filter(|p| !anew(p));
+            let checks: Vec<&Probe> = same.chain(&all.probes).collect();
+            if !self.all_pass(db, &checks, result)? {
+                return Ok(None);
+            }
+            let mut message = all.message.clone();
+            if near {
+                message.push_str(NEAR_KEPT);
+            }
+            let r = kept(db, &all.sql, &message, result)?;
+            result.sql = Some(all.sql.clone());
+            return Ok(r);
+        }
+        if p.on_hit == "fail" {
+            let mut failure = Failure {
+                kind: p.kind.clone(),
+                span: p.span,
+                message: p.message.clone(),
+                rows: 1,
+                of: None,
+                fixes: p.fixes.clone(),
+            };
+            if near {
+                near_tie(&mut failure);
+            }
+            if no_value {
+                failure.message.push_str(
+                    " (they have no value there, so the catalog's default `ties: keep` is not used: it would return every row without one)",
+                );
+                failure.fixes.insert(
+                    0,
+                    "leave out the rows without a value first: `filter <sort key> is not null`"
+                        .to_string(),
+                );
+            }
+            result.failures.push(failure);
+            return Ok(None);
+        }
+        result.observations.push(found(1, p.message.clone()));
+        for q in after {
+            self.probe(db, q, result)?;
+        }
+        Ok(result.failures.is_empty().then_some(r))
+    }
+}
+
+/// Whether a check runs the program again and compares the answers.
+fn compares_answers(p: &Probe) -> bool {
+    p.kind == "tie_changes_answer" || p.rerun.is_some()
 }
 
 /// Run the probes, then the query unless a check failed. Returns every row
@@ -626,94 +1134,67 @@ fn execute(
             }
         }
     }
+    let mut ctx = Probing {
+        opts,
+        sql_lang,
+        in_txn,
+        restores: restore.is_some(),
+        short: None,
+        tied: HashMap::new(),
+    };
+    // A tie at the last `take` shows in the answer's own query, so its check
+    // waits for that; whether a tie-break decided the answer is asked only
+    // where rows tied.
+    let mut own: Option<&Probe> = None;
+    let mut after_own: Vec<&Probe> = Vec::new();
+    // A check that compares whole answers waits too where the tied rows may be
+    // kept: those are not in the answer it was made for.
+    let mut whole: Vec<&Probe> = Vec::new();
+    let may_keep = out
+        .probes
+        .iter()
+        .any(|p| p.in_answer.as_ref().is_some_and(|o| o.keep.is_some()));
     for p in &out.probes {
-        // A probe the server refuses is skipped in SQL mode (an error in the
-        // query is then reported by the query), and in both modes when it only
-        // reports (`observe`): a count that would add a note never costs the
-        // answer. A check that can fail it stops the run.
-        let tolerant = sql_lang || p.on_hit == "observe";
-        let r = match tolerant {
-            false => db
-                .query(&p.sql)
-                .map_err(|e| format!("probe {}: {e}", p.kind))?,
-            true => {
-                if in_txn {
-                    db.query("SAVEPOINT pipette_probe")?;
-                }
-                match db.query(&p.sql) {
-                    Ok(r) => {
-                        if in_txn {
-                            db.query("RELEASE SAVEPOINT pipette_probe")?;
-                        }
-                        r
-                    }
-                    Err(e) => {
-                        if in_txn {
-                            db.query("ROLLBACK TO SAVEPOINT pipette_probe")?;
-                        }
-                        let why = if e.contains("57014") {
-                            format!("it ran longer than the probe limit ({e})")
-                        } else {
-                            e
-                        };
-                        let message =
-                            format!("the {} check could not run and was skipped: {why}", p.kind);
-                        if !sql_lang {
-                            // Where the answer is read: what it was not checked for.
-                            result.observations.push(Observation {
-                                kind: "probe_skipped".to_string(),
-                                span: p.span,
-                                message: format!(
-                                    "{message}; it only reports, so the answer is returned without its count"
-                                ),
-                                rows: 0,
-                                of: None,
-                            });
-                        }
-                        result.diagnostics.push(Diagnostic::warning(
-                            "probe_skipped",
-                            (p.span[0], p.span[1]),
-                            message,
-                        ));
-                        continue;
-                    }
-                }
-            }
-        };
-        let row = r.rows.first();
-        let Some(k) = count(row.and_then(|r| r.first())) else {
-            return Err(format!("probe {} did not return a count", p.kind));
-        };
-        let n = count(row.and_then(|r| r.get(1)));
-        if p.on_hit != "fail" && p.on_hit != "observe" {
-            return Err(format!("probe {}: unknown outcome '{}'", p.kind, p.on_hit));
+        // Run after the answer, and only when it looks like nothing matched.
+        if p.on_hit == "explain" {
+            continue;
         }
-        if p.on_hit == "fail" {
-            if k > 0 {
-                result.failures.push(Failure {
-                    kind: p.kind.clone(),
-                    span: p.span,
-                    message: with_hint(fill(&p.message, k, n), row),
-                    rows: k,
-                    of: n,
-                    fixes: p.fixes.clone(),
-                });
+        if p.in_answer.is_some() && own.is_none() {
+            own = Some(p);
+            continue;
+        }
+        if p.kind == "tie_changes_answer" {
+            if own.is_some_and(|o| o.span == p.span && o.on_hit == "observe") {
+                after_own.push(p);
+                continue;
             }
-        } else if k > 0 {
-            // Reported only when the policy changed something on this data.
-            result.observations.push(Observation {
-                kind: p.kind.clone(),
-                span: p.span,
-                message: with_hint(fill(&p.message, k, n), row),
-                rows: k,
-                of: n,
-            });
+            if ctx.none_tied(p) {
+                continue;
+            }
+        }
+        if may_keep && compares_answers(p) {
+            whole.push(p);
+            continue;
+        }
+        let k = ctx.probe(db, p, result)?;
+        if let (Some(k), "tie_at_cut", "observe") = (k, p.kind.as_str(), p.on_hit.as_str()) {
+            *ctx.tied.entry(p.span).or_default() |= k > 0;
         }
     }
     if !result.failures.is_empty() {
-        result.status = "failed".to_string();
-        result.observations.clear();
-        return Ok(Vec::new());
+        // The query does not run, so its tie check does: every finding at once.
+        // Not one the catalog's default may settle: no rule is missing then.
+        let settled = |p: &Probe| {
+            p.kind == "take_ties" && p.in_answer.as_ref().is_some_and(|o| o.keep.is_some())
+        };
+        if let Some(p) = own.filter(|p| !settled(p)) {
+            ctx.ties_apart(db, p, &after_own, result)?;
+        }
+        // Not with rows that only the default would keep: they are not in it.
+        if own.is_some_and(|p| p.on_hit == "observe") {
+            ctx.all_pass(db, &whole, result)?;
+        }
+        return Ok(withheld(result));
     }
     if let Some(before) = restore {
         db.query(&format!(
@@ -721,7 +1202,17 @@ fn execute(
             before.replace('\'', "''")
         ))?;
     }
-    let r = db.query(sql)?;
+    // SQL text was prepared above; a compiled program is now.
+    let r = if sql_lang {
+        db.query(sql)?
+    } else if let Some(p) = own {
+        match ctx.answer_with_ties(db, sql, p, (&whole, &after_own), result)? {
+            Some(r) => r,
+            None => return Ok(withheld(result)),
+        }
+    } else {
+        ask(db, sql)?
+    };
     result.row_count = r.rows.len();
     result.truncated = r.rows.len() > opts.max_rows;
     result.columns = if sql_lang {
@@ -738,7 +1229,408 @@ fn execute(
     };
     result.rows = r.rows.iter().take(opts.max_rows).cloned().collect();
     result.status = "ok".to_string();
+    let mut shape = answer_shape(&result.columns, &r.rows);
+    if sql_lang && matches!(shape, Some(("zero_answer" | "zero_column", _))) {
+        // A code that is '0' everywhere is not a count that found nothing.
+        if let Some(numbers) = db.numeric(sql) {
+            let mut columns = result.columns.clone();
+            for (c, _) in columns.iter_mut().zip(&numbers).filter(|(_, n)| !**n) {
+                c.ty = "text".to_string();
+            }
+            shape = answer_shape(&columns, &r.rows);
+        }
+    }
+    if let Some((kind, message)) = shape {
+        result.observations.push(Observation {
+            kind: kind.to_string(),
+            span: [0, 0],
+            message,
+            rows: r.rows.len() as u64,
+            of: None,
+        });
+        // The answer stands whatever becomes of its explanation.
+        let _ = explain(db, out, opts, result, in_txn, &mut ctx.short);
+    }
     Ok(r.rows)
+}
+
+/// An answer that looks like nothing matched: no rows, one row of nulls, one
+/// row of zeros and nulls (a count or a sum over no rows), a column that is
+/// null in every row, or, over several rows, a column that is 0 or null in
+/// every one (each row's own count or sum found nothing). The kind and what to say.
+fn answer_shape(
+    columns: &[OutColumn],
+    rows: &[Vec<Option<String>>],
+) -> Option<(&'static str, String)> {
+    let numeric = |i: usize| {
+        columns
+            .get(i)
+            .is_none_or(|c| matches!(c.ty.as_str(), "int" | "numeric" | "unknown"))
+    };
+    let zero = |i: usize, c: &Option<String>| {
+        numeric(i) && c.as_deref().and_then(|s| decimal(s.trim())).as_deref() == Some("0")
+    };
+    match rows {
+        [] => Some(("empty_answer", "the answer has no rows".to_string())),
+        [row] if !row.is_empty() && row.iter().all(Option::is_none) => Some((
+            "null_answer",
+            "the answer is one row in which every value is null".to_string(),
+        )),
+        [row] if !row.is_empty()
+            && row.iter().enumerate().all(|(i, c)| c.is_none() || zero(i, c)) =>
+        {
+            Some((
+                "zero_answer",
+                "the answer is one row in which every value is 0 or null, which a count or a sum over no rows gives".to_string(),
+            ))
+        }
+        _ => {
+            let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+            let columns_where = |holds: &dyn Fn(usize, &Option<String>) -> bool| -> Vec<usize> {
+                (0..width)
+                    .filter(|&i| rows.iter().all(|r| r.get(i).is_none_or(|c| holds(i, c))))
+                    .collect()
+            };
+            let named = |found: &[usize]| {
+                let names: Vec<String> = found
+                    .iter()
+                    .map(|&i| {
+                        columns
+                            .get(i)
+                            .map_or_else(|| format!("column {}", i + 1), |c| format!("'{}'", c.name))
+                    })
+                    .collect();
+                format!(
+                    "{} {}",
+                    names.join(", "),
+                    if found.len() == 1 { "is" } else { "are" }
+                )
+            };
+            let null = columns_where(&|_, c| c.is_none());
+            if !null.is_empty() {
+                return Some((
+                    "null_column",
+                    format!("{} null in every one of the {} rows", named(&null), rows.len()),
+                ));
+            }
+            let none = columns_where(&|i, c| c.is_none() || zero(i, c));
+            (rows.len() > 1 && !none.is_empty()).then(|| {
+                (
+                    "zero_column",
+                    format!(
+                        "{} 0 or null in every one of the {} rows, which counts or sums that find no row give",
+                        named(&none),
+                        rows.len()
+                    ),
+                )
+            })
+        }
+    }
+}
+
+/// After an answer that looks like nothing matched, the `explain` probes say
+/// what the data holds where the program's literals looked (a value no row
+/// has, a column's range). Each only reports; one the server refuses is skipped.
+fn explain(
+    db: &mut dyn Database,
+    out: &crate::compile::Output,
+    opts: &RunOptions,
+    result: &mut RunOutput,
+    in_txn: bool,
+    short: &mut Option<Option<u64>>,
+) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let budget = opts.optional_probe_timeout_ms.filter(|&ms| ms > 0);
+    let probes = out.probes.iter().filter(|p| p.on_hit == "explain");
+    for (i, p) in probes.clone().enumerate() {
+        // Each has its limit; together they have three times that.
+        if budget.is_some_and(|ms| started.elapsed().as_millis() >= 3 * u128::from(ms)) {
+            let left = probes.clone().count() - i;
+            result.observations.push(Observation {
+                kind: "probe_skipped".to_string(),
+                span: p.span,
+                message: format!(
+                    "{left} more {} not looked up: the time for explaining the answer was used up",
+                    if left == 1 {
+                        "condition was"
+                    } else {
+                        "conditions were"
+                    }
+                ),
+                rows: 0,
+                of: None,
+            });
+            break;
+        }
+        // A value located elsewhere was reported already, with more.
+        let located = result
+            .observations
+            .iter()
+            .any(|o| o.kind == "value_elsewhere" && o.span == p.span);
+        if p.kind == "value_absent" && located {
+            continue;
+        }
+        let limit = optional_limit(db, opts, p, false, in_txn, short);
+        let r = match tolerant_probe(db, &p.sql, in_txn, limit)? {
+            Ok(r) => r,
+            Err(e) => {
+                skipped(result, p, &e, false, limit);
+                continue;
+            }
+        };
+        let row = r.rows.first();
+        let k = count(row.and_then(|r| r.first())).unwrap_or(0);
+        if k > 0 {
+            let n = count(row.and_then(|r| r.get(1)));
+            let mut message = with_hint(fill(&p.message, k, n), row);
+            if let Some(sql) = &p.detail {
+                let more = tolerant_probe(db, sql, in_txn, limit)?.ok();
+                if let Some(t) = more.and_then(|r| r.rows.into_iter().next()?.into_iter().next()?) {
+                    message = format!("{message}; {t}");
+                }
+            }
+            result.observations.push(Observation {
+                kind: p.kind.clone(),
+                span: p.span,
+                message,
+                rows: k,
+                of: n,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The limit an `optional` probe runs under in Pipette mode: the short one,
+/// where it tightens the limit in force (read once, into `cache`).
+fn optional_limit(
+    db: &mut dyn Database,
+    opts: &RunOptions,
+    p: &crate::compile::Probe,
+    sql_lang: bool,
+    in_txn: bool,
+    cache: &mut Option<Option<u64>>,
+) -> Option<u64> {
+    if sql_lang || !in_txn || !p.optional {
+        return None;
+    }
+    *cache.get_or_insert_with(|| {
+        opts.optional_probe_timeout_ms
+            .and_then(|ms| tightening(db, ms))
+    })
+}
+
+/// `ms`, where that is a stricter limit than the one in force.
+fn tightening(db: &mut dyn Database, ms: u64) -> Option<u64> {
+    db.query("SHOW statement_timeout")
+        .ok()
+        .and_then(|r| {
+            r.rows
+                .first()
+                .and_then(|row| row.first().cloned().flatten())
+        })
+        .as_deref()
+        .and_then(timeout_ms)
+        .is_some_and(|b| b == 0 || b > ms)
+        .then_some(ms)
+}
+
+/// The statement ran out of its time (or was cancelled).
+fn timed_out(e: &str) -> bool {
+    e.contains("57014")
+}
+
+/// `partial_day`: the program is run in another form and the answers compared
+/// ([`Rerun`]). Where they differ, which comparison makes them, or all of them
+/// together. Where that could not be found out the answer is returned, with a
+/// warning that says how many rows are left out.
+fn rerun_probe(
+    db: &mut dyn Database,
+    p: &crate::compile::Probe,
+    rerun: &Rerun,
+    in_txn: bool,
+    // What the probe is to be limited to here, and the limit it runs under.
+    (limit, runs_under): (Option<u64>, Option<u64>),
+    sql_lang: bool,
+    result: &mut RunOutput,
+) -> Result<(), String> {
+    let mut counted = |sql: &str, limit: Option<u64>, serial: bool| {
+        let serial = serial.then_some("max_parallel_workers_per_gather = 0");
+        let r = tolerant_with(db, sql, in_txn, limit, serial)?;
+        Ok::<_, String>(r.and_then(|r| {
+            count(r.rows.first().and_then(|r| r.first()))
+                .ok_or_else(|| format!("probe {} did not return a count", p.kind))
+        }))
+    };
+    let differ = counted(&p.sql, limit, rerun.serial)?;
+    let why = match &differ {
+        Ok(0) => return Ok(()),
+        Ok(_) if rerun.unstable => "it may give another answer each time it runs".to_string(),
+        Err(e) => probe_error(e, runs_under),
+        Ok(k) => {
+            // The parts share one more limit.
+            let n = rerun.each.len() as u64 + 1;
+            let part = runs_under.map(|ms| (ms / n).max(1));
+            let mut found = Vec::new();
+            let mut unknown = false;
+            for q in &rerun.each {
+                match counted(q.sql.as_deref().unwrap_or(&p.sql), part, rerun.serial)? {
+                    Ok(0) => {}
+                    Ok(rows) => found.push(Failure {
+                        kind: p.kind.clone(),
+                        span: q.span,
+                        message: q.message.clone(),
+                        rows,
+                        of: None,
+                        fixes: q.fixes.clone(),
+                    }),
+                    Err(_) => unknown = true,
+                }
+            }
+            // Not one by one: together, unless what makes the difference is only
+            // a comparison that takes the rest of the day in.
+            if unknown || found.is_empty() {
+                let alone = match &rerun.all {
+                    Some(sql) if found.is_empty() => {
+                        counted(sql, part, rerun.serial)?.ok() == Some(0)
+                    }
+                    _ => false,
+                };
+                if alone {
+                    return Ok(());
+                }
+                found = vec![Failure {
+                    kind: p.kind.clone(),
+                    span: p.span,
+                    message: p.message.clone(),
+                    rows: *k,
+                    of: None,
+                    fixes: p.fixes.clone(),
+                }];
+            }
+            result.failures.extend(found);
+            return Ok(());
+        }
+    };
+    for c in &rerun.count {
+        let rows = match &c.sql {
+            None => None,
+            Some(sql) => match counted(sql, limit, false)? {
+                Ok(0) => continue,
+                Ok(k) => Some(k),
+                Err(e) => {
+                    skipped(result, p, &e, sql_lang, runs_under);
+                    continue;
+                }
+            },
+        };
+        let k = rows.unwrap_or(0);
+        let unit = if k == 1 { "row" } else { "rows" };
+        let message = format!(
+            "could not check whether the answer changes with the whole day ({why}): {}",
+            c.message.replace("{rows}", &format!("{k} {unit}"))
+        );
+        result.observations.push(Observation {
+            kind: p.kind.clone(),
+            span: c.span,
+            message: message.clone(),
+            rows: k,
+            of: None,
+        });
+        result.diagnostics.push(
+            Diagnostic::warning(&p.kind, (c.span[0], c.span[1]), message)
+                .fix_strings(c.fixes.clone()),
+        );
+    }
+    Ok(())
+}
+
+/// Run a query built here, once the server has read it as one statement: it
+/// holds text of the program's, and nothing in it may end the statement and
+/// start another.
+fn ask(db: &mut dyn Database, sql: &str) -> Result<QueryResult, String> {
+    db.prepare(sql)?;
+    db.query(sql)
+}
+
+/// Run a probe whose failure does not stop the run, inside a savepoint so
+/// that an error leaves the snapshot usable. With `limit`, the probe runs
+/// under `SET LOCAL statement_timeout`, which the rollback to the savepoint
+/// undoes. The outer error is the database's; the inner one, the probe's.
+fn tolerant_probe(
+    db: &mut dyn Database,
+    sql: &str,
+    in_txn: bool,
+    limit: Option<u64>,
+) -> Result<Result<QueryResult, String>, String> {
+    tolerant_with(db, sql, in_txn, limit, None)
+}
+
+/// [`tolerant_probe`] with a setting of its own.
+fn tolerant_with(
+    db: &mut dyn Database,
+    sql: &str,
+    in_txn: bool,
+    limit: Option<u64>,
+    setting: Option<&str>,
+) -> Result<Result<QueryResult, String>, String> {
+    if !in_txn {
+        return Ok(ask(db, sql));
+    }
+    db.query("SAVEPOINT pipette_probe")?;
+    let mut limited = false;
+    let timeout = limit.map(|ms| format!("statement_timeout = {ms}"));
+    for set in timeout.as_deref().into_iter().chain(setting) {
+        limited |= db.query(&format!("SET LOCAL {set}")).is_ok();
+    }
+    let r = ask(db, sql);
+    if limited || r.is_err() {
+        // The probe only reads: rolling back keeps its rows and drops the limit.
+        db.query("ROLLBACK TO SAVEPOINT pipette_probe")?;
+    } else {
+        db.query("RELEASE SAVEPOINT pipette_probe")?;
+    }
+    Ok(r)
+}
+
+fn probe_error(e: &str, limit: Option<u64>) -> String {
+    match (timed_out(e), limit) {
+        (true, Some(ms)) => format!("it ran longer than its limit of {ms} ms"),
+        (true, None) => format!("it ran longer than the probe limit ({e})"),
+        _ => e.to_string(),
+    }
+}
+
+/// A probe that could not run: a warning, and in Pipette mode a note on the
+/// answer saying what it was not checked for.
+fn skipped(
+    result: &mut RunOutput,
+    p: &crate::compile::Probe,
+    e: &str,
+    sql_lang: bool,
+    limit: Option<u64>,
+) {
+    let why = probe_error(e, limit);
+    let message = format!("the {} check could not run and was skipped: {why}", p.kind);
+    if !sql_lang {
+        // Where the answer is read: what it was not checked for.
+        result.observations.push(Observation {
+            kind: "probe_skipped".to_string(),
+            span: p.span,
+            message: if p.on_hit == "fail" {
+                format!("{message}; the answer is returned unchecked for it")
+            } else {
+                format!("{message}; it only reports, so the answer is returned without it")
+            },
+            rows: 0,
+            of: None,
+        });
+    }
+    result.diagnostics.push(Diagnostic::warning(
+        "probe_skipped",
+        (p.span[0], p.span[1]),
+        message,
+    ));
 }
 
 /// A `statement_timeout` as `SHOW` prints it (`0`, `250ms`, `10s`, `2min`,

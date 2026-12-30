@@ -594,13 +594,12 @@ fn an_aggregate_over_a_relationship_further_away_names_the_full_path() {
 fn a_table_name_that_is_also_an_enclosing_rows_qualifier_is_not_read_as_the_inner_relationship() {
     // `team` is the enclosing row; team_attributes also reaches a `team` (by
     // team_api). Reading `team.league.name` through the inner row's link answers
-    // about another team, silently: refuse.
-    let out = run(
+    // about another team, silently: it is the enclosing team's league.
+    let s = sql(
         "team | filter has(team_attributes | filter speed > 1 and team.league.name = 'L1') | keep id",
     );
-    let errs = out.errors();
-    assert!(!errs.is_empty(), "{:#?}", out.sql);
-    assert_eq!(errs[0].kind, "outer_path", "{:#?}", errs[0]);
+    assert!(s.contains("league.id = team.league_id"), "{s}");
+    assert!(!s.contains("team_attributes.team_api_id = team_2"), "{s}");
     // The enclosing row's own column still reads the enclosing row.
     let s = sql("team | filter has(team_attributes | filter team.long_name = 'x') | keep id");
     assert!(s.contains("team.long_name = 'x'"), "{s}");

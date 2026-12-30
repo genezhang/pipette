@@ -1,24 +1,37 @@
 //! ```text
 //! pipette [compile] --catalog <catalog.json> [--lang pipette|sql] [--static-nulls] [--sql] [<program>]
-//! pipette run       --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--static-nulls] [<program>]
-//! pipette catalog   --conn <conninfo> [--schema public] [--values N]
-//! pipette describe  (--catalog <catalog.json> | --conn <conninfo>)
+//! pipette run       --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [--review [--review-rows N]] [<program>]
+//! pipette catalog   --conn <conninfo> [--schema public] [--values N] [--json-rows N] [--merge <catalog.json>]
+//! pipette describe  (--catalog <catalog.json> | --conn <conninfo>) [--lang pipette|sql]
 //! ```
 //!
 //! `describe` prints the schema as text for a model's prompt: tables, columns
-//! (`?` marks one that can be null), known values, and the named relationships.
+//! (`?` marks one that can be null), known values, the named relationships, and
+//! the catalog's `about`, `defaults`, descriptions and definitions. With `--lang sql`, for a
+//! model writing SQL: the tables as SQL declarations, and each definition's `sql`.
 //!
 //! `compile` checks and translates a program and prints JSON: the SQL, the
 //! output columns, the probes to run beside it, and the diagnostics (`--sql`
-//! prints only the SQL). `run` also executes the probes and the SQL and prints
+//! prints only the SQL, so it asks for a tie rule at a `take` that otherwise
+//! only the data can show to need one). `run` also executes the probes and the SQL and prints
 //! the rows with observations, or why the answer is withheld; without
 //! `--catalog` it reads the schema from the server. `catalog` prints the
-//! server's schema as a catalog file. The program is read from the file, or
-//! from standard input.
+//! server's schema as a catalog file, with the key paths of each json column
+//! from a sample of its values spread over the table (`--json-rows`, default
+//! 2000; 0: none; each column's query is limited to 5 s, the whole to 60 s;
+//! `run` and `describe` without `--catalog` sample only with `--json-rows`);
+//! `--merge <file>` prints that file instead, with the json structure read from
+//! the server put into its json columns and everything else in it kept. The
+//! program is read from the file, or from standard input.
 //!
 //! `--lang sql` reads a PostgreSQL query instead of a Pipette program and
 //! applies the same checks to it (`pipette::check_sql`): the output has
 //! the same shape, with the query unchanged as `sql`.
+//!
+//! `run --review` adds to a good answer the text that asks the model that wrote
+//! the query to check it against the question (`review`), with the answer's
+//! first 8 rows (`--review-rows`; 0: only their number and the column names).
+//! Nothing here calls a model: the caller sends it.
 //!
 //! Exit status: 0 on success; 1 when the program is rejected, a check fails
 //! on the data, a file cannot be read, or the database cannot be reached or
@@ -27,13 +40,13 @@
 use std::io::Read;
 use std::process::ExitCode;
 
-use pipette::{check_sql, compile, Catalog, Options};
+use pipette::{check_sql, compile, describe, Catalog, Options};
 
 const USAGE: &str = "usage:
   pipette [compile] --catalog <catalog.json> [--lang pipette|sql] [--static-nulls] [--sql] [<program file>]
-  pipette run --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--static-nulls] [<program file>]
-  pipette catalog --conn <conninfo> [--schema public] [--values N]
-  pipette describe (--catalog <catalog.json> | --conn <conninfo>)";
+  pipette run --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [--review [--review-rows N]] [<program file>]
+  pipette catalog --conn <conninfo> [--schema public] [--values N] [--json-rows N] [--merge <catalog.json>]
+  pipette describe (--catalog <catalog.json> | --conn <conninfo>) [--lang pipette|sql]";
 
 struct Args {
     command: String,
@@ -41,12 +54,23 @@ struct Args {
     conn: Option<String>,
     schema: Option<String>,
     values: usize,
+    /// Values of a json column sampled for its key paths (0: none).
+    /// `--json-rows`: `None` samples for `catalog` only.
+    json_rows: Option<usize>,
+    /// `catalog --merge <file>`: the catalog file to add json structure to.
+    merge: Option<String>,
     max_rows: Option<usize>,
     static_nulls: bool,
     observe_nulls: bool,
     sql_only: bool,
-    /// `--lang sql`: the longest a probe may run (0: no limit).
+    /// `--lang sql`: the longest a probe may run (0: no limit); otherwise the
+    /// longest the check of a `take` with no tie rule may.
     probe_timeout_ms: Option<u64>,
+    optional_probe_timeout_ms: Option<u64>,
+    /// `run --review`: add the request to check the answer against the question.
+    review: bool,
+    /// Rows of the answer shown in it.
+    review_rows: Option<usize>,
     /// The input is SQL (checked with `check_sql`), not Pipette.
     sql_lang: bool,
     program: Option<String>,
@@ -58,13 +82,18 @@ fn parse_args() -> Result<Args, String> {
         catalog: None,
         conn: None,
         schema: None,
-        values: 12,
+        values: 20,
+        json_rows: None,
+        merge: None,
         max_rows: None,
         static_nulls: false,
         observe_nulls: false,
         sql_only: false,
         sql_lang: false,
+        review: false,
+        review_rows: None,
         probe_timeout_ms: None,
+        optional_probe_timeout_ms: None,
         program: None,
     };
     let mut args = std::env::args().skip(1).peekable();
@@ -84,11 +113,26 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "--values needs a number".to_string())?
             }
+            "--json-rows" => {
+                a.json_rows = Some(
+                    value("--json-rows")?
+                        .parse()
+                        .map_err(|_| "--json-rows needs a number".to_string())?,
+                );
+            }
+            "--merge" => a.merge = Some(value("--merge")?),
             "--probe-timeout-ms" => {
                 a.probe_timeout_ms = Some(
                     value("--probe-timeout-ms")?
                         .parse()
                         .map_err(|_| "--probe-timeout-ms needs a number".to_string())?,
+                )
+            }
+            "--optional-probe-timeout-ms" => {
+                a.optional_probe_timeout_ms = Some(
+                    value("--optional-probe-timeout-ms")?
+                        .parse()
+                        .map_err(|_| "--optional-probe-timeout-ms needs a number".to_string())?,
                 )
             }
             "--max-rows" => {
@@ -101,6 +145,14 @@ fn parse_args() -> Result<Args, String> {
             "--static-nulls" => a.static_nulls = true,
             "--observe-nulls" => a.observe_nulls = true,
             "--sql" => a.sql_only = true,
+            "--review" => a.review = true,
+            "--review-rows" => {
+                a.review_rows = Some(
+                    value("--review-rows")?
+                        .parse()
+                        .map_err(|_| "--review-rows needs a number".to_string())?,
+                )
+            }
             "--lang" => {
                 a.sql_lang = match value("--lang")?.as_str() {
                     "sql" => true,
@@ -113,6 +165,12 @@ fn parse_args() -> Result<Args, String> {
             _ if a.program.is_some() => return Err(format!("unexpected argument {arg}")),
             _ => a.program = Some(arg),
         }
+    }
+    if a.review && a.command != "run" {
+        return Err("--review is for `run`: it needs an answer".to_string());
+    }
+    if a.review_rows.is_some() && !a.review {
+        return Err("--review-rows needs --review".to_string());
     }
     Ok(a)
 }
@@ -133,53 +191,6 @@ fn read_program(path: &Option<String>) -> Result<String, String> {
 fn load_catalog(path: &str) -> Result<Catalog, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     Catalog::from_json(&text).map_err(|e| format!("{path}: {e}"))
-}
-
-/// The schema as a model reads it.
-fn describe(cat: &Catalog) -> String {
-    let mut out = String::new();
-    for t in &cat.tables {
-        let key = if t.primary_key.is_empty() {
-            String::new()
-        } else {
-            format!("  (key: {})", t.primary_key.join(", "))
-        };
-        out.push_str(&format!("table {}{key}\n", t.name));
-        for c in &t.columns {
-            let null = if c.nullable { "?" } else { "" };
-            let values = match &c.values {
-                Some(v) => format!(
-                    "  values: {}",
-                    v.iter()
-                        .map(|x| format!("'{x}'"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                None => String::new(),
-            };
-            out.push_str(&format!("  {} {}{null}{values}\n", c.name, c.ty.name()));
-        }
-        for r in cat.relationships_from(&t.name) {
-            let on: Vec<String> = r
-                .pairs
-                .iter()
-                .map(|(a, b)| format!("{}.{a} = {}.{b}", r.from, r.to))
-                .collect();
-            out.push_str(&format!(
-                "  relationship {} -> {} ({}; {})\n",
-                r.name,
-                r.to,
-                if r.to_one {
-                    "at most one row"
-                } else {
-                    "many rows"
-                },
-                on.join(" and ")
-            ));
-        }
-        out.push('\n');
-    }
-    out
 }
 
 fn print_json<T: serde::Serialize>(v: &T) {
@@ -206,8 +217,15 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                 compile(&text, &catalog, &opts)
             };
             if a.sql_only {
+                // Only the SQL is printed, so no one would run the checks.
+                let mut out = out;
+                out.refuse_unchecked_ties();
                 for d in &out.diagnostics {
                     eprintln!("{}", serde_json::to_string(d).unwrap_or_default());
+                }
+                // The SQL reads times in the session's zone (`docs/design/time.md` TM-3).
+                if let (Some(z), true) = (&catalog.time_zone, out.is_ok()) {
+                    println!("SET TimeZone TO '{}';", z.replace('\'', "''"));
                 }
                 if let Some(sql) = &out.sql {
                     println!("{sql}");
@@ -216,37 +234,76 @@ fn dispatch(a: &Args) -> Result<bool, String> {
                     // A quoted branch name may hold anything: keep it inside the comment.
                     println!("-- branch {}\n{};", b.name.escape_debug(), b.sql);
                 }
-            } else {
-                print_json(&out);
+                return Ok(out.is_ok());
             }
+            print_json(&out);
             Ok(out.is_ok())
         }
         "describe" if a.catalog.is_some() => {
             print!(
                 "{}",
-                describe(&load_catalog(a.catalog.as_deref().unwrap_or_default())?)
+                describe(
+                    &load_catalog(a.catalog.as_deref().unwrap_or_default())?,
+                    a.sql_lang
+                )
             );
             Ok(true)
         }
         #[cfg(feature = "runner")]
         "run" | "catalog" | "describe" => {
-            use pipette::pg::{introspect, PgDatabase};
+            use pipette::pg::{introspect, list_json_values, sample_json, PgDatabase};
             let conn = a
                 .conn
                 .as_ref()
                 .ok_or("usage: --conn <conninfo> is required")?;
             let mut db = PgDatabase::connect(conn).map_err(|e| format!("connect: {e}"))?;
             let schema = a.schema.as_deref().unwrap_or("public");
+            // Json structure is sampled for `catalog`, whose file is kept; `run` and
+            // `describe` read it only when asked (`--json-rows N`).
+            let json_rows = a.json_rows.unwrap_or(if a.command == "catalog" {
+                pipette::catalog::JSON_SAMPLE_ROWS
+            } else {
+                0
+            });
+            let read = |db: &mut PgDatabase| -> Result<pipette::catalog::CatalogDef, String> {
+                let mut def = introspect(db, schema, a.values)?;
+                for note in sample_json(db, schema, &mut def, json_rows)? {
+                    eprintln!("pipette: {note}");
+                }
+                for note in list_json_values(db, schema, &mut def, a.values)? {
+                    eprintln!("pipette: {note}");
+                }
+                Ok(def)
+            };
             if a.command == "catalog" {
-                print_json(&introspect(&mut db, schema, a.values)?);
+                let live = read(&mut db)?;
+                if live.time_zone.is_none() {
+                    eprintln!(
+                        "pipette: the session's time zone is not a zone name a catalog can hold: \
+                         set \"time_zone\" by hand, or programs read times in each connection's zone"
+                    );
+                }
+                match &a.merge {
+                    Some(path) => {
+                        let text =
+                            std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                        let mut file: serde_json::Value =
+                            serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+                        for note in pipette::catalog::merge_from_server(&mut file, &live) {
+                            eprintln!("pipette: {path}: {note}");
+                        }
+                        print_json(&file);
+                    }
+                    None => print_json(&live),
+                }
                 return Ok(true);
             }
             let catalog = match &a.catalog {
                 Some(path) => load_catalog(path)?,
-                None => Catalog::from_def(introspect(&mut db, schema, a.values)?)?,
+                None => Catalog::from_def(read(&mut db)?)?,
             };
             if a.command == "describe" {
-                print!("{}", describe(&catalog));
+                print!("{}", describe(&catalog, a.sql_lang));
                 return Ok(true);
             }
             let mut ropts = pipette::RunOptions {
@@ -261,12 +318,20 @@ fn dispatch(a: &Args) -> Result<bool, String> {
             if let Some(ms) = a.probe_timeout_ms {
                 ropts.probe_timeout_ms = (ms > 0).then_some(ms);
             }
+            if let Some(ms) = a.optional_probe_timeout_ms {
+                ropts.optional_probe_timeout_ms = (ms > 0).then_some(ms);
+            }
             let text = read_program(&a.program)?;
-            let out = if a.sql_lang {
+            let mut out = if a.sql_lang {
                 pipette::run_sql(&mut db, &text, &catalog, &ropts)
             } else {
                 pipette::run(&mut db, &text, &catalog, &ropts)
             };
+            if a.review {
+                let rows = a.review_rows.unwrap_or(pipette::REVIEW_ROWS);
+                out.review = pipette::review_text(&out, a.sql_lang, rows)
+                    .map(|text| pipette::Review { text });
+            }
             print_json(&out);
             // Readings that differ ran correctly: the caller chooses.
             Ok(out.status == "ok" || out.status == "differ")

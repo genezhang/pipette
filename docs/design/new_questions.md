@@ -1,0 +1,185 @@
+# New test questions
+
+**Status:** agreed, 25 December 2026. Decisions in §9.
+
+## 1. Why
+
+Since the pilot we have changed Pipette's checks, its texts and our ideas about what goes wrong, all by reading the same 158 questions. A gain
+measured on them may only mean that we learned those questions. From now on **the 158 are the practice set**: anything may be tried on them, and no
+claim rests on them. Claims need questions nobody has worked on, and a database we have not tuned to.
+
+Three things from the pilot shape this plan:
+
+- **The gains we expect are small.** The note on empty-looking answers reaches 11 of the pilot's 193 silent errors. Conditions left out, which a "did I cover every
+  condition?" step is aimed at, are about 17 of Qwen4's 84 (one reader's count). If about half of what they reach is mended, that is some 4% of all answers. This is a guess
+  until the step has been tried.
+- **Two runs of the same setup already differ.** Qwen4 is silently wrong in one run and not in the other on 23 or 24 of 158 questions in SQL, and on 35 in Pipette. This noise is larger than the
+  gain.
+- **About 25 of Qwen4's 84 silent errors are right numbers in another form:** "Goods / Hydration" for "Hydration", empty for 0, a cent off. The questions did not say
+  which form they wanted.
+
+## 2. What it should settle
+
+| | Claim | Compared | Can 300 questions show it? |
+|---|---|---|---|
+| **C1, main** | The checks and the coverage step lower the share of silently wrong answers | SQL without them, with the checks, and with both, all from the same first answer | yes, from about 4% of answers mended |
+| C2 | Written definitions help on a new database | SQL with the schema alone, and with definitions | yes, if the effect is near the pilot's |
+| C3 | Pipette is silently wrong less often than SQL | both with definitions and with their checks | only a difference of about 10 points |
+
+**Only C1 decides anything,** and in it the comparison of both steps with neither. The checks alone are shown beside it, to see which step did the work. C2 and C3 are reported with their intervals. This
+replaces the main comparison of `column_facts.md` §4 (P2 against P1, 50 fresh traps in each area), which belonged to rules we have not built.
+
+The model is Qwen4-35B, untrained, thinking on. Sonnet answers once for reference: it was silently wrong on about 5% in the pilot, too few to show a drop.
+
+## 3. How many questions
+
+**300.** Chance of a significant result (two-sided sign test at 5%, computed exactly for one answer per question):
+
+| C1: answers mended / broken | 200 questions | **300** | 400 |
+|---|---|---|---|
+| 9% / 1% | 0.96 | **1.00** | 1.00 |
+| 6% / 1% | 0.73 | **0.91** | 0.97 |
+| 4% / 0.5% | 0.56 | **0.81** | 0.92 |
+| 4% / 1% | 0.36 | **0.58** | 0.73 |
+| 4% / 2% | 0.13 | **0.22** | 0.30 |
+
+| C3: difference in points | 200 | **300** | 400 |
+|---|---|---|---|
+| 5 | 0.21 | **0.31** | 0.40 |
+| 8 | 0.45 | **0.63** | 0.76 |
+| 10 | 0.62 | **0.80** | 0.91 |
+
+- **The same first answer** is what makes C1 affordable. Checks and the coverage step act after the model has written a query, so all three arms start from one saved first
+  answer and differ only from there on. In separate runs, noise would hide a gain of this size. The harness needs a small addition to continue from saved answers.
+- **C1 depends on breaking almost nothing.** Hence the gate in §6.
+- **C3 cannot share an answer.** In the pilot, 12 to 13% of the questions were silently wrong only in Pipette or only in SQL, each way, and the second table assumes that.
+- Two runs per question add some power, which the tables leave out.
+- For the note on empty-looking answers alone no affordable set is enough. We report how often it appears, and how often the model then mends its query.
+
+## 4. The database: AdventureWorksDW
+
+Microsoft's sample warehouse of a bicycle maker. The script and all data are in
+[microsoft/sql-server-samples](https://github.com/microsoft/sql-server-samples/tree/master/samples/databases/adventure-works/data-warehouse-install-script) under the MIT licence.
+We checked the files on 25 December 2026:
+
+| What it has | Why it matters |
+|---|---|
+| 28 data tables, about 121,000 sales lines from December 2010 to January 2014, resellers and web apart | business analytics, which the pilot had little of |
+| A general ledger of 39,409 rows: 34,563 actual and 4,846 **budget** over 37 months; 14 organisations, some partly owned. The budget covers the first 12 months and 6 of the 9 organisations with actuals | budget counted as actual is the warehouse form of "drafts counted" |
+| 776,286 rows of daily **stock balances** | adding balances up over time hardly occurred in the pilot |
+| 606 product rows for 504 products. 77 have **several versions**, each with at least one price change, and 29% of sales lines are on an old version | history tables, also untested so far |
+| Order, due and ship dates; six or more currencies with daily rates; sales targets by quarter | several dates per row, conversion |
+
+**Neither the schema nor the data is ours,** so neither can be shaped to our rules. That is better than the pilot, where the data was.
+
+What we have to handle:
+
+- **Microsoft moved the dates forward by uneven steps, and three columns no longer fit.** The loader repairs them. These are the only changes to business data, the description states them, and each was tested on the
+  files:
+
+  | Problem | Repair | Result |
+  |---|---|---|
+  | All 200 closed product versions end before they start, and half the sales lines are dated before the version they point to | start dates 185 days earlier; a closed version ends on the day before the next price change (28 December 2011 or 27 December 2012) | all 121,253 sales lines fall inside their version, without gaps or overlaps. With 184 or 186 days they do not |
+  | Monthly ledger dates such as 1 March and 31 March, and none in February | each date becomes the end of the month of the day before it | 37 months in a row, the budget in the first 12 |
+  | Sales targets of 1 July 2011 labelled third quarter, and none for the second | the same rule for the quarter | 12 quarters in a row |
+
+- **Stock is kept per product version,** closed ones included. On the last day all rows add up to 258,981 units and the latest versions alone to 233,377. The description says so, and a question must make clear
+  which is meant.
+- **Meanings nobody documents,** such as the currency of a sales amount. The definitions page says which reading we use only where the files support it. Questions that hang on anything else
+  are dropped.
+- **Models know this database.** Its schema is all over the web. For C1 this does not matter, since all arms share their first answer. It flatters
+  the absolute scores, makes C2 look smaller (the schema alone tells the model more than usual) and favours SQL in C3 (it has seen SQL for this database and never Pipette). We say so beside them.
+- **One database.** A gain here is a gain on one warehouse. §8 has the wider check.
+- The script declares 44 foreign keys, and we keep them. Warehouses with undeclared or repeated keys stay untested.
+
+It is loaded into PostgreSQL 17 by a script of ours. The CSV files stay outside the repository.
+
+**Considered and not picked.** *A new Odoo company:* same schema and definitions as the pilot, and our own data again. *AdventureWorks, the transactional one:* no balances and no budget. *BEAVER* (MIT):
+real, anonymised data, but on a university's rooms and courses and on cloud networks, with no money or stock. *BIRD:* its questions are in every model's training, and a tenth or more of its answers are wrong.
+
+## 5. The questions
+
+**Where they come from.** As far as they go, from questions real users asked, adapted to our database. None drawn for the pilot is used again, nor its near-twins: a question sharing 60% of its words
+with a pilot question or with one already in the pool is removed first.
+
+| Area | Source | Unused, without near-twins | Aim for |
+|---|---|---|---|
+| Sales, products, customers | Spider 2.0-lite on sales, EntSQL Management | 58 + 66 | 90 |
+| Ledger and budget | EntSQL Finance | 276 | 100 |
+| Staff and sales targets | EntSQL Human Resources | 104 | 40 |
+| Stock and balances | **written for this set** | none | 70 |
+
+- **How many survive is not known.** The pilot kept 158 of 217, but these pools fit less well: many finance questions are about eliminations between companies, and many on staff about ratings and leave, which this
+  database does not have. Questions are taken in random order, and a writer skips one, with a reason, if its intent cannot be kept.
+- **A first batch of 40,** ten from each area, shows the real rate and cost. The aims above are then fixed, before any more are written.
+- **Stock questions have to be written.** The pilot used up the public ones, and EntSQL's Treasury questions are about bank accounts and bills. A writer who knows only the description
+  writes them. Results are also given without them.
+
+EntSQL is CC BY 4.0 and Spider 2.0 is MIT, so the adapted questions can be published with their source ids, once they have been used.
+
+**Who does what.** Each role is a separate session. None sees our rules, checks, results or the pilot's questions. **They are started without this project's instructions and stored notes,** which hold
+the pilot's results and are otherwise shown to every session.
+
+1. **Describe.** One session writes the description, another the definitions page, before any question exists.
+2. **Adapt.** Writers see a source question and the description. Wording and intent stay; names and dates become this company's.
+3. **Check.** Someone else decides whether the question has one right answer, and marks it as a trap if a likely wrong query gives another result.
+4. **Answer twice.** Two sessions write the reference separately. Where they differ, the question is settled from its own words and the data, or dropped, before any model runs.
+
+**Every question states its form:** which name to show, 0 or empty where there is nothing, how to round, and what to do with ties. The form is stated as an office user would. No
+reference has more than 50 rows, the most the harness keeps.
+
+**What we do not do:** pick questions because a rule of ours would catch them, or add some to bring in a mistake. How many traps of each kind came up is reported. If one kind makes up more than 15%
+of the set, C1 is also given without it.
+
+**A person's look.** All roles above are sessions of one model family and may share blind spots. If the user reads 20 random questions with their answers, that is the only outside check we have. These
+20 are written on top of the 300, since they then count as opened.
+
+## 6. Kept closed
+
+- The questions and answers lie outside every repository, and only their hash is committed, before any model runs.
+- Whoever works on the language or the checks does not read them, nor the models' answers to them. The scorer prints counts only.
+- **Everything is frozen first,** by commit: compiler, prompts, coverage step, definitions, scorer, temperature 0, turns, token limits and the date the model is told. The coverage step is tuned on the practice set alone.
+- **A gate.** On the practice set, checks and coverage step together must mend at least 5% of the answers and break at most 1%. That is more than C1 needs, because a step looks better on the questions it was tuned
+  on. If they fail, none of C1 to C3 is run, and the set stays closed for the next idea.
+- **It is used once.** After the results are written down it may be read, and from then on it is practice material too.
+
+## 7. Scoring
+
+- *Right*, *silently wrong* or *failed*, with the pilot's lenient comparison and two more rules: empty equals 0, and an amount may be off by one cent. Each reference marks which columns are amounts of money, so that
+  the cent does not apply to rates, shares or unit costs. **An answer that needs these two rules counts as right,** and their number is given.
+- **C1.** Each question has two first answers, one per run. Per question we count the silently wrong answers over both runs, with both steps and with neither, and take a sign test over the questions that
+  differ. **It holds if** p < 0.05 for fewer silent errors, **and** the right answers over both runs are not fewer. A step that turns silent errors into failures passes, so failures are
+  shown beside it.
+- **C1 is also given without questions where the arms differ only in a label.** Stating the form adds a condition the coverage step can tick off, and mending labels is not what it is for.
+- Reported beside it: right, silent and failed for every arm and area; every right answer that a step broke; repairs and tokens; how many traps of each kind came up.
+- **Wrong references.** After the run, every question with a wrong answer in any C1 arm goes to two fresh sessions. They see the question, the description and the database, and neither the reference nor the
+  answers. A reference changes only if both reach the same other result, and then for all arms. **C1 is judged on the audited references,** and the result before the audit is given
+  beside it. In `ask_twice.md` this rule mattered: a quarter or more of the questions it looked at changed.
+
+## 8. Later: the wider check
+
+LiveSQLBench's test half has 203 query questions on 11 databases, written by others and held back since we split the set. It stays closed. It is the right check for a finished version, just before a claim in a paper, and it can
+be used only once. BEAVER, whose site now announces 8,000 queries, is another candidate; we have not looked at that version.
+
+## 9. Decisions
+
+**Decided 25 December 2026:** 1 to 5 as picked. 6 is still open.
+
+1. **AdventureWorksDW as the new database,** with its dates repaired? *Pick: yes.*
+2. **300 questions?** 200 cost a third less, but would miss the gain we hope for nearly half the time, against one time in five. *Pick: 300,* confirmed after the first batch of 40.
+3. **C1 as the only claim that decides?** *Pick: yes.* Pipette against SQL needs a larger difference than we now expect to see.
+4. **About 70 stock questions written by a model,** and not taken from real users? *Pick: yes,* reported apart.
+5. **Keep LiveSQLBench's test half closed for now?** *Pick: yes.*
+6. **Will the user read 20 questions?** Optional.
+
+## 10. Order of work and cost
+
+| Step | What | Needs |
+|---|---|---|
+| N1 | Load the database, repair the dates, write description and definitions | this machine |
+| N2 | Draw, adapt, check and answer the questions; commit the hash | many model sessions, the largest cost. The first batch of 40 comes first |
+| N3 | Continue from saved answers in the harness; build and tune the coverage step on the practice set; the gate | Qwen4 |
+| N4 | Freeze and run | Qwen4: from the pilot's speed, about 1.5 hours a run for SQL and 6 for Pipette, two questions at a time. Two runs each. Sonnet once |
+| N5 | Report, then open the set | |
+
+N1 and N2 do not depend on N3 and can go first. The three gaps in Pipette found by T2 should be closed before the freeze.

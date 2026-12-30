@@ -17,7 +17,7 @@ Two additions, in this order:
 **Ambiguity is a loss no check catches.** In the frontier runs, most of the BIRD questions that
 only Pipette missed came down to a choice of meaning: "patients with a lab result above X" counted
 as patients or as joined lab rows. Two independent blind audits of BIRD Mini-Dev judged 63 of its
-500 gold answers wrong, and 24 of the 4B model's 107 losses to SQL were classed as benchmark
+495 gold answers wrong, and 24 of the 4B model's 107 losses to SQL were classed as benchmark
 artifacts, debatable gold among them. A model asked for one answer has to guess which reading is
 meant. A program can do better: run both readings and report whether they differ on the data.
 

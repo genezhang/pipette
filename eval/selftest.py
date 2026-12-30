@@ -111,6 +111,94 @@ def t_scoring(env, tmp):
     assert c([[None, "x", "1.5"]], [["1.5000001", None, "x"]], False, float_tolerance=1e-5)[0]
 
 
+@test("ambiguity set: coverage of the intended readings")
+def t_ambiguity(env, tmp):
+    import types
+    import ambiguity_report
+    q = {"id": "a", "question": "?", "category": "ties", "ordered": False, "compare": "set", "ambiguous": True,
+         "gold_rows": [["1"]], "readings": [{"name": "exactly", "gold_rows": [["1"]]},
+                                            {"name": "with_ties", "gold_rows": [["1"], ["2"]]}]}
+    arm = types.SimpleNamespace(name="x", empty_feedback=False, repair="{{DIAGNOSTIC}}", executor=None)
+    backend = types.SimpleNamespace(name="stub", complete=lambda *a: {"text": "q"})
+    real = run_eval.run_executor
+
+    def ask(question, verdict, rows_by):
+        """One question answered with these readings (the first is the answer), as recorded."""
+        first = next(iter(rows_by.values()))
+        res = {"status": "ok", "columns": ["n"], "rows": first}
+        if verdict:
+            res["readings"] = {"verdict": verdict, "rows": rows_by}
+        run_eval.run_executor = lambda *a: res
+        try:
+            return run_eval.run_question(question, "s", arm, "", backend, question["gold_rows"], {}, 1)
+        finally:
+            run_eval.run_executor = real
+    both = ask(q, "differ", {"r": [["1"]], "s": [["2"], ["1"]]})
+    assert both["turns"][-1]["readings"] == {"verdict": "differ", "covered": ["exactly", "with_ties"]}, both
+    one = ask(q, "differ", {"r": [["1"]], "s": [["3"]]})
+    assert one["turns"][-1]["readings"]["covered"] == ["exactly"], one
+    single = ask(q, None, {"r": [["1"]]})
+    assert "readings" not in single["turns"][-1] and single["outcome"] == "correct_first_try", single
+    control = {**q, "id": "c", "ambiguous": False}
+    del control["readings"]
+    flagged = ask(control, "differ", {"r": [["1"]], "s": [["2"]]})
+    assert "covered" not in flagged["turns"][-1]["readings"], flagged
+    for rec, want in ((both, (1, 1)), (one, (0, 1)), (single, (0, 1))):
+        r = ambiguity_report.report([q], [rec])
+        assert r["covered"] == want, (rec, r)
+    # one answer within the tolerance of both readings covers one of them; two answers cover both
+    near = {**q, "float_tolerance": 1e-5, "gold_rows": [["250000"]],
+            "readings": [{"name": "x", "gold_rows": [["250000"]]}, {"name": "y", "gold_rows": [["250001"]]}]}
+    for rows_by, want in (({"r": [["250000.0"]], "s": [["7"]]}, ["x"]),
+                          ({"r": [["250000.0"]], "s": [["250000"]]}, ["x", "y"])):
+        got = ask(near, "differ", rows_by)["turns"][-1]["readings"]["covered"]
+        assert got == want, (rows_by, got)
+    down = {"id": "a", "arm": "x", "outcome": "harness_error", "turns": []}
+    r = ambiguity_report.report([q], [down])
+    assert r["ambiguous"] == 0 and r["harness_errors"] == 1, r
+    r = ambiguity_report.report([q, control], [one, flagged])
+    assert r["flagged"] == (1, 1) and r["false_flags"] == (1, 1), r
+
+
+@test("ambiguity generator: malformed items, rounding, ties")
+def t_gen_ambiguity(env, tmp):
+    sys.path.insert(0, os.path.join(HERE, "train"))
+    import gen_ambiguity as g
+    two = [{"name": "a", "sql": "select 1"}, {"name": "b", "sql": "select 2"}]
+    good = [{"kind": "clear", "question": "q", "sql": "select 1"}, {"kind": "period", "question": "q", "readings": two}]
+    bad = [{"kind": "clear", "question": "q", "readings": two}, {"kind": "clear", "question": ["q"], "sql": "s"},
+           {"kind": "clear", "question": "q", "sql": ["s"]}, {"kind": "period", "question": "q", "readings": two[:1]},
+           {"kind": "period", "question": "q", "readings": [{"name": "a", "sql": 1}, two[1]]}, ["x"],
+           {"kind": "clear", "question": "q \ud83d", "sql": "select 1"}]
+    text = "```\n" + "\n".join(json.dumps(x) for x in good + bad) + '\n{"kind": "clear", "quest\n```\nDone.'
+    items, malformed = g.parse(text)
+    assert items == good and malformed == len(bad) + 1, (items, malformed)
+    assert g.rounds_unasked("What share were late?", "select round(avg(x), 2) from t")
+    assert not g.rounds_unasked("What share were late, to 2 decimals?", "select round(avg(x), 2) from t")
+    assert not g.rounds_unasked("How many rounds?", "select count(*) from ground")
+    assert g.rounds_unasked("What was the average in the first round?", "select round(avg(x), 1) from t")
+    assert g.rounds_unasked("What is the average?", "select avg(x)::numeric(10, 2) from t")
+    assert not g.rounds_unasked("What is the average, rounded to the nearest euro?", "select round(avg(x)) from t")
+    exact = {"sql": "select x from t order by n desc, x limit 2", "gold_rows": [["a"], ["b"]]}
+    tied = {"sql": "select x from t where n >= (select n from t order by n desc offset 1 limit 1)",
+            "gold_rows": [["a"], ["b"], ["c"]]}
+    assert g.tie_readings_ok([exact, tied]) and g.tie_readings_ok([tied, exact])
+    assert not g.tie_readings_ok([exact, {**tied, "gold_rows": [["b"]]}])           # only the rows at the cut
+    assert not g.tie_readings_ok([exact, {**tied, "sql": "select dense_rank() over (order by n) from t"}])
+    assert not g.tie_readings_ok([exact, exact])
+
+    def verdict(reply):
+        class B:
+            def complete(self, *a):
+                if reply is None:
+                    raise run_eval.BackendError("down")
+                return {"text": reply}
+        return g.audit(B(), "", {"ambiguous": False, "question": "q", "gold_sql": "s", "gold_rows": [["1"]]})
+    assert verdict('{"faithful": true, "clear": true, "reason": ""}')[0]
+    assert not verdict('{"faithful": "false", "clear": true, "reason": ""}')[0]
+    assert "error" in verdict(None)[1] and "error" in verdict("no idea")[1]
+
+
 @test("executor: guards, errors, NULL")
 def t_executor(env, tmp):
     r = sql_psql.run("select 1 as a, null as b, '' as c, 'x;y' as d;", env)
@@ -421,6 +509,8 @@ def main():
             pg_scratch.load_fixture(env)
         t_generated(env, tmp)
         t_scoring(env, tmp)
+        t_ambiguity(env, tmp)
+        t_gen_ambiguity(env, tmp)
         t_executor(env, tmp)
         for t in (t_schema_per_question, t_gold, t_wrong, t_repair, t_resume, t_claude_cli, t_api, t_openai):
             t(env_args, tmp)

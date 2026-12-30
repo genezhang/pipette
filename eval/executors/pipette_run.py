@@ -69,6 +69,23 @@ def diagnostic(src, out):
     return "\n".join(lines) or "the program produced no answer (status %s)" % out.get("status")
 
 
+# An answer that looks like nothing matched (the runner's own judgement), and a filter value the
+# column does not hold but another place does: the harness asks once whether that is the answer.
+SHAPES = ("empty_answer", "null_answer", "zero_answer", "null_column", "zero_column")
+EXPLAINS = ("value_absent", "value_elsewhere", "value_range")
+
+
+def answer_feedback(observations):
+    """{"kind": what prompted it, "notes": what the data says}, or None."""
+    kinds = [o["kind"] for o in observations]
+    shape = next((k for k in kinds if k in SHAPES), None)
+    kind = shape or ("value_elsewhere" if "value_elsewhere" in kinds else None)
+    if not kind:
+        return None
+    notes = [o["message"] for o in observations if o["kind"] in SHAPES + EXPLAINS]
+    return {"kind": kind, "notes": notes}
+
+
 def main():
     src = sys.stdin.read()
     path = pipette_catalog.catalog_file(pipette_catalog.load())
@@ -96,6 +113,8 @@ def main():
             chosen = branches[0]
             extra["readings"] = {k: readings[k] for k in ("verdict", "primary", "counts", "differences")
                                  if k in readings}
+            # Every reading's answer, for scoring whether the readings cover the intended ones.
+            extra["readings"]["rows"] = {b["name"]: b.get("rows", []) for b in branches}
         elif readings:
             # A reading did not run: the model sees each failed reading's reason.
             parts = ["reading '%s': %s" % (b["name"], diagnostic(src, b)) for b in branches
@@ -120,6 +139,7 @@ def main():
             return
         answer = out
     notes = [o["message"] for o in answer.get("observations", [])]
+    feedback = answer_feedback(answer.get("observations", []))
     notes += [o["message"] for o in out.get("observations", []) if o.get("kind") == "readings_agree"
               and answer is not out]
     if readings and readings.get("verdict") == "differ":
@@ -128,6 +148,8 @@ def main():
             readings["primary"]))
     if answer.get("truncated"):
         notes.append("truncated at %d of %d rows" % (MAX_ROWS, answer.get("row_count", 0)))
+    if feedback:
+        extra["feedback"] = feedback
     print(json.dumps(dict({"status": "ok", "columns": [c["name"] for c in answer.get("columns", [])],
                            "rows": answer.get("rows", []), "notes": notes,
                            "sql": answer.get("sql")}, **extra)))
