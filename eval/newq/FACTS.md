@@ -1,6 +1,6 @@
 # Facts about a database, shown when a query needs them: draft rules and test plan
 
-**Status:** draft of 30 December 2026, for a decision. Nothing has been run on the model.
+**Status:** agreed on 30 December 2026 (§4), step 1 under way. Nothing has been run on the model.
 
 **In short.** After the second look, 22 of the 37 real errors on last night's new questions had to do with how the company's database works: a fact not known or not used (12), till sales counted twice (6), a sign (4). We could state such facts as short rules.
 Nine are drafted in §1 and checked in the data. **They should not be tested as they are:** they fit the questions they were written from and hardly touch the older practice questions (§2). §3 proposes a sheet of rules written
@@ -45,9 +45,10 @@ model's mistakes.
 | Step | What | Where, how long | Go on if |
 |---|---|---|---|
 | 1. Write | A blind session (Sonnet) gets the tables, the description, the definitions and read-only access. It writes up to 40 rules of one or two sentences: where would a careful analyst new to this database go wrong? Each has the columns that call for it and a query that proves it. A second session checks every rule. Neither sees our questions, results or the nine rules above | here, about half an hour | |
-| 2. Count | For the 96 real errors of §2: which would be shown a rule, and does that rule name the mistake? A reader decides the second part without knowing which sheet a rule is from; the nine rules above are mixed in as a yardstick. Also: how many right answers would be shown one, and how many rules at once | here, about an hour | a rule names the mistake in at least 24 of the 96, at least 10 of them among the 59 of the older questions |
-| 3. Try | Second look with rules on the saved answers of the practice questions, only where a rule is shown, at most five rules at a time. Wording may still be changed after this | bronco, 2 to 3 hours | no more than 1 in 20 good answers spoiled |
-| 4. Test | The sheet is locked. Then blind sessions write 100 new questions as in FRESH.md, with last night's questions to avoid. One run in each language: first answer, second look with the note as the tool has it now, and the same look with the rules added | bronco, 9 to 10 hours | |
+| 2. Count | For the 96 real errors of §2: which would be shown a rule, and does that rule name the mistake? A reader decides the second part without knowing which sheet a rule is from; the nine rules above are mixed in as a yardstick and counted apart. Also: how many right answers would be shown one, and how many rules at once | here, about an hour | a **blind** rule names the mistake in at least 24 of the 96, at least 10 of them among the 59 of the older questions |
+| 2b. Merge | The nine rules join the blind ones: duplicates out, the clearer wording kept, each rule marked `blind`, `ours` or `both`. Steps 3 and 4 use the merged sheet | here | |
+| 3. Try | Second look with rules on the saved answers of the practice questions, only where a rule is shown, at most five rules at a time. Wording may still be changed after this | the model server, 2 to 3 hours | no more than 1 in 20 good answers spoiled |
+| 4. Test | The sheet is locked. Then blind sessions write 100 new questions as in FRESH.md, with last night's questions to avoid. One run in each language: first answer, second look with the note as the tool has it now, and the same look with the rules added | the model server, 9 to 10 hours | |
 
 **Rule for step 4,** on the answers that are shown a rule, both languages together (real error: wrong in content, or no answer):
 
@@ -61,12 +62,15 @@ model's mistakes.
 With 100 questions, and if a rule is shown for 40% of the answers and a third of those are real errors, the test finds a gain with a probability of about 0.8 when the rules mend half of the errors, and 0.35 when they mend a third. If fewer errors are among them, it finds less: step 2 is there to
 see that beforehand.
 
-**What it would not show.** One company, whose data is invented, and one model.
+**What it would not show.** That blind rules alone are enough: the sheet of step 4 is a merged one. That is fair to new questions, whose writers see no rule, and it is what a company would do: write down what it knows, then add a rule when it finds a mistake. We report which mark the rules shown for each mended answer had, but expect too few of each to prove much. One company, whose data is invented, and one model.
 
 **If step 4 passes,** the catalog gets a list of `facts` beside `choices`: what it says, and the columns that call for it. That needs its own design note.
 
 ## 4. Decisions
 
-1. Write the sheet blind (§3) instead of testing the nine rules? Recommended.
-2. May the blind sessions of steps 1 and 4 use Sonnet through the user's Claude account, as for the questions before?
-3. Stop after step 2 if the sheet reaches too few errors? Recommended.
+Agreed on 30 December 2026:
+
+1. The sheet is written blind (§3); the nine rules are not tested alone.
+2. The blind rules decide step 2 by themselves. After that the nine join them (step 2b).
+3. The blind sessions of steps 1 and 4 use Sonnet through the user's Claude account.
+4. Stop after step 2 if the blind sheet reaches too few errors.
