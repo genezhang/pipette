@@ -1,6 +1,6 @@
 # Facts about a database, shown when a query needs them: draft rules and test plan
 
-**Status:** agreed on 30 December 2026 (§4), step 1 under way. Nothing has been run on the model.
+**Status:** **stopped after step 2** (30 December 2026, §5), as agreed beforehand. Nothing was run on the model.
 
 **In short.** After the second look, 22 of the 37 real errors on last night's new questions had to do with how the company's database works: a fact not known or not used (12), till sales counted twice (6), a sign (4). We could state such facts as short rules.
 Nine are drafted in §1 and checked in the data. **They should not be tested as they are:** they fit the questions they were written from and hardly touch the older practice questions (§2). §3 proposes a sheet of rules written
@@ -74,3 +74,30 @@ Agreed on 30 December 2026:
 2. The blind rules decide step 2 by themselves. After that the nine join them (step 2b).
 3. The blind sessions of steps 1 and 4 use Sonnet through the user's Claude account.
 4. Stop after step 2 if the blind sheet reaches too few errors.
+
+## 5. Result: stopped after step 2
+
+**Step 1.** A blind Sonnet session wrote 33 rules in 5 minutes, each with a proof query. A second one, also blind, checked them: 13 kept, 20 narrowed, none dropped. Without having seen an error, the sheet has the facts of five of our nine rules (transit, contact
+persons, still to ship, reserved, exchange differences).
+
+**Step 2.** Other readers first wrote down what is wrong in each of the 96 answers, before seeing a rule. Then two readers, each alone, matched mistakes and rules, with both sheets mixed and no marks. They agreed on all 96 about whether any rule names the mistake, and nearly always on which.
+
+| Real errors where a rule | Blind sheet (33) | Our nine |
+|---|---|---|
+| names the mistake: last night's 37 | 13 and 16 (reader A, B) | 22 |
+| names the mistake: the older 59 | 20 | 6 |
+| names it **and would be shown**: all 96 | **5** (24 needed) | 15 |
+| of these, among the older 59 | **3** (10 needed) | 1 |
+
+Both marks are missed, so the plan stops here.
+
+**Why.** Two things, counted after the result was known:
+
+- *The rules know the mistakes, the triggers do not find them.* The writer had to guess the wording of a wrong query. Often the query lacks the very table the rule is about, because leaving it out is the mistake. Part of it was our matching: a Pipette program often
+  does not spell out table names. Matched on the SQL it compiles to, the count is 14 of 96 and 9 of the 59, still under both marks.
+- *Showing all 33 rules every time would not save it.* The older answers were made before the `choices` note existed. With the note, 28 of the 59 are already mended, most of them the ones the blind sheet names. Of the 68 errors left, it names 19 to 22, and
+  only 6 of the 31 older ones. That is the ceiling, if the model followed every rule.
+
+**What the rest is.** About half of the 68 are named by no rule of either sheet: a sum over too many cost accounts, a discount worked out instead of taken from the booked amount, sorting by a rounded number, a missing link between two tables, a day in the wrong time zone.
+
+**What stays.** A model can write such a sheet blind, quickly and correctly. It may still serve people who write definitions; as a way to make this model's answers right it reaches too little.
