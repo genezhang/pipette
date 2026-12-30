@@ -47,8 +47,9 @@ RULE: passes
 ```
 
 - **A warning on 88 of 581 answers (15%) catches 53 of the 87 silent errors.** Six in ten warned answers are wrong. Without a warning, 6.9% are.
+- **In every one of the 44 questions with a warning at least one of the two answers is wrong:** in 35 one is right, in 9 neither. Two right answers never differed.
 - **Both marks give the same figures** because on this set no silent error is only a label. A separate check agrees: with all text cells left out, none of the 87 becomes right.
 - **Beside the rule:** after the plain question instead of the list, ratio 0.46 as well (97 wrong, 37 without a warning). On the first answers, before any second look, 0.41 (131 wrong, 41 without a warning), with 11.1% of the right answers warned about.
 
-**What it does not show.** SQL only; one model; the time per question doubles. When both attempts make the same mistake there is no warning: that is what the 34 are. On the practice questions the same count is weaker (ratio 0.74 for all silent errors, 0.59 for wrong content).
+**What it does not show.** SQL only; one model; the time per question doubles. When both attempts make the same mistake there is no warning: 32 of the 34 (16 questions); for the other 2 the second attempt failed. On the practice questions the same count is weaker (ratio 0.74 for all silent errors, 0.59 for wrong content).
 Why it passes here and missed in December is not tested: other questions, other data, and other steps before the comparison.
