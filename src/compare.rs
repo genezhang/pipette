@@ -1,48 +1,69 @@
 //! Compare two answers to one question (`docs/design/two_answers.md`): do they
 //! hold the same rows, and if not, what differs. And, before the second query
-//! runs, whether the two queries are the same one. Nothing here calls a model.
+//! runs, whether the two queries are the same text. Nothing here calls a model
+//! or a database.
 
-use std::collections::{BTreeSet, HashMap};
-use std::ops::ControlFlow;
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use sqlparser::ast::{
-    Distinct, Expr, ObjectName, Query, Select, SetExpr, Statement, TableFactor, Visit, Visitor,
-    WindowType,
-};
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
-use crate::run::{decimal, in_snapshot, Database, RunOptions, RunOutput};
+use crate::run::{decimal, RunOutput};
 
 type Row = Vec<Option<String>>;
 
 /// Differing cells, or rows only one answer has, shown at most.
 const SHOWN: usize = 5;
-/// Rows without an exact partner that are compared one by one at most.
-const LOOSE_ROWS: usize = 2_000;
-/// Column orders tried at most.
-const ORDERS: usize = 5_000;
+/// Steps of work before a comparison gives up: about a second.
+const WORK: usize = 20_000_000;
+/// The longest a cell is in the text, in characters.
+const CELL: usize = 60;
 
-/// What `compare` reads of an answer: the output of `run`, or its JSON.
-#[derive(Debug, Clone, Deserialize)]
+/// What `compare` reads of an answer.
+#[derive(Debug, Clone)]
 pub struct Answer {
     pub status: String,
-    #[serde(default)]
     pub sql: Option<String>,
-    #[serde(default)]
-    pub columns: Vec<Named>,
-    #[serde(default)]
+    pub columns: Vec<String>,
     pub rows: Vec<Row>,
-    #[serde(default)]
+    /// Rows of the whole answer; `rows` may hold the first of them only.
     pub row_count: usize,
-    #[serde(default)]
-    pub truncated: bool,
+    /// A `fork`, or `readings` that did not agree: no one answer.
+    pub several: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct Named {
-    pub name: String,
+impl Answer {
+    /// An answer from the JSON that `pipette run` prints.
+    pub fn from_json(text: &str) -> Result<Answer, String> {
+        #[derive(Deserialize)]
+        struct Column {
+            name: String,
+        }
+        #[derive(Deserialize)]
+        struct Printed {
+            status: String,
+            sql: Option<String>,
+            #[serde(default)]
+            columns: Vec<Column>,
+            #[serde(default)]
+            rows: Vec<Row>,
+            row_count: usize,
+            #[serde(default)]
+            branches: Vec<serde::de::IgnoredAny>,
+            readings: Option<serde::de::IgnoredAny>,
+        }
+        let p: Printed = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let several = !p.branches.is_empty() && (p.readings.is_none() || p.status != "ok");
+        Ok(Answer {
+            status: p.status,
+            sql: p.sql,
+            columns: p.columns.into_iter().map(|c| c.name).collect(),
+            rows: p.rows,
+            row_count: p.row_count,
+            several,
+        })
+    }
 }
 
 impl From<&RunOutput> for Answer {
@@ -50,16 +71,10 @@ impl From<&RunOutput> for Answer {
         Answer {
             status: o.status.clone(),
             sql: o.sql.clone(),
-            columns: o
-                .columns
-                .iter()
-                .map(|c| Named {
-                    name: c.name.clone(),
-                })
-                .collect(),
+            columns: o.columns.iter().map(|c| c.name.clone()).collect(),
             rows: o.rows.clone(),
             row_count: o.row_count,
-            truncated: o.truncated,
+            several: !o.branches.is_empty() && (o.readings.is_none() || o.status != "ok"),
         }
     }
 }
@@ -118,70 +133,103 @@ pub struct OnlyRows {
     pub rows: Vec<Row>,
 }
 
-/// A cell as compared.
+/// A cell as compared. An empty one is the number 0.
 #[derive(Debug, Clone, PartialEq)]
 enum Cell {
-    Empty,
-    /// Its value, its canonical text, and the decimals that text shows.
-    Number(f64, String, i64),
+    /// Its value and its canonical text.
+    Number(f64, String),
     Text(String),
-    /// A moment that is not a midnight, and the zone it is shown in, if any.
+    /// A day or a moment, and the zone it is shown in, if any.
     Moment(String, String),
 }
 
-fn cell(v: &Option<String>) -> Cell {
-    let s = match v.as_deref().map(str::trim) {
-        None | Some("") => return Cell::Empty,
-        Some(s) => s,
-    };
+/// A column as compared: its cells, and what its look says of all of them.
+struct Column {
+    cells: Vec<Cell>,
+    /// The most decimals a number shows, zeros at the end included.
+    decimals: i64,
+    /// A day or a moment is shown without a zone.
+    zoneless: bool,
+    /// More numbers than anything else.
+    numeric: bool,
+}
+
+/// How a column of one answer is compared with one of the other.
+#[derive(Debug, Clone, Copy)]
+struct Rule {
+    /// The largest difference between a number and itself rounded; `None`: exact.
+    half: Option<f64>,
+    /// Compare local times: one of the two shows no zone.
+    local: bool,
+}
+
+/// Counts work down; at zero the comparison gives up.
+struct Budget(usize);
+
+impl Budget {
+    fn spend(&mut self, n: usize) -> Option<()> {
+        self.0 = self.0.checked_sub(n)?;
+        Some(())
+    }
+}
+
+fn cell(v: &Option<String>) -> (Cell, i64) {
+    let s = v.as_deref().map(str::trim).unwrap_or("");
+    if s.is_empty() {
+        return (Cell::Number(0.0, "0".to_string()), 0);
+    }
     if let Some(n) = number(s) {
         return n;
     }
     let s = s.to_lowercase();
-    if let Some(d) = day(&s) {
-        return d;
-    }
-    Cell::Text(match s.as_str() {
-        "t" | "true" => "yes".to_string(),
-        "f" | "false" => "no".to_string(),
-        _ => s.split_whitespace().collect::<Vec<_>>().join(" "),
-    })
+    let c = moment(&s).unwrap_or_else(|| {
+        Cell::Text(match s.as_str() {
+            "t" | "true" => "yes".to_string(),
+            "f" | "false" => "no".to_string(),
+            _ => s.split_whitespace().collect::<Vec<_>>().join(" "),
+        })
+    });
+    (c, 0)
 }
 
-fn number(s: &str) -> Option<Cell> {
+/// A number and the decimals it shows.
+fn number(s: &str) -> Option<(Cell, i64)> {
     let digits = s.trim_start_matches(['+', '-']);
     // `007` is a code, not the number 7.
     if digits.len() > 1 && digits.starts_with('0') && digits.as_bytes()[1].is_ascii_digit() {
         return None;
     }
     let canon = decimal(s)?;
-    // `[-]digits e point`, the value being 0.digits * 10^point.
-    let decimals = match canon.split_once('e') {
-        Some((d, point)) => {
-            d.trim_start_matches('-').len() as i64 - point.parse::<i64>().unwrap_or(0)
-        }
-        None => 0,
+    let value: f64 = s.parse().ok().filter(|v: &f64| v.is_finite())?;
+    let (mantissa, exp) = match s.find(['e', 'E']) {
+        Some(i) => (&s[..i], s[i + 1..].parse::<i64>().ok()?),
+        None => (s, 0),
     };
-    Some(Cell::Number(s.parse().ok()?, canon, decimals.max(0)))
+    let shown = mantissa.split_once('.').map_or(0, |(_, f)| f.len() as i64);
+    Some((
+        Cell::Number(value, canon),
+        shown.saturating_sub(exp).clamp(0, 300),
+    ))
 }
 
 /// A month, a day or a moment, with a month as its first day and a midnight as
-/// its day. A moment keeps its fraction and its zone.
-fn day(s: &str) -> Option<Cell> {
+/// its day.
+fn moment(s: &str) -> Option<Cell> {
     let b = s.as_bytes();
     let digits =
         |r: std::ops::Range<usize>| b.get(r).is_some_and(|x| x.iter().all(u8::is_ascii_digit));
+    let day = |d: String| Some(Cell::Moment(d, String::new()));
     if !(digits(0..4) && b.get(4) == Some(&b'-') && digits(5..7)) {
         return None;
     }
     if b.len() == 7 {
-        return Some(Cell::Text(format!("{s}-01")));
+        return day(format!("{s}-01"));
     }
     if !(b.get(7) == Some(&b'-') && digits(8..10)) {
         return None;
     }
     if b.len() == 10 {
-        return Some(Cell::Text(s.to_string()));
+        return day(s.to_string());
     }
     let clock = matches!(b[10], b' ' | b't')
         && digits(11..13)
@@ -192,197 +240,305 @@ fn day(s: &str) -> Option<Cell> {
     }
     // Seconds, a fraction and a zone may follow.
     let rest = &s[16..];
-    let (secs, rest) = match rest.strip_prefix(':') {
-        Some(r) if r.len() >= 2 && r.is_char_boundary(2) => (&r[..2], &r[2..]),
-        _ => ("00", rest),
-    };
     let zone = rest.find(['+', '-', 'z']).unwrap_or(rest.len());
-    let fraction = rest[..zone].trim_end_matches('0').trim_end_matches('.');
-    let midnight = &s[11..16] == "00:00" && secs == "00" && fraction.is_empty();
-    Some(if midnight {
-        Cell::Text(s[..10].to_string())
+    let (secs, zone) = rest.split_at(zone);
+    let secs = secs.strip_prefix(':').unwrap_or(secs);
+    let (whole, fraction) = secs.split_once('.').unwrap_or((secs, ""));
+    if !(whole.is_empty() || whole.len() == 2)
+        || !(whole.bytes().chain(fraction.bytes())).all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole = if whole.is_empty() { "00" } else { whole };
+    let fraction = fraction.trim_end_matches('0');
+    let zone = match zone {
+        "z" => "+00",
+        z => z.strip_suffix(":00").unwrap_or(z),
+    };
+    let at = if &s[11..16] == "00:00" && whole == "00" && fraction.is_empty() {
+        s[..10].to_string()
     } else {
-        Cell::Moment(
-            format!("{} {}:{secs}{fraction}", &s[..10], &s[11..16]),
-            rest[zone..].to_string(),
-        )
-    })
+        format!("{} {}:{whole}.{fraction}", &s[..10], &s[11..16])
+    };
+    Some(Cell::Moment(at, zone.to_string()))
 }
 
-/// Whether `b` is `a`, or `a` rounded or padded: `a` is the one whose decimals count.
-fn cell_eq(a: &Cell, b: &Cell) -> bool {
-    let zero = Cell::Number(0.0, "0".to_string(), 0);
-    let (a, b) = match (a, b) {
-        (Cell::Empty, Cell::Number(..)) => (&zero, b),
-        (Cell::Number(..), Cell::Empty) => (a, &zero),
-        _ => (a, b),
-    };
-    match (a, b) {
-        (Cell::Number(x, xs, xd), Cell::Number(y, ys, yd)) => {
-            if xs == ys {
-                return true;
+fn columns(a: &Answer) -> Vec<Column> {
+    (0..a.columns.len())
+        .map(|i| {
+            let (cells, shown): (Vec<Cell>, Vec<i64>) = a.rows.iter().map(|r| cell(&r[i])).unzip();
+            let numbers = a.rows.iter().zip(&cells);
+            let numbers = numbers
+                .filter(|(r, c)| matches!(c, Cell::Number(..)) && r[i].is_some())
+                .count();
+            Column {
+                decimals: shown.into_iter().max().unwrap_or(0),
+                zoneless: cells
+                    .iter()
+                    .any(|c| matches!(c, Cell::Moment(_, z) if z.is_empty())),
+                numeric: numbers * 2 > a.rows.iter().filter(|r| r[i].is_some()).count(),
+                cells,
             }
-            // Two whole numbers are counts or keys: one is not nearly the other.
-            if *xd == 0 && *yd == 0 {
-                return false;
-            }
-            // Half a unit of the last decimal shown; a whole number may be
-            // one with two decimals that are zero.
-            let half = if *xd == 0 {
-                0.0051
-            } else {
-                0.05f64.min(0.51 * 10f64.powi(-(*xd).min(300) as i32))
-            };
-            let half = if *xd == 1 { 0.051 } else { half };
-            (x - y).abs() <= half.max(x.abs() * 1e-6)
-        }
-        // A moment shown without its zone is the local time.
-        (Cell::Moment(x, xz), Cell::Moment(y, yz)) => {
-            x == y && (xz == yz || xz.is_empty() || yz.is_empty())
-        }
-        _ => a == b,
+        })
+        .collect()
+}
+
+fn rule(a: &Column, b: &Column) -> Rule {
+    Rule {
+        // Half a unit of the last decimal of the column that shows fewer. Whole
+        // numbers may be keys or counts: 12 is 12.00, not 11.83 rounded.
+        half: match (a.decimals.min(b.decimals), a.decimals.max(b.decimals)) {
+            (0, 0) => None,
+            (0, _) => Some(0.0051),
+            (d, _) => Some(0.51 * 10f64.powi(-(d as i32))),
+        },
+        local: a.zoneless || b.zoneless,
     }
 }
 
-/// Whether the rows of `a` and `b`, reduced to the paired columns, are the same
-/// bag. `None`: too many rows without an exact partner to say.
-fn bags_eq(a: &[Vec<Cell>], b: &[Vec<Cell>], cols: &[(usize, usize)]) -> Option<bool> {
-    let (x, y) = leftovers(a, b, cols)?;
-    Some(x.is_empty() && y.is_empty())
+impl Rule {
+    fn eq(self, a: &Cell, b: &Cell) -> bool {
+        match (a, b) {
+            (Cell::Number(x, xs), Cell::Number(y, ys)) => {
+                xs == ys || self.half.is_some_and(|h| (x - y).abs() <= width(h, *x, *y))
+            }
+            (Cell::Moment(x, xz), Cell::Moment(y, yz)) => x == y && (self.local || xz == yz),
+            _ => a == b,
+        }
+    }
+
+    /// Equal keys, equal cells; and for all but numbers the other way round.
+    fn key(self, c: &Cell) -> String {
+        match c {
+            Cell::Number(_, s) => s.clone(),
+            Cell::Text(s) => format!("'{s}"),
+            Cell::Moment(s, _) if self.local => format!("@{s}"),
+            Cell::Moment(s, z) => format!("@{s} {z}"),
+        }
+    }
 }
 
-/// The rows of each that have no partner in the other, by position.
-fn leftovers(
-    a: &[Vec<Cell>],
-    b: &[Vec<Cell>],
-    cols: &[(usize, usize)],
-) -> Option<(Vec<usize>, Vec<usize>)> {
-    let text = |c: &Cell| match c {
-        Cell::Empty => "0".to_string(),
-        Cell::Number(_, s, _) => s.clone(),
-        Cell::Text(s) => format!("'{s}"),
-        Cell::Moment(s, z) => format!("'{s}{z}"),
+/// Rounding, or one part in a million.
+fn width(half: f64, x: f64, y: f64) -> f64 {
+    half.max(x.abs().max(y.abs()) * 1e-6)
+}
+
+/// Whether two columns hold the same values, whatever their rows.
+fn column_eq(a: &Column, b: &Column, r: Rule, work: &mut Budget) -> Option<bool> {
+    work.spend(4 * (a.cells.len() + b.cells.len()))?;
+    let split = |c: &Column| {
+        let (mut numbers, mut other) = (Vec::new(), Vec::new());
+        for x in &c.cells {
+            match x {
+                Cell::Number(v, _) => numbers.push((*v, x.clone())),
+                _ => other.push(r.key(x)),
+            }
+        }
+        // By value, then by text: large whole numbers may share a value.
+        numbers.sort_by(|p, q| {
+            p.0.total_cmp(&q.0)
+                .then_with(|| r.key(&p.1).cmp(&r.key(&q.1)))
+        });
+        other.sort_unstable();
+        (numbers, other)
     };
+    let ((xn, xo), (yn, yo)) = (split(a), split(b));
+    // Sorted numbers pair up in order if they pair up at all.
+    Some(xo == yo && xn.len() == yn.len() && xn.iter().zip(&yn).all(|(p, q)| r.eq(&p.1, &q.1)))
+}
+
+/// Columns of the two answers that are compared with each other.
+type Pairs = [(usize, usize, Rule)];
+
+/// The rows of each that have no partner in the other, by position; as few as
+/// possible. `None`: too much work.
+fn leftovers(
+    a: &[Column],
+    b: &[Column],
+    n: [usize; 2],
+    cols: &Pairs,
+    work: &mut Budget,
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    work.spend((n[0] + n[1]) * cols.len())?;
     let mut exact: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
-    for (j, r) in b.iter().enumerate().rev() {
+    for j in (0..n[1]).rev() {
         exact
-            .entry(cols.iter().map(|&(_, k)| text(&r[k])).collect())
+            .entry(cols.iter().map(|c| c.2.key(&b[c.1].cells[j])).collect())
             .or_default()
             .push(j);
     }
     let mut left_a = Vec::new();
-    for (i, r) in a.iter().enumerate() {
-        let k: Vec<String> = cols.iter().map(|&(k, _)| text(&r[k])).collect();
+    for i in 0..n[0] {
+        let k: Vec<String> = cols.iter().map(|c| c.2.key(&a[c.0].cells[i])).collect();
         if exact.get_mut(&k).and_then(Vec::pop).is_none() {
             left_a.push(i);
         }
     }
     let mut left_b: Vec<usize> = exact.into_values().flatten().collect();
     left_b.sort_unstable();
-    if left_a.len().min(left_b.len()) > LOOSE_ROWS {
-        return None;
-    }
-    let mut only_a = Vec::new();
-    for i in left_a {
-        let partner = left_b
-            .iter()
-            .position(|&j| cols.iter().all(|&(x, y)| cell_eq(&a[i][x], &b[j][y])));
-        match partner {
-            Some(p) => {
-                left_b.remove(p);
+    // Only rounded numbers can still have a partner. Look them up by one such column.
+    let value = |c: &Cell| match c {
+        Cell::Number(v, _) => Some(*v),
+        _ => None,
+    };
+    let by = cols
+        .iter()
+        .filter(|c| c.2.half.is_some())
+        .max_by_key(|c| a[c.0].decimals.min(b[c.1].decimals));
+    let (Some(&(ci, cj, r)), false, false) = (by, left_a.is_empty(), left_b.is_empty()) else {
+        return Some((left_a, left_b));
+    };
+    let mut sorted: Vec<(Option<f64>, usize)> = left_b
+        .iter()
+        .map(|&j| (value(&b[cj].cells[j]), j))
+        .collect();
+    sorted.sort_by(|p, q| {
+        let f = |v: Option<f64>| v.unwrap_or(f64::NEG_INFINITY);
+        f(p.0).total_cmp(&f(q.0)).then(p.1.cmp(&q.1))
+    });
+    let mut fits: Vec<Vec<usize>> = Vec::with_capacity(left_a.len());
+    for &i in &left_a {
+        let v = value(&a[ci].cells[i]);
+        // A little wider than the rule, which decides.
+        let span = v.map(|v| 2.0 * width(r.half.unwrap_or(0.0), v, v));
+        let from = sorted.partition_point(|(w, _)| match (v, span, w) {
+            (Some(v), Some(s), Some(w)) => *w < v - s,
+            (Some(_), _, None) => true,
+            _ => false,
+        });
+        let mut f = Vec::new();
+        for (w, j) in &sorted[from..] {
+            work.spend(cols.len())?;
+            match (v, span, w) {
+                (Some(v), Some(s), Some(w)) if *w > v + s => break,
+                (None, _, Some(_)) => break,
+                _ => {}
             }
-            None => only_a.push(i),
-        }
-    }
-    Some((only_a, left_b))
-}
-
-/// Whether some order of `b`'s columns gives `a`'s rows.
-fn tables_eq(a: &[Vec<Cell>], b: &[Vec<Cell>], n: usize) -> Option<bool> {
-    let same: Vec<(usize, usize)> = (0..n).map(|i| (i, i)).collect();
-    let mut unsure = false;
-    match bags_eq(a, b, &same) {
-        Some(true) => return Some(true),
-        Some(false) => {}
-        None => unsure = true,
-    }
-    let mut fits: Vec<Vec<usize>> = Vec::with_capacity(n);
-    for i in 0..n {
-        let f: Vec<usize> = (0..n)
-            .filter(|&j| {
-                bags_eq(a, b, &[(i, j)]).unwrap_or_else(|| {
-                    unsure = true;
-                    false
-                })
-            })
-            .collect();
-        if f.is_empty() {
-            return if unsure { None } else { Some(false) };
+            if cols
+                .iter()
+                .all(|c| c.2.eq(&a[c.0].cells[i], &b[c.1].cells[*j]))
+            {
+                f.push(*j);
+            }
         }
         fits.push(f);
     }
-    let mut tried = 0;
-    let mut taken = vec![false; n];
-    let mut order = Vec::with_capacity(n);
-    let found = search(&fits, &mut taken, &mut order, &mut tried, &mut |cols| {
-        bags_eq(a, b, cols).unwrap_or_else(|| {
-            unsure = true;
-            false
-        })
-    });
-    match found {
-        true => Some(true),
-        false if unsure || tried >= ORDERS => None,
-        false => Some(false),
+    let mut taken: HashMap<usize, usize> = HashMap::new();
+    let mut only_a = Vec::new();
+    for (k, &i) in left_a.iter().enumerate() {
+        if !assign(k, &fits, &mut taken, work)? {
+            only_a.push(i);
+        }
     }
+    left_b.retain(|j| !taken.contains_key(j));
+    Some((only_a, left_b))
 }
 
-fn search(
+/// Give row `k` a partner, moving earlier rows to other partners where that
+/// makes room (an augmenting path, breadth first).
+fn assign(
+    k: usize,
     fits: &[Vec<usize>],
-    taken: &mut Vec<bool>,
-    order: &mut Vec<(usize, usize)>,
-    tried: &mut usize,
-    test: &mut dyn FnMut(&[(usize, usize)]) -> bool,
-) -> bool {
-    if *tried >= ORDERS {
-        return false;
-    }
-    let i = order.len();
-    if i == fits.len() {
-        *tried += 1;
-        return test(order);
-    }
-    for &j in &fits[i] {
-        if !taken[j] {
-            taken[j] = true;
-            order.push((i, j));
-            let hit = search(fits, taken, order, tried, test);
-            order.pop();
-            taken[j] = false;
-            if hit {
-                return true;
+    taken: &mut HashMap<usize, usize>,
+    work: &mut Budget,
+) -> Option<bool> {
+    let mut from: HashMap<usize, usize> = HashMap::new();
+    let mut queue = std::collections::VecDeque::from([k]);
+    while let Some(i) = queue.pop_front() {
+        for &j in &fits[i] {
+            work.spend(1)?;
+            if from.contains_key(&j) {
+                continue;
+            }
+            from.insert(j, i);
+            match taken.get(&j) {
+                Some(&other) => queue.push_back(other),
+                None => {
+                    // Free: hand the partners on along the path back to `k`.
+                    let mut j = j;
+                    loop {
+                        let i = from[&j];
+                        let had = fits[i].iter().find(|x| taken.get(x) == Some(&i)).copied();
+                        taken.insert(j, i);
+                        match had {
+                            Some(h) if i != k => j = h,
+                            _ => return Some(true),
+                        }
+                    }
+                }
             }
         }
     }
-    false
+    Some(false)
+}
+
+/// Whether some order of `b`'s columns gives `a`'s rows. `None`: too much work.
+fn tables_eq(a: &[Column], b: &[Column], rows: usize, work: &mut Budget) -> Option<bool> {
+    let n = a.len();
+    let mut fits: Vec<(usize, Vec<(usize, Rule)>)> = Vec::with_capacity(n);
+    for (i, x) in a.iter().enumerate() {
+        let mut f = Vec::new();
+        // The column at the same place first.
+        for j in std::iter::once(i).chain((0..n).filter(|&j| j != i)) {
+            let r = rule(x, &b[j]);
+            if column_eq(x, &b[j], r, work)? {
+                f.push((j, r));
+            }
+        }
+        if f.is_empty() {
+            return Some(false);
+        }
+        fits.push((i, f));
+    }
+    // The columns with the fewest candidates first.
+    fits.sort_by_key(|f| f.1.len());
+    fn go(
+        a: &[Column],
+        b: &[Column],
+        rows: usize,
+        fits: &[(usize, Vec<(usize, Rule)>)],
+        order: &mut Vec<(usize, usize, Rule)>,
+        work: &mut Budget,
+    ) -> Option<bool> {
+        let Some((i, f)) = fits.get(order.len()) else {
+            return Some(true);
+        };
+        for &(j, r) in f {
+            if order.iter().any(|o| o.1 == j) {
+                continue;
+            }
+            order.push((*i, j, r));
+            // What does not fit so far cannot fit with more columns.
+            let (x, y) = leftovers(a, b, [rows, rows], order, work)?;
+            if x.is_empty() && y.is_empty() && go(a, b, rows, fits, order, work)? {
+                return Some(true);
+            }
+            order.pop();
+        }
+        Some(false)
+    }
+    go(a, b, rows, &fits, &mut Vec::with_capacity(n), work)
 }
 
 /// Compare two answers. An error: one of them is not an answer.
 pub fn compare(first: &Answer, second: &Answer) -> Result<Comparison, String> {
     for (which, a) in [("first", first), ("second", second)] {
+        if a.several {
+            return Err(format!(
+                "the {which} has several answers (a `fork`, or `readings` that differ), not one to compare"
+            ));
+        }
         if a.status != "ok" {
             return Err(format!(
                 "the {which} is not an answer to compare: its status is '{}'",
                 a.status
             ));
         }
-        if a.columns.is_empty() && a.row_count > 0 {
-            return Err(format!(
-                "the {which} has no one result to compare (a `fork`, or a query with no columns)"
-            ));
-        }
         if a.rows.iter().any(|r| r.len() != a.columns.len()) {
             return Err(format!("the {which} has rows that do not fit its columns"));
+        }
+        if a.rows.len() > a.row_count {
+            return Err(format!("the {which} has more rows than its `row_count`"));
         }
     }
     let mut out = Comparison {
@@ -397,45 +553,41 @@ pub fn compare(first: &Answer, second: &Answer) -> Result<Comparison, String> {
         only_second: None,
         text: None,
     };
-    let cut = |a: &Answer| a.truncated || a.rows.len() < a.row_count;
     if first.row_count == 0 && second.row_count == 0 {
         return Ok(out);
     }
+    let cut = first.rows.len() < first.row_count || second.rows.len() < second.row_count;
     let same_shape =
         first.row_count == second.row_count && first.columns.len() == second.columns.len();
-    if same_shape && (cut(first) || cut(second)) {
+    let not_compared = |mut out: Comparison, why: String| {
         out.verdict = "not_compared".to_string();
-        out.why = Some(format!(
-            "both have {} rows and not all of them are here (--max-rows)",
-            first.row_count
-        ));
-        return Ok(out);
-    }
-    let cells = |a: &Answer| -> Vec<Vec<Cell>> {
-        a.rows
-            .iter()
-            .map(|r| r.iter().map(cell).collect())
-            .collect()
+        out.why = Some(why);
+        Ok(out)
     };
-    let (a, b) = (cells(first), cells(second));
+    if same_shape && cut {
+        let n = first.row_count;
+        return not_compared(
+            out,
+            format!("both have {n} rows and not all of them are here (--max-rows)"),
+        );
+    }
+    let (a, b) = (columns(first), columns(second));
     if same_shape {
-        let n = first.columns.len();
-        // Either may be the rounded one, but one of them for the whole answer.
-        let (x, y) = (tables_eq(&a, &b, n), tables_eq(&b, &a, n));
-        if x == Some(true) || y == Some(true) {
-            out.same_columns = first.columns.iter().map(|c| c.name.clone()).collect();
-            return Ok(out);
-        }
-        if x.is_none() || y.is_none() {
-            out.verdict = "not_compared".to_string();
-            out.why = Some("too many rows or column orders to compare".to_string());
-            return Ok(out);
+        match tables_eq(&a, &b, first.row_count, &mut Budget(WORK)) {
+            Some(true) => {
+                out.same_columns = first.columns.clone();
+                return Ok(out);
+            }
+            Some(false) => {}
+            None => {
+                return not_compared(out, "too much to compare: many rows or columns that are alike but for rounding, or in another order".to_string());
+            }
         }
     }
     out.verdict = "differ".to_string();
     // What a cut-off answer lacks is not known, so only its size is told.
-    if !cut(first) && !cut(second) {
-        describe(&mut out, first, second, &a, &b);
+    if !cut {
+        describe(&mut out, first, second, &a, &b, &mut Budget(WORK));
     }
     out.text = Some(question(&out, first, second));
     Ok(out)
@@ -446,107 +598,106 @@ fn describe(
     out: &mut Comparison,
     first: &Answer,
     second: &Answer,
-    a: &[Vec<Cell>],
-    b: &[Vec<Cell>],
+    a: &[Column],
+    b: &[Column],
+    work: &mut Budget,
 ) {
-    let (n, m) = (first.columns.len(), second.columns.len());
-    let name = |x: &Answer, i: usize| x.columns[i].name.clone();
-    let like = |i: usize, j: usize| {
-        first.columns[i]
-            .name
-            .eq_ignore_ascii_case(&second.columns[j].name)
-    };
-    let mut to: Vec<Option<usize>> = vec![None; n];
-    let mut free: Vec<bool> = vec![true; m];
-    let mut same: Vec<(usize, usize)> = Vec::new();
-    if a.len() == b.len() && !a.is_empty() {
-        for (i, t) in to.iter_mut().enumerate() {
-            let fits: Vec<usize> = (0..m)
+    let rows = [first.rows.len(), second.rows.len()];
+    let like = |i: usize, j: usize| first.columns[i].eq_ignore_ascii_case(&second.columns[j]);
+    let mut to: Vec<Option<usize>> = vec![None; a.len()];
+    let mut free = vec![true; b.len()];
+    let mut same = vec![false; a.len()];
+    if rows[0] == rows[1] {
+        for i in 0..a.len() {
+            let fits: Vec<usize> = (0..b.len())
                 .filter(|&j| {
-                    free[j]
-                        && (bags_eq(a, b, &[(i, j)]) == Some(true)
-                            || bags_eq(b, a, &[(j, i)]) == Some(true))
+                    free[j] && column_eq(&a[i], &b[j], rule(&a[i], &b[j]), work).unwrap_or(false)
                 })
                 .collect();
-            let pick = fits
-                .iter()
-                .find(|&&j| like(i, j))
-                .or_else(|| fits.iter().find(|&&j| j == i))
-                .or(fits.first());
-            if let Some(&j) = pick {
-                *t = Some(j);
-                free[j] = false;
-                same.push((i, j));
+            let pick = fits.iter().find(|&&j| like(i, j));
+            let pick = pick.or_else(|| fits.iter().find(|&&j| j == i));
+            if let Some(&j) = pick.or(fits.first()) {
+                (to[i], free[j], same[i]) = (Some(j), false, true);
             }
         }
     }
-    let mut differ: Vec<(usize, usize)> = Vec::new();
+    // The others by name, then by place where both hold the same kind of value.
     for by_name in [true, false] {
-        for (i, t) in to.iter_mut().enumerate() {
-            if t.is_none() {
-                let j = (0..m).find(|&j| free[j] && if by_name { like(i, j) } else { true });
-                if let Some(j) = j {
-                    *t = Some(j);
-                    free[j] = false;
-                    differ.push((i, j));
+        for i in 0..a.len() {
+            if to[i].is_none() {
+                let fits = |j: &usize| {
+                    free[*j]
+                        && if by_name {
+                            like(i, *j)
+                        } else {
+                            a[i].numeric == b[*j].numeric
+                        }
+                };
+                if let Some(j) = (0..b.len()).find(fits) {
+                    (to[i], free[j]) = (Some(j), false);
                 }
             }
         }
     }
-    differ.sort_unstable();
-    out.same_columns = same.iter().map(|&(i, _)| name(first, i)).collect();
-    out.only_first_columns = (0..n)
+    let name = |x: &Answer, i: usize| x.columns[i].clone();
+    out.only_first_columns = (0..a.len())
         .filter(|&i| to[i].is_none())
         .map(|i| name(first, i))
         .collect();
-    out.only_second_columns = (0..m)
+    out.only_second_columns = (0..b.len())
         .filter(|&j| free[j])
         .map(|j| name(second, j))
         .collect();
-    let pairs = pair_rows(a, b, &same);
-    for &(i, j) in &differ {
-        let mut d = ColumnDifference {
-            first: name(first, i),
-            second: name(second, j),
-            rows: None,
-            examples: Vec::new(),
-        };
-        if let Some(pairs) = &pairs {
-            let other: Vec<&(usize, usize)> = pairs
-                .iter()
-                .filter(|&&(r, s)| !cell_eq(&a[r][i], &b[s][j]) && !cell_eq(&b[s][j], &a[r][i]))
-                .collect();
-            d.rows = Some(other.len());
-            d.examples = other
-                .iter()
-                .take(SHOWN)
-                .map(|&&(r, s)| Example {
-                    row: same
-                        .iter()
-                        .map(|&(k, _)| first.rows[r][k].clone())
-                        .collect(),
-                    first: first.rows[r][i].clone(),
-                    second: second.rows[s][j].clone(),
-                })
-                .collect();
-        }
-        out.differ_columns.push(d);
-    }
-    let told = pairs.is_some() && out.differ_columns.iter().any(|d| d.rows != Some(0));
-    if told || (pairs.is_some() && n != m) {
-        return;
-    }
-    // The rows cannot be paired: which rows does only one of them have?
-    let cols: Vec<(usize, usize)> = to
+    let cols: Vec<(usize, usize, Rule)> = to
         .iter()
         .enumerate()
-        .filter_map(|(i, j)| Some((i, (*j)?)))
+        .filter_map(|(i, j)| j.map(|j| (i, j, rule(&a[i], &b[j]))))
         .collect();
+    let keys: Vec<(usize, usize, Rule)> = cols.iter().filter(|c| same[c.0]).copied().collect();
+    if let Some(pairs) = pair_rows(a, b, rows, &keys) {
+        // A column with the same values may still have them in other rows.
+        let other = |c: &(usize, usize, Rule)| -> Vec<(usize, usize)> {
+            let differ = |p: &&(usize, usize)| !c.2.eq(&a[c.0].cells[p.0], &b[c.1].cells[p.1]);
+            pairs.iter().filter(differ).copied().collect()
+        };
+        let found: Vec<_> = cols.iter().map(|c| (c, other(c))).collect();
+        let equal: Vec<usize> = found
+            .iter()
+            .filter(|f| f.1.is_empty())
+            .map(|f| f.0 .0)
+            .collect();
+        out.same_columns = equal.iter().map(|&i| name(first, i)).collect();
+        for (c, other) in found.iter().filter(|f| !f.1.is_empty()) {
+            let example = |&(r, s): &(usize, usize)| Example {
+                row: equal.iter().map(|&k| first.rows[r][k].clone()).collect(),
+                first: first.rows[r][c.0].clone(),
+                second: second.rows[s][c.1].clone(),
+            };
+            out.differ_columns.push(ColumnDifference {
+                first: name(first, c.0),
+                second: name(second, c.1),
+                rows: Some(other.len()),
+                examples: other.iter().take(SHOWN).map(example).collect(),
+            });
+        }
+        return;
+    }
+    out.same_columns = keys.iter().map(|c| name(first, c.0)).collect();
+    if rows[0] == rows[1] {
+        for c in cols.iter().filter(|c| !same[c.0]) {
+            out.differ_columns.push(ColumnDifference {
+                first: name(first, c.0),
+                second: name(second, c.1),
+                rows: None,
+                examples: Vec::new(),
+            });
+        }
+    }
     if cols.is_empty() {
         return;
     }
-    if let Some((x, y)) = leftovers(a, b, &cols) {
-        let rows = |of: &Answer, which: &[usize]| OnlyRows {
+    if let Some((x, y)) = leftovers(a, b, rows, &cols, work) {
+        let only = |of: &Answer, which: &[usize]| OnlyRows {
             count: which.len(),
             rows: which
                 .iter()
@@ -554,55 +705,68 @@ fn describe(
                 .map(|&r| of.rows[r].clone())
                 .collect(),
         };
-        out.only_first = Some(rows(first, &x));
-        out.only_second = Some(rows(second, &y));
-        if a.len() != b.len() {
-            // Values of a column differ whenever the rows do: say it once.
-            out.differ_columns.clear();
-        }
+        out.only_first = Some(only(first, &x));
+        out.only_second = Some(only(second, &y));
     }
 }
 
-/// Pair the rows by the columns both answers share, if these identify a row in each.
+/// Pair the rows by columns that hold exactly the same values in both answers,
+/// if these identify a row in each.
 fn pair_rows(
-    a: &[Vec<Cell>],
-    b: &[Vec<Cell>],
-    same: &[(usize, usize)],
+    a: &[Column],
+    b: &[Column],
+    rows: [usize; 2],
+    same: &Pairs,
 ) -> Option<Vec<(usize, usize)>> {
-    if a.len() == 1 && b.len() == 1 {
+    if rows == [1, 1] {
         return Some(vec![(0, 0)]);
     }
-    if a.len() != b.len() || same.is_empty() {
+    if rows[0] != rows[1] {
         return None;
     }
-    let key = |r: &[Cell], k: &dyn Fn(&(usize, usize)) -> usize| -> Vec<String> {
-        same.iter().map(|c| format!("{:?}", r[k(c)])).collect()
+    let sorted = |c: &Column, r: Rule| {
+        let mut k: Vec<String> = c.cells.iter().map(|x| r.key(x)).collect();
+        k.sort_unstable();
+        k
     };
+    let same: Vec<_> = same
+        .iter()
+        .filter(|c| sorted(&a[c.0], c.2) == sorted(&b[c.1], c.2))
+        .collect();
+    if same.is_empty() {
+        return None;
+    }
     let mut at: HashMap<Vec<String>, usize> = HashMap::new();
-    for (j, r) in b.iter().enumerate() {
-        if at.insert(key(r, &|c| c.1), j).is_some() {
+    for j in 0..rows[1] {
+        let k = same.iter().map(|c| c.2.key(&b[c.1].cells[j])).collect();
+        if at.insert(k, j).is_some() {
             return None;
         }
     }
-    let mut pairs = Vec::with_capacity(a.len());
-    for (i, r) in a.iter().enumerate() {
-        // Taken out, so a key that is there twice in `a` finds nothing the second time.
-        pairs.push((i, at.remove(&key(r, &|c| c.0))?));
+    let mut pairs = Vec::with_capacity(rows[0]);
+    for i in 0..rows[0] {
+        let k: Vec<String> = same.iter().map(|c| c.2.key(&a[c.0].cells[i])).collect();
+        // Taken out, so a key that is there twice finds nothing the second time.
+        pairs.push((i, at.remove(&k)?));
     }
     Some(pairs)
 }
 
 /// The request to the model: put the difference to the person.
 fn question(out: &Comparison, first: &Answer, second: &Answer) -> String {
+    let s = |n: usize| if n == 1 { "" } else { "s" };
     let mut lines = vec![format!(
         "- The first answer has {} row{}, the second {}.",
         out.rows[0],
-        if out.rows[0] == 1 { "" } else { "s" },
+        s(out.rows[0]),
         out.rows[1]
     )];
-    let list = |v: &[String]| v.iter().map(|s| one_line(s)).collect::<Vec<_>>().join(", ");
+    let list = |v: &[String]| v.iter().map(|x| one_line(x)).collect::<Vec<_>>().join(", ");
     if !out.same_columns.is_empty() {
-        lines.push(format!("- The same in both: {}.", list(&out.same_columns)));
+        lines.push(format!(
+            "- The same values in both: {}.",
+            list(&out.same_columns)
+        ));
     }
     for d in &out.differ_columns {
         let names = if d.first == d.second {
@@ -610,9 +774,9 @@ fn question(out: &Comparison, first: &Answer, second: &Answer) -> String {
         } else {
             format!("{} / {}", one_line(&d.first), one_line(&d.second))
         };
-        let mut s = format!("- Different: {names}");
+        let mut line = format!("- Different: {names}");
         if let Some(n) = d.rows {
-            s.push_str(&format!(", in {n} row{}", if n == 1 { "" } else { "s" }));
+            line.push_str(&format!(", in {n} row{}", s(n)));
         }
         for e in d.examples.iter().take(3) {
             let row: Vec<String> = e.row.iter().map(show).collect();
@@ -621,13 +785,10 @@ fn question(out: &Comparison, first: &Answer, second: &Answer) -> String {
             } else {
                 format!("{}: ", row.join(" | "))
             };
-            s.push_str(&format!(
-                "\n  - {at}{} in the first, {} in the second",
-                show(&e.first),
-                show(&e.second)
-            ));
+            let (x, y) = show_two(&e.first, &e.second);
+            line.push_str(&format!("\n  - {at}{x} in the first, {y} in the second"));
         }
-        lines.push(s);
+        lines.push(line);
     }
     for (which, cols) in [
         ("first", &out.only_first_columns),
@@ -641,19 +802,17 @@ fn question(out: &Comparison, first: &Answer, second: &Answer) -> String {
         let Some(o) = only.as_ref().filter(|o| o.count > 0) else {
             continue;
         };
-        let mut s = format!("- Rows only in the {which}: {}", o.count);
+        let mut line = format!("- Rows only in the {which}: {}", o.count);
         for r in o.rows.iter().take(3) {
-            s.push_str(&format!(
-                "\n  - {}",
-                r.iter().map(show).collect::<Vec<_>>().join(" | ")
-            ));
+            let row: Vec<String> = r.iter().map(show).collect();
+            line.push_str(&format!("\n  - {}", row.join(" | ")));
         }
-        lines.push(s);
+        lines.push(line);
     }
-    let sql = |a: &Answer| a.sql.as_deref().unwrap_or("(not given)").trim().to_string();
-    // The queries and the cells go in last: they may hold anything.
+    let sql = |a: &Answer| fenced(a.sql.as_deref().unwrap_or("(not given)").trim());
     format!(
-        "The question was answered twice, separately, and the two answers differ.\n\n{}\n\nThe first query:\n\n```sql\n{}\n```\n\nThe second query:\n\n```sql\n{}\n```\n\n\
+        "The question was answered twice, separately, and the two answers differ.\n\n{}\n\n\
+         The first query:\n\n{}\n\nThe second query:\n\n{}\n\n\
          Write to the person who asked. Do not choose between the answers.\n\
          1. In one sentence for each, in the words of the question and without SQL: what does it take into account that the other does not?\n\
          2. If the question can be read both ways, ask which was meant, in one short question.\n\
@@ -664,212 +823,99 @@ fn question(out: &Comparison, first: &Answer, second: &Answer) -> String {
     )
 }
 
+/// A code block that the text cannot close.
+fn fenced(text: &str) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(3.max(longest + 1));
+    format!("{fence}sql\n{text}\n{fence}")
+}
+
 fn show(v: &Option<String>) -> String {
     match v {
         None => "NULL".to_string(),
-        Some(v) => one_line(&v.chars().take(60).collect::<String>()),
+        Some(v) if v.chars().count() > CELL => {
+            format!("{}…", one_line(&v.chars().take(CELL).collect::<String>()))
+        }
+        Some(v) => one_line(v),
     }
+}
+
+/// Two values that differ, so that the difference shows: long ones from a
+/// little before it.
+fn show_two(x: &Option<String>, y: &Option<String>) -> (String, String) {
+    if let (Some(a), Some(b)) = (x, y) {
+        let alike = a.chars().zip(b.chars()).take_while(|(p, q)| p == q).count();
+        if alike + 10 > CELL {
+            let from = |s: &str| {
+                let rest = Some(s.chars().skip(alike - 20).collect::<String>());
+                format!("…{}", show(&rest))
+            };
+            return (from(a), from(b));
+        }
+    }
+    (show(x), show(y))
 }
 
 fn one_line(s: &str) -> String {
     s.replace(['\n', '\r'], " ")
 }
 
-/// Whether two queries are the same one, found without running either.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct QueryComparison {
-    /// `same_query`: they give the same rows on any data. `unknown`: they may
-    /// still, so the answers have to be compared.
-    pub verdict: String,
-    /// What showed it: `text` (apart from spaces, comments and the case of
-    /// keywords) or `plan` (the server plans both alike).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub by: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub why: Option<String>,
+/// Whether two queries are the same text apart from spaces, comments and the
+/// case of names and keywords. If so, running the second tells nothing new.
+/// `false` says nothing: they may still ask the same.
+pub fn same_query(first: &str, second: &str) -> bool {
+    matches!((tokens(first), tokens(second)), (Some(a), Some(b)) if !a.is_empty() && a == b)
 }
 
-/// Compare two SQL queries without running them: their text, and with `db` the
-/// plans of a PostgreSQL server.
-pub fn compare_queries(
-    db: Option<&mut dyn Database>,
-    first: &str,
-    second: &str,
-    opts: &RunOptions,
-) -> QueryComparison {
-    let unknown = |why: &str| QueryComparison {
-        verdict: "unknown".to_string(),
-        by: None,
-        why: Some(why.to_string()),
+/// The tokens that matter, and before each whether a space sets it off from the
+/// one before where that matters (`0 b11` is a number and a name, `0b11` one number).
+fn tokens(sql: &str) -> Option<Vec<(bool, Token)>> {
+    let all = Tokenizer::new(&PostgreSqlDialect {}, sql)
+        // As written: `'a''b'` and `'a''''b'` are two texts.
+        .with_unescape(false)
+        .tokenize()
+        .ok()?;
+    let wordy = |t: &Token| {
+        !matches!(
+            t,
+            Token::Comma
+                | Token::LParen
+                | Token::RParen
+                | Token::SemiColon
+                | Token::Eq
+                | Token::Neq
+                | Token::Lt
+                | Token::Gt
+                | Token::LtEq
+                | Token::GtEq
+        )
     };
-    let same = |by: &str| QueryComparison {
-        verdict: "same_query".to_string(),
-        by: Some(by.to_string()),
-        why: None,
-    };
-    let (Some(a), Some(b)) = (read(first), read(second)) else {
-        return unknown("a query could not be read");
-    };
-    if a.to_string() == b.to_string() {
-        return same("text");
-    }
-    let Some(db) = db else {
-        return unknown("their text differs");
-    };
-    let (Some(x), Some(y)) = (Hidden::of(&a), Hidden::of(&b)) else {
-        return unknown("a query has a part that a plan does not show");
-    };
-    if x != y {
-        return unknown("they differ in a part that a plan does not show");
-    }
-    let mut plans: Vec<Vec<Row>> = Vec::new();
-    let got = in_snapshot(db, opts, None, &mut |db, _| {
-        for q in [first, second] {
-            // One statement, by the server's own account, before it is sent as text.
-            if db.prepare(q)?.is_some_and(|n| n == 0) {
-                return Err("not a query that returns rows".to_string());
+    let mut out: Vec<(bool, Token)> = Vec::new();
+    let mut space = false;
+    for t in all {
+        let t = match t {
+            Token::Whitespace(_) => {
+                space = true;
+                continue;
             }
-            plans.push(db.query(&format!("EXPLAIN (VERBOSE, COSTS OFF) {q}"))?.rows);
-        }
-        Ok(())
-    });
-    match got {
-        Err(e) => unknown(&format!("the server gave no plan: {e}")),
-        Ok(()) if plans[0].is_empty() || plans[0] != plans[1] => {
-            unknown("the server plans them differently")
-        }
-        Ok(()) => same("plan"),
-    }
-}
-
-fn read(sql: &str) -> Option<Statement> {
-    let mut s = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
-    match (s.pop()?, s.is_empty()) {
-        (q @ Statement::Query(_), true) => Some(q),
-        _ => None,
-    }
-}
-
-/// What a query says that `EXPLAIN (VERBOSE)` leaves out of its plan (`LIMIT 5`
-/// and `LIMIT 10` have the same one). Two queries are the same if this and their
-/// plans are.
-#[derive(Default, PartialEq)]
-struct Hidden {
-    /// Limits, `VALUES`, window definitions, `DISTINCT`, `UNION` or `UNION ALL`; in order.
-    parts: Vec<String>,
-    /// Tables, views and functions by name: a view's own limit is hidden too.
-    names: BTreeSet<String>,
-    unread: bool,
-}
-
-impl Hidden {
-    fn of(q: &Statement) -> Option<Hidden> {
-        let mut h = Hidden::default();
-        let _ = q.visit(&mut h);
-        h.drop_with_names(q);
-        (!h.unread).then_some(h)
-    }
-
-    /// The names of the statement's own `WITH` parts are not tables. (One in a
-    /// subquery stays: the name may be a table elsewhere in the query.)
-    fn drop_with_names(&mut self, q: &Statement) {
-        let Statement::Query(q) = q else { return };
-        let Some(with) = &q.with else { return };
-        let of = |i: usize| with.cte_tables[i].alias.name.to_string().to_lowercase();
-        if !with.recursive {
-            for i in 0..with.cte_tables.len() {
-                // Inside itself, or before it, the name is a table or a view.
-                let mut inside = Hidden::default();
-                let _ = with.cte_tables[i].query.visit(&mut inside);
-                self.unread |= (i..with.cte_tables.len()).any(|j| inside.names.contains(&of(j)));
+            // Names without quotes are folded, as the server does (ASCII only).
+            Token::Word(mut w) if w.quote_style.is_none() => {
+                w.value = w.value.to_ascii_lowercase();
+                Token::Word(w)
             }
-        }
-        for i in 0..with.cte_tables.len() {
-            self.names.remove(&of(i));
-        }
+            t => t,
+        };
+        let apart = space && out.last().is_some_and(|p| wordy(&p.1)) && wordy(&t);
+        out.push((apart, t));
+        space = false;
     }
-
-    fn select(&mut self, s: &Select) {
-        match &s.distinct {
-            Some(d @ Distinct::On(_)) => self.parts.push(d.to_string()),
-            Some(_) => self.parts.push("DISTINCT".to_string()),
-            None => {}
-        }
-        for w in &s.named_window {
-            self.parts.push(format!("WINDOW {w}"));
-        }
-        // Forms PostgreSQL does not have, or that write.
-        self.unread |= s.top.is_some()
-            || s.into.is_some()
-            || s.qualify.is_some()
-            || s.prewhere.is_some()
-            || !s.connect_by.is_empty()
-            || !s.lateral_views.is_empty();
+    while out.last().is_some_and(|t| t.1 == Token::SemiColon) {
+        out.pop();
     }
-
-    fn body(&mut self, b: &SetExpr) {
-        match b {
-            SetExpr::Select(s) => self.select(s),
-            // Its own visit comes.
-            SetExpr::Query(_) => {}
-            SetExpr::SetOperation {
-                op,
-                set_quantifier,
-                left,
-                right,
-            } => {
-                self.parts.push(format!("{op} {set_quantifier}"));
-                self.body(left);
-                self.body(right);
-            }
-            SetExpr::Values(v) => self.parts.push(v.to_string()),
-            _ => self.unread = true,
-        }
-    }
-}
-
-impl Visitor for Hidden {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
-        if let Some(l) = &q.limit_clause {
-            self.parts.push(l.to_string());
-        }
-        if let Some(f) = &q.fetch {
-            self.parts.push(f.to_string());
-        }
-        self.unread |=
-            !q.locks.is_empty() || !q.pipe_operators.is_empty() || q.for_clause.is_some();
-        self.body(&q.body);
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_relation(&mut self, r: &ObjectName) -> ControlFlow<()> {
-        self.names.insert(r.to_string().to_lowercase());
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
-        match t {
-            TableFactor::Table { .. }
-            | TableFactor::Derived { .. }
-            | TableFactor::Function { .. }
-            | TableFactor::UNNEST { .. }
-            | TableFactor::NestedJoin { .. } => {}
-            _ => self.unread = true,
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
-        if let Expr::Function(f) = e {
-            self.names.insert(format!("{}()", f.name).to_lowercase());
-            match &f.over {
-                Some(WindowType::WindowSpec(w)) => self.parts.push(format!("OVER ({w})")),
-                Some(WindowType::NamedWindow(n)) => self.parts.push(format!("OVER {n}")),
-                None => {}
-            }
-        }
-        ControlFlow::Continue(())
-    }
+    Some(out)
 }

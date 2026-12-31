@@ -269,27 +269,28 @@ It reads two outputs of `pipette run` and runs nothing:
   "text": "The question was answered twice, separately, and the two answers differ. ..." }
 ```
 
-- `same`: the same rows. The order of rows and of columns, and the names of columns, do not count. Numbers match if one is the other rounded (11.8 and 11.83) or they are within one
-  part in a million, but two whole numbers must be equal. An empty cell and 0 match, and so do a day and its midnight, a month and its first day, `t` and `yes`, and text in another case or with other spaces.
+- `same`: the same rows. The order of rows and of columns, and the names of columns, do not count. Numbers in two columns match to the decimals of the column that shows fewer (11.8 and 11.83), or within one part in a million.
+  A column of whole numbers is not taken as rounded: 12 is 12.00, but not 11.83. An empty cell and 0 match, and so do a day and its midnight, a month and its first day, `t` and `yes`, and text in another case or with other spaces.
+  A time zone counts only if both show one. Units are text: `12.4%` is not 12.4, and `$5` is not 5.
 - `differ`: which columns hold other values, and in which rows, where the shared columns identify a row. Otherwise how many rows only one of them has (`only_first`, `only_second`), with up to 5 of each.
   `text` is a request to the model that has the question: say in plain words what each answer takes into account, and ask the person which was meant. Its wording has not been tested.
-- `not_compared`: as many rows in both, but not all of them are in the files (raise `--max-rows`), or too many to compare.
+- `not_compared`: as many rows in both, but not all of them are in the files (raise `--max-rows`), or too much to compare in about a second.
 
-An answer that is not `ok`, and a `fork`, are refused.
+An answer that is not `ok`, a `fork`, and `readings` that differ are refused.
 
 **Before the second query runs,** for a database where a query is expensive:
 
 ```
-pipette compare --queries [--conn "host=... dbname=..."] first.sql second.sql
+pipette compare --queries first.sql second.sql
 ```
 
-Each file is SQL, or an output of `pipette compile` or `run`, whose `sql` is taken. `same_query` means that the two give the same rows on any data, so one of them is enough. It is found from the text (apart from spaces, comments and the
-case of keywords) or, with `--conn`, from the plans of a PostgreSQL server, which takes milliseconds. A plan does not show everything: PostgreSQL plans `LIMIT 5` and `LIMIT 10` alike. So the parts it leaves out are compared as well.
-Anything else is `unknown`, not "different": of 128 pairs of practice queries that gave the same rows, this recognised 12.
+Each file is SQL, or an output of `pipette compile` or `run`, whose `sql` is taken. `same_query` means the same text apart from spaces, comments and the case of names and keywords, so running the second tells nothing new.
+Anything else is `unknown`, not "different". Models seldom write the same text twice: of 128 pairs of practice queries that gave the same rows, 5 were the same text. **The same `EXPLAIN` output does not mean the same query:**
+PostgreSQL shows one plan for `LIMIT 5` and `LIMIT 10`, and for `SELECT name ... ORDER BY total` with and without `total` as a column.
 
 **Where it is `unknown`,** both queries can run on a small copy of the database (`pipette run --conn <copy>`, then `compare`). If they differ there, they are not the same query. If both return nothing there, it says nothing.
 
-Library: `pipette::compare(&Answer, &Answer)`, with `Answer::from(&RunOutput)`, and `pipette::compare_queries`.
+Library: `pipette::compare(&Answer, &Answer)`, with `Answer::from(&RunOutput)` or `Answer::from_json`, and `pipette::same_query(&str, &str)`.
 
 ## The language in this version
 

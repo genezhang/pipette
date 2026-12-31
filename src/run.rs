@@ -285,7 +285,7 @@ fn empty(status: &str, out: &crate::compile::Output) -> RunOutput {
 /// With the catalog's `time_zone` (`docs/design/time.md` TM-3) as the
 /// session's, so that what a program reads of a moment (its day, its month, a
 /// local time compared with it) does not depend on the server or the connection.
-pub(crate) fn in_snapshot(
+fn in_snapshot(
     db: &mut dyn Database,
     opts: &RunOptions,
     zone: Option<&str>,
@@ -507,7 +507,7 @@ pub(crate) fn decimal(s: &str) -> Option<String> {
     if digits.is_empty() {
         return Some("0".to_string());
     }
-    let point = int.len() as i64 - lead as i64 + exp;
+    let point = (int.len() as i64 - lead as i64).checked_add(exp)?;
     Some(format!("{}{digits}e{point}", if neg { "-" } else { "" }))
 }
 

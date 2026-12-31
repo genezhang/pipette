@@ -4,7 +4,7 @@
 //! pipette catalog   --conn <conninfo> [--schema public] [--values N] [--json-rows N] [--merge <catalog.json>]
 //! pipette describe  (--catalog <catalog.json> | --conn <conninfo>) [--lang pipette|sql]
 //! pipette compare   <first.json> <second.json>
-//! pipette compare   --queries [--conn <conninfo> [--schema S]] <first> <second>
+//! pipette compare   --queries <first> <second>
 //! ```
 //!
 //! `describe` prints the schema as text for a model's prompt: tables, columns
@@ -37,9 +37,9 @@
 //!
 //! `compare` reads two outputs of `run` and says whether they hold the same
 //! rows, and what differs (`docs/design/two_answers.md`). With `--queries` it
-//! says, without running anything, whether two queries are the same one: each
-//! file is SQL, or an output of `compile` or `run`, whose `sql` is taken; with
-//! `--conn` it also asks a PostgreSQL server for their plans.
+//! says whether two queries are the same text, apart from spaces, comments and
+//! the case of names: each file is SQL, or an output of `compile` or `run`, whose
+//! `sql` is taken. It runs nothing and needs no server.
 //!
 //! Exit status: 0 on success (`compare`: also when they differ); 1 when the program is rejected, a check fails
 //! on the data, a file cannot be read, or the database cannot be reached or
@@ -56,7 +56,7 @@ const USAGE: &str = "usage:
   pipette catalog --conn <conninfo> [--schema public] [--values N] [--json-rows N] [--merge <catalog.json>]
   pipette describe (--catalog <catalog.json> | --conn <conninfo>) [--lang pipette|sql]
   pipette compare <first.json> <second.json>
-  pipette compare --queries [--conn <conninfo> [--schema S]] <first> <second>";
+  pipette compare --queries <first> <second>";
 
 struct Args {
     command: String,
@@ -118,7 +118,11 @@ fn parse_args() -> Result<Args, String> {
             a.command = args.next().unwrap_or_default();
         }
     }
+    let mut options: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
+        if arg.starts_with("--") {
+            options.push(arg.clone());
+        }
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
             "--catalog" => a.catalog = Some(value("--catalog")?),
@@ -196,8 +200,8 @@ fn parse_args() -> Result<Args, String> {
         if a.second.is_none() {
             return Err("compare needs two files".to_string());
         }
-        if a.conn.is_some() && !a.queries {
-            return Err("compare reads two results; --conn needs --queries".to_string());
+        if options.iter().any(|o| o != "--queries") {
+            return Err("compare takes two files, and --queries".to_string());
         }
     }
     if a.review_rows.is_some() && !a.review {
@@ -240,28 +244,14 @@ fn read_sql(path: &Option<String>) -> Result<String, String> {
 
 fn compare_files(a: &Args) -> Result<bool, String> {
     if a.queries {
-        let (first, second) = (read_sql(&a.program)?, read_sql(&a.second)?);
-        let opts = pipette::RunOptions {
-            schema: a.schema.clone(),
-            ..Default::default()
-        };
-        #[cfg(feature = "runner")]
-        if let Some(conn) = &a.conn {
-            let mut db =
-                pipette::pg::PgDatabase::connect(conn).map_err(|e| format!("connect: {e}"))?;
-            let out = pipette::compare_queries(Some(&mut db), &first, &second, &opts);
-            print_json(&out);
-            return Ok(true);
-        }
-        if a.conn.is_some() {
-            return Err("usage: --conn needs a build with the `runner` feature".to_string());
-        }
-        print_json(&pipette::compare_queries(None, &first, &second, &opts));
+        let same = pipette::same_query(&read_sql(&a.program)?, &read_sql(&a.second)?);
+        let verdict = if same { "same_query" } else { "unknown" };
+        print_json(&serde_json::json!({ "verdict": verdict }));
         return Ok(true);
     }
     let read = |path: &Option<String>| -> Result<pipette::Answer, String> {
         let name = path.as_deref().unwrap_or_default();
-        serde_json::from_str(&read_program(path)?).map_err(|e| format!("{name}: {e}"))
+        pipette::Answer::from_json(&read_program(path)?).map_err(|e| format!("{name}: {e}"))
     };
     print_json(&pipette::compare(&read(&a.program)?, &read(&a.second)?)?);
     Ok(true)
