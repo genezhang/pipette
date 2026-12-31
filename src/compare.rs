@@ -183,9 +183,11 @@ fn day(s: &str) -> Option<Cell> {
     if b.len() == 10 {
         return Some(Cell::Text(s.to_string()));
     }
-    if !matches!(b[10], b' ' | b't')
-        || !(digits(11..13) && b.get(13) == Some(&b':') && digits(14..16))
-    {
+    let clock = matches!(b[10], b' ' | b't')
+        && digits(11..13)
+        && b.get(13) == Some(&b':')
+        && digits(14..16);
+    if !clock {
         return None;
     }
     // Seconds, a fraction and a zone may follow.
@@ -458,7 +460,7 @@ fn describe(
     let mut free: Vec<bool> = vec![true; m];
     let mut same: Vec<(usize, usize)> = Vec::new();
     if a.len() == b.len() && !a.is_empty() {
-        for i in 0..n {
+        for (i, t) in to.iter_mut().enumerate() {
             let fits: Vec<usize> = (0..m)
                 .filter(|&j| {
                     free[j]
@@ -472,7 +474,7 @@ fn describe(
                 .or_else(|| fits.iter().find(|&&j| j == i))
                 .or(fits.first());
             if let Some(&j) = pick {
-                to[i] = Some(j);
+                *t = Some(j);
                 free[j] = false;
                 same.push((i, j));
             }

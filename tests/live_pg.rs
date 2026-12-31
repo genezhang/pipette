@@ -4574,8 +4574,8 @@ fn queries_with_one_plan_that_are_not_the_same_query() {
     let mut db = PgDatabase::connect(&live.conn).expect("connect");
     let mut same = |a: &str, b: &str| pipette::compare_queries(Some(&mut db), a, b, &opts);
     let q = same(
-        "WITH s AS (SELECT store_id, amount FROM sale) SELECT store_id, sum(amount) FROM s GROUP BY store_id",
-        "SELECT store_id, sum(amount) AS total FROM sale GROUP BY 1",
+        "WITH s AS (SELECT store_id, amount FROM sale) SELECT region_id, sum(amount) FROM s JOIN store ON store.id = store_id GROUP BY region_id",
+        "SELECT region_id, sum(amount) AS total FROM sale JOIN store ON store.id = store_id GROUP BY 1",
     );
     assert_eq!(
         (q.verdict.as_str(), q.by.as_deref()),
@@ -4587,6 +4587,6 @@ fn queries_with_one_plan_that_are_not_the_same_query() {
         "SELECT id FROM sale WHERE amount > 70",
     );
     assert_eq!(q.verdict, "unknown");
-    let q = same("SELECT id FROM sale", "SELECT id FROM no_such_table");
+    let q = same("SELECT id FROM sale", "SELECT no_such_column FROM sale");
     assert!(q.verdict == "unknown" && q.why.unwrap_or_default().contains("no plan"));
 }
