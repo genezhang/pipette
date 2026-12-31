@@ -52,8 +52,8 @@ all: 235 questions, 470 answers; looks needed for 128
 
 By question set, in content: practice 10.8% to 7.5% (0.70); the 77 newer ones 19.5% to 21.2%, worse than today.
 
-**Why (counted afterwards).** Of the 47 wrong answers without a warning, 42 are from questions where both first answers agreed, so that no look was taken. In 18 of the 42 the answer's own second look gives a right one.
-At these settings, as at temperature 0, two attempts can share a misreading, and the second look is what finds it. Leaving it out was the mistake.
+**Why (counted afterwards).** Of the 47 wrong answers without a warning, 42 are from questions where both first answers agreed, so that no look was taken. In 18 of the 42 (11 questions) the answer's own second look gives a right one; over all agreeing pairs it spoils 1.
+So two attempts can share a misreading, and here the second look found many of these. In the saved runs at temperature 0 it mended fewer: 2 of 12 on the practice questions, 6 of 36 on the closed ones.
 
 **Other ways to combine the same answers (afterwards, so findings, not tests).** Wrong in content; the ratio is to today's.
 
@@ -64,11 +64,17 @@ At these settings, as at temperature 0, two attempts can share a misreading, and
 | **One look where they agree, two where they differ** | **7.8% (0.57)** | **7.4% (0.50)** |
 | A look at both, always | 6.6% (0.49) | 6.9% (0.46) |
 
+Chance, by drawing the questions again at random (95%): the tested steps 0.89 (0.64 to 1.17), one look where they agree 0.57 (0.39 to 0.73). The columns differ in both questions and temperature. On the same practice questions the tested steps gave 0.67 at temperature 0 and 0.70 here,
+so the 77 newer questions pull this result down.
+One look where they agree always shows the same answer as today; all it adds is the warning.
+
 Right answers with a warning: 12.9%, 12.3% and 13.5% here, 6.5%, 6.5% and 7.1% there. For "one look where they agree", the 77 newer questions give 13.6% against 19.5% (0.70) and the practice ones 4.7% against 10.8% (0.44).
 
 Time with the two attempts side by side, median wait and mean model time a question: today 128 s and 165 s; the tested steps 53 s and 188 s; one look where they agree 134 s and 257 s; a look at both 146 s and 330 s.
 
 Of the 47 questions whose two looked-at answers differ, one is right in content in 29, both in 13 (they differ in labels or columns that do not count against them), neither in 5.
 
-**Question 2, single answers.** No clear difference from temperature 0. Right in content after the look: practice 89.2% (temperature 0: 91.5%), the newer ones 80.5% (75.3%, one run). By question, 24 got worse and 19 better (sign test p = 0.54).
-Two attempts do differ more often: 64 of 235 questions at first.
+**Question 2, single answers.** No clear difference from temperature 0. Right in content before the look: practice 82.9% (temperature 0: 86.7%), the newer ones 67.5% (66.2%). Right in content after the look: practice 89.2% (temperature 0: 91.5%), the newer ones 80.5% (75.3%, one run). By question, 24 got worse and 19 better (sign test p = 0.54).
+Two first answers differ in 44 of the 158 practice questions (temperature 0: 30); in all 235, in 64.
+
+An independent recount from the raw records confirmed the counts, the verdict and the settings used.
