@@ -66,7 +66,7 @@ At these settings, as at temperature 0, two attempts can share a misreading, and
 
 Right answers with a warning: 12.9%, 12.3% and 13.5% here, 6.5%, 6.5% and 7.1% there. For "one look where they agree", the 77 newer questions give 13.6% against 19.5% (0.70) and the practice ones 4.7% against 10.8% (0.44).
 
-Time with the two attempts side by side, median wait and mean model time a question: today 125 s and 162 s; the tested steps 52 s and 182 s; one look where they agree 134 s and 251 s; a look at both 146 s and 324 s.
+Time with the two attempts side by side, median wait and mean model time a question: today 128 s and 165 s; the tested steps 53 s and 188 s; one look where they agree 134 s and 257 s; a look at both 146 s and 330 s.
 
 Of the 47 questions whose two looked-at answers differ, one is right in content in 29, both in 13 (they differ in labels or columns that do not count against them), neither in 5.
 
