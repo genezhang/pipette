@@ -1,6 +1,6 @@
 # Two answers at the model's own settings: rule, written before the run
 
-**Status:** 30 December 2026: rule fixed, run not started.
+**Status:** 30 December 2026: rule fixed (`d04d2ab`), then the run started at 16:42.
 
 **Why.** Every run so far used temperature 0. That is common in benchmarks, since it makes runs nearly repeatable, but it is not how the model is meant to be used: Qwen4-35B's own `generation_config.json` says temperature 1.0, top_p 0.95, top_k 20.
 And two attempts at temperature 0 differ only through the server's numerical noise (`TWICE.md`). Two questions:
