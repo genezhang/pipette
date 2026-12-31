@@ -25,7 +25,7 @@ In each of the 44 questions with a warning at least one answer was wrong, and in
 
 - **Temperature 0.** The two attempts differed because the server's arithmetic is not exactly repeatable when it
   serves two requests at once. It was enough: only 9 of the 292 first queries were the same both times. A server that repeats itself
-  exactly would give the same answer twice, and there would never be a warning. So a tool has to ask for variation (§3), and that is not what was
+  exactly would give the same answer twice, and there would never be a warning. So the attempts have to be sampled (§3), as is normal outside benchmarks, and that is not what was
   tested. December's test did sample (temperature 0.6), on other questions and without the second look, and gave 0.65 for Pipette and 0.70 for SQL.
 - One model, one database, SQL only.
 - On the 158 practice questions the ratio is 0.74, or 0.59 *in content*, where an answer with only a wrong label or order counts as right.
@@ -46,7 +46,19 @@ answers, and looking again only where they differ, keeps most of the gain. Count
 | Two answers, a second look at both | 14.0% | 6.6% | 321 s |
 | Two answers, a second look only where they differ (19%) | 14.6% | 6.3% | 151 s |
 
-So in SQL it costs about as much model time as the second look does today, up to a quarter more. After the looks, 41 of the 292 questions still have a warning, and in 32 of these one of the two answers is right.
+So in SQL it costs about as much model time as the second look does today, up to a quarter more. **The wait** is another matter, since both attempts run at once. On the unread questions:
+
+| | Median wait |
+|---|---|
+| First answer, unchecked | 51 s |
+| The two agree (75% of questions): done | 52 s |
+| Today: one answer and its second look | 166 s |
+| The two differ or one failed (25%): both looked at | 400 s |
+
+This is Qwen4-35B on one small machine, and nearly all of it is the model thinking: a query itself takes 0.06 s on the practice databases (median). A host should not make the person wait for the end. It can show the first answer as soon as it is there, marked "being checked",
+and then remove the mark, or show the second answer beside it.
+
+After the looks, 41 of the 292 questions still have a warning, and in 32 of these one of the two answers is right.
 
 **Pipette programs are different.** On the practice questions this order leaves 20.7% silently wrong without a warning, worse than one answer with
 its second look (18.4%), because both attempts more often make the same mistake at first. A look at both gives 12.3%, for twice the time. So this note proposes SQL first.
@@ -59,8 +71,8 @@ needs two sets of instructions. Left out for now.
 
 Pipette calls no model, so the host asks twice, as it does the second look (README, *Checking the answer against the question*).
 
-1. **Ask twice, separately.** The same instructions and question in two conversations; the second does not see the first. The first attempt
-   uses the host's usual settings, the second is sampled (temperature 0.6, the setting of December's test). Each runs with all checks, mends a refused query, and gets the
+1. **Ask twice, separately.** The same instructions and question in two conversations; the second does not see the first. Both use the
+   settings the model's makers recommend (for Qwen4-35B temperature 1.0, top_p 0.95, top_k 20), not temperature 0, which makes a second attempt nearly a copy. Each runs with all checks, mends a refused query, and gets the
    README's "nothing matched" note where it applies, as today. The runs above used `--observe-nulls --probe-timeout-ms 30000`.
 2. **Compare** the two results with `pipette compare` (§4).
 3. **The same:** show the first attempt's answer. No second look, with one exception: if the program leaves a marked choice unsaid (`choices`), the first answer gets its
@@ -156,7 +168,10 @@ took it differently. The person gets the same kind of question either way.
 
 Apart from the checks' own queries and refused queries that are mended, the database runs two queries a question instead of one, and up to four where the answers differ (with today's second look: up to two).
 
-- If the two attempts are the same query apart from spaces and comments, the second need not run. That is rare: 9 of 292.
+- **Comparing the queries instead of the results** would save the second query, but not the wait, which is the model's. It works in one direction only. If the database plans both the same way (`EXPLAIN (VERBOSE)`, the same text), they
+  are the same query and the second need not run. On the practice questions this recognised 12 of the 128 pairs that gave the same rows, and none that did not. The other 116 were written differently and still gave the same rows. A cleverer comparison would
+  recognise more of them, but never all: whether two SQL queries are equivalent cannot be decided in general. So different plans mean "unknown" and not "different". Worth having as a first step where queries are expensive (`compare` could take two plans); not a replacement. Where it does apply it says
+  more than equal rows, which hold for today's data only.
 - With the time budget of `fork_and_save.md` §4.2, when it is built: the attempts then run one after the other, and the second gets half of what remains, and one that does not finish
   counts as "a second attempt gave no answer".
 - **A sample is not used.** Two attempts can differ in any way, and most queries here fall outside the forms for which a sample can be trusted (§4.3 there).
@@ -164,26 +179,18 @@ Apart from the checks' own queries and refused queries that are mended, the data
 
 ## 7. How we will know it works
 
-**W1, before the README recommends it.** Does the warning work when the second attempt is sampled? SQL, Qwen4-35B, the 158 practice questions and the 77 newer ones.
-
-- **First attempts:** the saved answers at temperature 0 with their saved looks, two runs of the 158 and one of the 77: 393 answers.
-- **New:** one attempt at temperature 0.6 for each of the 235 questions, with checks, and its look where it differs from a saved first attempt. It serves as the check for every saved run of its question.
-- **Counted:** only the first attempt's answer, since that is the one shown, after the steps of §3 (without the exception for `choices`, as the saved looks had no such note), over all 393 together. Wrong means wrong in content. `twice_test.py` decides
-  whether two answers differ. If the second attempt fails there is no warning; such cases are also reported apart.
-
-Today, with one answer and its look, 46 of these 393 are silently wrong in content (11.7%). Among the answers without a warning the share must fall by a quarter, which is the least that seems worth a second query:
+**W1, before the README recommends it.** Does the warning work at the model's own settings? SQL, Qwen4-35B, the 158 practice questions and the 77 newer ones, two new runs with temperature 1.0, top_p 0.95 and top_k 20: 470 answers, each with
+its second look, so that one answer with its look can be counted on the same runs. The rule was committed before the run (`eval/newq/SAMPLED.md`, branch `eval/new-questions`). Wrong means wrong in content.
 
 | Word | Share silently wrong among answers without a warning | Right answers with a warning |
 |---|---|---|
-| **works** | at most 8.8% | at most 15% |
-| **undecided:** a second sampled attempt at every question, then the mean of both | more than 8.8%, less than 11.7% | at most 15% |
-| **does not work** | 11.7% or more | or more than 15% |
+| **works** | at most 0.75 of today's (one answer and its look) | at most 15% |
+| **undecided:** no recommendation before a test on other questions | more than that, but less than today's | at most 15% |
+| **does not work** | today's or more | or more than 15% |
 
-If the mean is still in the middle row, it counts as "does not work". The comparison is with today and not with the ratio of §1, because the first answers shown without a look are a little worse than today's, and a ratio to them
-could pass while the result got worse. The two saved practice runs, each checked by the other, would give 5.7% where today's is 8.5%: enough, but on 16 wrong answers, so chance matters and the middle row is needed.
-
-Reported beside it: all silent errors (the two saved practice runs: ratio 0.76); each set alone; how many questions needed looks, which sampling may raise from the 19% to 24% above, and the model time; how often the queries are the same. About 3 hours on
-the local server.
+The comparison is with today and not with the ratio of §1, because answers shown without a look are a little worse than today's, and a ratio to them
+could pass while the result got worse. The two saved practice runs at temperature 0 would give 5.7% where today's is 8.5% (0.67), on 16 wrong answers, so chance matters and the middle row is needed.
+Reported beside it: whether single answers are better or worse than at temperature 0.
 
 If it does not work, `compare` stays as a tool, and the README says what was found and recommends nothing.
 
@@ -199,4 +206,4 @@ If it does not work, `compare` stays as a tool, and the README says what was fou
 1. **SQL first, with the second look only where the two first answers differ?** Pick: yes.
 2. **Show both and choose neither?** Pick: yes, with the question to the person of §5.
 3. **Build `pipette compare` on two saved outputs,** instead of a command that runs both queries again in one snapshot? Pick: yes; it adds no load to the database.
-4. **Run W1 before the README recommends asking twice?** Pick: yes, with `compare` built at the same time.
+4. **Run W1 before the README recommends asking twice?** Decided 30 December 2026: yes, with the model's recommended settings for both attempts instead of temperature 0.
