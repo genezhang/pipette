@@ -1,6 +1,6 @@
 # Two answers that differ
 
-**Status:** 30 December 2026: agreed (§8). `pipette compare` is being built; the test of §7 is running, and nothing is recommended before its result. Follows `ask_twice.md`, which was tested on 24 December and not built, and
+**Status:** 31 December 2026: `pipette compare` is built. The test of §7 came out **undecided**, so asking twice is not recommended yet. The step that failed is known (§2.1), a changed order is proposed, and it needs a test of its own (§7, W1b). Follows `ask_twice.md`, which was tested on 24 December and not built, and
 `coverage_step.md`, the second look at an answer.
 
 ## 1. Why now
@@ -67,7 +67,28 @@ its second look (18.4%), because both attempts more often make the same mistake 
 by SQL 0.74; in content it is 0.66 against 0.59, with more right answers warned about (14% against 9%). On 77 newer questions it is 0.69. It also
 needs two sets of instructions. Left out for now.
 
+### 2.1 What the test at the model's own settings showed
+
+The counts above are from runs at temperature 0. On 31 December the same steps were tested with the recommended settings, on the 158 practice questions and 77 newer ones (§7): the shortcut gained much less. Both attempts can share a misreading, and
+the second look finds many of these. Of the 47 wrong answers that got no warning, 42 were from pairs that agreed at once, and in 18 of these the answer's own second look would have given a right one.
+
+So the look should not be left out where the two agree. **One look is enough there.** Wrong in content among answers without a warning, counted afterwards on both sets of runs (a finding, not a test):
+
+| SQL | 235 questions, recommended settings | 292 unread questions, temperature 0 |
+|---|---|---|
+| One answer and its look, as today | 13.6% | 15.0% |
+| Look only where the two differ (tested) | 12.2% | 8.4% |
+| **One look where they agree, two where they differ** (proposed) | **7.8%** | **7.4%** |
+| A look at both, always | 6.6% | 6.9% |
+| Right answers with a warning, proposed order | 12.3% | 6.5% |
+| Median wait: today / proposed | 128 s / 134 s | 171 s / 191 s |
+| Model time a question: today / proposed | 165 s / 257 s | 256 s / 410 s |
+
+(The times here include every reply that mended a query, so they are a little higher than in §2.) The proposed order always shows the same answer as today and adds the warning. For the 235 questions the ratio to today is 0.57, with chance 0.39 to 0.73 (95%); for the tested one 0.89, 0.64 to 1.17. It costs about 60% more model time than today and hardly a longer wait, since the two attempts run at once. The first answer can still be shown at once, marked "being checked".
+
 ## 3. What the host does
+
+These are the steps as tested. The proposal of §2.1 changes step 3: where the two agree, the first answer always gets its look.
 
 Pipette calls no model, so the host asks twice, as it does the second look (README, *Checking the answer against the question*).
 
@@ -206,6 +227,11 @@ could pass while the result got worse. The two saved practice runs at temperatur
 Reported beside it: whether single answers are better or worse than at temperature 0.
 
 If it does not work, `compare` stays as a tool, and the README says what was found and recommends nothing.
+
+**Result, 31 December 2026: undecided.** Without a warning 12.2% wrong in content, today 13.6% (ratio 0.89; at most 0.75 was needed); right answers with a warning 12.9%. The practice questions gave 0.70, the 77 newer ones 1.09. Single answers were neither clearly
+better nor worse than at temperature 0. Details in `eval/newq/SAMPLED.md`.
+
+**W1b, proposed:** the order of §2.1 (one look where they agree), at the recommended settings, with the same rule, on questions that were not used to find it.
 
 **Later, each with its own mark:**
 
