@@ -1,6 +1,6 @@
 # Two answers that differ
 
-**Status:** proposal, 30 December 2026; nothing is built. Follows `ask_twice.md`, which was tested on 24 December and not built, and
+**Status:** 30 December 2026: agreed (§8). `pipette compare` is being built; the test of §7 is running, and nothing is recommended before its result. Follows `ask_twice.md`, which was tested on 24 December and not built, and
 `coverage_step.md`, the second look at an answer.
 
 ## 1. Why now
@@ -106,11 +106,11 @@ database nothing, and it takes results from programs and from SQL alike.
 
 - rows in any order, and columns in any order; column names do not count;
 - numbers equal to within half a unit of the last decimal that one of the two shows (11.8 and 11.83; zeros at the end do not count, so 11.80 is 11.8), at most 0.05, or
-  to one part in a million, also for whole numbers;
+  to one part in a million; two whole numbers only if they are equal;
 - an empty cell and 0 the same; a date and its midnight, or a month and its first day, the same; `t` and `yes` the same; text without regard to case or runs of spaces.
 
-Four things are left out or changed, because outside the test they could hide a difference: `Q1` is not 1, nor `FY24 Q1` the same as `FY25 Q1`; a text with a zero in front (`01234`) is not a number; and
-the one renamed place of the test data is dropped.
+Some rules are stricter than in the test, because outside it the difference could matter: the test takes whole numbers within one part in a million, which may be keys, as equal; it reads `Q1` as 1, so `FY24 Q1` is
+the same as `FY25 Q1`; it reads `01234` as a number; it ignores fractions of a second and time zones. Here a zone is ignored only if one of the two does not show it. The one renamed place of the test data is dropped.
 
 Lenient on purpose. On the practice answers, comparing values exactly found no more of the SQL answers wrong in content and warned about more right ones (9.3% against 8.7%); for
 Pipette programs it found 19 instead of 17 and warned about 11.9% against 7.6%. A different label does count as a difference, since one of the two may be wrong. The order of rows does not, so a wrong order gets no warning:
@@ -138,8 +138,8 @@ Columns are paired where they hold the same values, the rest by name and then by
 paired by them and up to 5 differing cells are shown a column. Otherwise, also when every column holds the same values but in other rows, the output has what `readings` has: how many rows only one answer has, and up
 to 5 of each.
 
-**Test of the build:** on every saved pair of answers the Rust comparison gives the verdict of `twice_test.py`, except where one of the four changes above explains it; each such pair is listed for the practice questions. On the
-unread questions only counts are printed.
+**Test of the build:** on 1,438 saved pairs of answers (practice, the newer questions and, as counts only, the unread ones) the Rust comparison gives the verdict of `twice_test.py` on all but one, whose rows
+the saved files hold only in part.
 
 **One snapshot.** Two runs see the data at two moments, so a table that changes in between can make right answers differ. That gives a needless
 warning, and is very unlikely to hide one. A host that minds runs on a copy or repeats the comparison.
@@ -168,14 +168,28 @@ took it differently. The person gets the same kind of question either way.
 
 Apart from the checks' own queries and refused queries that are mended, the database runs two queries a question instead of one, and up to four where the answers differ (with today's second look: up to two).
 
-- **Comparing the queries instead of the results** would save the second query, but not the wait, which is the model's. It works in one direction only. If the database plans both the same way (`EXPLAIN (VERBOSE)`, the same text), they
-  are the same query and the second need not run. On the practice questions this recognised 12 of the 128 pairs that gave the same rows, and none that did not. The other 116 were written differently and still gave the same rows. A cleverer comparison would
-  recognise more of them, but never all: whether two SQL queries are equivalent cannot be decided in general. So different plans mean "unknown" and not "different". Worth having as a first step where queries are expensive (`compare` could take two plans); not a replacement. Where it does apply it says
-  more than equal rows, which hold for today's data only.
+- **Compare the queries first.** `pipette compare --queries` says, before the second query runs, whether the two are the same one. If so, one of them is enough. It takes milliseconds, and it does not shorten the wait, which is the model's.
+  - *The same text*, apart from spaces, comments and the case of keywords.
+  - *The same plan*, from `EXPLAIN (VERBOSE)`. That alone is not safe: PostgreSQL 17 plans `LIMIT 5` and `LIMIT 10` alike, and also `WITH TIES` or not, other `VALUES`, another window frame, `UNION` or
+    `UNION ALL` in a recursion, other `DISTINCT ON` columns, and two views that differ only in such a part. So these parts, and the names of the tables, views and functions, are compared as text beside the plan.
+  - *Otherwise unknown*, never "different". On the practice questions 12 of the 128 pairs that gave the same rows were recognised, and none of the 30 that did not. Whether two SQL queries are equivalent
+    cannot be decided in general.
+- **Then a small copy of the database,** where there is one. Two queries that give different rows on the copy are not the same query, and the large tables are not touched. Measured on the 158 practice pairs,
+  with copies that keep a share of the large tables' rows and what belongs to them (a finding and not a test):
+
+  | Copy: share of the rows it starts from | Of the 30 pairs that differ: also on the copy | Both empty there | Of the 128 that agree: differ on the copy | Both empty there, or an error |
+  |---|---|---|---|---|
+  | 1 in 5 | 27 | 2 | 3 | 4 |
+  | 1 in 25 | 25 | 4 | 5 | 8 |
+  | 1 in 100 | 22 | 6 | 7 | 18 |
+
+  A warning from the 1-in-5 copy alone would have been nearly as good as one from the full data (ratio in content 0.38 against 0.35, first answers). Pairs that agree on the full data and differ on the copy are not
+  simply false: the queries do differ, and today's data hides it. Where both return nothing the copy says nothing, and the queries have to run in full. These databases are small, and the 1-in-100 copy
+  still holds a fifth of the large tables' rows in the larger of them, so whether this holds on a real warehouse is open.
 - With the time budget of `fork_and_save.md` §4.2, when it is built: the attempts then run one after the other, and the second gets half of what remains, and one that does not finish
   counts as "a second attempt gave no answer".
-- **A sample is not used.** Two attempts can differ in any way, and most queries here fall outside the forms for which a sample can be trusted (§4.3 there).
-- For an expensive database a host can ask the person first, or ask twice only where the answer matters.
+- **Not a sample taken in the query** (§4.3 there): it cuts the links between tables, and most queries here fall outside the forms for which it can be trusted. In a copy the rows still belong together.
+- The order for an expensive database: the first query in full; are the two the same query; do they differ on the copy; and only then, if the answer matters enough, the second in full. A host can also ask the person first.
 
 ## 7. How we will know it works
 
@@ -201,9 +215,11 @@ If it does not work, `compare` stays as a tool, and the README says what was fou
 - **W3, Pipette programs** with a look at both, on unread questions.
 - **W4,** other models.
 
-## 8. Decisions to make
+## 8. Decisions
 
-1. **SQL first, with the second look only where the two first answers differ?** Pick: yes.
-2. **Show both and choose neither?** Pick: yes, with the question to the person of §5.
-3. **Build `pipette compare` on two saved outputs,** instead of a command that runs both queries again in one snapshot? Pick: yes; it adds no load to the database.
-4. **Run W1 before the README recommends asking twice?** Decided 30 December 2026: yes, with the model's recommended settings for both attempts instead of temperature 0.
+Agreed on 30 December 2026:
+
+1. **SQL first,** with the second look only where the two first answers differ.
+2. **Show both and choose neither,** with the question to the person of §5.
+3. **Build `pipette compare`** on two saved outputs, with the comparison of the two queries before the second runs as an option (§6).
+4. **Run W1 before the README recommends asking twice,** with the model's recommended settings for both attempts instead of temperature 0.
