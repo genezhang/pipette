@@ -480,7 +480,7 @@ fn canon(cell: &Option<String>, numeric: bool) -> Option<String> {
 
 /// A number's canonical form `[-]digits e exponent` (digits without leading
 /// or trailing zeros; zero is `0`), or `None` when `s` is not one.
-fn decimal(s: &str) -> Option<String> {
+pub(crate) fn decimal(s: &str) -> Option<String> {
     let (neg, s) = match s.as_bytes().first()? {
         b'-' => (true, &s[1..]),
         b'+' => (false, &s[1..]),
@@ -507,7 +507,7 @@ fn decimal(s: &str) -> Option<String> {
     if digits.is_empty() {
         return Some("0".to_string());
     }
-    let point = int.len() as i64 - lead as i64 + exp;
+    let point = (int.len() as i64 - lead as i64).checked_add(exp)?;
     Some(format!("{}{digits}e{point}", if neg { "-" } else { "" }))
 }
 

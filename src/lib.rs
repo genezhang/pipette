@@ -29,6 +29,7 @@
 
 pub mod ast;
 pub mod catalog;
+mod compare;
 mod compile;
 mod day;
 pub mod describe;
@@ -45,6 +46,7 @@ mod sqlcheck;
 mod sqlsaid;
 
 pub use catalog::Catalog;
+pub use compare::{compare, same_query, Answer, Comparison};
 pub use compile::{
     compile, BranchOutput, ForkOutput, InAnswer, Kept, Options, OutColumn, Output, Probe, ProbeCase,
 };
