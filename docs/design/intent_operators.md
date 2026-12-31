@@ -1,6 +1,6 @@
 # Intent operators: what the evaluations say they should do
 
-**Status:** proposal, 31 December 2026, for decision. Nothing here is built. It makes `pipette.md` §6 concrete, builds on the definitions of `column_facts.md` §3, and replaces the order in which `pipette.md` §6.3 wanted to try operators.
+**Status:** agreed on 31 December 2026 (§8), nothing built yet. It makes `pipette.md` §6 concrete, builds on the definitions of `column_facts.md` §3, and replaces the order in which `pipette.md` §6.3 wanted to try operators.
 
 **In short.** Models write correct structure in Pipette and in SQL. What goes wrong is meaning: a rule of the company's data they do not apply, or a condition they leave unsaid. So the first operators should not be shorter ways to write hard SQL. They should carry the company's logic,
 and refuse to run while something that changes the answer is unsaid. Two pieces: **measures with required settings**, and **`figures`**, one source that puts several measures side by side.
@@ -19,7 +19,7 @@ and refuse to run while something that changes the answer is unsaid. Two pieces:
 | L8 | "The five worst weeks, with ties": Pipette, which has the words for it, 4 of 4; SQL 1 of 4 | Intent words do work, on one question so far |
 | L9 | Elsewhere, definitions gave the largest gain found (+17 to +23 points), and a semantic layer scored 98 to 100% inside its model and 0% outside (survey S9) | Operators must mix freely with ordinary Pipette |
 
-Retention, funnels, sessions and division, which `pipette.md` §6.3 wanted to try first, hardly occur in our questions. They wait until a question set needs them.
+Retention, funnels, sessions and division, which `pipette.md` §6.3 wanted to try first, hardly occur in our questions, so today we could not tell whether they help. They stay in the plan (§7), each with questions of its own.
 
 ## 2. Measures with required settings
 
@@ -98,10 +98,28 @@ All three are expectations. The first is measured in step 1 and step 3 below.
 
 **What would make us change course:** if SQL with functions does as well in step 3, required settings and measures are still right, but they are not a reason for a language. Then the next candidate is §3 and training (§5), where a closed, checkable form should matter most.
 
-## 7. Decisions needed
+## 7. The whole road, one operator family at a time
 
-1. Start with measures and required settings, and leave retention, funnels and sessions for later?
-2. May an author mark a setting as required, so that a program without it is refused, or should it only be noted? Proposed: refused.
-3. `figures` as the word for the new source? Others: `measure`, `report`.
-4. Is SQL with functions the right rival?
-5. Training on generated programs as the route to the small model?
+This list keeps in view what we want to explore. Only one row is worked on at a time, and each goes through the same loop: write the meaning down, build it, compare it with the best SQL can do, read the errors, then decide what comes next.
+
+| | Family | What it settles that SQL leaves open | What we need to test it |
+|---|---|---|---|
+| **A** | Measures with required settings, `figures` (§2, §3) | which rows count, which site, which day; how a figure may be combined | have it: the practice company |
+| **B** | Periods: `compared to`, complete periods, running totals and rolling windows, filled gaps | the unfinished period, the missing earlier one, days without rows | have most: the weekly and quarterly questions |
+| **C** | Retention and cohorts | who is in the starting group, what counts as coming back, customers who never did, cohorts too young to judge | the practice subscription database fits; needs new questions |
+| **D** | Funnels and sessions | order of the steps, time allowed between them, one person counted once or each time; when a session ends | event data, which neither practice database has |
+| **E** | "Has bought all of", latest per, state on a past date | the empty list, ties, versions | some questions exist; needs more |
+
+- **A comes first** because our errors are there, and because the others are built on it: retention *of what*, a funnel *by which channel*. The required settings of A are also the pattern for C and D: a retention without a stated starting group should be refused just as stock without a site is.
+- **C and D are where hand-written SQL is longest.** They are general, not tied to one company, so they belong in the standard library and in every small model's training. Our questions hardly have them, which says something about the questions and not about their worth.
+- **The order may change** after each round, by what the errors show. A family leaves the list only with a measured reason.
+
+## 8. Decisions
+
+Agreed on 31 December 2026:
+
+1. Start with measures and required settings. Retention, funnels and sessions stay in the plan and follow, one family at a time (§7).
+2. A program without a required setting is refused, with the options.
+3. The new source is called `figures` for now.
+4. The rival is SQL with functions.
+5. The small model is to be trained on programs generated from many catalogs. This gets its own plan.
