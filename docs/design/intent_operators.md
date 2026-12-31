@@ -55,7 +55,7 @@ figures stock_on_hand(on: date '2026-03-31', site: all) by product with empty
 
 - **An unsaid setting is refused, with the options:** `stock_on_hand needs site: 'distribution center', 'showroom', 'in transit' or all`. `all` is always allowed, but it has to be written. That is L2 and L6 in one word.
 - **Few settings are required.** The author requires one when an answer differs a lot with it and people forget to say it. Every other dimension that is not mentioned is listed with the answer ("all categories"), not refused (L7). Goods or services is required for sales, because that is one of the conditions left out most (L2).
-- **The kind decides how it may be combined,** by the rules of `column_facts.md` §2.1 and §2.5. A flow can be added up. A balance is taken on a day; summing it over days is refused, and its average over a period has to be asked for. Averaging a ratio or adding up a distinct count gets a note, since both are sometimes meant. `unit` keeps feet and pieces, or two currencies, from being added. The author states all this once per measure.
+- **The kind decides how it may be combined,** by the rules of `column_facts.md` §2.1 and §2.5. A flow can be added up. A balance is taken on a day; summing it over days is refused, and its average over a period has to be asked for (`average during:` in place of `on:`; the spelling is settled when it is built). Averaging a ratio or adding up a distinct count gets a note, since both are sometimes meant. `unit` keeps feet and pieces, or two currencies, from being added. The author states all this once per measure.
 - **An ambiguous word is refused with the list:** `revenue` gives booked, invoiced and in the books, each with its `says`.
 - **The answer says what it is:** "Units on the shelf at the end of 31 March 2026, all sites, by product." A person can check that sentence against the question.
 - **A miss is loud, and the way out is open.** An unknown name gives `not_modeled` and the nearest names. The result of `figures` is an ordinary relation: filter it, join it, continue with `|`. Whatever no measure covers is written in Pipette as today.
@@ -73,6 +73,8 @@ Orders against invoices, sales against stock, this year against last: each side 
 
 **Products without a row.** "The five products with the least stock" is wrong if the ones that are sold out are missing, and "sales by product" may not want 200 zeros. So `by` lists a measure's whole range (all stocked products), and `missing` says what no row means: 0, or unknown. When some members have no row in any measure, the program has to say
 `with empty` or `without empty`, and is refused otherwise, as with ties: only where it can change the answer.
+
+**Different ranges.** Stock covers stocked products, sales cover services too. Outside its own range a measure has no value, not 0: a service has no stock. `with empty` adds the members of every measure's range. A value that is absent or unknown is a null like any other in Pipette: a filter, comparison or sort over it is refused until the program says what happens to those rows. A `figures` with more than one measure also names the members that lie outside one of the ranges.
 
 Two options, both from errors we saw in the weekly and quarterly questions:
 
