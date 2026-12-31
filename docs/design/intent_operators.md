@@ -1,0 +1,107 @@
+# Intent operators: what the evaluations say they should do
+
+**Status:** proposal, 31 December 2026, for decision. Nothing here is built. It makes `pipette.md` §6 concrete, builds on the definitions of `column_facts.md` §3, and replaces the order in which `pipette.md` §6.3 wanted to try operators.
+
+**In short.** Models write correct structure in Pipette and in SQL. What goes wrong is meaning: a rule of the company's data they do not apply, or a condition they leave unsaid. So the first operators should not be shorter ways to write hard SQL. They should carry the company's logic,
+and refuse to run while something that changes the answer is unsaid. Two pieces: **measures with required settings**, and **`figures`**, one source that puts several measures side by side.
+
+## 1. What we learned
+
+| | Finding | What it means for operators |
+|---|---|---|
+| L1 | As plain languages, Pipette and SQL are level: with three Claude models, and with a trained 4B model (66.3% and 66.5% on BIRD) | Better syntax alone does not make answers right |
+| L2 | Of 38 real errors on the practice questions, half left out one condition. Adding that condition alone made all 19 right in content | What is unsaid has to become visible **before** the query runs |
+| L3 | Of 37 real errors on newer questions, 22 are about the data: a fact not known or used (12), till sales counted twice (6), a sign (4) | The logic has to be **in** the operator |
+| L4 | Telling Qwen4 such facts in text did not help: with a longer page, 14 answers were mended and 13 others went wrong. A blind sheet of 33 rules would have been shown and named the mistake in 5 of 96 errors | Not more text |
+| L5 | A note that named an unsaid choice after the answer cut left-out conditions from 19 to 2 where it applied, and led to no condition nobody asked for. On new questions such errors were rarer, and there was no clear gain | Naming the choice works. A company cannot know all of them in advance, so it must be cheap to add one |
+| L6 | Two answers can share a misreading: 42 of 47 unwarned wrong answers came from pairs that agreed at once | Checking afterwards has limits. Force the choice while writing |
+| L7 | False refusals cost turns and answers. The one for null links never caught a wrong answer and was removed | Refuse only what changes the answer, with the options in the message |
+| L8 | "The five worst weeks, with ties": Pipette, which has the words for it, 4 of 4; SQL 1 of 4 | Intent words do work, on one question so far |
+| L9 | Elsewhere, definitions gave the largest gain found (+17 to +23 points), and a semantic layer scored 98 to 100% inside its model and 0% outside (survey S9) | Operators must mix freely with ordinary Pipette |
+
+Retention, funnels, sessions and division, which `pipette.md` §6.3 wanted to try first, hardly occur in our questions. They wait until a question set needs them.
+
+## 2. Measures with required settings
+
+A measure is a named number the company has agreed on. The person who knows the data writes it once, in the catalog:
+
+```
+measure stock_on_hand
+  says      "units on the shelf at the end of {on}"
+  from      stock_move_line ...                       -- moves, own locations, units, Pacific days
+  kind      balance                                   -- needs `on`; never added up over days
+  by        product, category, site
+  requires  site: 'distribution center' | 'showroom' | 'in transit' | all
+
+measure units_sold
+  says      "units shipped to customers or sold at the till, less returns"
+  kind      flow                                      -- needs `during`
+  by        product, category, channel, customer, day
+  requires  channel
+```
+
+The model writes the name and the settings, never the logic:
+
+```
+figures stock_on_hand(on: date '2026-03-31', site: all) by product
+| take 5 by stock_on_hand asc ties: keep
+```
+
+- **An unsaid setting is refused, with the options:** `stock_on_hand needs site: 'distribution center', 'showroom', 'in transit' or all`. `all` is always allowed, but it has to be written. That is L2 and L6 in one word.
+- **Few settings are required.** The author requires one when an answer differs a lot with it and people forget to say it. Every other dimension that is not mentioned is listed with the answer ("all categories"), not refused (L7).
+- **The kind decides how it may be combined.** A flow can be added up. A balance is taken on a day and not summed over days. A ratio is worked out again from its parts, never averaged. A distinct count is not added up. This is `column_facts.md` §2.1 and §2.5, but the author states it once per measure and the model never meets it.
+- **An ambiguous word is refused with the list:** `revenue` gives booked, invoiced and in the books, each with its `says`.
+- **The answer says what it is:** "Units on the shelf at the end of 31 March 2026, all sites, by product." A person can check that sentence against the question.
+- **A miss is loud, and the way out is open.** An unknown name gives `not_modeled` and the nearest names. The result of `figures` is an ordinary relation: filter it, join it, continue with `|`. Whatever no measure covers is written in Pipette as today.
+
+## 3. `figures`: several measures side by side
+
+```
+figures units_sold(during: month '2026-03', channel: all),
+        stock_on_hand(on: date '2026-03-31', site: all)
+  by product
+| filter units_sold > stock_on_hand
+```
+
+Orders against invoices, sales against stock, this year against last: each side has its own rows, and joining them repeats amounts or loses products that one side lacks. `figures` computes every measure alone, lines them up by the `by` columns, keeps a row when any measure has one, and gives 0 for a missing flow. In SQL
+the model has to write that itself each time.
+
+Two options, both from errors we saw in the weekly and quarterly questions:
+
+- **`compared to previous`** (or `year ago`) adds the earlier value and the change. The earlier period is fetched even when the program shows only later ones; one answer had filtered it out before comparing.
+- **`by month(day)`, `week`, `quarter`: complete periods only,** unless the program says `with unfinished`. In that test all four answers listed an unfinished quarter among the completed ones.
+
+## 4. What is new here, honestly
+
+- **Measures are not our invention.** LookML, dbt, Cube, Malloy and Databricks metric views have them. New, as far as our survey found: settings that must be stated, the refusal as a dialog with a model, and measures inside a full query language with its own checks.
+- **SQL can go part of the way.** A view carries the logic. A PostgreSQL function such as `stock_on_hand(on_day, site)` even fails when an argument is missing. SQL does not know that a balance must not be summed or a ratio averaged, does not line measures up,
+  does not say what the answer covers, and a function has to be installed in the database, where an analyst often may only read. **So the fair rival in the test is SQL with such functions, not plain SQL.**
+
+## 5. Why this should help small models most
+
+- **Less to know.** Today the practice prompt has about 50,000 characters of tables and rules. With measures, most questions need a list of names with one line each. A model that never sees the company's data elsewhere can still use it.
+- **Less to write.** Names, settings and `by` columns come from closed lists, so decoding can be restricted to them.
+- **Training data without a teacher.** Programs can be generated from a catalog and are correct by construction. A local model only has to phrase the question, and a second one checks that the phrase leads back to the program. Generated over many invented catalogs, this teaches *how to use a catalog*, not one company.
+  A company would then bring its own, and nothing leaves its machines.
+
+All three are expectations. The first is measured in step 1 and step 3 below.
+
+## 6. Order of work
+
+| Step | What | Go on if |
+|---|---|---|
+| 1 | Views trial, already queued: nine views with the logic, no settings, SQL and Pipette, 196 practice questions (`eval/newq/CONCEPTS.md`) | reported either way. If the logic alone does nothing for either language, §2 is reconsidered before building |
+| 2 | Build `measure`, `requires`, `kind` and `figures` for about ten measures on the practice company | the measures give the same figures as the definitions page |
+| 3 | Compare on the practice questions: Pipette with measures, SQL with views, SQL with functions. Qwen4-35B, then the 4B models | Pipette with measures has at most 0.75 of the real errors of the better SQL side |
+| 4 | Proof on new questions, whose writers see neither the measures nor our results | the same mark |
+| 5 | Train the 4B model on generated programs over many catalogs; test on a company it has not seen | its own plan |
+
+**What would make us change course:** if SQL with functions does as well in step 3, required settings and measures are still right, but they are not a reason for a language. Then the next candidate is §3 and training (§5), where a closed, checkable form should matter most.
+
+## 7. Decisions needed
+
+1. Start with measures and required settings, and leave retention, funnels and sessions for later?
+2. May an author mark a setting as required, so that a program without it is refused, or should it only be noted? Proposed: refused.
+3. `figures` as the word for the new source? Others: `measure`, `report`.
+4. Is SQL with functions the right rival?
+5. Training on generated programs as the route to the small model?
