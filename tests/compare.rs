@@ -434,3 +434,110 @@ fn the_same_query_is_the_same_text() {
         assert!(!same_query(a, b), "{a}\n{b}");
     }
 }
+
+#[test]
+fn a_column_is_compared_with_the_one_of_its_name() {
+    // The first's n0 happens to hold the values of the second's n1.
+    let c = compare(
+        &answer("shop | n0 | n1", &["s0 | 0 | 0", "s1 | 1 | 1"]),
+        &answer("shop | n0 | n1", &["s0 | 1 | 0", "s1 | 1 | 1"]),
+    )
+    .unwrap();
+    assert_eq!(c.same_columns, ["shop", "n1"]);
+    let d = &c.differ_columns;
+    assert_eq!(
+        (
+            d.len(),
+            d[0].first.as_str(),
+            d[0].second.as_str(),
+            d[0].rows
+        ),
+        (1, "n0", "n0", Some(1))
+    );
+    let c = compare(
+        &answer("x | n | z", &["1 | 2 | 5", "2 | 1 | 6"]),
+        &answer("n | y | z", &["2 | 1 | 5", "1 | 2 | 7"]),
+    )
+    .unwrap();
+    assert_eq!(c.same_columns, ["x", "n"]);
+    let d = &c.differ_columns[0];
+    assert_eq!((d.first.as_str(), d.rows), ("z", Some(1)));
+    assert_eq!(d.examples[0].second.as_deref(), Some("7"));
+}
+
+#[test]
+fn renamed_columns_are_found_by_the_values_they_share() {
+    let c = cmp(
+        &answer("shop | city", &["a | X", "b | Y", "c | Z"]),
+        &answer("town | store", &["X | a", "Y | b"]),
+    );
+    assert_eq!(c.only_first.map(|o| o.count), Some(1));
+    assert_eq!(c.only_second.map(|o| o.count), Some(0));
+}
+
+#[test]
+fn what_could_not_be_worked_out_is_not_told_as_a_difference() {
+    // Every row twice, so rows cannot be paired; one column differs.
+    let rows = |x: &str| {
+        let row = |i: usize| {
+            let c = |k: usize| {
+                if k == 0 && i == 0 {
+                    x.to_string()
+                } else {
+                    format!("{}", (i / 2 * (k + 3)) % 97)
+                }
+            };
+            (0..40).map(c).collect()
+        };
+        (0..2000).map(row).collect()
+    };
+    let names: Vec<String> = (0..40).map(|k| format!("c{k}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let c = compare(&table(&names, rows("0")), &table(&names, rows("12345"))).unwrap();
+    assert_eq!(c.verdict, "differ");
+    assert!(
+        c.differ_columns.iter().all(|d| d.first == "c0"),
+        "{:?}",
+        c.differ_columns
+    );
+    assert!(c.differ_columns.len() == 1 || c.why.is_some());
+}
+
+#[test]
+fn a_constant_rate_and_long_texts_do_not_make_it_slow() {
+    let t = std::time::Instant::now();
+    let of = |d: usize| {
+        let row = |i: usize| {
+            vec![
+                format!("s{i}"),
+                format!("{:.*}", d, i as f64 * 1.7 + 0.0123),
+                "0.10".to_string(),
+            ]
+        };
+        table(&["shop", "total", "rate"], (0..5000).map(row).collect())
+    };
+    assert_eq!(compare(&of(1), &of(3)).unwrap().verdict, "same");
+    let long = |last: &str| {
+        let cell = |i: usize, k: usize| {
+            format!(
+                "{}{}",
+                "text ".repeat(1000),
+                if (i, k) == (199, 11) {
+                    last.to_string()
+                } else {
+                    ((i + k) % 5).to_string()
+                }
+            )
+        };
+        table(
+            &["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"],
+            (0..200)
+                .map(|i| (0..12).map(|k| cell(i, k)).collect())
+                .collect(),
+        )
+    };
+    assert_ne!(compare(&long("x"), &long("y")).unwrap().verdict, "same");
+    assert_eq!(compare(&long("x"), &long("x")).unwrap().verdict, "same");
+    println!("{:?}", t.elapsed());
+    assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
+}

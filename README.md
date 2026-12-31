@@ -270,8 +270,10 @@ It reads two outputs of `pipette run` and runs nothing:
 ```
 
 - `same`: the same rows. The order of rows and of columns, and the names of columns, do not count. Numbers in two columns match to the decimals of the column that shows fewer (11.8 and 11.83), or within one part in a million.
-  A column of whole numbers is not taken as rounded: 12 is 12.00, but not 11.83. An empty cell and 0 match, and so do a day and its midnight, a month and its first day, `t` and `yes`, and text in another case or with other spaces.
+  Whole numbers are not taken as rounded: 12 is 12.00, but not 11.83,
+  and where both columns hold only whole numbers they must be equal. An empty cell and 0 match, and so do a day and its midnight, a month and its first day, `t` and `yes`, and text in another case or with other spaces.
   A time zone counts only if both show one. Units are text: `12.4%` is not 12.4, and `$5` is not 5.
+  Since names do not count, two answers that hold the same values under exchanged names (`revenue` and `cost`) are `same`: check the names if you show both.
 - `differ`: which columns hold other values, and in which rows, where the shared columns identify a row. Otherwise how many rows only one of them has (`only_first`, `only_second`), with up to 5 of each.
   `text` is a request to the model that has the question: say in plain words what each answer takes into account, and ask the person which was meant. Its wording has not been tested.
 - `not_compared`: as many rows in both, but not all of them are in the files (raise `--max-rows`), or too much to compare in about a second.

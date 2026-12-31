@@ -3,7 +3,7 @@
 //! runs, whether the two queries are the same text. Nothing here calls a model
 //! or a database.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use sqlparser::dialect::PostgreSqlDialect;
@@ -81,7 +81,8 @@ impl From<&RunOutput> for Answer {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Comparison {
-    /// `same`, `differ`, or `not_compared` (`why` says why).
+    /// `same`, `differ`, or `not_compared` (`why` says why; with `differ`, why it
+    /// is not said what differs).
     pub verdict: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
@@ -263,10 +264,23 @@ fn moment(s: &str) -> Option<Cell> {
     Some(Cell::Moment(at, zone.to_string()))
 }
 
-fn columns(a: &Answer) -> Vec<Column> {
+/// `long` gives long texts short names, the same in both answers, so that the
+/// time does not depend on their length.
+fn columns(a: &Answer, long: &mut HashMap<String, usize>) -> Vec<Column> {
+    let mut short = |c: Cell| match c {
+        Cell::Text(s) if s.len() > 32 => {
+            let next = long.len();
+            Cell::Text(format!("\0{}", long.entry(s).or_insert(next)))
+        }
+        c => c,
+    };
     (0..a.columns.len())
         .map(|i| {
-            let (cells, shown): (Vec<Cell>, Vec<i64>) = a.rows.iter().map(|r| cell(&r[i])).unzip();
+            let read = |r: &Row| {
+                let (c, shown) = cell(&r[i]);
+                (short(c), shown)
+            };
+            let (cells, shown): (Vec<Cell>, Vec<i64>) = a.rows.iter().map(read).unzip();
             let numbers = a.rows.iter().zip(&cells);
             let numbers = numbers
                 .filter(|(r, c)| matches!(c, Cell::Number(..)) && r[i].is_some())
@@ -350,8 +364,10 @@ fn column_eq(a: &Column, b: &Column, r: Rule, work: &mut Budget) -> Option<bool>
 /// Columns of the two answers that are compared with each other.
 type Pairs = [(usize, usize, Rule)];
 
-/// The rows of each that have no partner in the other, by position; as few as
-/// possible. `None`: too much work.
+/// The rows of each that have no partner in the other, by position. Rows that are
+/// exactly equal are partners first; of the rest, as many as can be. (So with the
+/// one part in a million, a row or two more may be left than need be.) `None`: too
+/// much work.
 fn leftovers(
     a: &[Column],
     b: &[Column],
@@ -381,23 +397,36 @@ fn leftovers(
         Cell::Number(v, _) => Some(*v),
         _ => None,
     };
+    // The one with the most different values, and only among the rows whose other
+    // cells are equal.
+    let distinct = |c: &&(usize, usize, Rule)| {
+        let keys = left_b.iter().map(|&j| c.2.key(&b[c.1].cells[j]));
+        keys.collect::<HashSet<_>>().len()
+    };
     let by = cols
         .iter()
         .filter(|c| c.2.half.is_some())
-        .max_by_key(|c| a[c.0].decimals.min(b[c.1].decimals));
+        .max_by_key(distinct);
     let (Some(&(ci, cj, r)), false, false) = (by, left_a.is_empty(), left_b.is_empty()) else {
         return Some((left_a, left_b));
     };
-    let mut sorted: Vec<(Option<f64>, usize)> = left_b
-        .iter()
-        .map(|&j| (value(&b[cj].cells[j]), j))
-        .collect();
-    sorted.sort_by(|p, q| {
-        let f = |v: Option<f64>| v.unwrap_or(f64::NEG_INFINITY);
-        f(p.0).total_cmp(&f(q.0)).then(p.1.cmp(&q.1))
-    });
+    let exact: Vec<_> = cols.iter().filter(|c| c.2.half.is_none()).collect();
+    let mut groups: HashMap<Vec<String>, Vec<(Option<f64>, usize)>> = HashMap::new();
+    for &j in &left_b {
+        let k = exact.iter().map(|c| c.2.key(&b[c.1].cells[j])).collect();
+        let v = value(&b[cj].cells[j]);
+        groups.entry(k).or_default().push((v, j));
+    }
+    for g in groups.values_mut() {
+        g.sort_by(|p, q| {
+            let f = |v: Option<f64>| v.unwrap_or(f64::NEG_INFINITY);
+            f(p.0).total_cmp(&f(q.0)).then(p.1.cmp(&q.1))
+        });
+    }
     let mut fits: Vec<Vec<usize>> = Vec::with_capacity(left_a.len());
     for &i in &left_a {
+        let k: Vec<String> = exact.iter().map(|c| c.2.key(&a[c.0].cells[i])).collect();
+        let sorted = groups.get(&k).map_or(&[][..], Vec::as_slice);
         let v = value(&a[ci].cells[i]);
         // A little wider than the rule, which decides.
         let span = v.map(|v| 2.0 * width(r.half.unwrap_or(0.0), v, v));
@@ -443,7 +472,7 @@ fn assign(
     work: &mut Budget,
 ) -> Option<bool> {
     let mut from: HashMap<usize, usize> = HashMap::new();
-    let mut queue = std::collections::VecDeque::from([k]);
+    let mut queue = VecDeque::from([k]);
     while let Some(i) = queue.pop_front() {
         for &j in &fits[i] {
             work.spend(1)?;
@@ -571,7 +600,8 @@ pub fn compare(first: &Answer, second: &Answer) -> Result<Comparison, String> {
             format!("both have {n} rows and not all of them are here (--max-rows)"),
         );
     }
-    let (a, b) = (columns(first), columns(second));
+    let mut long = HashMap::new();
+    let (a, b) = (columns(first, &mut long), columns(second, &mut long));
     if same_shape {
         match tables_eq(&a, &b, first.row_count, &mut Budget(WORK)) {
             Some(true) => {
@@ -603,49 +633,17 @@ fn describe(
     work: &mut Budget,
 ) {
     let rows = [first.rows.len(), second.rows.len()];
-    let like = |i: usize, j: usize| first.columns[i].eq_ignore_ascii_case(&second.columns[j]);
-    let mut to: Vec<Option<usize>> = vec![None; a.len()];
-    let mut free = vec![true; b.len()];
-    let mut same = vec![false; a.len()];
-    if rows[0] == rows[1] {
-        for i in 0..a.len() {
-            let fits: Vec<usize> = (0..b.len())
-                .filter(|&j| {
-                    free[j] && column_eq(&a[i], &b[j], rule(&a[i], &b[j]), work).unwrap_or(false)
-                })
-                .collect();
-            let pick = fits.iter().find(|&&j| like(i, j));
-            let pick = pick.or_else(|| fits.iter().find(|&&j| j == i));
-            if let Some(&j) = pick.or(fits.first()) {
-                (to[i], free[j], same[i]) = (Some(j), false, true);
-            }
-        }
-    }
-    // The others by name, then by place where both hold the same kind of value.
-    for by_name in [true, false] {
-        for i in 0..a.len() {
-            if to[i].is_none() {
-                let fits = |j: &usize| {
-                    free[*j]
-                        && if by_name {
-                            like(i, *j)
-                        } else {
-                            a[i].numeric == b[*j].numeric
-                        }
-                };
-                if let Some(j) = (0..b.len()).find(fits) {
-                    (to[i], free[j]) = (Some(j), false);
-                }
-            }
-        }
-    }
+    let Some((to, same)) = pair_columns(first, second, a, b, work) else {
+        out.why = Some("too much to compare to say what differs".to_string());
+        return;
+    };
     let name = |x: &Answer, i: usize| x.columns[i].clone();
     out.only_first_columns = (0..a.len())
         .filter(|&i| to[i].is_none())
         .map(|i| name(first, i))
         .collect();
     out.only_second_columns = (0..b.len())
-        .filter(|&j| free[j])
+        .filter(|&j| !to.contains(&Some(j)))
         .map(|j| name(second, j))
         .collect();
     let cols: Vec<(usize, usize, Rule)> = to
@@ -707,7 +705,75 @@ fn describe(
         };
         out.only_first = Some(only(first, &x));
         out.only_second = Some(only(second, &y));
+    } else {
+        out.why = Some("too much to compare to say which rows differ".to_string());
     }
+}
+
+/// For each column of the first answer the second's that it is compared with, and
+/// whether the two hold the same values. By name first: a column with the same
+/// name that holds other values is a difference to tell, even if some other column
+/// happens to hold its values. `None`: too much work.
+fn pair_columns(
+    first: &Answer,
+    second: &Answer,
+    a: &[Column],
+    b: &[Column],
+    work: &mut Budget,
+) -> Option<(Vec<Option<usize>>, Vec<bool>)> {
+    let even = first.rows.len() == second.rows.len();
+    let mut to: Vec<Option<usize>> = vec![None; a.len()];
+    let mut same = vec![false; a.len()];
+    let mut free = vec![true; b.len()];
+    for i in 0..a.len() {
+        let like =
+            |j: &usize| free[*j] && first.columns[i].eq_ignore_ascii_case(&second.columns[*j]);
+        if let Some(j) = (0..b.len()).find(like) {
+            (to[i], free[j]) = (Some(j), false);
+            same[i] = even && column_eq(&a[i], &b[j], rule(&a[i], &b[j]), work)?;
+        }
+    }
+    // The others by their values, those that hold the same ones first; where that
+    // does not tell, the one at the same place.
+    let mut found = Vec::new();
+    for i in (0..a.len()).filter(|&i| to[i].is_none()) {
+        for j in (0..b.len()).filter(|&j| free[j]) {
+            let r = rule(&a[i], &b[j]);
+            let equal = even && column_eq(&a[i], &b[j], r, work)?;
+            if equal || a[i].numeric == b[j].numeric {
+                let shared = if equal {
+                    0
+                } else {
+                    shared(&a[i], &b[j], r, work)?
+                };
+                found.push((!equal, usize::MAX - shared, i != j, i, j));
+            }
+        }
+    }
+    found.sort_unstable();
+    for (other, _, _, i, j) in found {
+        if to[i].is_none() && free[j] {
+            (to[i], free[j], same[i]) = (Some(j), false, !other);
+        }
+    }
+    Some((to, same))
+}
+
+/// How many cells two columns have in common, whatever their rows.
+fn shared(a: &Column, b: &Column, r: Rule, work: &mut Budget) -> Option<usize> {
+    work.spend(4 * (a.cells.len() + b.cells.len()))?;
+    let mut n: HashMap<String, usize> = HashMap::new();
+    for c in &a.cells {
+        *n.entry(r.key(c)).or_default() += 1;
+    }
+    let mut count = 0;
+    for c in &b.cells {
+        if let Some(left) = n.get_mut(&r.key(c)).filter(|left| **left > 0) {
+            *left -= 1;
+            count += 1;
+        }
+    }
+    Some(count)
 }
 
 /// Pair the rows by columns that hold exactly the same values in both answers,
