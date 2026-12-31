@@ -79,7 +79,7 @@ Two options, both from errors we saw in the weekly and quarterly questions:
 
 ## 5. Why this should help small models most
 
-- **Less to know.** Today the practice prompt has about 50,000 characters of tables and rules. With measures, most questions need a list of names with one line each. A model that never sees the company's data elsewhere can still use it.
+- **Less to know.** Today the practice prompt has 50,000 to 70,000 characters of tables and rules. With measures, most questions need a list of names with one line each. A model that never sees the company's data elsewhere can still use it.
 - **Less to write.** Names, settings and `by` columns come from closed lists, so decoding can be restricted to them.
 - **Training data without a teacher.** Programs can be generated from a catalog and are correct by construction. A local model only has to phrase the question, and a second one checks that the phrase leads back to the program. Generated over many invented catalogs, this teaches *how to use a catalog*, not one company.
   A company would then bring its own, and nothing leaves its machines.
