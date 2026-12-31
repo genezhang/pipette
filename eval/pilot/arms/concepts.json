@@ -1,0 +1,18 @@
+{
+  "name": "pilot_concepts",
+  "description": "CONCEPTS.md: as pilot_full, with nine business views in the catalog and a section about them.",
+  "system_prompt": "prompts/pipette_day.md",
+  "schema_render_command": [
+    "python3",
+    "pilot/concepts_describe.py"
+  ],
+  "executor": [
+    "python3",
+    "pilot/catalog_arm.py",
+    "run",
+    "text"
+  ],
+  "env": {
+    "PIPETTE_RUN_FLAGS": "--observe-nulls"
+  }
+}
