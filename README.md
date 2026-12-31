@@ -253,8 +253,8 @@ with the list, over both sets of questions. For Pipette programs with the plain 
 
 ### Comparing two answers to one question
 
-Ask a model the same question twice, separately, and compare: where the two answers differ, one of them is usually wrong. **This is being tested and
-is not a recommendation yet** (`docs/design/two_answers.md`). The command is useful for any two answers, in SQL or Pipette:
+Ask a model the same question twice, separately, and compare: where the two answers differ, one of them is usually wrong. **This is
+not a recommendation yet:** a first test was undecided (`docs/design/two_answers.md`). The command is useful for any two answers, in SQL or Pipette:
 
 ```
 pipette compare first.json second.json
