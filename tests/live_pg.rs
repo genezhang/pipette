@@ -4533,3 +4533,60 @@ fn an_earlier_tie_break_is_judged_by_the_rows_that_were_kept() {
     );
     assert_eq!(rows(&out), [["1"], ["2"], ["3"]], "{out:#?}");
 }
+
+/// `EXPLAIN (VERBOSE, COSTS OFF)` leaves parts of a query out, so one plan alone does
+/// not make two queries one. Asks the server for that, and that `compare_queries` knows.
+#[test]
+fn queries_with_one_plan_that_are_not_the_same_query() {
+    let Some(live) = Live::new("one_plan", 5) else {
+        return;
+    };
+    live.exec(
+        "CREATE VIEW top_one AS SELECT id FROM sale ORDER BY id LIMIT 1; \
+         CREATE VIEW top_two AS SELECT id FROM sale ORDER BY id LIMIT 2",
+    );
+    let opts = RunOptions {
+        schema: Some(live.schema.clone()),
+        ..Default::default()
+    };
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    db.query(&format!("SET search_path TO {}", live.schema))
+        .expect("schema");
+    let mut plan = |q: &str| {
+        db.query(&format!("EXPLAIN (VERBOSE, COSTS OFF) {q}"))
+            .expect("plan")
+            .rows
+    };
+    for (a, b) in [
+        ("SELECT id FROM sale ORDER BY amount LIMIT 1", "SELECT id FROM sale ORDER BY amount LIMIT 2"),
+        ("SELECT id FROM sale ORDER BY amount FETCH FIRST 2 ROWS ONLY", "SELECT id FROM sale ORDER BY amount FETCH FIRST 2 ROWS WITH TIES"),
+        ("SELECT x FROM (VALUES ('a'), ('b')) v(x)", "SELECT x FROM (VALUES ('a'), ('c')) v(x)"),
+        ("SELECT sum(amount) OVER (ORDER BY id ROWS 1 PRECEDING) FROM sale", "SELECT sum(amount) OVER (ORDER BY id ROWS 2 PRECEDING) FROM sale"),
+        ("WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT least(n + 1, 3) FROM r WHERE n < 3) SELECT n FROM r", "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT least(n + 1, 3) FROM r WHERE n < 3) SELECT n FROM r"),
+        ("SELECT DISTINCT ON (store_id) id FROM sale ORDER BY store_id, amount", "SELECT DISTINCT ON (store_id, amount) id FROM sale ORDER BY store_id, amount"),
+        ("SELECT id FROM top_one", "SELECT id FROM top_two"),
+    ] {
+        assert_eq!(plan(a), plan(b), "one plan for both, or this case is moot: {a}");
+        let mut db = PgDatabase::connect(&live.conn).expect("connect");
+        let q = pipette::compare_queries(Some(&mut db), a, b, &opts);
+        assert_eq!(q.verdict, "unknown", "{a}\n{b}");
+    }
+    let mut db = PgDatabase::connect(&live.conn).expect("connect");
+    let mut same = |a: &str, b: &str| pipette::compare_queries(Some(&mut db), a, b, &opts);
+    let q = same(
+        "WITH s AS (SELECT store_id, amount FROM sale) SELECT store_id, sum(amount) FROM s GROUP BY store_id",
+        "SELECT store_id, sum(amount) AS total FROM sale GROUP BY 1",
+    );
+    assert_eq!(
+        (q.verdict.as_str(), q.by.as_deref()),
+        ("same_query", Some("plan")),
+        "{q:?}"
+    );
+    let q = same(
+        "SELECT id FROM sale",
+        "SELECT id FROM sale WHERE amount > 70",
+    );
+    assert_eq!(q.verdict, "unknown");
+    let q = same("SELECT id FROM sale", "SELECT id FROM no_such_table");
+    assert!(q.verdict == "unknown" && q.why.unwrap_or_default().contains("no plan"));
+}

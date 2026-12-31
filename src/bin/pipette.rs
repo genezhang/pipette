@@ -3,6 +3,8 @@
 //! pipette run       --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [--review [--review-rows N]] [<program>]
 //! pipette catalog   --conn <conninfo> [--schema public] [--values N] [--json-rows N] [--merge <catalog.json>]
 //! pipette describe  (--catalog <catalog.json> | --conn <conninfo>) [--lang pipette|sql]
+//! pipette compare   <first.json> <second.json>
+//! pipette compare   --queries [--conn <conninfo> [--schema S]] <first> <second>
 //! ```
 //!
 //! `describe` prints the schema as text for a model's prompt: tables, columns
@@ -33,7 +35,13 @@
 //! first 8 rows (`--review-rows`; 0: only their number and the column names).
 //! Nothing here calls a model: the caller sends it.
 //!
-//! Exit status: 0 on success; 1 when the program is rejected, a check fails
+//! `compare` reads two outputs of `run` and says whether they hold the same
+//! rows, and what differs (`docs/design/two_answers.md`). With `--queries` it
+//! says, without running anything, whether two queries are the same one: each
+//! file is SQL, or an output of `compile` or `run`, whose `sql` is taken; with
+//! `--conn` it also asks a PostgreSQL server for their plans.
+//!
+//! Exit status: 0 on success (`compare`: also when they differ); 1 when the program is rejected, a check fails
 //! on the data, a file cannot be read, or the database cannot be reached or
 //! refuses a statement; 2 on a usage problem.
 
@@ -46,7 +54,9 @@ const USAGE: &str = "usage:
   pipette [compile] --catalog <catalog.json> [--lang pipette|sql] [--static-nulls] [--sql] [<program file>]
   pipette run --conn <conninfo> [--catalog <catalog.json>] [--lang pipette|sql] [--schema S] [--values N] [--max-rows N] [--probe-timeout-ms N] [--optional-probe-timeout-ms N] [--static-nulls] [--review [--review-rows N]] [<program file>]
   pipette catalog --conn <conninfo> [--schema public] [--values N] [--json-rows N] [--merge <catalog.json>]
-  pipette describe (--catalog <catalog.json> | --conn <conninfo>) [--lang pipette|sql]";
+  pipette describe (--catalog <catalog.json> | --conn <conninfo>) [--lang pipette|sql]
+  pipette compare <first.json> <second.json>
+  pipette compare --queries [--conn <conninfo> [--schema S]] <first> <second>";
 
 struct Args {
     command: String,
@@ -74,6 +84,10 @@ struct Args {
     /// The input is SQL (checked with `check_sql`), not Pipette.
     sql_lang: bool,
     program: Option<String>,
+    /// `compare`: the second file.
+    second: Option<String>,
+    /// `compare --queries`: the queries, not their results.
+    queries: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -95,10 +109,12 @@ fn parse_args() -> Result<Args, String> {
         probe_timeout_ms: None,
         optional_probe_timeout_ms: None,
         program: None,
+        second: None,
+        queries: false,
     };
     let mut args = std::env::args().skip(1).peekable();
     if let Some(first) = args.peek() {
-        if ["compile", "run", "catalog", "describe"].contains(&first.as_str()) {
+        if ["compile", "run", "catalog", "describe", "compare"].contains(&first.as_str()) {
             a.command = args.next().unwrap_or_default();
         }
     }
@@ -146,6 +162,7 @@ fn parse_args() -> Result<Args, String> {
             "--observe-nulls" => a.observe_nulls = true,
             "--sql" => a.sql_only = true,
             "--review" => a.review = true,
+            "--queries" => a.queries = true,
             "--review-rows" => {
                 a.review_rows = Some(
                     value("--review-rows")?
@@ -162,12 +179,26 @@ fn parse_args() -> Result<Args, String> {
             }
             "-h" | "--help" => return Err(String::new()),
             _ if arg.starts_with("--") => return Err(format!("unknown option {arg}")),
+            _ if a.command == "compare" && a.program.is_some() && a.second.is_none() => {
+                a.second = Some(arg)
+            }
             _ if a.program.is_some() => return Err(format!("unexpected argument {arg}")),
             _ => a.program = Some(arg),
         }
     }
     if a.review && a.command != "run" {
         return Err("--review is for `run`: it needs an answer".to_string());
+    }
+    if a.queries && a.command != "compare" {
+        return Err("--queries is for `compare`".to_string());
+    }
+    if a.command == "compare" {
+        if a.second.is_none() {
+            return Err("compare needs two files".to_string());
+        }
+        if a.conn.is_some() && !a.queries {
+            return Err("compare reads two results; --conn needs --queries".to_string());
+        }
     }
     if a.review_rows.is_some() && !a.review {
         return Err("--review-rows needs --review".to_string());
@@ -191,6 +222,49 @@ fn read_program(path: &Option<String>) -> Result<String, String> {
 fn load_catalog(path: &str) -> Result<Catalog, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     Catalog::from_json(&text).map_err(|e| format!("{path}: {e}"))
+}
+
+/// The SQL in a file: the file itself, or the `sql` of an output of `compile` or `run`.
+fn read_sql(path: &Option<String>) -> Result<String, String> {
+    let text = read_program(path)?;
+    if !text.trim_start().starts_with('{') {
+        return Ok(text);
+    }
+    let name = path.as_deref().unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{name}: {e}"))?;
+    v.get("sql")
+        .and_then(|s| s.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("{name}: it has no `sql`"))
+}
+
+fn compare_files(a: &Args) -> Result<bool, String> {
+    if a.queries {
+        let (first, second) = (read_sql(&a.program)?, read_sql(&a.second)?);
+        let opts = pipette::RunOptions {
+            schema: a.schema.clone(),
+            ..Default::default()
+        };
+        #[cfg(feature = "runner")]
+        if let Some(conn) = &a.conn {
+            let mut db =
+                pipette::pg::PgDatabase::connect(conn).map_err(|e| format!("connect: {e}"))?;
+            let out = pipette::compare_queries(Some(&mut db), &first, &second, &opts);
+            print_json(&out);
+            return Ok(true);
+        }
+        if a.conn.is_some() {
+            return Err("usage: --conn needs a build with the `runner` feature".to_string());
+        }
+        print_json(&pipette::compare_queries(None, &first, &second, &opts));
+        return Ok(true);
+    }
+    let read = |path: &Option<String>| -> Result<pipette::Answer, String> {
+        let name = path.as_deref().unwrap_or_default();
+        serde_json::from_str(&read_program(path)?).map_err(|e| format!("{name}: {e}"))
+    };
+    print_json(&pipette::compare(&read(&a.program)?, &read(&a.second)?)?);
+    Ok(true)
 }
 
 fn print_json<T: serde::Serialize>(v: &T) {
@@ -249,6 +323,7 @@ fn dispatch(a: &Args) -> Result<bool, String> {
             );
             Ok(true)
         }
+        "compare" => compare_files(a),
         #[cfg(feature = "runner")]
         "run" | "catalog" | "describe" => {
             use pipette::pg::{introspect, list_json_values, sample_json, PgDatabase};

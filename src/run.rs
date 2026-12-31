@@ -285,7 +285,7 @@ fn empty(status: &str, out: &crate::compile::Output) -> RunOutput {
 /// With the catalog's `time_zone` (`docs/design/time.md` TM-3) as the
 /// session's, so that what a program reads of a moment (its day, its month, a
 /// local time compared with it) does not depend on the server or the connection.
-fn in_snapshot(
+pub(crate) fn in_snapshot(
     db: &mut dyn Database,
     opts: &RunOptions,
     zone: Option<&str>,
@@ -480,7 +480,7 @@ fn canon(cell: &Option<String>, numeric: bool) -> Option<String> {
 
 /// A number's canonical form `[-]digits e exponent` (digits without leading
 /// or trailing zeros; zero is `0`), or `None` when `s` is not one.
-fn decimal(s: &str) -> Option<String> {
+pub(crate) fn decimal(s: &str) -> Option<String> {
     let (neg, s) = match s.as_bytes().first()? {
         b'-' => (true, &s[1..]),
         b'+' => (false, &s[1..]),

@@ -251,6 +251,46 @@ with the list, over both sets of questions. For Pipette programs with the plain 
   for `fork` and `readings`.
 - Library: `pipette::review_text(&out, sql, rows)`, with `REVIEW_ROWS` for the 8.
 
+### Comparing two answers to one question
+
+Ask a model the same question twice, separately, and compare: where the two answers differ, one of them is usually wrong. **This is being tested and
+is not a recommendation yet** (`docs/design/two_answers.md`). The command is useful for any two answers, in SQL or Pipette:
+
+```
+pipette compare first.json second.json
+```
+
+It reads two outputs of `pipette run` and runs nothing:
+
+```json
+{ "verdict": "differ", "rows": [10, 10], "same_columns": ["shop", "orders"],
+  "differ_columns": [ { "first": "discount_share", "second": "discount_pct", "rows": 10,
+      "examples": [ { "row": ["Northside Books", "14"], "first": "12.4", "second": "11.8" } ] } ],
+  "text": "The question was answered twice, separately, and the two answers differ. ..." }
+```
+
+- `same`: the same rows. The order of rows and of columns, and the names of columns, do not count. Numbers match if one is the other rounded (11.8 and 11.83) or they are within one
+  part in a million, but two whole numbers must be equal. An empty cell and 0 match, and so do a day and its midnight, a month and its first day, `t` and `yes`, and text in another case or with other spaces.
+- `differ`: which columns hold other values, and in which rows, where the shared columns identify a row. Otherwise how many rows only one of them has (`only_first`, `only_second`), with up to 5 of each.
+  `text` is a request to the model that has the question: say in plain words what each answer takes into account, and ask the person which was meant. Its wording has not been tested.
+- `not_compared`: as many rows in both, but not all of them are in the files (raise `--max-rows`), or too many to compare.
+
+An answer that is not `ok`, and a `fork`, are refused.
+
+**Before the second query runs,** for a database where a query is expensive:
+
+```
+pipette compare --queries [--conn "host=... dbname=..."] first.sql second.sql
+```
+
+Each file is SQL, or an output of `pipette compile` or `run`, whose `sql` is taken. `same_query` means that the two give the same rows on any data, so one of them is enough. It is found from the text (apart from spaces, comments and the
+case of keywords) or, with `--conn`, from the plans of a PostgreSQL server, which takes milliseconds. A plan does not show everything: PostgreSQL plans `LIMIT 5` and `LIMIT 10` alike. So the parts it leaves out are compared as well.
+Anything else is `unknown`, not "different": of 128 pairs of practice queries that gave the same rows, this recognised 12.
+
+**Where it is `unknown`,** both queries can run on a small copy of the database (`pipette run --conn <copy>`, then `compare`). If they differ there, they are not the same query. If both return nothing there, it says nothing.
+
+Library: `pipette::compare(&Answer, &Answer)`, with `Answer::from(&RunOutput)`, and `pipette::compare_queries`.
+
 ## The language in this version
 
 A program is optional `let name = pipeline` bindings, then a pipeline. A pipeline is a
