@@ -105,7 +105,7 @@ database nothing, and it takes results from programs and from SQL alike.
 **The same answer** means the same rows, by the rules of the test (`eval/newq/score.py` and `twice_test.py`, on the branch `eval/new-questions`):
 
 - rows in any order, and columns in any order; column names do not count;
-- numbers equal to within half a unit of the last decimal of the column that shows fewer (11.8 and 11.83), at most 0.05, or to one part in a million; a column of whole numbers is not taken as rounded, so 12 is 12.00 but not 11.83;
+- numbers equal to within half a unit of the last decimal of the column that shows fewer (11.8 and 11.83), at most 0.05, or to one part in a million; a column of whole numbers is not taken as rounded, so 12 is 12.00 but not 11.83, and two such columns must be equal;
 - an empty cell and 0 the same; a date and its midnight, or a month and its first day, the same; `t` and `yes` the same; text without regard to case or runs of spaces.
 
 Some rules are stricter than in the test, because outside it the difference could matter: the test takes whole numbers within one part in a million, which may be keys, as equal; it judges the decimals cell by cell, so a value that happens to end in 0 is taken as rounded; it reads `Q1` as 1, so `FY24 Q1` is
@@ -133,7 +133,7 @@ names the columns:
   "text": "..." }
 ```
 
-Columns are paired where they hold the same values, the rest by name and then by position where both hold numbers or both do not. If the shared columns identify each row in both answers, rows are
+Columns are paired by name, the rest where they hold the same values, or the most values in common, or by position; and only numbers with numbers. If the shared columns identify each row in both answers, rows are
 paired by them and up to 5 differing cells are shown a column. Otherwise, also when every column holds the same values but in other rows, the output has what `readings` has: how many rows only one answer has, and up
 to 5 of each.
 
