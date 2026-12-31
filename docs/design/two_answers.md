@@ -105,11 +105,10 @@ database nothing, and it takes results from programs and from SQL alike.
 **The same answer** means the same rows, by the rules of the test (`eval/newq/score.py` and `twice_test.py`, on the branch `eval/new-questions`):
 
 - rows in any order, and columns in any order; column names do not count;
-- numbers equal to within half a unit of the last decimal that one of the two shows (11.8 and 11.83; zeros at the end do not count, so 11.80 is 11.8), at most 0.05, or
-  to one part in a million; two whole numbers only if they are equal;
+- numbers equal to within half a unit of the last decimal of the column that shows fewer (11.8 and 11.83), at most 0.05, or to one part in a million; a column of whole numbers is not taken as rounded, so 12 is 12.00 but not 11.83;
 - an empty cell and 0 the same; a date and its midnight, or a month and its first day, the same; `t` and `yes` the same; text without regard to case or runs of spaces.
 
-Some rules are stricter than in the test, because outside it the difference could matter: the test takes whole numbers within one part in a million, which may be keys, as equal; it reads `Q1` as 1, so `FY24 Q1` is
+Some rules are stricter than in the test, because outside it the difference could matter: the test takes whole numbers within one part in a million, which may be keys, as equal; it judges the decimals cell by cell, so a value that happens to end in 0 is taken as rounded; it reads `Q1` as 1, so `FY24 Q1` is
 the same as `FY25 Q1`; it reads `01234` as a number; it ignores fractions of a second and time zones. Here a zone is ignored only if one of the two does not show it. The one renamed place of the test data is dropped.
 
 Lenient on purpose. On the practice answers, comparing values exactly found no more of the SQL answers wrong in content and warned about more right ones (9.3% against 8.7%); for
@@ -117,7 +116,7 @@ Pipette programs it found 19 instead of 17 and warned about 11.9% against 7.6%. 
 counting it would have doubled the warnings about right SQL answers.
 
 **Three verdicts:** `same`, `differ` and `not_compared`. The last is for two answers with equal `row_count` of which either is truncated, whether the rows they hold agree or not, since
-unsorted answers may hold different parts of the same result. Different row counts are `differ`. Hosts should give both runs a high `--max-rows`. An answer that is not `ok` is an error of the call, and a `fork` or
+unsorted answers may hold different parts of the same result. It is also for two that would take more than about a second to compare. Different row counts are `differ`. Hosts should give both runs a high `--max-rows`. An answer that is not `ok` is an error of the call, and a `fork` or
 `readings` that differ cannot be compared.
 
 **What differs** is mostly not whole rows. In 29 of the 38 practice pairs that differ (both languages), the two answers have as many rows and agree in at least one column. So the output
@@ -134,12 +133,12 @@ names the columns:
   "text": "..." }
 ```
 
-Columns are paired where they hold the same values, the rest by name and then by position. If the shared columns identify each row in both answers, rows are
+Columns are paired where they hold the same values, the rest by name and then by position where both hold numbers or both do not. If the shared columns identify each row in both answers, rows are
 paired by them and up to 5 differing cells are shown a column. Otherwise, also when every column holds the same values but in other rows, the output has what `readings` has: how many rows only one answer has, and up
 to 5 of each.
 
-**Test of the build:** on 1,438 saved pairs of answers (practice, the newer questions and, as counts only, the unread ones) the Rust comparison gives the verdict of `twice_test.py` on all but one, whose rows
-the saved files hold only in part.
+**Test of the build:** on 1,438 saved pairs of answers (practice, the newer questions and, as counts only, the unread ones) the Rust comparison gives the verdict of `twice_test.py` on all but two: the saved files
+hold only part of one answer's rows, and in the other a total is 2377.79 in one answer and 2377.80 in the other, which the test took for rounding.
 
 **One snapshot.** Two runs see the data at two moments, so a table that changes in between can make right answers differ. That gives a needless
 warning, and is very unlikely to hide one. A host that minds runs on a copy or repeats the comparison.
@@ -169,11 +168,11 @@ took it differently. The person gets the same kind of question either way.
 Apart from the checks' own queries and refused queries that are mended, the database runs two queries a question instead of one, and up to four where the answers differ (with today's second look: up to two).
 
 - **Compare the queries first.** `pipette compare --queries` says, before the second query runs, whether the two are the same one. If so, one of them is enough. It takes milliseconds, and it does not shorten the wait, which is the model's.
-  - *The same text*, apart from spaces, comments and the case of keywords.
-  - *The same plan*, from `EXPLAIN (VERBOSE)`. That alone is not safe: PostgreSQL 17 plans `LIMIT 5` and `LIMIT 10` alike, and also `WITH TIES` or not, other `VALUES`, another window frame, `UNION` or
-    `UNION ALL` in a recursion, other `DISTINCT ON` columns, and two views that differ only in such a part. So these parts, and the names of the tables, views and functions, are compared as text beside the plan.
-  - *Otherwise unknown*, never "different". On the practice questions 12 of the 128 pairs that gave the same rows were recognised, and none of the 30 that did not. Whether two SQL queries are equivalent
-    cannot be decided in general.
+  - *The same text*, apart from spaces, comments and the case of names and keywords. Everything else is unknown, never "different". Of the 128 practice pairs that gave the same rows, 5 are the same text.
+  - *Not the same plan.* A first version also took two queries as one if `EXPLAIN (VERBOSE)` was the same and the parts that a plan leaves out (limits, `VALUES`, window frames, names of views) were the same too. It recognised
+    12 pairs, and was never wrong on them. The review then found ordinary pairs with one plan and different answers: a sort column that is also shown or not, the final `SELECT` from another `WITH` part, two aliases
+    swapped in a subquery. A check that spares a query must not be wrong, and 7 more pairs in 128 are not worth it.
+  - Whether two SQL queries are equivalent cannot be decided in general.
 - **Then a small copy of the database,** where there is one. Two queries that give different rows on the copy are not the same query, and the large tables are not touched. Measured on the 158 practice pairs,
   with copies that keep a share of the large tables' rows and what belongs to them (a finding and not a test):
 
