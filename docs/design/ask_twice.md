@@ -3,6 +3,7 @@
 **Status:** tested, and not built (decided 24 December 2026). The confirmatory test failed both of the marks set for it in
 advance (§8): asking twice lowers the rate of silent errors among the answers shown by about a third, where 40% was needed. §1 to §5 are
 the proposal from before the tests. Follows `catalog_definitions.md`.
+**30 December 2026:** on the answers Pipette gets now, in SQL, on one database and at temperature 0, the same mark was met; `two_answers.md` has the figures and a new proposal.
 
 ## 1. Why
 
