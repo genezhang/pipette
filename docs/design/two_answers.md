@@ -1,6 +1,6 @@
 # Two answers that differ
 
-**Status:** 31 December 2026: `pipette compare` is built. The test of §7 came out **undecided**, so asking twice is not recommended yet. The step that failed is known (§2.1), a changed order is proposed, and it needs a test of its own (§7, W1b). Follows `ask_twice.md`, which was tested on 24 December and not built, and
+**Status:** 31 December 2026: **tested and recommended for SQL,** in the order of §2.1: one look where the two answers agree, two where they differ (W1b, §7). `pipette compare` is built; `review.choices` is not. Follows `ask_twice.md`, which was tested on 24 December and not built, and
 `coverage_step.md`, the second look at an answer.
 
 ## 1. Why now
@@ -72,23 +72,23 @@ needs two sets of instructions. Left out for now.
 The counts above are from runs at temperature 0. On 31 December the same steps were tested with the recommended settings, on the 158 practice questions and 77 newer ones (§7): the shortcut gained much less. Both attempts can share a misreading, and
 the second look finds many of these. Of the 47 wrong answers that got no warning, 42 were from pairs that agreed at once, and in 18 of these the answer's own second look would have given a right one.
 
-So the look should not be left out where the two agree. **One look is enough there.** Wrong in content among answers without a warning, counted afterwards on both sets of runs (a finding, not a test):
+So the look should not be left out where the two agree. **One look is enough there.** Wrong in content among answers without a warning, counted afterwards on both sets of runs (a finding then; §7 has the test):
 
 | SQL | 235 questions, recommended settings | 292 unread questions, temperature 0 |
 |---|---|---|
 | One answer and its look, as today | 13.6% | 15.0% |
 | Look only where the two differ (tested) | 12.2% | 8.4% |
-| **One look where they agree, two where they differ** (proposed) | **7.8%** | **7.4%** |
+| **One look where they agree, two where they differ** | **7.8%** | **7.4%** |
 | A look at both, always | 6.6% | 6.9% |
-| Right answers with a warning, proposed order | 12.3% | 6.5% |
-| Median wait: today / proposed | 128 s / 134 s | 171 s / 191 s |
-| Model time a question: today / proposed | 165 s / 257 s | 256 s / 410 s |
+| Right answers with a warning, this order | 12.3% | 6.5% |
+| Median wait: today / this order | 128 s / 134 s | 171 s / 191 s |
+| Model time a question: today / this order | 165 s / 257 s | 256 s / 410 s |
 
 (The times here include every reply that mended a query, so they are a little higher than in §2.) The proposed order always shows the same answer as today and adds the warning. For the 235 questions the ratio to today is 0.57, with chance 0.39 to 0.73 (95%); for the tested one 0.89, 0.64 to 1.17. It costs about 60% more model time than today and hardly a longer wait, since the two attempts run at once. The first answer can still be shown at once, marked "being checked".
 
 ## 3. What the host does
 
-These are the steps as tested. The proposal of §2.1 changes step 3: where the two agree, the first answer always gets its look.
+These are the steps that passed (W1b, §7).
 
 Pipette calls no model, so the host asks twice, as it does the second look (README, *Checking the answer against the question*).
 
@@ -96,23 +96,19 @@ Pipette calls no model, so the host asks twice, as it does the second look (READ
    settings the model's makers recommend (for Qwen4-35B temperature 1.0, top_p 0.95, top_k 20), not temperature 0, which makes a second attempt nearly a copy. Each runs with all checks, mends a refused query, and gets the
    README's "nothing matched" note where it applies, as today. The runs above used `--observe-nulls --probe-timeout-ms 30000`.
 2. **Compare** the two results with `pipette compare` (§4).
-3. **The same:** show the first attempt's answer. No second look, with one exception: if the program leaves a marked choice unsaid (`choices`), the first answer gets its
-   look, because both attempts can leave out the same condition and only the look's note points at it. `pipette run --review` will name such choices in a field, `review.choices`; today they are only inside the text. The answer after that look is shown, by the README's rules.
+3. **The same:** give the first attempt's answer its second look and show the answer after that look, by the README's rules. There is no warning, whatever the look changes. (W1 left this look out, and that is where it lost: §2.1.)
 4. **They differ, cannot be compared in full, or one attempt failed:** give each answer that ran its second look, in its own conversation, by the README's rules. If both ran, compare again.
 5. **Tell the person:**
 
 | | |
 |---|---|
-| The same, at once or after the looks | the first attempt's answer. If its look changed it, failed or did not finish, the README's words for that |
+| The same, at once or after the looks | the first attempt's answer after its look. If its look changed it, failed or did not finish, the README's words for that |
 | Still different | both answers, neither marked as the right one (§5) |
 | Not comparable in full | both, with "too long to compare in full" |
 | Only one attempt gave an answer | that answer, with "a second attempt gave no answer to compare with" |
 | Neither did | as today when the one attempt fails |
 
-Leaving out the look where the two agree has a price: on the unread questions the look mended 7 answers in such pairs and spoiled 1.
-
-Never "confirmed" or "verified" because two attempts agree. About 1 in 12 answers without a warning was still wrong on the unread questions and 1 in 7
-on the practice questions, mostly the same mistake made twice. Checks, definitions and `choices` are for those.
+Never "confirmed" or "verified" because two attempts agree. In W1b about 1 in 20 answers without a warning was still wrong in content, mostly the same mistake made twice. Checks, definitions and `choices` are for those.
 
 ## 4. `pipette compare`
 
@@ -231,7 +227,20 @@ If it does not work, `compare` stays as a tool, and the README says what was fou
 **Result, 31 December 2026: undecided.** Without a warning 12.2% wrong in content, today 13.6% (ratio 0.89; at most 0.75 was needed); right answers with a warning 12.9%. The practice questions gave 0.70, the 77 newer ones 1.09. Single answers were neither clearly
 better nor worse than at temperature 0. Details in `eval/newq/SAMPLED.md`.
 
-**W1b, proposed:** the order of §2.1 (one look where they agree), at the recommended settings, with the same rule, on questions that were not used to find it.
+**W1b, 31 December 2026: works.** The order of §2.1 at the recommended settings, with the same rule, on 146 of the 292 unread questions, picked by a hash. Two runs, 292 answers; the questions stay unread, and only counts were printed (`eval/newq/ONE_LOOK.md`, branch `eval/new-questions`).
+
+| 146 unread questions, SQL | Wrong in content among answers without a warning | Ratio to today (95% by chance) | Right answers with a warning |
+|---|---|---|---|
+| One answer and its look, as today | 12.1% | | |
+| **One look where they agree, two where they differ** | **4.8%** | **0.39** (0.16 to 0.61) | 5.9% |
+| Look only where they differ (the steps of W1) | 5.6% | 0.46 (0.19 to 0.73) | 6.0% |
+| A look at both, always | 4.0% | 0.33 (0.09 to 0.55) | 6.7% |
+
+- At most 0.75 and 15% were needed. Counting wrong labels too, 13.5% goes to 6.0%.
+- After the looks, two answers differ in 21 questions. In 17 of them one is right, in 4 neither is. So showing both and letting the person choose is worth it.
+- Median wait 210 s, today 175 s; where they differ 325 s. Model time a question 406 s, today 250 s.
+- The steps of W1 would have passed here too. They failed on the newer practice questions, where both attempts shared more misreadings; the look where they agree guards against that.
+- **Limits:** one model, one database, SQL only. The 146 are part of the 292 whose saved answers had shown the same gain at temperature 0, so the questions are not new to this idea; the answers are.
 
 **Later, each with its own mark:**
 
