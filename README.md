@@ -253,8 +253,17 @@ with the list, over both sets of questions. For Pipette programs with the plain 
 
 ### Comparing two answers to one question
 
-Ask a model the same question twice, separately, and compare: where the two answers differ, one of them is usually wrong. **This is
-not a recommendation yet:** a first test was undecided (`docs/design/two_answers.md`). The command is useful for any two answers, in SQL or Pipette:
+Ask a model the same question twice, separately, and compare: where the two answers differ, one of them is usually wrong. **For SQL this is recommended,** in these steps:
+
+1. Ask twice, in two conversations that do not see each other, at the sampling settings the model's makers recommend. At temperature 0 a second attempt is nearly a copy.
+2. Compare the two results with `pipette compare`.
+3. **The same:** give the first answer its second look (above) and show it.
+4. **They differ:** give both their second look and compare again. If they still differ, show both with the warning in `text`, and let the person choose.
+
+In a test on 146 questions nobody working on Pipette had read (Qwen4-35B, two runs), 12.1% of the answers after a second look were wrong in content without a word. With these steps it was 4.8% of the answers without a warning, and 5.9% of the right answers got one.
+It costs about 60% more model time than one answer with its look, and the typical wait grew from 175 to 210 seconds on our machine. An answer without a warning is not proven right: about 1 in 20 was still wrong, so do not call it "verified". For Pipette programs this is not tested yet. Details: `docs/design/two_answers.md`.
+
+The command works for any two answers, in SQL or Pipette:
 
 ```
 pipette compare first.json second.json
